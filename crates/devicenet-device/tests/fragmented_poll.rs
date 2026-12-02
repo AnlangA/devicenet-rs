@@ -1,0 +1,220 @@
+#![cfg(all(feature = "poll", feature = "group2-only"))]
+//! DeviceNet Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-11.1/2.
+
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request};
+use devicenet_device::{Device, DeviceConfig, Identity, NoStorage, PollConfig, ReceiveBusy};
+
+#[derive(Default)]
+struct Process {
+    sample: u8,
+    reads: usize,
+    writes: usize,
+    output: [u8; 15],
+}
+
+impl ObjectDictionary for Process {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+        match (
+            req.path.class,
+            req.path.instance,
+            req.path.attribute,
+            req.service,
+        ) {
+            (4, 9, Some(3), 0x10) if req.data.len() == 15 => {
+                self.writes += 1;
+                self.output.copy_from_slice(req.data);
+                Ok(0)
+            }
+            (4, 8, Some(3), 0x0e) => {
+                self.reads += 1;
+                out.fill(self.sample);
+                Ok(out.len())
+            }
+            _ => Err(CipError::PathDestinationUnknown),
+        }
+    }
+}
+
+fn frame(id: u16, data: &[u8]) -> CanFrame {
+    CanFrame::new(id, data).unwrap()
+}
+
+fn online(input_size: u8, output_size: u8) -> Device<Process> {
+    let mut device = Device::new(
+        DeviceConfig::new(
+            MacId::new(2).unwrap(),
+            Identity {
+                vendor_id: 1,
+                device_type: 1,
+                serial_number: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                product_code: 0,
+            },
+        ),
+        Process::default(),
+    );
+    device
+        .configure_poll(PollConfig {
+            input_instance: 8,
+            output_instance: if output_size == 0 { 0 } else { 9 },
+            input_size,
+            output_size,
+        })
+        .unwrap();
+    device.tx_result(true);
+    device.on_time(1_000);
+    device.tx_result(true);
+    device.on_time(2_000);
+    exchange(&mut device, 0x416, &[1, 0x4b, 3, 1, 3, 1], &[1, 0xcb, 0]);
+    exchange(
+        &mut device,
+        0x414,
+        &[1, 0x10, 5, 2, 9, 10, 0],
+        &[1, 0x90, 10, 0],
+    );
+    device
+}
+
+fn exchange(device: &mut Device<Process>, id: u16, data: &[u8], expected: &[u8]) {
+    device.on_frame(&frame(id, data)).unwrap();
+    assert_eq!(device.pending_tx(), Some(&frame(0x413, expected)));
+    device.tx_result(true);
+}
+
+#[test]
+fn fragmented_poll_freezes_one_snapshot_and_commits_one_complete_output() {
+    let mut device = online(15, 15);
+    device.dictionary_mut().sample = 0xaa;
+    let first = frame(0x415, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let middle = frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]);
+    let last = frame(0x415, &[0x82, 15]);
+
+    device.on_frame(&first).unwrap();
+    device.on_frame(&last).unwrap();
+    assert!(device.pending_tx().is_none());
+    device.on_frame(&first).unwrap();
+    device.on_frame(&middle).unwrap();
+    assert_eq!(
+        (device.dictionary().reads, device.dictionary().writes),
+        (0, 0)
+    );
+    device.on_frame(&last).unwrap();
+    assert_eq!(
+        device.dictionary().output,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
+    device.dictionary_mut().sample = 99;
+    device.tx_result(false);
+    assert_eq!(device.on_frame(&last), Err(ReceiveBusy));
+    for expect in [
+        &[0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa][..],
+        &[0x41, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa],
+        &[0x82, 0xaa],
+    ] {
+        assert_eq!(device.pending_tx(), Some(&frame(0x3c2, expect)));
+        device.tx_result(true);
+    }
+    device.on_frame(&last).unwrap();
+    assert!(device.pending_tx().is_none());
+    assert_eq!(
+        (device.dictionary().reads, device.dictionary().writes),
+        (1, 1)
+    );
+}
+
+#[test]
+fn idle_and_short_polls_follow_the_negotiated_image_length() {
+    let mut device = online(15, 15);
+    device.on_frame(&frame(0x415, &[])).unwrap();
+    assert!(device.pending_tx().is_none()); // Missing fragment header.
+    device.on_frame(&frame(0x415, &[0x3f, 1])).unwrap();
+    assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x3f]))); // No valid Poll data.
+    device.tx_result(true);
+    device.on_frame(&frame(0x415, &[0x3f])).unwrap(); // Idle, retain output and sample input.
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(0x3c2, &[0, 0, 0, 0, 0, 0, 0, 0]))
+    );
+    assert_eq!(
+        (device.dictionary().reads, device.dictionary().writes),
+        (1, 0)
+    );
+}
+
+#[test]
+fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
+    // Vol. 3 §3-11.2 & CIP Vol. 1 Table 5A-2.6: 0-byte Poll command is Idle (Extended Status 7),
+    // yet touches the Poll watchdog and samples input Assembly.
+    let mut device = online(3, 0);
+    device.dictionary_mut().sample = 0x55;
+    device.on_frame(&frame(0x415, &[])).unwrap();
+    assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x55, 0x55, 0x55])));
+    device.tx_result(true);
+    assert_eq!(device.dictionary().reads, 1);
+
+    let mut status = [0u8; 2];
+    let status_req = Request {
+        service: 0x0e,
+        path: ObjectPath {
+            class: 1,
+            instance: 1,
+            attribute: Some(5),
+        },
+        data: &[],
+    };
+    assert_eq!(device.dispatch(status_req, &mut status), Ok(2));
+    let word = u16::from_le_bytes(status);
+    assert_eq!((word >> 4) & 0x0f, 7);
+
+    // Watchdog still refreshed past initial 40 ms deadline.
+    device.on_time(2035);
+    device.dictionary_mut().sample = 0x66;
+    device.on_frame(&frame(0x415, &[])).unwrap();
+    assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x66, 0x66, 0x66])));
+    device.tx_result(true);
+
+    // Custom compile-time IO_CAP > 16 works cleanly.
+    let mut wide: Device<Process, NoStorage, 64, 32> = Device::new(
+        DeviceConfig::new(
+            MacId::new(2).unwrap(),
+            Identity {
+                vendor_id: 1,
+                device_type: 1,
+                serial_number: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                product_code: 0,
+            },
+        ),
+        Process::default(),
+    );
+    wide.configure_poll(PollConfig {
+        input_instance: 8,
+        output_instance: 0,
+        input_size: 24,
+        output_size: 0,
+    })
+    .unwrap();
+}
+
+#[test]
+fn reallocation_discards_a_previous_owners_partial_output() {
+    let mut device = online(15, 15);
+    let part = frame(0x415, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    device.on_frame(&part).unwrap();
+    exchange(&mut device, 0x416, &[1, 0x4c, 3, 1, 3], &[1, 0xcc]);
+    exchange(&mut device, 0x416, &[2, 0x4b, 3, 1, 3, 2], &[2, 0xcb, 0]);
+    exchange(
+        &mut device,
+        0x414,
+        &[2, 0x10, 5, 2, 9, 10, 0],
+        &[2, 0x90, 10, 0],
+    );
+    device
+        .on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]))
+        .unwrap();
+    device.on_frame(&frame(0x415, &[0x82, 15])).unwrap();
+    assert!(device.pending_tx().is_none());
+    assert_eq!(device.dictionary().writes, 0);
+}

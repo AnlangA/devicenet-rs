@@ -1,0 +1,458 @@
+#![cfg(feature = "ucmm")]
+
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
+use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NetworkState, NoStorage, ReceiveBusy};
+
+const OPEN_PORT: u16 = 0x780; // client MAC 0
+const REPLY_PORT: u16 = 0x745; // server MAC 5
+const CLIENT_DATA_PORT: u16 = 0x700; // client source message ID 4, MAC 0
+const SERVER_DATA_PORT: u16 = 0x605; // server source message ID 0, MAC 5
+
+#[derive(Default)]
+struct Application {
+    writes: u8,
+}
+
+impl ObjectDictionary for Application {
+    fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
+        if request.path.class == 0x64
+            && request.path.instance == 1
+            && request.path.attribute == Some(2)
+            && request.service == 0x0e
+        {
+            let dest = output.get_mut(..8).ok_or(CipError::ReplyDataTooLarge)?;
+            dest.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            return Ok(8);
+        }
+        if request.path.class == 0x64
+            && request.path.instance == 1
+            && request.path.attribute == Some(1)
+            && request.service == 0x10
+            && request.data == [42]
+        {
+            self.writes += 1;
+            Ok(0)
+        } else {
+            Err(CipError::PathDestinationUnknown)
+        }
+    }
+}
+
+fn frame(id: u16, data: &[u8]) -> CanFrame {
+    CanFrame::new(id, data).unwrap()
+}
+
+fn online_with_cap<const EXP_CAP: usize>() -> Device<Application, NoStorage, EXP_CAP> {
+    let mut device = Device::new(
+        DeviceConfig::new(
+            MacId::new(5).unwrap(),
+            Identity {
+                vendor_id: 0x1234,
+                product_code: 8,
+                device_type: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 41,
+            },
+        )
+        .with_mode(DeviceMode::Ucmm),
+        Application::default(),
+    );
+    device.tx_result(true);
+    device.on_time(1000);
+    device.tx_result(true);
+    device.on_time(2000);
+    assert_eq!(device.state(), NetworkState::Online);
+    device
+}
+
+fn online() -> Device<Application> {
+    online_with_cap::<64>()
+}
+
+fn exchange<const EXP_CAP: usize>(
+    device: &mut Device<Application, NoStorage, EXP_CAP>,
+    id: u16,
+    request: &[u8],
+    reply: CanFrame,
+) {
+    device.on_frame(&frame(id, request)).unwrap();
+    assert_eq!(device.pending_tx(), Some(&reply));
+    device.tx_result(true);
+}
+
+#[test]
+fn open_negotiates_body_format_and_routes_only_its_peer_and_identifier() {
+    // Vol. 3 Ed. 1.16 §§2-2.3, 2-7.1.1, 2-7.2.1–2-7.2.3. The example in §2-7.2.3
+    // uses client MAC 0 and server MAC 5. This server negotiates 8/8 and assigns instance 6.
+    for source_id in 0..=4 {
+        let mut device = online();
+        exchange(
+            &mut device,
+            OPEN_PORT,
+            &[0x45, 0x4b, 2, 0x30 | source_id],
+            frame(REPLY_PORT, &[0x40, 0xcb, 0, 0, 6, 0]),
+        );
+        let id = 0x600 | (u16::from(source_id) << 6);
+        // The ACK uses the client destination MAC and the negotiated response CAN ID.
+        exchange(
+            &mut device,
+            id,
+            &[0xc5, 0, 0x0e, 1, 1, 1, 0, 0],
+            frame(SERVER_DATA_PORT, &[0xc0, 0xc0, 0]),
+        );
+        let other_source_id = 0x600 | (u16::from((source_id + 1) % 5) << 6);
+        for (wrong_id, header) in [(id | 1, 5), (id, 4), (other_source_id, 5)] {
+            device
+                .on_frame(&frame(wrong_id, &[header, 0x0e, 1, 1, 1]))
+                .unwrap();
+            assert!(device.pending_tx().is_none());
+        }
+        exchange(
+            &mut device,
+            id,
+            &[0x45, 0x0e, 1, 1, 1],
+            frame(SERVER_DATA_PORT, &[0x40, 0x8e, 0x34, 0x12]),
+        );
+        // Close uses the actual instance ID, even from a different UCMM request originator.
+        exchange(
+            &mut device,
+            OPEN_PORT | 2,
+            &[0x45, 0x4c, 6, 0],
+            frame(REPLY_PORT, &[0x42, 0xcc]),
+        );
+        device.on_frame(&frame(id, &[5, 0x0e, 1, 1, 1])).unwrap();
+        assert!(device.pending_tx().is_none());
+    }
+}
+
+#[test]
+fn ucmm_rejects_invalid_parameters_and_distinguishes_duplicate_from_full() {
+    // Vol. 3 Ed. 1.16 §2-7.2.7, table 2-7.8.
+    let mut device = online();
+    for (selector, general, additional) in [
+        (0x20, 0x20, 1),
+        (0xf0, 0x20, 1),
+        (0x35, 0x20, 2),
+        (0x3f, 0x20, 2),
+    ] {
+        exchange(
+            &mut device,
+            OPEN_PORT,
+            &[5, 0x4b, 0, selector],
+            frame(REPLY_PORT, &[0, 0x94, general, additional]),
+        );
+    }
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4c, 6, 0],
+        frame(REPLY_PORT, &[0, 0x94, 0x16, 0xff]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x0e],
+        frame(REPLY_PORT, &[0, 0x94, 8, 0xff]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0x94, 2, 4]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT | 1,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[1, 0x94, 2, 2]),
+    );
+    exchange(
+        &mut device,
+        CLIENT_DATA_PORT,
+        &[5, 0x0e, 1, 1, 1],
+        frame(SERVER_DATA_PORT, &[0, 0x8e, 0x34, 0x12]),
+    );
+}
+
+#[test]
+fn full_tx_mailbox_keeps_pending_reply_and_defers_application_mutation() {
+    // Vol. 3 Ed. 1.16 §§2-7.2, 2-7.3; synchronous Node ownership contract.
+    let mut device = online();
+    device
+        .on_frame(&frame(OPEN_PORT, &[5, 0x4b, 0, 0x34]))
+        .unwrap();
+    let write = frame(CLIENT_DATA_PORT, &[5, 0x10, 0x64, 1, 1, 42]);
+    assert_eq!(device.on_frame(&write), Err(ReceiveBusy));
+    assert_eq!(device.dictionary().writes, 0);
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
+    );
+    device.tx_result(true);
+    device.on_frame(&write).unwrap();
+    assert_eq!(device.dictionary().writes, 1);
+    device.tx_result(false);
+    let close = frame(OPEN_PORT, &[5, 0x4c, 6, 0]);
+    assert_eq!(device.on_frame(&close), Err(ReceiveBusy));
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(SERVER_DATA_PORT, &[0, 0x90]))
+    );
+    device.tx_result(true);
+    exchange(
+        &mut device,
+        CLIENT_DATA_PORT,
+        &[5, 0x0e, 1, 1, 1],
+        frame(SERVER_DATA_PORT, &[0, 0x8e, 0x34, 0x12]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        close.data(),
+        frame(REPLY_PORT, &[0, 0xcc]),
+    );
+}
+
+#[test]
+fn watchdog_expires_the_instance_and_cools_its_message_id() {
+    // Vol. 1 Ed. 3.37 §3-4.6.2 (4×EPR); Vol. 3 Ed. 1.16 §3-3 (message ID reuse).
+    let mut device = online();
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+    device.on_time(12_000);
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4c, 6, 0],
+        frame(REPLY_PORT, &[0, 0x94, 0x16, 0xff]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 1, 6, 0]),
+    );
+    // Disable the new connection watchdog. The first source ID becomes reusable after its
+    // extra watchdog interval, and the second remains responsive indefinitely.
+    exchange(
+        &mut device,
+        CLIENT_DATA_PORT,
+        &[5, 0x10, 5, 6, 9, 0, 0],
+        frame(0x645, &[0, 0x90, 0, 0]),
+    );
+    device.on_time(100_000);
+    exchange(
+        &mut device,
+        CLIENT_DATA_PORT,
+        &[5, 0x0e, 1, 1, 1],
+        frame(0x645, &[0, 0x8e, 0x34, 0x12]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4c, 6, 0],
+        frame(REPLY_PORT, &[0, 0xcc]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+}
+
+#[test]
+fn message_id_cooldown_exhaustion_is_distinct_from_connection_exhaustion() {
+    // Vol. 3 Ed. 1.16 §3-3 and table 2-7.8.
+    let mut device = online();
+    for id in 0..5 {
+        exchange(
+            &mut device,
+            OPEN_PORT,
+            &[5, 0x4b, 0, 0x34],
+            frame(REPLY_PORT, &[0, 0xcb, 0, id, 6, 0]),
+        );
+        exchange(
+            &mut device,
+            OPEN_PORT,
+            &[5, 0x4c, 6, 0],
+            frame(REPLY_PORT, &[0, 0xcc]),
+        );
+    }
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0x94, 2, 3]),
+    );
+    device.on_time(11_999);
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0x94, 2, 3]),
+    );
+    device.on_time(12_000);
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+}
+
+#[test]
+fn port_reset_releases_the_slot_and_preserves_the_identifier_quarantine() {
+    // Vol. 3 Ed. 1.16 §3-3. A controller can still recognize the old ID after a reset.
+    let mut device = online();
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+    device.reset();
+    device.tx_result(true);
+    device.on_time(3_000);
+    device.tx_result(true);
+    device.on_time(4_000);
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 1, 6, 0]),
+    );
+}
+
+#[test]
+fn node_ping_filters_port_and_destination_and_echoes_xid_to_the_can_source() {
+    // Vol. 3 Ed. 1.16 §§2-2.3, 2-7.1.1 and table 2-7.5. Group select F asks
+    // for a ping without allocating any message ID; its source-ID nibble is irrelevant.
+    let mut device = online();
+    for (id, request) in [
+        (0x77f, &[5, 0x4b, 0, 0xf0][..]),    // unconnected response
+        (0x7c0, &[5, 0x4b, 0, 0xf0]),        // outside the request port
+        (0x600, &[5, 0x4b, 0, 0xf0]),        // connected ID without a connection
+        (OPEN_PORT, &[0x3f, 0x4b, 0, 0xf0]), // MAC 63 is a different destination
+        (OPEN_PORT, &[0x85, 0x4b, 0, 0xf0]), // fragmented
+        (OPEN_PORT, &[5, 0xcb, 0, 0xf0]),    // response service
+        (OPEN_PORT, &[5]),                   // missing service
+    ] {
+        device.on_frame(&frame(id, request)).unwrap();
+        assert!(device.pending_tx().is_none());
+    }
+    for xid in [0, 0x40] {
+        exchange(
+            &mut device,
+            OPEN_PORT | 0x3f,
+            &[xid | 5, 0x4b, 0x82, 0xff],
+            frame(REPLY_PORT, &[xid | 0x3f, 0x94, 0x20, 1]),
+        );
+    }
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0],
+        frame(REPLY_PORT, &[0, 0x94, 0x13, 0xff]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0xf0, 0],
+        frame(REPLY_PORT, &[0, 0x94, 0x15, 0xff]),
+    );
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+}
+
+#[test]
+fn node_ping_while_tx_is_pending_does_not_replace_open_or_refresh_watchdog() {
+    // Vol. 3 Ed. 1.16 table 2-7.5 and Vol. 1 Ed. 3.37 §3-4.6.2.
+    let mut device = online();
+    device
+        .on_frame(&frame(OPEN_PORT, &[5, 0x4b, 0, 0x34]))
+        .unwrap();
+    let ping = frame(OPEN_PORT | 1, &[0x45, 0x4b, 0, 0xf3]);
+    assert_eq!(device.on_frame(&ping), Err(ReceiveBusy));
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
+    );
+    device.tx_result(true);
+    device.on_time(11_999);
+    exchange(
+        &mut device,
+        ping.id(),
+        ping.data(),
+        frame(REPLY_PORT, &[0x41, 0x94, 0x20, 1]),
+    );
+    device.on_time(12_000);
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4c, 6, 0],
+        frame(REPLY_PORT, &[0, 0x94, 0x16, 0xff]),
+    );
+}
+
+// Vol. 3 Ed. 1.16 §§2-7.1.1, 2-7.2.3, 2-9.3. Group 3 puts the transmitting
+// node in the CAN ID and the receiver in the MAC/XID header on every fragment and ACK.
+#[test]
+fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
+    let mut device = online_with_cap::<34>();
+    device
+        .on_frame(&frame(OPEN_PORT, &[5, 0x4b, 0, 0x34]))
+        .unwrap();
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
+    );
+    device.tx_result(true);
+    device
+        .on_frame(&frame(CLIENT_DATA_PORT, &[5, 0x0e, 5, 6, 8]))
+        .unwrap();
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(SERVER_DATA_PORT, &[0, 0x8e, 34, 0]))
+    );
+    device.tx_result(true);
+    device
+        .on_frame(&frame(CLIENT_DATA_PORT, &[0x45, 0x0e, 0x64, 1, 2]))
+        .unwrap();
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(SERVER_DATA_PORT, &[0xc0, 0, 0x8e, 1, 2, 3, 4, 5]))
+    );
+    device.tx_result(true);
+    device
+        .on_frame(&frame(CLIENT_DATA_PORT, &[0x85, 0xc0, 0]))
+        .unwrap();
+    assert!(device.pending_tx().is_none()); // Incorrect XID.
+    device
+        .on_frame(&frame(CLIENT_DATA_PORT, &[0xc5, 0xc0, 0]))
+        .unwrap();
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(SERVER_DATA_PORT, &[0xc0, 0x81, 6, 7, 8]))
+    );
+    device.tx_result(true);
+    device
+        .on_frame(&frame(CLIENT_DATA_PORT, &[0xc5, 0xc1, 0]))
+        .unwrap();
+    assert!(device.pending_tx().is_none());
+}

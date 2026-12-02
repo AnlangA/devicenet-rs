@@ -1,0 +1,414 @@
+#![cfg(all(feature = "group2-only", any(feature = "cos", feature = "cyclic")))]
+
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
+use devicenet_device::{
+    Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig, PredefinedConnection,
+};
+
+#[derive(Default)]
+struct Process {
+    input: u8,
+    outputs: u16,
+    writes: u16,
+    last_output: u16,
+}
+
+impl ObjectDictionary for Process {
+    fn dispatch(&mut self, request: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+        match (
+            request.service,
+            request.path.class,
+            request.path.instance,
+            request.path.attribute,
+        ) {
+            (0x0e, 4, 42 | 44, Some(3)) => {
+                out.fill(self.input);
+                Ok(out.len())
+            }
+            (0x10, 4, 43 | 45, Some(3)) if matches!(request.data.len(), 2 | 12) => {
+                self.writes += 1;
+                self.last_output = request.path.instance;
+                self.outputs = u16::from_le_bytes([request.data[0], request.data[1]]);
+                Ok(0)
+            }
+            _ => Err(CipError::PathDestinationUnknown),
+        }
+    }
+}
+
+#[cfg(feature = "cyclic")]
+#[test]
+fn ack_payloads_route_in_both_directions_and_commit_only_on_complete_reassembly() {
+    // Vol. 3 Ed. 1.16 §§3-13.3, 3-13.5 and §2-9.2; Vol. 1 Ed. 3.37 §5A-31.6.1.
+    let mut node = setup(PredefinedConnection::Cyclic, 2, 2);
+    node.configure_ack(PollConfig {
+        input_instance: 44,
+        output_instance: 45,
+        input_size: 12,
+        output_size: 12,
+    })
+    .unwrap();
+    // Configured forwarding paths survive a port reset. No connection survives it.
+    node.reset();
+    node.tx_result(true);
+    node.on_time(3000);
+    node.tx_result(true);
+    node.on_time(4000);
+    explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x21, 1], &[1, 0xcb, 0]);
+    explicit(&mut node, 0x44c, &[1, 0x0e, 5, 4, 8], &[1, 0x8e, 12, 0]);
+    explicit(&mut node, 0x44c, &[1, 0x0e, 5, 2, 7], &[1, 0x8e, 12, 0]);
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 2, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 4, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    deliver(&mut node, 0x349, &[0, 0]);
+    let ack_start = frame(0x44a, &[0, 0x34, 0x12, 2, 3, 4, 5, 6]);
+    node.on_frame(&ack_start).unwrap();
+    assert_eq!(node.dictionary().writes, 0);
+    // Oversized final invalidates the old series, leaving the producer's ACK pending.
+    send(&mut node, 0x44a, &[0x81, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(node.dictionary().writes, 0);
+    node.on_time(4016);
+    deliver(&mut node, 0x349, &[0, 0]);
+    node.on_frame(&ack_start).unwrap();
+    send(&mut node, 0x44a, &[0x81, 7, 8, 9, 10, 11]);
+    send(&mut node, 0x44a, &[0x81, 7, 8, 9, 10, 11]); // repeated final
+    assert_eq!(
+        (
+            node.dictionary().outputs,
+            node.dictionary().last_output,
+            node.dictionary().writes
+        ),
+        (0x1234, 45, 1)
+    );
+    node.on_time(4032);
+    assert!(node.pending_tx().is_none());
+    // Valid short and idle productions acknowledge receipt without replacing a fixed output.
+    node.on_time(4100);
+    deliver(&mut node, 0x349, &[0, 0]);
+    send(&mut node, 0x44a, &[0x3f, 1, 2]);
+    node.on_time(4116);
+    assert!(node.pending_tx().is_none());
+    node.on_time(4200);
+    deliver(&mut node, 0x349, &[0, 0]);
+    send(&mut node, 0x44a, &[0x3f]);
+    node.on_time(4216);
+    assert!(node.pending_tx().is_none());
+    assert_eq!(node.dictionary().writes, 1);
+    node.dictionary_mut().input = 0x25;
+    send(&mut node, 0x44d, &[0x56, 0x78]);
+    deliver(
+        &mut node,
+        0x3c9,
+        &[0, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25],
+    );
+    node.dictionary_mut().input = 0x88;
+    deliver(&mut node, 0x3c9, &[0x81, 0x25, 0x25, 0x25, 0x25, 0x25]);
+    assert_eq!(
+        (
+            node.dictionary().outputs,
+            node.dictionary().last_output,
+            node.dictionary().writes
+        ),
+        (0x7856, 43, 2)
+    );
+}
+
+#[cfg(all(feature = "cos", feature = "poll"))]
+#[test]
+fn acknowledged_poll_remains_independent_of_ack_suppressed_cos() {
+    // Vol. 3 Ed. 1.16 figure 3-13.2: Poll and suppressed COS use separate producers.
+    let mut node = setup(PredefinedConnection::ChangeOfState, 2, 2);
+    node.configure_predefined(
+        PredefinedConnection::Poll,
+        PollConfig {
+            input_instance: 44,
+            output_instance: 43,
+            input_size: 3,
+            output_size: 2,
+        },
+    )
+    .unwrap();
+    explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x53, 1], &[1, 0xcb, 0]);
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 2, 9, 50, 0],
+        &[1, 0x90, 50, 0],
+    );
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 4, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    deliver(&mut node, 0x349, &[0; 2]);
+    send(&mut node, 0x44d, &[4, 5]);
+    deliver(&mut node, 0x3c9, &[0; 3]);
+    assert_eq!(node.dictionary().outputs, 0x0504);
+    node.dictionary_mut().input = 7;
+    node.on_time(2001);
+    deliver(&mut node, 0x349, &[7; 2]);
+}
+
+#[cfg(all(feature = "cos", feature = "poll"))]
+#[test]
+fn poll_and_cos_instance2_rules_are_symmetric_in_both_allocation_orders() {
+    // Vol. 3 §3-5.2: Poll + COS sharing companion Instance 2 conflict symmetrically
+    // regardless of whether Poll or COS is allocated first; input-only suppressed COS
+    // is compatible with Poll in both orders.
+    let configure_both = |output_cos: u8| {
+        let mut node = setup(PredefinedConnection::ChangeOfState, 2, output_cos);
+        node.configure_predefined(
+            PredefinedConnection::Poll,
+            PollConfig {
+                input_instance: 44,
+                output_instance: 43,
+                input_size: 3,
+                output_size: 2,
+            },
+        )
+        .unwrap();
+        node
+    };
+
+    // 1) Companion COS (output_cos = 2) conflicts with Poll in BOTH orders.
+    let mut poll_first = configure_both(2);
+    explicit(
+        &mut poll_first,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x03, 1],
+        &[1, 0xcb, 0],
+    );
+    explicit(
+        &mut poll_first,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x10, 1],
+        &[1, 0x94, 0x02, 0x04],
+    );
+
+    let mut cos_first = configure_both(2);
+    explicit(
+        &mut cos_first,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x11, 1],
+        &[1, 0xcb, 0],
+    );
+    explicit(
+        &mut cos_first,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x02, 1],
+        &[1, 0x94, 0x02, 0x04],
+    );
+
+    // 2) Input-only ACK-suppressed COS (output_cos = 0) coexists with Poll in BOTH orders.
+    let mut poll_then_cos = configure_both(0);
+    explicit(
+        &mut poll_then_cos,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x03, 1],
+        &[1, 0xcb, 0],
+    );
+    explicit(
+        &mut poll_then_cos,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x50, 1],
+        &[1, 0xcb, 0],
+    );
+
+    let mut cos_then_poll = configure_both(0);
+    explicit(
+        &mut cos_then_poll,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x51, 1],
+        &[1, 0xcb, 0],
+    );
+    explicit(
+        &mut cos_then_poll,
+        0x44e,
+        &[1, 0x4b, 3, 1, 0x02, 1],
+        &[1, 0xcb, 0],
+    );
+}
+
+#[cfg(feature = "cos")]
+#[test]
+fn cos_sample_period_zero_wakes_only_on_notify_or_heartbeat() {
+    let config = DeviceConfig::new(
+        MacId::new(9).unwrap(),
+        Identity {
+            vendor_id: 1,
+            device_type: 1,
+            product_code: 1,
+            major_revision: 1,
+            minor_revision: 0,
+            serial_number: 1,
+        },
+    )
+    .with_mode(DeviceMode::Group2Only)
+    .with_cos_sample_period_ms(0);
+    let mut node = Endpoint::new(config, Process::default());
+    node.tx_result(true);
+    node.on_time(1000);
+    node.tx_result(true);
+    node.on_time(2000);
+    node.configure_predefined(
+        PredefinedConnection::ChangeOfState,
+        PollConfig {
+            input_instance: 42,
+            output_instance: 0,
+            input_size: 2,
+            output_size: 0,
+        },
+    )
+    .unwrap();
+    explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x51, 1], &[1, 0xcb, 0]);
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 4, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    deliver(&mut node, 0x349, &[0, 0]);
+    // With cos_sample_period_ms == 0, advancing time by 1..=50 ms does not sample or wake.
+    node.dictionary_mut().input = 0x33;
+    node.on_time(2050);
+    assert!(node.pending_tx().is_none());
+    // Explicit dirty notification immediately samples and transmits.
+    node.notify_cos_dirty();
+    deliver(&mut node, 0x349, &[0x33, 0x33]);
+    // Heartbeat at EPR (100 ms) still emits without dirty notify.
+    node.on_time(2150);
+    deliver(&mut node, 0x349, &[0x33, 0x33]);
+}
+
+type Endpoint = Device<Process, NoStorage, 64, 16>;
+fn setup(kind: PredefinedConnection, size: u8, output_size: u8) -> Endpoint {
+    let config = DeviceConfig::new(
+        MacId::new(9).unwrap(),
+        Identity {
+            vendor_id: 1,
+            device_type: 1,
+            product_code: 1,
+            major_revision: 1,
+            minor_revision: 0,
+            serial_number: 1,
+        },
+    )
+    .with_mode(DeviceMode::Group2Only);
+    let mut device = Endpoint::new(config, Process::default());
+    device.tx_result(true);
+    device.on_time(1000);
+    device.tx_result(true);
+    device.on_time(2000);
+    device
+        .configure_predefined(
+            kind,
+            PollConfig {
+                input_instance: 42,
+                output_instance: if output_size == 0 { 0 } else { 43 },
+                input_size: size,
+                output_size,
+            },
+        )
+        .unwrap();
+    device
+}
+fn frame(id: u16, data: &[u8]) -> CanFrame {
+    CanFrame::new(id, data).unwrap()
+}
+fn send(device: &mut Endpoint, id: u16, data: &[u8]) {
+    device.on_frame(&frame(id, data)).unwrap();
+}
+fn deliver(device: &mut Endpoint, id: u16, data: &[u8]) {
+    assert_eq!(device.pending_tx(), Some(&frame(id, data)));
+    device.tx_result(true);
+}
+fn explicit(device: &mut Endpoint, id: u16, req: &[u8], response: &[u8]) {
+    send(device, id, req);
+    deliver(device, 0x44b, response);
+}
+
+#[cfg(feature = "cos")]
+#[test]
+fn acknowledged_cos_uses_independent_input_output_and_ack_ids() {
+    // Volume 3 Ed. 1.16 §§3-5, 3-8 and figure 3-13.7; Volume 1 Ed. 3.37 §5A-31.
+    let mut node = setup(PredefinedConnection::ChangeOfState, 2, 2);
+    explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x11, 1], &[1, 0xcb, 0]);
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 0x2b, 1, 1, 8, 0],
+        &[1, 0x90, 8, 0],
+    );
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 2, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 4, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    deliver(&mut node, 0x349, &[0, 0]);
+    node.on_time(2008);
+    deliver(&mut node, 0x349, &[0, 0]); // 8 ms ACK timeout produced one retry.
+    assert!(node.take_retry_limit_reached());
+    assert!(!node.take_retry_limit_reached());
+    send(&mut node, 0x44a, &[]);
+    send(&mut node, 0x44d, &[0x34, 0x12]);
+    deliver(&mut node, 0x3c9, &[]); // Implicit conn2 ACK, without a Poll input payload.
+    assert_eq!(node.dictionary().outputs, 0x1234);
+    node.dictionary_mut().input = 0x5a;
+    node.on_time(2009);
+    deliver(&mut node, 0x349, &[0x5a, 0x5a]);
+    send(&mut node, 0x44a, &[]);
+    explicit(&mut node, 0x44e, &[1, 0x4c, 3, 1, 0x10], &[1, 0xcc]);
+    node.on_time(2110);
+    assert!(node.pending_tx().is_none());
+}
+
+#[cfg(feature = "cyclic")]
+#[test]
+fn unacknowledged_cyclic_reassembles_output_and_repeats_a_frozen_input_on_schedule() {
+    // Volume 3 Ed. 1.16 §§2-9.2, 3-13; Volume 1 Ed. 3.37 §3-4.6.1.
+    let mut node = setup(PredefinedConnection::Cyclic, 12, 12);
+    explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x61, 1], &[1, 0xcb, 0]);
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 2, 9, 100, 0],
+        &[1, 0x90, 100, 0],
+    );
+    explicit(
+        &mut node,
+        0x44c,
+        &[1, 0x10, 5, 4, 9, 10, 0],
+        &[1, 0x90, 10, 0],
+    );
+    deliver(&mut node, 0x349, &[0, 0, 0, 0, 0, 0, 0, 0]);
+    node.dictionary_mut().input = 7;
+    deliver(&mut node, 0x349, &[0x81, 0, 0, 0, 0, 0]);
+    send(&mut node, 0x44d, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(node.dictionary().writes, 0);
+    send(&mut node, 0x44d, &[0x81, 8, 9, 10, 11, 12]);
+    assert_eq!(node.dictionary().writes, 1);
+    assert_eq!(node.dictionary().outputs, 0x0201);
+    assert!(node.pending_tx().is_none());
+    node.on_time(2009);
+    assert!(node.pending_tx().is_none());
+    node.on_time(2010);
+    deliver(&mut node, 0x349, &[0, 7, 7, 7, 7, 7, 7, 7]);
+    deliver(&mut node, 0x349, &[0x81, 7, 7, 7, 7, 7]);
+}

@@ -1,0 +1,223 @@
+use devicenet_core::{CipError, DeclaredDictionary, MacId, ObjectDictionary, ObjectPath, Request};
+use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
+
+struct Vendor(u8);
+
+impl ObjectDictionary for Vendor {
+    fn dispatch(&mut self, _: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+        let first = out.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
+        self.0 += 1;
+        *first = 0xa5;
+        Ok(1)
+    }
+}
+
+fn request(class: u16, instance: u16, attribute: Option<u16>, service: u8) -> Request<'static> {
+    Request {
+        path: ObjectPath {
+            class,
+            instance,
+            attribute,
+        },
+        service,
+        data: &[],
+    }
+}
+
+fn identity() -> Identity {
+    Identity {
+        vendor_id: 0x1234,
+        device_type: 0x1a,
+        product_code: 2,
+        major_revision: 1,
+        minor_revision: 0,
+        serial_number: 123,
+    }
+}
+
+fn claims(path: ObjectPath, service: u8) -> bool {
+    // Intentional overlaps test that standard writes, malformed reads and
+    // connection lifetime checks cannot be intercepted.
+    matches!(
+        (path.class, path.instance, path.attribute, service),
+        (1, 1, Some(1), 0x0e | 0x10)
+            | (1, 1, Some(0x80), 0x0e)
+            | (2, 2, Some(9), 0x0e)
+            | (3, 1, None, 0x60 | 0x4b)
+            | (5, 1 | 2, Some(0x80), 0x0e)
+    )
+}
+
+#[test]
+fn declared_operations_extend_builtins_and_preserve_existing_checks() {
+    // CIP Vol. 1 Ed. 3.37 Ch. 4, §§5A-2/3 and Appendix B; Vol. 3 Ed. 1.16 §5-4.
+    let mac = MacId::new(2).unwrap();
+    let cfg = DeviceConfig::new(mac, identity());
+    let mut device: Device<_, NoStorage> =
+        Device::new(cfg, DeclaredDictionary::new(Vendor(0), claims));
+    let mut out = [0; 2];
+    for req in [
+        request(1, 1, Some(0x80), 0x0e),
+        request(2, 2, Some(9), 0x0e),
+        request(3, 1, None, 0x60),
+    ] {
+        assert_eq!(device.dispatch(req, &mut out), Ok(1));
+        assert_eq!(out[0], 0xa5);
+    }
+    assert_eq!(
+        device.dispatch(request(1, 1, Some(1), 0x0e), &mut out),
+        Ok(2)
+    );
+    assert_eq!(out, 0x1234u16.to_le_bytes());
+    for (req, expected) in [
+        (request(1, 1, Some(1), 0x10), CipError::AttributeNotSettable),
+        (
+            Request {
+                data: &[1],
+                ..request(1, 1, Some(1), 0x0e)
+            },
+            CipError::TooMuchData,
+        ),
+        #[cfg(feature = "group2-only")]
+        (
+            request(5, 1, Some(0x80), 0x0e),
+            CipError::ObjectDoesNotExist,
+        ),
+        #[cfg(feature = "group2-only")]
+        (
+            request(5, 2, Some(0x80), 0x0e),
+            CipError::ObjectDoesNotExist,
+        ),
+        (
+            request(1, 1, Some(0x81), 0x0e),
+            CipError::AttributeNotSupported,
+        ),
+        (request(3, 1, None, 0x4b), CipError::ServiceNotSupported),
+    ] {
+        assert_eq!(device.dispatch(req, &mut out), Err(expected));
+    }
+    assert_eq!(device.dictionary().dictionary.0, 3);
+
+    let mut legacy: Device<_, NoStorage> = Device::new(cfg, Vendor(0));
+    assert_eq!(
+        legacy.dispatch(request(1, 1, Some(0x80), 0x0e), &mut out),
+        Err(CipError::AttributeNotSupported)
+    );
+    assert_eq!(
+        legacy.dispatch(request(0x64, 1, Some(1), 0x0e), &mut out),
+        Ok(1)
+    );
+}
+
+#[cfg(feature = "group2-only")]
+#[test]
+fn connected_explicit_port_routes_existing_class_extension() {
+    // DeviceNet Vol. 3 Ed. 1.16 §§2-7.3, 3-14. The same extension is reachable on the wire.
+    use devicenet_core::{CanFrame, Node};
+    let mut device: Device<_, NoStorage> = Device::new(
+        DeviceConfig::new(MacId::new(2).unwrap(), identity()),
+        DeclaredDictionary::new(Vendor(0), claims),
+    );
+    for time in [0, 1_000] {
+        device.on_time(time);
+        device.tx_result(true);
+    }
+    device.on_time(2_000);
+    device
+        .on_frame(&CanFrame::new(0x416, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    assert_eq!(device.pending_tx().unwrap().data(), [1, 0xcb, 0]);
+    device.tx_result(true);
+    device
+        .on_frame(&CanFrame::new(0x414, &[1, 0x0e, 1, 1, 0x80]).unwrap())
+        .unwrap();
+    assert_eq!(device.pending_tx().unwrap().data(), [1, 0x8e, 0xa5]);
+    assert_eq!(device.dictionary().dictionary.0, 1);
+}
+
+#[test]
+fn builtin_boi_validates_before_storage_and_routes_to_store_when_bound() {
+    // Vol. 3 Ed. 1.16 §5-4.2.3: Class 0x03 Attr 3 (BOI) is always handled natively
+    // by Device (returning 0 and AttributeNotSettable until storage is bound, while still
+    // validating [0|1] first). Binding FailingStore persists/fails through the store.
+    use devicenet_device::NonvolatileStore;
+    struct FailingStore;
+    impl NonvolatileStore for FailingStore {
+        fn load(&mut self, _: ObjectPath, _: &mut [u8]) -> Result<Option<usize>, CipError> {
+            Ok(None)
+        }
+        fn save(&mut self, _: ObjectPath, _: &[u8]) -> Result<(), CipError> {
+            Err(CipError::StoreOperationFailure)
+        }
+    }
+    let boi = request(3, 1, Some(3), 0x0e);
+    let dict = DeclaredDictionary::new(Vendor(0), |path, _| path == boi.path);
+    let mut device: Device<_, FailingStore> = Device::new(
+        DeviceConfig::new(MacId::new(2).unwrap(), identity()).with_mode(DeviceMode::Local),
+        dict,
+    );
+    let mut output = [0; 1];
+    assert_eq!(device.dispatch(boi, &mut output), Ok(1));
+    assert_eq!(output, [0]);
+    let save = Request {
+        service: 0x10,
+        data: &[1],
+        ..boi
+    };
+    assert_eq!(
+        device.dispatch(save, &mut output),
+        Err(CipError::AttributeNotSettable)
+    );
+    device.bind_storage(FailingStore).unwrap();
+    assert_eq!(device.dispatch(boi, &mut output), Ok(1));
+    assert_eq!(output, [0]);
+    assert_eq!(
+        device.dispatch(save, &mut output),
+        Err(CipError::StoreOperationFailure)
+    );
+    assert_eq!(device.dictionary().dictionary.0, 0);
+}
+
+#[cfg(feature = "ucmm")]
+#[test]
+fn ucmm_owns_connection_lifetime_but_exposes_vendor_attributes_when_open() {
+    // Vol. 3 Ed. 1.16 §2-7.2.1, CIP Vol. 1 Ed. 3.37 §3-4.
+    use devicenet_core::{CanFrame, Node};
+    let dict = DeclaredDictionary::new(Vendor(0), |path: ObjectPath, _| {
+        path.class == 5 && path.instance == 6
+    });
+    let mut device: Device<_, NoStorage> = Device::new(
+        DeviceConfig::new(MacId::new(5).unwrap(), identity()).with_mode(DeviceMode::Ucmm),
+        dict,
+    );
+    let mut output = [0; 1];
+    let vendor_attr = request(5, 6, Some(0x80), 0x0e);
+    assert_eq!(
+        device.dispatch(vendor_attr, &mut output),
+        Err(CipError::ObjectDoesNotExist)
+    );
+    for time in [0, 1_000] {
+        device.on_time(time);
+        device.tx_result(true);
+    }
+    device.on_time(2_000);
+    device
+        .on_frame(&CanFrame::new(0x780, &[0x45, 0x4b, 2, 0x34]).unwrap())
+        .unwrap();
+    device.tx_result(true);
+    assert_eq!(device.dispatch(vendor_attr, &mut output), Ok(1));
+    assert_eq!(output, [0xa5]);
+    assert_eq!(
+        device.dispatch(request(5, 6, Some(1), 0x10), &mut output),
+        Err(CipError::AttributeNotSettable)
+    );
+    assert_eq!(
+        device.dispatch(request(5, 6, None, 0x09), &mut output),
+        Ok(0)
+    );
+    assert_eq!(
+        device.dispatch(vendor_attr, &mut output),
+        Err(CipError::ObjectDoesNotExist)
+    );
+    assert_eq!(device.dictionary().dictionary.0, 1);
+}

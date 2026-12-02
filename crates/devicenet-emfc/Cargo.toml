@@ -1,0 +1,12 @@
+[package]
+name = "devicenet-emfc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cip-semiconductor-objects.workspace = true
+devicenet-core.workspace = true
+devicenet-device.workspace = true
+
+[dev-dependencies]
+devicenet-device = { workspace = true, features = ["group2-only", "poll"] }

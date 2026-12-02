@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/devicenet-core",
+    "crates/devicenet-host",
+    "crates/devicenet-device",
+    "crates/cip-semiconductor-objects",
+    "crates/devicenet-mfc",
+    "crates/devicenet-emfc",
+    "crates/devicenet-ffi",
+]
+default-members = ["crates/devicenet-device"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+devicenet-core = { path = "crates/devicenet-core", default-features = false }
+devicenet-host = { path = "crates/devicenet-host", default-features = false }
+devicenet-device = { path = "crates/devicenet-device", default-features = false }
+cip-semiconductor-objects = { path = "crates/cip-semiconductor-objects", default-features = false }
+devicenet-mfc = { path = "crates/devicenet-mfc", default-features = false }
+devicenet-emfc = { path = "crates/devicenet-emfc", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

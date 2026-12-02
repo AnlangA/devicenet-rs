@@ -1,0 +1,257 @@
+use devicenet_core::{CipError, MacId, ObjectPath, Request, ResetKind, StaticDictionary};
+use devicenet_device::{Device, DeviceConfig, DeviceMode, NoStorage, NonvolatileStore};
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use {devicenet_core::{CanFrame, Node}, devicenet_device::NetworkState};
+
+const BOI: ObjectPath = ObjectPath {
+    class: 3,
+    instance: 1,
+    attribute: Some(3),
+};
+
+struct Store<'a> {
+    value: &'a mut Option<u8>,
+    writable: bool,
+    clears: &'a mut usize,
+}
+
+impl NonvolatileStore for Store<'_> {
+    fn load(&mut self, path: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+        assert_eq!(path, BOI);
+        Ok(self.value.map(|value| {
+            out[0] = value;
+            1
+        }))
+    }
+    fn save(&mut self, path: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+        assert_eq!(path, BOI);
+        if !self.writable {
+            return Err(CipError::StoreOperationFailure);
+        }
+        *self.value = Some(data[0]);
+        Ok(())
+    }
+    fn clear_all(&mut self) -> Result<(), CipError> {
+        *self.value = None;
+        *self.clears += 1;
+        Ok(())
+    }
+}
+
+fn set(value: &[u8]) -> Request<'_> {
+    Request {
+        service: 0x10,
+        path: BOI,
+        data: value,
+    }
+}
+fn get() -> Request<'static> {
+    Request {
+        service: 0x0e,
+        path: BOI,
+        data: &[],
+    }
+}
+fn default_identity() -> devicenet_device::Identity {
+    devicenet_device::Identity {
+        vendor_id: 1,
+        device_type: 1,
+        product_code: 1,
+        major_revision: 1,
+        minor_revision: 0,
+        serial_number: 2,
+    }
+}
+
+// Vol. 3 Ed. 1.16 table 5-4.3 and §5-4.2.3. A failed store must preserve
+// both the live attribute and the value restored by the next instance.
+#[test]
+fn boi_validates_before_saving_and_restores_across_instances() {
+    let mac = MacId::new(2).unwrap();
+    let cfg = DeviceConfig::new(mac, default_identity());
+    let mut saved = None;
+    let mut clears = 0;
+    let mut out = [0xff];
+    {
+        let mut device: Device<_, Store<'_>> = Device::new(cfg, StaticDictionary::new());
+        device
+            .bind_storage(Store {
+                value: &mut saved,
+                writable: true,
+                clears: &mut clears,
+            })
+            .unwrap();
+        assert_eq!(device.dispatch(get(), &mut out), Ok(1));
+        assert_eq!(out, [0]);
+        assert_eq!(
+            device.dispatch(set(&[2]), &mut []),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(device.dispatch(set(&[1]), &mut []), Ok(0));
+    }
+    assert_eq!(saved, Some(1));
+    let mut device: Device<_, Store<'_>> = Device::new(cfg, StaticDictionary::new());
+    device
+        .bind_storage(Store {
+            value: &mut saved,
+            writable: false,
+            clears: &mut clears,
+        })
+        .unwrap();
+    assert_eq!(
+        device.dispatch(set(&[0]), &mut []),
+        Err(CipError::StoreOperationFailure)
+    );
+    assert_eq!(device.dispatch(get(), &mut out), Ok(1));
+    assert_eq!(out, [1]);
+}
+
+#[test]
+fn boi_without_storage_validates_value_before_returning_not_settable() {
+    // DeviceNet PCTS BOI invalid-value case: SET > 1 => 0x09 even with NoStorage;
+    // valid SET [0|1] with NoStorage => 0x0E AttributeNotSettable.
+    let cfg = DeviceConfig::new(MacId::new(2).unwrap(), default_identity())
+        .with_mode(DeviceMode::Local);
+    let mut device: Device<_, NoStorage> = Device::new(cfg, StaticDictionary::new());
+    let mut out = [0xff];
+    assert_eq!(device.dispatch(get(), &mut out), Ok(1));
+    assert_eq!(out, [0]);
+    assert_eq!(
+        device.dispatch(set(&[2]), &mut []),
+        Err(CipError::InvalidAttributeValue)
+    );
+    assert_eq!(
+        device.dispatch(set(&[]), &mut []),
+        Err(CipError::NotEnoughData)
+    );
+    assert_eq!(
+        device.dispatch(set(&[0, 1]), &mut []),
+        Err(CipError::TooMuchData)
+    );
+    assert_eq!(
+        device.dispatch(set(&[1]), &mut []),
+        Err(CipError::AttributeNotSettable)
+    );
+}
+
+#[test]
+fn identity_reset_type0_retains_nv_boi_while_type1_clears_nv_boi() {
+    let cfg = DeviceConfig::new(MacId::new(2).unwrap(), default_identity())
+        .with_mode(DeviceMode::Local);
+    let mut saved = None;
+    let mut clears = 0;
+    let mut device: Device<_, Store<'_>> = Device::new(cfg, StaticDictionary::new());
+    device
+        .bind_storage(Store {
+            value: &mut saved,
+            writable: true,
+            clears: &mut clears,
+        })
+        .unwrap();
+    assert_eq!(device.dispatch(set(&[1]), &mut []), Ok(0));
+
+    fn reset_req(arg: &[u8]) -> Request<'_> {
+        Request {
+            service: 0x05,
+            path: ObjectPath {
+                class: 1,
+                instance: 1,
+                attribute: None,
+            },
+            data: arg,
+        }
+    }
+    let mut out = [0u8; 4];
+    assert_eq!(
+        device.dispatch(reset_req(&[2]), &mut out),
+        Err(CipError::InvalidParameter)
+    );
+
+    // Type 0 (PowerCycle): retains BOI = 1
+    assert_eq!(device.dispatch(reset_req(&[0]), &mut out), Ok(0));
+    assert_eq!(device.dispatch(get(), &mut out), Ok(1));
+    assert_eq!(out[0], 1);
+
+    // Type 1 (RestoreDefaults): calls clear_all() and resets BOI = 0
+    assert_eq!(device.dispatch(reset_req(&[1]), &mut out), Ok(0));
+    assert_eq!(device.dispatch(get(), &mut out), Ok(1));
+    assert_eq!(out[0], 0);
+    assert_eq!(clears, 1);
+    assert_eq!(saved, None);
+    let _ = ResetKind::PowerCycle;
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[test]
+fn stale_mailbox_confirmations_do_not_advance_restarted_admission() {
+    let mac = MacId::new(2).unwrap();
+    let mut device: Device<_> = Device::new(
+        DeviceConfig::new(mac, default_identity()),
+        StaticDictionary::new(),
+    );
+    let (old, old_frame) = device
+        .pending_transmission()
+        .map(|(id, frame)| (id, *frame))
+        .unwrap();
+    device.reset();
+    let (current, frame) = device.pending_transmission().unwrap();
+    assert_eq!(*frame, old_frame);
+    assert_ne!(current, old);
+    assert!(!device.complete_transmission(old, true));
+    assert_eq!(device.next_deadline(), None);
+    assert!(device.complete_transmission(current, true));
+    assert_eq!(device.next_deadline(), Some(1000));
+    assert!(!device.complete_transmission(current, true));
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[test]
+fn recovered_port_rechecks_address_and_second_bus_off_holds_in_reset() {
+    let mut saved = Some(1);
+    let mut clears = 0;
+    let mut device: Device<_, Store<'_>> = Device::new(
+        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()),
+        StaticDictionary::new(),
+    );
+    device
+        .bind_storage(Store {
+            value: &mut saved,
+            writable: true,
+            clears: &mut clears,
+        })
+        .unwrap();
+    device.tx_result(true);
+    device.on_time(1000);
+    device.tx_result(true);
+    device.on_time(2000);
+    assert_eq!(device.state(), NetworkState::Online);
+    device.bus_off();
+    assert_eq!(device.state(), NetworkState::Checking);
+    assert!(device.pending_tx().is_some());
+    assert_eq!(device.bus_off_counter(), 1);
+    device.bus_off();
+    assert_eq!(device.state(), NetworkState::CommunicationFault);
+    assert!(device.pending_tx().is_none());
+    assert_eq!(device.bus_off_counter(), 2);
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[test]
+fn duplicate_mac_probe_while_defense_pending_returns_receive_busy() {
+    let mut device: Device<_> = Device::new(
+        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()),
+        StaticDictionary::new(),
+    );
+    device.tx_result(true);
+    device.on_time(1000);
+    device.tx_result(true);
+    device.on_time(2000);
+    assert_eq!(device.state(), NetworkState::Online);
+
+    let probe = CanFrame::new(0x417, &[0, 0x01, 0, 0x99, 0x88, 0x77, 0x66]).unwrap();
+    device.on_frame(&probe).unwrap();
+    assert_eq!(device.on_frame(&probe), Err(devicenet_device::ReceiveBusy));
+    assert!(device.pending_tx().is_some());
+    device.tx_result(true);
+    assert!(device.pending_tx().is_none());
+}

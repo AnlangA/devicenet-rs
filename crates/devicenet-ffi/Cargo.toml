@@ -1,0 +1,28 @@
+[package]
+name = "devicenet-ffi"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["group2-only", "poll"]
+device = ["dep:devicenet-device"]
+group2-only = ["device", "devicenet-device/group2-only"]
+poll = ["device", "devicenet-device/poll"]
+ucmm = ["device", "devicenet-device/ucmm"]
+bit-strobe = ["device", "devicenet-device/bit-strobe"]
+multicast-poll = ["device", "devicenet-device/multicast-poll"]
+cos = ["device", "devicenet-device/cos"]
+cyclic = ["device", "devicenet-device/cyclic"]
+mfc = ["device", "dep:devicenet-mfc"]
+emfc = ["device", "dep:devicenet-emfc"]
+host = ["dep:devicenet-host"]
+
+[dependencies]
+devicenet-core.workspace = true
+devicenet-device = { workspace = true, optional = true }
+devicenet-mfc = { workspace = true, optional = true }
+devicenet-emfc = { workspace = true, optional = true }
+devicenet-host = { workspace = true, optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(devicenet_staticlib)'] }

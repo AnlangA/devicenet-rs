@@ -1,0 +1,10 @@
+[package]
+name = "devicenet-host"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+devicenet-core.workspace = true
+
+[dev-dependencies]
+devicenet-device = { workspace = true, features = ["group2-only", "poll", "ucmm", "bit-strobe", "multicast-poll", "cos", "cyclic"] }

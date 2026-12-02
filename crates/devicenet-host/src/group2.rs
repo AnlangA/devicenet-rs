@@ -1,0 +1,767 @@
+//! Connected transactions on the predefined explicit and Poll connections,
+//! including built-in explicit and Poll I/O fragmentation (Vol. 3 §2-9.2, §2-9.3).
+
+use crate::transaction::{Transaction, decode_format, matches_explicit};
+use crate::{ClientResponse, ExplicitExchange, ExplicitRoute, Group2Error, MessageBodyFormat};
+use devicenet_core::{
+    CanFrame, IoFragmenter, IoReassembly, MacId, Node, ObjectPath, ReceiveBusy, Request,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Group2State {
+    Allocating,
+    ConfiguringPoll,
+    Ready,
+    /// Operation outcome or remote ownership is unknown; release or requalify the node.
+    Uncertain,
+    Closed,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Operation {
+    Allocate,
+    Release,
+    Poll,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PendingExplicit {
+    Explicit,
+    ConfigurePoll,
+    QueryPollInSize,
+    QueryPollOutSize,
+}
+
+#[derive(Clone, Copy)]
+enum ResultData {
+    Allocate(u8),
+    Release,
+    Poll(u16),
+}
+
+/// A single remote Group 2 Only server on an admitted link. One transaction
+/// may be outstanding; consume its result before starting the next one.
+/// Supports both single-frame and fragmented explicit messages up to `EXP_CAP`
+/// bytes (including service byte) and Poll I/O up to `IO_CAP` bytes.
+/// The caller schedules Polls according to the endpoint's expected packet rate.
+pub struct Group2Client<const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
+    local: MacId,
+    remote: MacId,
+    format: MessageBodyFormat,
+    allocation: u8,
+    state: Group2State,
+    next_xid: u8,
+    now_ms: u64,
+    transaction: Option<Transaction<Operation>>,
+    explicit: ExplicitExchange<EXP_CAP>,
+    pending_explicit: Option<PendingExplicit>,
+    poll_input_size: Option<u16>,
+    poll_output_size: Option<u16>,
+    poll_tx_buf: [u8; IO_CAP],
+    poll_tx_len: u16,
+    poll_tx_frag: Option<IoFragmenter>,
+    poll_rx_buf: [u8; IO_CAP],
+    poll_rx: IoReassembly,
+    result: Option<Result<ResultData, Group2Error>>,
+}
+
+impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
+    /// Adopt an already established and owned explicit + Poll connection set.
+    /// The caller is responsible for completing address admission, allocation,
+    /// Poll EPR setup and draining any previous transactions on this link.
+    pub fn attach(
+        local: MacId,
+        remote: MacId,
+        format: MessageBodyFormat,
+    ) -> Result<Self, Group2Error> {
+        const {
+            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
+            assert!(IO_CAP <= u16::MAX as usize);
+        }
+        if local == remote {
+            return Err(Group2Error::InvalidAddress);
+        }
+        Ok(Self {
+            local,
+            remote,
+            format,
+            allocation: 3,
+            state: Group2State::Ready,
+            next_xid: 0,
+            now_ms: 0,
+            transaction: None,
+            explicit: ExplicitExchange::new(),
+            pending_explicit: None,
+            poll_input_size: None,
+            poll_output_size: None,
+            poll_tx_buf: [0; IO_CAP],
+            poll_tx_len: 0,
+            poll_tx_frag: None,
+            poll_rx_buf: [0; IO_CAP],
+            poll_rx: IoReassembly::new(),
+            result: None,
+        })
+    }
+
+    /// Start an explicit + Poll allocation on the Group 2 unconnected port.
+    /// Precondition: the two UCMM **Open** attempts required by Vol. 3 Ed.
+    /// 1.16 §3-15.1 timed out; see [`crate::Group2Admission::take_result`].
+    pub fn allocate_prequalified(local: MacId, remote: MacId) -> Result<Self, Group2Error> {
+        Self::allocate_set(local, remote, 3)
+    }
+
+    /// Request a configured predefined connection set after normal controller admission.
+    pub fn allocate_set(local: MacId, remote: MacId, allocation: u8) -> Result<Self, Group2Error> {
+        if allocation & 1 == 0 || allocation & 0x80 != 0 {
+            return Err(Group2Error::InvalidRequest);
+        }
+        let mut client = Self::attach(local, remote, MessageBodyFormat::EightEight)?;
+        client.allocation = allocation;
+        client.state = Group2State::Allocating;
+        let data = [local.get(), 0x4b, 3, 1, allocation, local.get()];
+        client.queue(Operation::Allocate, group2(remote, 6), &data)?;
+        Ok(client)
+    }
+
+    pub fn state(&self) -> Group2State {
+        self.state
+    }
+
+    pub fn message_format(&self) -> MessageBodyFormat {
+        self.format
+    }
+
+    /// Configure negotiated Poll input/output byte sizes (Class `0x05` Instance `2`
+    /// Attributes `7` and `8`) so fragmented Poll (`> 8` bytes, including `0x3F`
+    /// empty-idle frames when `output_size > 8`) is framed per Vol. 3 §2-9.2.
+    pub fn set_poll_sizes(&mut self, input_size: u16, output_size: u16) -> Result<(), Group2Error> {
+        if usize::from(input_size) > IO_CAP || usize::from(output_size) > IO_CAP {
+            return Err(Group2Error::TooLarge);
+        }
+        self.poll_input_size = Some(input_size);
+        self.poll_output_size = Some(output_size);
+        Ok(())
+    }
+
+    fn build_route(&self, xid: u8) -> ExplicitRoute {
+        let header = self.local.get() | xid;
+        ExplicitRoute {
+            request_id: group2(self.remote, 4),
+            response_id: group2(self.remote, 3),
+            request_header: header,
+            response_header: header,
+            format: self.format,
+        }
+    }
+
+    pub fn reserve_explicit(&mut self) -> Result<ExplicitRoute, Group2Error> {
+        self.idle()?;
+        if !matches!(
+            self.state,
+            Group2State::Ready | Group2State::ConfiguringPoll
+        ) {
+            return Err(Group2Error::NotConnected);
+        }
+        let route = self.build_route(self.next_xid);
+        self.next_xid ^= 0x40;
+        Ok(route)
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.explicit.has_result() || self.result.is_some()
+    }
+
+    pub fn peek_result_len(&self) -> Option<usize> {
+        if self.explicit.has_result() {
+            self.explicit.peek_len()
+        } else if let Some(Ok(data)) = &self.result {
+            Some(match data {
+                ResultData::Allocate(_) => 1,
+                ResultData::Release => 0,
+                ResultData::Poll(n) => usize::from(*n),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Copy the response payload for Allocate, Release, explicit requests, or
+    /// Poll into `out`, returning response metadata. If `out` is too small,
+    /// returns `Err(Group2Error::TooLarge)` without consuming the pending result.
+    pub fn take_result(&mut self, out: &mut [u8]) -> Result<Option<ClientResponse>, Group2Error> {
+        self.sync_explicit_completion();
+        if self.explicit.has_result() {
+            let service = self.explicit.service() | 0x80;
+            return self
+                .explicit
+                .take_response(out)
+                .map(|opt| opt.map(|len| ClientResponse {
+                    service,
+                    len,
+                    instance: 1,
+                }));
+        }
+        match self.result {
+            None => Ok(None),
+            Some(Ok(data)) => {
+                let (service, instance, len) = match data {
+                    ResultData::Allocate(_) => (0xcb, 1, 1),
+                    ResultData::Release => (0xcc, 1, 0),
+                    ResultData::Poll(n) => (0, 2, usize::from(n)),
+                };
+                if out.len() < len {
+                    return Err(Group2Error::TooLarge);
+                }
+                match data {
+                    ResultData::Allocate(format) => out[0] = format,
+                    ResultData::Release => {}
+                    ResultData::Poll(n) => {
+                        out[..usize::from(n)].copy_from_slice(&self.poll_rx_buf[..usize::from(n)]);
+                    }
+                }
+                self.result = None;
+                Ok(Some(ClientResponse {
+                    service,
+                    len,
+                    instance,
+                }))
+            }
+            Some(Err(err)) => {
+                self.result = None;
+                Err(err)
+            }
+        }
+    }
+
+    fn idle(&self) -> Result<(), Group2Error> {
+        if self.transaction.is_some()
+            || self.result.is_some()
+            || self.explicit.busy()
+            || self.explicit.has_result()
+        {
+            Err(Group2Error::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn queue(&mut self, operation: Operation, id: u16, data: &[u8]) -> Result<(), Group2Error> {
+        self.idle()?;
+        let frame = CanFrame::new(id, data).map_err(|_| Group2Error::TooLarge)?;
+        self.queue_frame(operation, frame);
+        Ok(())
+    }
+
+    fn queue_frame(&mut self, operation: Operation, frame: CanFrame) {
+        self.transaction = Some(Transaction::new(operation, frame));
+        if !matches!(operation, Operation::Poll) {
+            self.next_xid ^= 0x40;
+        }
+    }
+
+    /// Send a connection-based explicit request in the negotiated DeviceNet
+    /// body format (§2-7.3.1), supporting both single-frame and fragmented
+    /// requests/responses up to `EXP_CAP` bytes.
+    pub fn explicit(&mut self, request: Request<'_>) -> Result<(), Group2Error> {
+        self.idle()?;
+        if !matches!(
+            self.state,
+            Group2State::Ready | Group2State::ConfiguringPoll
+        ) {
+            return Err(Group2Error::NotConnected);
+        }
+        if request.path.class == 3
+            && request.path.instance == 1
+            && matches!(request.service, 0x4b | 0x4c)
+        {
+            return Err(Group2Error::InvalidRequest);
+        }
+        let route = self.build_route(self.next_xid);
+        self.explicit.start(route, request)?;
+        self.next_xid ^= 0x40;
+        self.pending_explicit = Some(
+            if request.service == 0x10 && request.path == POLL_EPR && request.data.len() == 2 {
+                PendingExplicit::ConfigurePoll
+            } else if request.service == 0x0e && request.path == POLL_IN_SIZE {
+                PendingExplicit::QueryPollInSize
+            } else if request.service == 0x0e && request.path == POLL_OUT_SIZE {
+                PendingExplicit::QueryPollOutSize
+            } else {
+                PendingExplicit::Explicit
+            },
+        );
+        self.explicit.on_time(self.now_ms);
+        Ok(())
+    }
+
+    pub fn configure_poll(&mut self, expected_packet_rate_ms: u16) -> Result<(), Group2Error> {
+        self.explicit(Request {
+            service: 0x10,
+            path: POLL_EPR,
+            data: &expected_packet_rate_ms.to_le_bytes(),
+        })
+    }
+
+    /// Submit one output Assembly, or an idle command (empty), up to `IO_CAP` bytes.
+    /// Fragments automatically when `output.len() > 8` or `output_size > 8`.
+    pub fn poll(&mut self, output: &[u8]) -> Result<(), Group2Error> {
+        self.idle()?;
+        match self.state {
+            Group2State::Ready => {}
+            Group2State::ConfiguringPoll => return Err(Group2Error::PollNotConfigured),
+            _ => return Err(Group2Error::NotConnected),
+        }
+        if output.len() > IO_CAP
+            || self
+                .poll_output_size
+                .is_some_and(|s| output.len() > usize::from(s))
+            || self
+                .poll_input_size
+                .is_some_and(|s| usize::from(s) > IO_CAP)
+        {
+            return Err(Group2Error::TooLarge);
+        }
+        self.poll_rx.reset();
+        let fragmented = output.len() > 8 || self.poll_output_size.is_some_and(|s| s > 8);
+        if !fragmented {
+            self.poll_tx_frag = None;
+            self.poll_tx_len = 0;
+            return self.queue(Operation::Poll, group2(self.remote, 5), output);
+        }
+        self.poll_tx_buf[..output.len()].copy_from_slice(output);
+        self.poll_tx_len = output.len() as u16;
+        let mut frag = IoFragmenter::new();
+        let first = frag
+            .next_frame(group2(self.remote, 5), &self.poll_tx_buf[..output.len()])
+            .ok_or(Group2Error::TooLarge)?;
+        self.poll_tx_frag = Some(frag);
+        self.queue_frame(Operation::Poll, first);
+        Ok(())
+    }
+
+    /// Release both connections via the unconnected port (§3-5.3, §3-14).
+    pub fn release(&mut self) -> Result<(), Group2Error> {
+        self.idle()?;
+        if self.state == Group2State::Closed {
+            return Err(Group2Error::NotConnected);
+        }
+        let data = [
+            self.local.get() | self.next_xid,
+            0x4c,
+            3,
+            1,
+            self.allocation,
+        ];
+        self.queue(Operation::Release, group2(self.remote, 6), &data)
+    }
+
+    /// Notify loss of link admission after the driver withdraws its TX mailbox.
+    pub fn link_lost(&mut self) {
+        if self.explicit.busy() {
+            self.explicit.abort(Group2Error::LinkLost);
+        } else {
+            self.explicit.reset();
+        }
+        self.pending_explicit = None;
+        self.poll_tx_frag = None;
+        self.poll_rx.reset();
+        if self.transaction.take().is_some() {
+            self.result = Some(Err(Group2Error::LinkLost));
+        }
+        self.state = Group2State::Closed;
+    }
+
+    fn sync_explicit_completion(&mut self) {
+        let Some(op) = self.pending_explicit else {
+            return;
+        };
+        if !self.explicit.has_result() {
+            return;
+        }
+        self.pending_explicit = None;
+        if self.explicit.transport_failure().is_some() {
+            self.state = Group2State::Uncertain;
+            return;
+        }
+        match op {
+            PendingExplicit::Explicit => {}
+            PendingExplicit::ConfigurePoll => {
+                if self.explicit.succeeded() && self.state == Group2State::ConfiguringPoll {
+                    self.state = Group2State::Ready;
+                }
+            }
+            PendingExplicit::QueryPollInSize => {
+                if let Some(size) = self.explicit.peek_u16()
+                    && usize::from(size) <= IO_CAP
+                {
+                    self.poll_input_size = Some(size);
+                }
+            }
+            PendingExplicit::QueryPollOutSize => {
+                if let Some(size) = self.explicit.peek_u16()
+                    && usize::from(size) <= IO_CAP
+                {
+                    self.poll_output_size = Some(size);
+                }
+            }
+        }
+    }
+
+    fn finish_poll(&mut self, len: usize) {
+        self.transaction = None;
+        self.poll_tx_frag = None;
+        self.poll_rx.reset();
+        self.result = Some(Ok(ResultData::Poll(len as u16)));
+    }
+
+    fn finish_mgmt(&mut self, frame: CanFrame) {
+        let Some(tx) = self.transaction.take() else {
+            return;
+        };
+        let data = frame.data();
+        let result = if data[0] & 0x80 != 0 {
+            self.state = Group2State::Uncertain;
+            Err(Group2Error::FragmentedResponse)
+        } else if let [_, 0x94, general, additional] = *data {
+            match tx.operation {
+                Operation::Allocate => {
+                    // §3-5.2: Already In Requested Mode for this allocator
+                    // can follow a lost success. Other rejections grant no ownership.
+                    self.state = if (general, additional) == (0x0b, 2) {
+                        Group2State::Uncertain
+                    } else {
+                        Group2State::Closed
+                    };
+                }
+                Operation::Release => self.state = Group2State::Uncertain,
+                Operation::Poll => {}
+            }
+            Err(Group2Error::Remote {
+                general,
+                additional,
+            })
+        } else {
+            match tx.operation {
+                Operation::Allocate => {
+                    self.state = Group2State::Uncertain;
+                    match data {
+                        &[_, _, format_byte] => decode_format(format_byte).map(|format| {
+                            self.format = format;
+                            self.state = Group2State::ConfiguringPoll;
+                            ResultData::Allocate(format_byte)
+                        }),
+                        _ => Err(Group2Error::MalformedResponse),
+                    }
+                }
+                Operation::Release if data.len() == 2 => {
+                    self.state = Group2State::Closed;
+                    self.explicit.reset();
+                    Ok(ResultData::Release)
+                }
+                _ => {
+                    self.state = Group2State::Uncertain;
+                    Err(Group2Error::MalformedResponse)
+                }
+            }
+        };
+        self.result = Some(result);
+    }
+}
+
+const POLL_EPR: ObjectPath = ObjectPath {
+    class: 5,
+    instance: 2,
+    attribute: Some(9),
+};
+
+const POLL_IN_SIZE: ObjectPath = ObjectPath {
+    class: 5,
+    instance: 2,
+    attribute: Some(7),
+};
+
+const POLL_OUT_SIZE: ObjectPath = ObjectPath {
+    class: 5,
+    instance: 2,
+    attribute: Some(8),
+};
+
+fn group2(remote: MacId, message: u16) -> u16 {
+    0x400 | (u16::from(remote.get()) << 3) | message
+}
+
+impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, IO_CAP> {
+    fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        if let Some(tx) = &mut self.transaction {
+            match tx.operation {
+                Operation::Poll => {
+                    if self.poll_tx_frag.is_none()
+                        && tx.deadline().is_some()
+                        && frame.id() == (0x3c0 | u16::from(self.remote.get()))
+                    {
+                        if let Some(in_size) = self.poll_input_size.filter(|&s| s > 8) {
+                            let buf = &mut self.poll_rx_buf[..usize::from(in_size)];
+                            if let Some(complete) = self.poll_rx.receive(frame, buf) {
+                                let len = complete.len();
+                                self.finish_poll(len);
+                            }
+                        } else {
+                            let data = frame.data();
+                            if data.len() > IO_CAP {
+                                self.transaction = None;
+                                self.result = Some(Err(Group2Error::TooLarge));
+                            } else {
+                                self.poll_rx_buf[..data.len()].copy_from_slice(data);
+                                self.finish_poll(data.len());
+                            }
+                        }
+                    }
+                }
+                Operation::Allocate | Operation::Release => {
+                    let success = match tx.operation {
+                        Operation::Allocate => 0xcb,
+                        Operation::Release => 0xcc,
+                        Operation::Poll => unreachable!(),
+                    };
+                    if matches_explicit(
+                        frame,
+                        group2(self.remote, 3),
+                        tx.frame.data()[0],
+                        success,
+                    ) && let Some(reply) = tx.receive(*frame)
+                    {
+                        self.finish_mgmt(reply);
+                    }
+                }
+            }
+        }
+        self.explicit.on_frame(frame)?;
+        self.sync_explicit_completion();
+        Ok(())
+    }
+
+    fn on_time(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+        if let Some(tx) = &mut self.transaction
+            && tx.timed_out(self.now_ms, tx.operation == Operation::Allocate)
+        {
+            // Replaying an application request or output may duplicate a side effect.
+            self.transaction = None;
+            self.poll_tx_frag = None;
+            self.poll_rx.reset();
+            self.state = Group2State::Uncertain;
+            self.result = Some(Err(Group2Error::Timeout));
+        }
+        self.explicit.on_time(self.now_ms);
+        self.sync_explicit_completion();
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.transaction
+            .as_ref()
+            .and_then(|tx| tx.deadline())
+            .into_iter()
+            .chain(self.explicit.next_deadline())
+            .min()
+    }
+
+    fn pending_tx(&self) -> Option<&CanFrame> {
+        self.explicit
+            .pending_tx()
+            .or_else(|| self.transaction.as_ref()?.pending_tx())
+    }
+
+    fn tx_result(&mut self, sent: bool) {
+        if self.explicit.pending_tx().is_some() {
+            self.explicit.tx_result(sent);
+            self.sync_explicit_completion();
+            return;
+        }
+        let Some(tx) = &mut self.transaction else {
+            return;
+        };
+        if !sent {
+            return;
+        }
+        if tx.operation == Operation::Poll
+            && let Some(frag) = &mut self.poll_tx_frag
+        {
+            let snapshot = &self.poll_tx_buf[..usize::from(self.poll_tx_len)];
+            if let Some(next) = frag.next_frame(group2(self.remote, 5), snapshot) {
+                tx.frame = next;
+                return;
+            }
+            self.poll_tx_frag = None;
+        }
+        if let Some(reply) = tx.tx_result(self.now_ms, true) {
+            self.finish_mgmt(reply);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send(node: &mut impl Node) -> CanFrame {
+        let f = *node.pending_tx().unwrap();
+        node.tx_result(true);
+        f
+    }
+
+    #[test]
+    fn group2_client_handles_fragmented_explicit_and_fragmented_poll() {
+        // Vol. 3 Ed. 1.16 §§2-9.2, 2-9.3, 3-5, 3-11.
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(2).unwrap();
+        let mut client = Group2Client::<32, 16>::allocate_prequalified(local, remote).unwrap();
+        let alloc = send(&mut client);
+        assert_eq!(alloc, CanFrame::new(0x416, &[1, 0x4b, 3, 1, 3, 1]).unwrap());
+        client
+            .on_frame(&CanFrame::new(0x413, &[1, 0xcb, 0]).unwrap())
+            .unwrap();
+        let mut out = [0u8; 32];
+        assert_eq!(
+            client.take_result(&mut out),
+            Ok(Some(ClientResponse {
+                service: 0xcb,
+                len: 1,
+                instance: 1
+            }))
+        );
+        assert_eq!(out[0], 0);
+        assert_eq!(client.state(), Group2State::ConfiguringPoll);
+
+        // Read Class 5 Instance 2 Attr 7 (produced = 15) and Attr 8 (consumed = 15)
+        // to auto-learn Poll fragmentation sizes.
+        client
+            .explicit(Request {
+                service: 0x0e,
+                path: POLL_IN_SIZE,
+                data: &[],
+            })
+            .unwrap();
+        let q_in = send(&mut client);
+        assert_eq!(q_in.id(), 0x414);
+        client
+            .on_frame(&CanFrame::new(0x413, &[q_in.data()[0], 0x8e, 15, 0]).unwrap())
+            .unwrap();
+        assert_eq!(
+            client.take_result(&mut out),
+            Ok(Some(ClientResponse {
+                service: 0x8e,
+                len: 2,
+                instance: 1
+            }))
+        );
+
+        client
+            .explicit(Request {
+                service: 0x0e,
+                path: POLL_OUT_SIZE,
+                data: &[],
+            })
+            .unwrap();
+        let q_out = send(&mut client);
+        client
+            .on_frame(&CanFrame::new(0x413, &[q_out.data()[0], 0x8e, 15, 0]).unwrap())
+            .unwrap();
+        client.take_result(&mut out).unwrap();
+
+        // Fragmented explicit write (10 bytes) + fragmented explicit response (9 bytes).
+        client
+            .explicit(Request {
+                service: 0x10,
+                path: ObjectPath {
+                    class: 4,
+                    instance: 9,
+                    attribute: Some(3),
+                },
+                data: &[1, 2, 3, 4, 5, 6],
+            })
+            .unwrap();
+        let f0 = send(&mut client);
+        let hdr = f0.data()[0] & 0x7f;
+        assert_eq!(f0.data(), &[hdr | 0x80, 0x00, 0x10, 4, 9, 3, 1, 2]);
+        client
+            .on_frame(&CanFrame::new(0x413, &[hdr | 0x80, 0xc0, 0]).unwrap())
+            .unwrap();
+        let f1 = send(&mut client);
+        assert_eq!(f1.data(), &[hdr | 0x80, 0x81, 3, 4, 5, 6]);
+        client
+            .on_frame(&CanFrame::new(0x413, &[hdr | 0x80, 0xc1, 0]).unwrap())
+            .unwrap();
+        client
+            .on_frame(&CanFrame::new(0x413, &[hdr | 0x80, 0x00, 0x90, 9, 8, 7, 6, 5]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut client).data(), &[hdr | 0x80, 0xc0, 0]);
+        client
+            .on_frame(&CanFrame::new(0x413, &[hdr | 0x80, 0x81, 4, 3, 2]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut client).data(), &[hdr | 0x80, 0xc1, 0]);
+        assert_eq!(
+            client.take_result(&mut out),
+            Ok(Some(ClientResponse {
+                service: 0x90,
+                len: 8,
+                instance: 1
+            }))
+        );
+        assert_eq!(&out[..8], &[9, 8, 7, 6, 5, 4, 3, 2]);
+
+        // Configure Poll EPR -> Ready.
+        client.configure_poll(100).unwrap();
+        let epr = send(&mut client);
+        client
+            .on_frame(&CanFrame::new(0x413, &[epr.data()[0], 0x90, 100, 0]).unwrap())
+            .unwrap();
+        client.take_result(&mut out).unwrap();
+        assert_eq!(client.state(), Group2State::Ready);
+
+        // Fragmented Poll output (15 bytes -> 3 CAN frames) & fragmented Poll input (15 bytes).
+        let tx_img = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        client.poll(&tx_img).unwrap();
+        assert_eq!(
+            send(&mut client),
+            CanFrame::new(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7]).unwrap()
+        );
+        assert!(client.next_deadline().is_none());
+        assert_eq!(
+            send(&mut client),
+            CanFrame::new(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]).unwrap()
+        );
+        assert!(client.next_deadline().is_none());
+        assert_eq!(
+            send(&mut client),
+            CanFrame::new(0x415, &[0x82, 15]).unwrap()
+        );
+        assert!(client.next_deadline().is_some());
+
+        client
+            .on_frame(&CanFrame::new(0x3c2, &[0x00, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]).unwrap())
+            .unwrap();
+        client
+            .on_frame(&CanFrame::new(0x3c2, &[0x41, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb]).unwrap())
+            .unwrap();
+        assert!(!client.has_result());
+        client
+            .on_frame(&CanFrame::new(0x3c2, &[0x82, 0xcc]).unwrap())
+            .unwrap();
+        assert_eq!(
+            client.take_result(&mut out),
+            Ok(Some(ClientResponse {
+                service: 0,
+                len: 15,
+                instance: 2
+            }))
+        );
+        assert_eq!(
+            &out[..15],
+            &[0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xcc]
+        );
+
+        // Idle Poll when output_size > 8 uses single-fragment header 0x3F.
+        client.poll(&[]).unwrap();
+        assert_eq!(send(&mut client), CanFrame::new(0x415, &[0x3f]).unwrap());
+    }
+}

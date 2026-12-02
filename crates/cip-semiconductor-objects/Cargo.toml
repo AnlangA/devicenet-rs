@@ -1,0 +1,7 @@
+[package]
+name = "cip-semiconductor-objects"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+devicenet-core.workspace = true

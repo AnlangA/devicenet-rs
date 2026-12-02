@@ -1,0 +1,17 @@
+[package]
+name = "devicenet-device"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["group2-only", "poll"]
+group2-only = []
+poll = []
+ucmm = []
+bit-strobe = []
+multicast-poll = []
+cos = []
+cyclic = []
+
+[dependencies]
+devicenet-core.workspace = true
