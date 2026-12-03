@@ -3,15 +3,21 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "devicenet_cip.h"
 
 #ifdef __cplusplus
 #define DN_ALIGNAS(n) alignas(n)
 extern "C" {
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define DN_ALIGNAS(n) _Alignas(n)
+#elif defined(__GNUC__) || defined(__clang__)
+#define DN_ALIGNAS(n) __attribute__((aligned(n)))
+#elif defined(_MSC_VER)
+#define DN_ALIGNAS(n) __declspec(align(n))
 #else
 #define DN_ALIGNAS(n) _Alignas(n)
 #endif
 
-#define DN_ABI_VERSION 2u
 #define DN_STORAGE_INIT {0}
 
 typedef int32_t dn_status_t;
@@ -22,9 +28,8 @@ enum {
     DN_INVALID = -2,   /* Invalid argument, size, pointer, or alignment. */
     DN_STATE = -3,     /* Incorrect storage lifecycle or precondition. */
     DN_BUSY = -4,      /* Retry later; input was not consumed. */
-    DN_ABI = -5,       /* ABI version mismatch. */
-    DN_TOO_SMALL = -6, /* Output buffer too small; pending result preserved. */
-    DN_CONFLICT = -7   /* Resource or channel configuration conflict. */
+    DN_TOO_SMALL = -5, /* Output buffer too small; pending result preserved. */
+    DN_CONFLICT = -6   /* Resource or channel configuration conflict. */
 };
 
 typedef struct {
@@ -79,8 +84,21 @@ enum {
     DN_MODE_UCMM = 2
 };
 
+/* DeviceNet (0x03) MAC / Baud switch mode at power-up or reset (Vol. 3 §5-4.2). */
+enum {
+    DN_SWITCH_DEFAULT = 0,  /* Locked to config.mac_id / config.baud_rate */
+    DN_SWITCH_HARDWARE = 1, /* Hardware switches: mac_switch_value, baud_switch_value */
+    DN_SWITCH_SOFTWARE = 2  /* Software PGM mode: NV (3,1,1)/(3,1,2) or defaults; *_switch_value reported in 0x03/1/8..=9 */
+};
+
 typedef struct {
-    uint32_t abi_version;
+    uint8_t mac_switch_mode;   /* DN_SWITCH_DEFAULT..DN_SWITCH_SOFTWARE */
+    uint8_t baud_switch_mode;  /* DN_SWITCH_DEFAULT..DN_SWITCH_SOFTWARE */
+    uint8_t mac_switch_value;  /* Raw switch value (must be 0 when DN_SWITCH_DEFAULT) */
+    uint8_t baud_switch_value; /* Raw switch value (must be 0 when DN_SWITCH_DEFAULT) */
+} dn_switch_config_t;
+
+typedef struct {
     uint32_t serial_number;
     uint16_t vendor_id;
     uint16_t product_code;
@@ -90,6 +108,7 @@ typedef struct {
     uint8_t mac_id;
     uint8_t baud_rate; /* dn_baud_rate_t: DN_BAUD_125K..DN_BAUD_500K */
     uint8_t mode;      /* DN_MODE_DEFAULT..DN_MODE_UCMM */
+    dn_switch_config_t switches;
 } dn_device_config_t;
 
 /* DeviceNet Vol. 3 Ed. 1.16 Table 2-7.4. Each mask bit enables one
@@ -159,7 +178,9 @@ int32_t dn_device_init(dn_device_storage_t *storage, size_t storage_bytes,
 int32_t dn_device_deinit(dn_device_storage_t *storage);
 
 /* Bind once while NetworkState is AwaitingIdentity or Checking (before Online
- * and before any 0x03/1/3 access). Supply sizeof(*callbacks). */
+ * and before any 0x03/1/3 access). Supply sizeof(*callbacks). In
+ * DN_SWITCH_SOFTWARE mode, callbacks are also queried/saved for (3,1,1) (MAC)
+ * and (3,1,2) (BaudRate); unstored keys must return DN_NV_NOT_FOUND. */
 int32_t dn_device_bind_storage(dn_device_storage_t *device,
                                const dn_nv_callbacks_t *callbacks,
                                size_t callbacks_bytes);
@@ -183,8 +204,6 @@ int32_t dn_device_take_retry_limit_reached(dn_device_storage_t *device, uint8_t 
 int32_t dn_device_predefined_capability(dn_device_storage_t *device,
                                         dn_predefined_connection_t choice,
                                         dn_predefined_capability_t *capability);
-int32_t dn_device_select_poll(dn_device_storage_t *storage,
-                              uint16_t input_instance, uint16_t output_instance);
 int32_t dn_device_select_predefined(dn_device_storage_t *device,
                                     dn_predefined_connection_t allocation_choice,
                                     uint16_t input_assembly, uint16_t output_assembly);
@@ -192,16 +211,18 @@ int32_t dn_device_select_ack(dn_device_storage_t *device,
                              uint16_t input_assembly, uint16_t output_assembly);
 
 int32_t dn_device_network_state(dn_device_storage_t *storage, uint8_t *state);
+int32_t dn_device_update_hardware_switches(dn_device_storage_t *storage,
+                                           uint8_t mac_switch, uint8_t baud_switch);
+int32_t dn_device_mac_id(dn_device_storage_t *storage, uint8_t *mac_id);
+int32_t dn_device_baud_rate(dn_device_storage_t *storage, uint8_t *baud_rate);
+int32_t dn_device_pending_baud_rate(dn_device_storage_t *storage, uint8_t *baud_rate);
 int32_t dn_device_bus_off(dn_device_storage_t *storage);
-int32_t dn_device_reset(dn_device_storage_t *storage);
-int32_t dn_device_reset_with(dn_device_storage_t *storage, uint8_t reset_type);
+int32_t dn_device_reset(dn_device_storage_t *storage, uint8_t reset_type);
 int32_t dn_device_on_frame(dn_device_storage_t *storage, const dn_can_frame_t *frame);
 int32_t dn_device_on_time(dn_device_storage_t *storage, uint64_t now_ms);
 int32_t dn_device_next_deadline(dn_device_storage_t *storage, uint64_t *deadline_ms);
-int32_t dn_device_pending_tx(dn_device_storage_t *storage, dn_can_frame_t *frame);
-int32_t dn_device_tx_result(dn_device_storage_t *storage, uint8_t sent);
-int32_t dn_device_pending_tx_tagged(dn_device_storage_t *device,
-                                    dn_can_frame_t *frame, uint32_t *token);
+int32_t dn_device_pending_tx(dn_device_storage_t *device,
+                             dn_can_frame_t *frame, uint32_t *token);
 int32_t dn_device_tx_complete(dn_device_storage_t *device, uint32_t token, uint8_t sent);
 
 int32_t dn_device_dispatch(dn_device_storage_t *storage, const dn_request_t *req,

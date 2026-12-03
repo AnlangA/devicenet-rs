@@ -3,13 +3,14 @@ use crate::{DN_EMPTY, DN_INVALID, DN_OK, DN_STATE, DnCanFrame};
 
 /// # Safety
 /// Output pointers must be valid, writable and disjoint from each other and live storage.
+/// `token` may be NULL if the caller does not track transmission completion tokens.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_device_pending_tx_tagged(
+pub unsafe extern "C" fn dn_device_pending_tx(
     storage: *mut DnDeviceStorage,
     out: *mut DnCanFrame,
     token: *mut u32,
 ) -> i32 {
-    if !valid(out) || !valid(token) {
+    if !valid(out) || (!token.is_null() && !valid(token)) {
         return DN_INVALID;
     }
     unsafe {
@@ -18,7 +19,9 @@ pub unsafe extern "C" fn dn_device_pending_tx_tagged(
                 return DN_EMPTY;
             };
             out.write(frame.into());
-            token.write(id);
+            if !token.is_null() {
+                token.write(id);
+            }
             DN_OK
         })
     }

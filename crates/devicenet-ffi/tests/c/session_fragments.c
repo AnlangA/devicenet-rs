@@ -1,4 +1,4 @@
-/* Fragmented Group 2 & UCMM session regression tests (DN_ABI_VERSION = 2):
+/* Fragmented Group 2 & UCMM session regression tests:
  * - Fragmented dn_group2_explicit request & response
  * - Fragmented dn_group2_poll (14-byte MFC REAL Assembly 18 input > 8-byte CAN frame)
  * - Fragmented dn_ucmm_explicit request & response
@@ -52,10 +52,11 @@ static int equal_bytes(const uint8_t *a, const uint8_t *b, size_t len) {
 
 static int bring_device_online(dn_device_storage_t *dev, uint64_t *now) {
     dn_can_frame_t frame;
+    uint32_t tok = 0;
     CHECK(dn_device_on_time(dev, *now) == DN_OK);
     for (int i = 0; i < 2; ++i) {
-        CHECK(dn_device_pending_tx(dev, &frame) == DN_OK);
-        CHECK(dn_device_tx_result(dev, 1) == DN_OK);
+        CHECK(dn_device_pending_tx(dev, &frame, &tok) == DN_OK);
+        CHECK(dn_device_tx_complete(dev, tok, 1) == DN_OK);
         CHECK(dn_device_next_deadline(dev, now) == DN_OK);
         CHECK(dn_device_on_time(dev, *now) == DN_OK);
     }
@@ -66,6 +67,7 @@ static int pump_group2(dn_group2_storage_t *g2, dn_device_storage_t *dev, uint64
                        unsigned *c2d_frames, unsigned *d2c_frames) {
     for (unsigned round = 0; round < 64; ++round) {
         dn_can_frame_t f;
+        uint32_t tok = 0;
         int moved = 0;
         while (dn_group2_pending_tx(g2, &f) == DN_OK) {
             CHECK(dn_group2_tx_result(g2, 1) == DN_OK);
@@ -73,8 +75,8 @@ static int pump_group2(dn_group2_storage_t *g2, dn_device_storage_t *dev, uint64
             if (c2d_frames) (*c2d_frames)++;
             moved = 1;
         }
-        while (dn_device_pending_tx(dev, &f) == DN_OK) {
-            CHECK(dn_device_tx_result(dev, 1) == DN_OK);
+        while (dn_device_pending_tx(dev, &f, &tok) == DN_OK) {
+            CHECK(dn_device_tx_complete(dev, tok, 1) == DN_OK);
             CHECK(dn_group2_on_frame(g2, &f) == DN_OK);
             if (d2c_frames) (*d2c_frames)++;
             moved = 1;
@@ -98,6 +100,7 @@ static int pump_ucmm(dn_ucmm_storage_t *ucmm, dn_device_storage_t *dev,
                      unsigned *c2d_frames, unsigned *d2c_frames) {
     for (unsigned round = 0; round < 64; ++round) {
         dn_can_frame_t f;
+        uint32_t tok = 0;
         int moved = 0;
         while (dn_ucmm_pending_tx(ucmm, &f) == DN_OK) {
             CHECK(dn_ucmm_tx_result(ucmm, 1) == DN_OK);
@@ -105,8 +108,8 @@ static int pump_ucmm(dn_ucmm_storage_t *ucmm, dn_device_storage_t *dev,
             if (c2d_frames) (*c2d_frames)++;
             moved = 1;
         }
-        while (dn_device_pending_tx(dev, &f) == DN_OK) {
-            CHECK(dn_device_tx_result(dev, 1) == DN_OK);
+        while (dn_device_pending_tx(dev, &f, &tok) == DN_OK) {
+            CHECK(dn_device_tx_complete(dev, tok, 1) == DN_OK);
             CHECK(dn_ucmm_on_frame(ucmm, &f) == DN_OK);
             if (d2c_frames) (*d2c_frames)++;
             moved = 1;
@@ -118,7 +121,7 @@ static int pump_ucmm(dn_ucmm_storage_t *ucmm, dn_device_storage_t *dev,
 
 static int check_distinct_error_codes(void) {
     const int32_t codes[] = {
-        DN_OK, DN_EMPTY, DN_INVALID, DN_STATE, DN_BUSY, DN_ABI, DN_TOO_SMALL, DN_CONFLICT,
+        DN_OK, DN_EMPTY, DN_INVALID, DN_STATE, DN_BUSY, DN_TOO_SMALL, DN_CONFLICT,
         DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN,
         DN_COMPETING_CONTROLLER, DN_GROUP2_UCMM_CAPABLE, DN_GROUP2_OPEN_REJECTED,
         DN_GROUP2_UNEXPECTED_RESPONSE, DN_GROUP2_CLOSE_UNCONFIRMED,
@@ -138,7 +141,7 @@ static int test_group2_fragments(void) {
     static const uint8_t long_name[] = "MFC-Fragmented-Session-Device-28";
     plant_t plant = {.flow = 2.5f, .setpoint = 1.25f, .valve = 0.5f, .override_mode = DN_OVERRIDE_HOLD};
     const dn_device_config_t cfg = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 2, .mode = DN_MODE_GROUP2_ONLY,
+        .mac_id = 2, .mode = DN_MODE_GROUP2_ONLY,
         .vendor_id = 0x1234, .product_code = 77, .serial_number = 0x99887766,
     };
     const dn_mfc_callbacks_t cb = {
@@ -154,10 +157,10 @@ static int test_group2_fragments(void) {
 
     CHECK(dn_mfc_init(&dev, sizeof dev, &cfg, &cb, sizeof cb) == DN_OK);
     CHECK(dn_device_set_product_info(&dev, long_name, sizeof long_name - 1, NULL, 0) == DN_OK);
-    CHECK(dn_device_select_poll(&dev, 18, 20) == DN_OK);
+    CHECK(dn_device_select_predefined(&dev, DN_CONNECTION_POLL, 18, 20) == DN_OK);
     if (bring_device_online(&dev, &now)) return __LINE__;
 
-    CHECK(dn_group2_init(&g2, sizeof g2, DN_ABI_VERSION, 1, 2) == DN_OK);
+    CHECK(dn_group2_init(&g2, sizeof g2, 1, 2) == DN_OK);
     CHECK(dn_group2_on_time(&g2, now) == DN_OK);
     if (pump_group2(&g2, &dev, &now, NULL, NULL)) return __LINE__;
     CHECK(dn_group2_take_result(&g2, buf, sizeof buf, &res) == DN_OK &&
@@ -209,7 +212,7 @@ static int test_ucmm_fragments(void) {
     static dn_ucmm_storage_t ucmm = DN_STORAGE_INIT;
     static const uint8_t long_name[] = "UCMM-Dynamic-Fragmented-Name-01";
     const dn_device_config_t cfg = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 12, .mode = DN_MODE_UCMM,
+        .mac_id = 12, .mode = DN_MODE_UCMM,
         .vendor_id = 0x5678, .product_code = 99, .serial_number = 0x11223344,
     };
     uint8_t buf[DN_SESSION_EXPLICIT_CAP];
@@ -222,7 +225,7 @@ static int test_ucmm_fragments(void) {
     CHECK(dn_device_set_product_info(&dev, long_name, sizeof long_name - 1, NULL, 0) == DN_OK);
     if (bring_device_online(&dev, &now)) return __LINE__;
 
-    CHECK(dn_ucmm_init(&ucmm, sizeof ucmm, DN_ABI_VERSION, 3, 12, 2) == DN_OK);
+    CHECK(dn_ucmm_init(&ucmm, sizeof ucmm, 3, 12, 3, 2) == DN_OK);
     CHECK(dn_ucmm_on_time(&ucmm, now) == DN_OK);
     if (pump_ucmm(&ucmm, &dev, NULL, NULL)) return __LINE__;
     CHECK(dn_ucmm_take_result(&ucmm, buf, sizeof buf, &res) == DN_OK &&

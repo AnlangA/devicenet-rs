@@ -33,7 +33,7 @@ static uint64_t now;
 static int16_t setpoint;
 static unsigned writes, request_fragments, response_fragments;
 static unsigned duplicate_checks;
-static uint32_t tx_token, retired_token;
+static uint32_t tx_token[COUNT], retired_token;
 static const uint8_t product_name[] = "Group 2 mass flow controller";
 
 static uint8_t read_flow(void *ctx, dn_mfc_int_inputs_t *inputs)
@@ -73,18 +73,18 @@ static int32_t receive(unsigned i, const dn_can_frame_t *f)
 static int32_t pending(unsigned i, dn_can_frame_t *f)
 {
     if (i == SCANNER)
-        return dn_scanner_pending_tx_tagged(&scanner, f, &tx_token);
+        return dn_scanner_pending_tx(&scanner, f, &tx_token[i]);
     if (i == TOOL)
         return dn_ucmm_pending_tx(&tool, f);
-    return dn_device_pending_tx(device(i), f);
+    return dn_device_pending_tx(device(i), f, &tx_token[i]);
 }
 static int32_t confirm(unsigned i)
 {
     if (i == SCANNER)
-        return dn_scanner_tx_complete(&scanner, tx_token, 1);
+        return dn_scanner_tx_complete(&scanner, tx_token[i], 1);
     if (i == TOOL)
         return dn_ucmm_tx_result(&tool, 1);
-    return dn_device_tx_result(device(i), 1);
+    return dn_device_tx_complete(device(i), tx_token[i], 1);
 }
 
 /* Each listener has its own bounded FIFO so DN_BUSY retains the original
@@ -133,11 +133,11 @@ static int pump(void)
             const uint8_t identity[] = {0, 0x11, 0x22, 4, 3, 2, 1};
             CHECK(best.len == sizeof identity && bytes_equal(best.data, identity, sizeof identity));
             if (duplicate_checks == 1) {
-                CHECK(tx_token != retired_token);
+                CHECK(tx_token[SCANNER] != retired_token);
                 CHECK(dn_scanner_tx_complete(&scanner, retired_token, 1) == DN_STATE);
                 CHECK(now == 1000);
             }
-            retired_token = tx_token;
+            retired_token = tx_token[SCANNER];
             ++duplicate_checks;
         }
         CHECK(confirm(winner) == DN_OK);
@@ -171,8 +171,7 @@ static int status_is(uint8_t mac, uint8_t expected)
 }
 static int init_group2(void)
 {
-    const dn_device_config_t c = {.abi_version = DN_ABI_VERSION,
-                                  .mac_id = GROUP2_MAC,
+    const dn_device_config_t c = {.mac_id = GROUP2_MAC,
                                   .mode = DN_MODE_GROUP2_ONLY,
                                   .vendor_id = 0x4310,
                                   .product_code = 7,
@@ -203,8 +202,7 @@ static int vendor(uint8_t peer, uint16_t expected)
 
 int main(void)
 {
-    const dn_device_config_t c = {.abi_version = DN_ABI_VERSION,
-                                  .mac_id = DYNAMIC_MAC,
+    const dn_device_config_t c = {.mac_id = DYNAMIC_MAC,
                                   .mode = DN_MODE_UCMM,
                                   .vendor_id = 0x430c,
                                   .product_code = 3,
@@ -226,7 +224,7 @@ int main(void)
     TRY(init_group2());
     CHECK(dn_device_init(&dynamic, sizeof dynamic, &c, 12) == DN_OK);
     active[DYNAMIC] = 1;
-    CHECK(dn_scanner_init(&scanner, sizeof scanner, DN_ABI_VERSION, LOCAL_MAC) == DN_OK);
+    CHECK(dn_scanner_init(&scanner, sizeof scanner, LOCAL_MAC) == DN_OK);
     const dn_scanner_identity_t scanner_identity = {
         .vendor_id = 0x2211, .serial_number = 0x01020304, .device_type = 12,
         .product_code = 0x4523, .major_revision = 1
@@ -254,7 +252,7 @@ int main(void)
     CHECK(dn_scanner_explicit(&scanner, GROUP2_MAC, &get_name, NULL, 0) == DN_OK);
     TRY(pump());
     CHECK(dn_scanner_take_response(&scanner, GROUP2_MAC, bytes, 2, &result) ==
-          DN_SCANNER_TOO_SMALL);
+          DN_TOO_SMALL);
     CHECK(dn_scanner_take_response(&scanner, GROUP2_MAC, bytes, sizeof bytes, &result) == DN_OK);
     CHECK(result.length == sizeof product_name && bytes[0] == sizeof product_name - 1);
     CHECK(bytes_equal(bytes + 1, product_name, sizeof product_name - 1) && response_fragments >= 2);
@@ -276,7 +274,7 @@ int main(void)
           DN_OK);
     CHECK(size == 3 && bytes[1] == 0x34 && bytes[2] == 0x12 && setpoint == 0x1234 && writes > 0);
 
-    CHECK(dn_ucmm_init(&tool, sizeof tool, DN_ABI_VERSION, TOOL_MAC, GROUP2_MAC, 4) == DN_OK);
+    CHECK(dn_ucmm_init(&tool, sizeof tool, TOOL_MAC, GROUP2_MAC, 3, 4) == DN_OK);
     active[TOOL] = 1;
     TRY(pump());
     CHECK(dn_ucmm_take_result(&tool, bytes, sizeof bytes, &tool_result) == DN_OK &&
@@ -295,7 +293,7 @@ int main(void)
     CHECK(dn_ucmm_deinit(&tool) == DN_OK);
     /* Reopen a distinct source port, this time addressed to the scanner's own
      * Identity. The two remote nodes continue exchanging I/O on the bus. */
-    CHECK(dn_ucmm_init(&tool, sizeof tool, DN_ABI_VERSION, TOOL_MAC, LOCAL_MAC, 3) == DN_OK);
+    CHECK(dn_ucmm_init(&tool, sizeof tool, TOOL_MAC, LOCAL_MAC, 3, 3) == DN_OK);
     TRY(pump());
     CHECK(dn_ucmm_take_result(&tool, bytes, sizeof bytes, &tool_result) == DN_OK &&
           tool_result.status == DN_OK);

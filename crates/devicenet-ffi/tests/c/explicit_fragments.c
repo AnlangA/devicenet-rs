@@ -1,4 +1,4 @@
-/* Connected explicit messaging through the C ABI (DN_ABI_VERSION = 2).
+/* Connected explicit messaging through the C ABI.
  * DeviceNet Vol. 3 Ed. 1.16 §2-9.3, CT31.4 GT-2000-D log records 55–63
  * (incorrect/correct first ACK).
  * Build with MFC feature and -DDN_ENABLE_MFC. */
@@ -39,10 +39,12 @@ static uint8_t apply(void *ctx, const dn_int_output_update_t *update)
     return DN_APP_OK;
 }
 
+static uint32_t last_tx_token;
+
 static int matches(dn_device_storage_t *device, uint16_t id, const uint8_t *bytes, size_t size)
 {
     dn_can_frame_t frame;
-    if (dn_device_pending_tx(device, &frame) != DN_OK || frame.id != id || frame.len != size)
+    if (dn_device_pending_tx(device, &frame, &last_tx_token) != DN_OK || frame.id != id || frame.len != size)
         return 0;
     for (size_t i = 0; i != size; ++i)
         if (frame.data[i] != bytes[i]) return 0;
@@ -57,12 +59,12 @@ static int start(dn_device_storage_t *device)
     for (unsigned i = 0; i != 2; ++i) {
         CHECK(dn_device_on_time(device, i * 1000u) == DN_OK);
         CHECK(matches(device, 0x417, check, sizeof(check)));
-        CHECK(dn_device_tx_result(device, 1) == DN_OK);
+        CHECK(dn_device_tx_complete(device, last_tx_token, 1) == DN_OK);
     }
     CHECK(dn_device_on_time(device, 2000) == DN_OK);
     CHECK(dn_device_on_frame(device, &allocate) == DN_OK);
     CHECK(matches(device, 0x413, allocated, sizeof(allocated)));
-    CHECK(dn_device_tx_result(device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(device, last_tx_token, 1) == DN_OK);
     return 0;
 }
 
@@ -70,7 +72,7 @@ int main(void)
 {
     static dn_device_storage_t device = DN_STORAGE_INIT;
     const dn_device_config_t config = {
-        .abi_version = DN_ABI_VERSION, .serial_number = 1, .vendor_id = 0x1234, .mac_id = 2
+        .serial_number = 1, .vendor_id = 0x1234, .mac_id = 2
     };
     struct process process = {.device = &device, .setpoint = 0x4567, .override_mode = 2};
     const dn_mfc_callbacks_t callbacks = {
@@ -109,42 +111,42 @@ int main(void)
     CHECK(dn_device_on_frame(&device, &get) == DN_OK);
     CHECK(process.reads == 1 && process.reentry == DN_BUSY);
     CHECK(matches(&device, 0x413, first, sizeof(first)));
-    CHECK(dn_device_pending_tx_tagged(&device, &frame, &token) == DN_OK);
+    CHECK(dn_device_pending_tx(&device, &frame, &token) == DN_OK);
     CHECK(dn_device_tx_complete(&device, token, 0) == DN_OK);
     CHECK(dn_device_tx_complete(&device, token, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, &wrong) == DN_OK);
-    CHECK(dn_device_pending_tx(&device, &frame) == DN_EMPTY);
+    CHECK(dn_device_pending_tx(&device, &frame, NULL) == DN_EMPTY);
     CHECK(dn_device_next_deadline(&device, &deadline) == DN_OK && deadline == 3000);
     CHECK(dn_device_on_time(&device, deadline) == DN_OK);
     CHECK(matches(&device, 0x413, first, sizeof(first)));
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
     process.override_mode = 1; /* Value changes after the input snapshot. */
     CHECK(dn_device_on_frame(&device, &ack0) == DN_OK);
     CHECK(matches(&device, 0x413, last, sizeof(last)) && process.reads == 1);
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, &ack1) == DN_OK);
 
     CHECK(dn_device_on_frame(&device, &set_first) == DN_OK);
     CHECK(matches(&device, 0x413, rx_first_ack, sizeof(rx_first_ack)));
     CHECK(dn_device_on_frame(&device, &set_last) == DN_BUSY && process.writes == 0);
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, &set_last) == DN_OK);
     CHECK(matches(&device, 0x413, rx_last_ack, sizeof(rx_last_ack)));
     CHECK(process.writes == 0);
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
     CHECK(process.writes == 1 && process.override_mode == 3 && process.setpoint == 0x02ef);
     CHECK(matches(&device, 0x413, set_ok, sizeof(set_ok)));
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, &set_last) == DN_OK);
     CHECK(matches(&device, 0x413, rx_last_ack, sizeof(rx_last_ack)) && process.writes == 1);
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
 
     CHECK(dn_device_on_frame(&device, &get) == DN_OK);
-    CHECK(dn_device_pending_tx_tagged(&device, &frame, &token) == DN_OK);
+    CHECK(dn_device_pending_tx(&device, &frame, &token) == DN_OK);
     CHECK(dn_device_bus_off(&device) == DN_OK);
-    CHECK(dn_device_reset(&device) == DN_OK);
+    CHECK(dn_device_reset(&device, DN_RESET_POWER_CYCLE) == DN_OK);
     CHECK(dn_device_tx_complete(&device, token, 1) == DN_STATE);
-    CHECK(dn_device_pending_tx(&device, &frame) == DN_OK && frame.id == 0x417);
+    CHECK(dn_device_pending_tx(&device, &frame, NULL) == DN_OK && frame.id == 0x417);
     CHECK(dn_device_deinit(&device) == DN_OK);
     return 0;
 }

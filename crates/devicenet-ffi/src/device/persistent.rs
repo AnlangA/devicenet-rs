@@ -36,6 +36,9 @@ fn key(path: ObjectPath) -> Result<DnNvKey, CipError> {
     })
 }
 
+pub const DN_NV_OK: i32 = 0;
+pub const DN_NV_NOT_FOUND: i32 = 1;
+
 impl NonvolatileStore for CStorage {
     fn load(&mut self, path: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
         let load = self.0.load.ok_or(CipError::StoreOperationFailure)?;
@@ -49,8 +52,8 @@ impl NonvolatileStore for CStorage {
                 &mut written,
             )
         } {
-            0 if written <= out.len() => Ok(Some(written)),
-            1 => Ok(None),
+            DN_NV_OK if written <= out.len() => Ok(Some(written)),
+            DN_NV_NOT_FOUND => Ok(None),
             _ => Err(CipError::StoreOperationFailure),
         }
     }
@@ -58,7 +61,7 @@ impl NonvolatileStore for CStorage {
     fn save(&mut self, path: ObjectPath, data: &[u8]) -> Result<(), CipError> {
         let save = self.0.save.ok_or(CipError::StoreOperationFailure)?;
         match unsafe { save(self.0.ctx, key(path)?, data.as_ptr(), data.len()) } {
-            0 => Ok(()),
+            DN_NV_OK => Ok(()),
             _ => Err(CipError::StoreOperationFailure),
         }
     }
@@ -66,7 +69,7 @@ impl NonvolatileStore for CStorage {
     fn clear_all(&mut self) -> Result<(), CipError> {
         if let Some(clear_all) = self.0.clear_all {
             match unsafe { clear_all(self.0.ctx) } {
-                0 => Ok(()),
+                DN_NV_OK => Ok(()),
                 _ => Err(CipError::StoreOperationFailure),
             }
         } else {

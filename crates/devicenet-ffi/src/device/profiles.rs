@@ -1,15 +1,61 @@
-use core::ffi::c_void;
+use super::{DnDeviceStorage, ProfileDictionary, run};
+use crate::{DN_OK, DN_STATE};
+use cip_semiconductor_objects::{SensorCalibrationCommand, SensorCalibrationValue};
+use core::{ffi::c_void, ptr};
 use devicenet_core::{CipError, ObjectPath};
 
-#[cfg(feature = "mfc")]
-use devicenet_mfc as shared;
 #[cfg(all(not(feature = "mfc"), feature = "emfc"))]
 use devicenet_emfc as shared;
+#[cfg(feature = "mfc")]
+use devicenet_mfc as shared;
 
 pub(crate) use shared::{
     ExceptionDetail, OutputUpdate, RealOutputUpdate, ShortText, StandardValue, SupervisorCommand,
     SupervisorEvent, SupervisorState,
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DnFlowIntInputs {
+    pub status: u8,
+    pub override_mode: u8,
+    pub flow: i16,
+    pub setpoint: i16,
+    pub valve: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DnFlowRealInputs {
+    pub status: u8,
+    pub override_mode: u8,
+    pub flow: f32,
+    pub setpoint: f32,
+    pub valve: f32,
+}
+
+pub const DN_OUTPUT_SETPOINT: u8 = 1;
+pub const DN_OUTPUT_OVERRIDE: u8 = 2;
+pub const DN_OUTPUT_VALVE: u8 = 4;
+
+const DN_STANDARD_UNSET: u8 = 0;
+const DN_STANDARD_BOOL: u8 = 1;
+const DN_STANDARD_USINT: u8 = 2;
+const DN_STANDARD_UINT: u8 = 3;
+const DN_STANDARD_TEXT: u8 = 4;
+const DN_STANDARD_EXCEPTION_DETAIL: u8 = 5;
+const DN_STANDARD_UDINT: u8 = 6;
+const DN_STANDARD_INT: u8 = 7;
+const DN_STANDARD_DINT: u8 = 8;
+const DN_STANDARD_REAL: u8 = 9;
+const DN_STANDARD_BYTES: u8 = 10;
+const EXCEPTION_DETAIL_WIRE_LEN: usize = 5;
+
+const DN_CAL_ZERO_ADJUST: u8 = 0;
+const DN_CAL_GAIN_ADJUST: u8 = 1;
+const DN_CAL_TARGET_NONE: u8 = 0;
+const DN_CAL_TARGET_INT: u8 = 1;
+const DN_CAL_TARGET_REAL: u8 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -25,15 +71,15 @@ impl From<OutputUpdate> for DnIntOutputUpdate {
         let mut fields = 0u8;
         let mut out = Self::default();
         if let Some(sp) = update.setpoint {
-            fields |= 1;
+            fields |= DN_OUTPUT_SETPOINT;
             out.setpoint = sp;
         }
         if let Some(mode) = update.override_mode {
-            fields |= 2;
+            fields |= DN_OUTPUT_OVERRIDE;
             out.override_mode = mode as u8;
         }
         if let Some(v) = update.valve {
-            fields |= 4;
+            fields |= DN_OUTPUT_VALVE;
             out.valve = v;
         }
         out.fields = fields;
@@ -55,15 +101,15 @@ impl From<RealOutputUpdate> for DnRealOutputUpdate {
         let mut fields = 0u8;
         let mut out = Self::default();
         if let Some(sp) = update.setpoint {
-            fields |= 1;
+            fields |= DN_OUTPUT_SETPOINT;
             out.setpoint = sp;
         }
         if let Some(mode) = update.override_mode {
-            fields |= 2;
+            fields |= DN_OUTPUT_OVERRIDE;
             out.override_mode = mode as u8;
         }
         if let Some(v) = update.valve {
-            fields |= 4;
+            fields |= DN_OUTPUT_VALVE;
             out.valve = v;
         }
         out.fields = fields;
@@ -106,7 +152,7 @@ pub struct DnStandardValue {
 impl Default for DnStandardValue {
     fn default() -> Self {
         Self {
-            kind: 0,
+            kind: DN_STANDARD_UNSET,
             len: 0,
             number: 0,
             signed_val: 0,
@@ -120,22 +166,22 @@ impl Default for DnStandardValue {
 impl DnStandardValue {
     pub(crate) fn decode(&self) -> Result<StandardValue, CipError> {
         match self.kind {
-            1 if self.number <= 1 => Ok(StandardValue::Bool(self.number != 0)),
-            2 => Ok(StandardValue::Usint(
+            DN_STANDARD_BOOL if self.number <= 1 => Ok(StandardValue::Bool(self.number != 0)),
+            DN_STANDARD_USINT => Ok(StandardValue::Usint(
                 u8::try_from(self.number).map_err(|_| CipError::InvalidAttributeValue)?,
             )),
-            3 => Ok(StandardValue::Uint(self.number)),
-            4 => {
+            DN_STANDARD_UINT => Ok(StandardValue::Uint(self.number)),
+            DN_STANDARD_TEXT => {
                 let slice = self
                     .bytes
                     .get(..usize::from(self.len))
                     .ok_or(CipError::InvalidAttributeValue)?;
-                let text = core::str::from_utf8(slice)
-                    .map_err(|_| CipError::InvalidAttributeValue)?;
+                let text =
+                    core::str::from_utf8(slice).map_err(|_| CipError::InvalidAttributeValue)?;
                 Ok(StandardValue::ShortString(ShortText::new(text)?))
             }
-            5 => {
-                if self.len != 5 {
+            DN_STANDARD_EXCEPTION_DETAIL => {
+                if usize::from(self.len) != EXCEPTION_DETAIL_WIRE_LEN {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 Ok(StandardValue::ExceptionDetail(ExceptionDetail {
@@ -144,18 +190,18 @@ impl DnStandardValue {
                     manufacturer: self.bytes[4],
                 }))
             }
-            6 => Ok(StandardValue::Udint(self.unsigned_val)),
-            7 => Ok(StandardValue::Int(
+            DN_STANDARD_UDINT => Ok(StandardValue::Udint(self.unsigned_val)),
+            DN_STANDARD_INT => Ok(StandardValue::Int(
                 i16::try_from(self.signed_val).map_err(|_| CipError::InvalidAttributeValue)?,
             )),
-            8 => Ok(StandardValue::Dint(self.signed_val)),
-            9 => {
+            DN_STANDARD_DINT => Ok(StandardValue::Dint(self.signed_val)),
+            DN_STANDARD_REAL => {
                 if !self.real_val.is_finite() {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 Ok(StandardValue::Real(self.real_val))
             }
-            10 => {
+            DN_STANDARD_BYTES => {
                 let slice = self
                     .bytes
                     .get(..usize::from(self.len))
@@ -172,27 +218,27 @@ impl From<StandardValue> for DnStandardValue {
         let mut out = Self::default();
         match value {
             StandardValue::Bool(v) => {
-                out.kind = 1;
+                out.kind = DN_STANDARD_BOOL;
                 out.number = u16::from(v);
             }
             StandardValue::Usint(v) => {
-                out.kind = 2;
+                out.kind = DN_STANDARD_USINT;
                 out.number = u16::from(v);
             }
             StandardValue::Uint(v) => {
-                out.kind = 3;
+                out.kind = DN_STANDARD_UINT;
                 out.number = v;
             }
             StandardValue::ShortString(text) => {
-                out.kind = 4;
+                out.kind = DN_STANDARD_TEXT;
                 let b = text.as_bytes();
                 out.len = b.len() as u8;
                 out.bytes[..b.len()].copy_from_slice(b);
             }
             StandardValue::ExceptionDetail(detail) => {
-                out.kind = 5;
-                out.len = 5;
-                out.bytes[..5].copy_from_slice(&[
+                out.kind = DN_STANDARD_EXCEPTION_DETAIL;
+                out.len = EXCEPTION_DETAIL_WIRE_LEN as u8;
+                out.bytes[..EXCEPTION_DETAIL_WIRE_LEN].copy_from_slice(&[
                     detail.common[0],
                     detail.common[1],
                     detail.device[0],
@@ -201,23 +247,23 @@ impl From<StandardValue> for DnStandardValue {
                 ]);
             }
             StandardValue::Udint(v) => {
-                out.kind = 6;
+                out.kind = DN_STANDARD_UDINT;
                 out.unsigned_val = v;
             }
             StandardValue::Int(v) => {
-                out.kind = 7;
+                out.kind = DN_STANDARD_INT;
                 out.signed_val = i32::from(v);
             }
             StandardValue::Dint(v) => {
-                out.kind = 8;
+                out.kind = DN_STANDARD_DINT;
                 out.signed_val = v;
             }
             StandardValue::Real(v) => {
-                out.kind = 9;
+                out.kind = DN_STANDARD_REAL;
                 out.real_val = v;
             }
             StandardValue::Bytes { len, data } => {
-                out.kind = 10;
+                out.kind = DN_STANDARD_BYTES;
                 let n = usize::from(len).min(data.len());
                 out.len = n as u8;
                 out.bytes[..n].copy_from_slice(&data[..n]);
@@ -236,27 +282,143 @@ pub(crate) type SupervisorCommandFn = unsafe extern "C" fn(*mut c_void, u8, u8, 
 pub(crate) type SupervisorIoStateFn = unsafe extern "C" fn(*mut c_void, u8);
 pub(crate) type IdentityStatusFn = unsafe extern "C" fn(*mut c_void) -> u16;
 pub(crate) type ResetApplicationFn = unsafe extern "C" fn(*mut c_void, u8);
+pub(crate) type CalibrateSensorFn =
+    unsafe extern "C" fn(*mut c_void, *const DnSensorCalibration) -> u8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DnSensorCalibration {
+    pub instance_id: u16,
+    pub command: u8,
+    pub target_kind: u8,
+    pub int_val: i16,
+    pub reserved: u16,
+    pub real_val: f32,
+}
+
+impl From<SensorCalibrationCommand> for DnSensorCalibration {
+    fn from(command: SensorCalibrationCommand) -> Self {
+        let (instance_id, op, target) = match command {
+            SensorCalibrationCommand::ZeroAdjust { instance, target } => {
+                (instance, DN_CAL_ZERO_ADJUST, target)
+            }
+            SensorCalibrationCommand::GainAdjust { instance, target } => {
+                (instance, DN_CAL_GAIN_ADJUST, Some(target))
+            }
+        };
+        match target {
+            None => Self {
+                instance_id,
+                command: op,
+                target_kind: DN_CAL_TARGET_NONE,
+                int_val: 0,
+                reserved: 0,
+                real_val: 0.0,
+            },
+            Some(SensorCalibrationValue::Int(val)) => Self {
+                instance_id,
+                command: op,
+                target_kind: DN_CAL_TARGET_INT,
+                int_val: val,
+                reserved: 0,
+                real_val: 0.0,
+            },
+            Some(SensorCalibrationValue::Real(val)) => Self {
+                instance_id,
+                command: op,
+                target_kind: DN_CAL_TARGET_REAL,
+                int_val: 0,
+                reserved: 0,
+                real_val: val,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CalibrationHook {
+    pub(crate) cb: Option<CalibrateSensorFn>,
+    pub(crate) ctx: *mut c_void,
+}
+
+impl Default for CalibrationHook {
+    fn default() -> Self {
+        Self {
+            cb: None,
+            ctx: ptr::null_mut(),
+        }
+    }
+}
+
+/// # Safety
+/// Storage must hold a live MFC or EMFC device initialized via `dn_mfc_init` or `dn_emfc_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_set_sensor_calibration_callback(
+    storage: *mut DnDeviceStorage,
+    cb: Option<CalibrateSensorFn>,
+    ctx: *mut c_void,
+) -> i32 {
+    unsafe {
+        run(storage, |device| {
+            let hook = CalibrationHook {
+                cb,
+                ctx: if cb.is_some() { ctx } else { ptr::null_mut() },
+            };
+            match &mut device.dictionary_mut().inner {
+                #[cfg(feature = "mfc")]
+                ProfileDictionary::Mfc(profile) => {
+                    profile.app_mut().set_calibration_hook(hook);
+                    DN_OK
+                }
+                #[cfg(feature = "emfc")]
+                ProfileDictionary::Emfc(profile) => {
+                    profile.app_mut().set_calibration_hook(hook);
+                    DN_OK
+                }
+                ProfileDictionary::Generic => DN_STATE,
+            }
+        })
+    }
+}
+
+pub const DN_APP_OK: u8 = 0;
+pub const DN_APP_UNAVAILABLE: u8 = 1;
+pub const DN_APP_INVALID_VALUE: u8 = 2;
+const DN_APP_CIP_STATUS_FLAG: u8 = 0x80;
+const DN_APP_CIP_STATUS_MASK: u8 = 0x7f;
 
 pub(crate) fn application_result(code: u8) -> Result<(), CipError> {
     match code {
-        0 => Ok(()),
-        1 => Err(CipError::ResourceUnavailable),
-        2 => Err(CipError::InvalidAttributeValue),
-        c if c & 0x80 != 0 => {
-            Err(CipError::from_code(c & 0x7f).unwrap_or(CipError::ResourceUnavailable))
+        DN_APP_OK => Ok(()),
+        DN_APP_UNAVAILABLE => Err(CipError::ResourceUnavailable),
+        DN_APP_INVALID_VALUE => Err(CipError::InvalidAttributeValue),
+        c if c & DN_APP_CIP_STATUS_FLAG != 0 => {
+            Err(CipError::from_code(c & DN_APP_CIP_STATUS_MASK)
+                .unwrap_or(CipError::ResourceUnavailable))
         }
         _ => Err(CipError::ResourceUnavailable),
     }
 }
 
+pub(crate) const DN_SUP_CMD_RESET: u8 = 0;
+pub(crate) const DN_SUP_CMD_START: u8 = 1;
+pub(crate) const DN_SUP_CMD_STOP: u8 = 2;
+pub(crate) const DN_SUP_CMD_ABORT: u8 = 3;
+pub(crate) const DN_SUP_CMD_RECOVER: u8 = 4;
+pub(crate) const DN_SUP_CMD_DIAGNOSTICS: u8 = 5;
+
 pub(crate) fn supervisor_command_args(cmd: SupervisorCommand) -> (u8, u8, u8) {
     match cmd {
-        SupervisorCommand::Reset => (0, 0, SupervisorState::Idle as u8),
-        SupervisorCommand::Start => (1, 0, SupervisorState::Executing as u8),
-        SupervisorCommand::Stop => (2, 0, SupervisorState::Idle as u8),
-        SupervisorCommand::Abort => (3, 0, SupervisorState::Abort as u8),
-        SupervisorCommand::Recover => (4, 0, SupervisorState::Idle as u8),
-        SupervisorCommand::PerformDiagnostics(id) => (5, id, SupervisorState::SelfTesting as u8),
+        SupervisorCommand::Reset => (DN_SUP_CMD_RESET, 0, SupervisorState::Idle as u8),
+        SupervisorCommand::Start => (DN_SUP_CMD_START, 0, SupervisorState::Executing as u8),
+        SupervisorCommand::Stop => (DN_SUP_CMD_STOP, 0, SupervisorState::Idle as u8),
+        SupervisorCommand::Abort => (DN_SUP_CMD_ABORT, 0, SupervisorState::Abort as u8),
+        SupervisorCommand::Recover => (DN_SUP_CMD_RECOVER, 0, SupervisorState::Idle as u8),
+        SupervisorCommand::PerformDiagnostics(id) => (
+            DN_SUP_CMD_DIAGNOSTICS,
+            id,
+            SupervisorState::SelfTesting as u8,
+        ),
     }
 }
 

@@ -1,11 +1,12 @@
 use super::profiles::{
-    DnIntOutputUpdate, DnRealOutputUpdate, DnStandardKey, DnStandardValue, IdentityStatusFn,
-    ReadStandardFn, ResetApplicationFn, SupervisorCommandFn, SupervisorIoStateFn,
-    SupervisorStateFn, WriteStandardFn, application_result, supervisor_command_args,
-    supervisor_event_state,
+    CalibrationHook, DnFlowIntInputs, DnFlowRealInputs, DnIntOutputUpdate, DnRealOutputUpdate,
+    DnSensorCalibration, DnStandardKey, DnStandardValue, IdentityStatusFn, ReadStandardFn,
+    ResetApplicationFn, SupervisorCommandFn, SupervisorIoStateFn, SupervisorStateFn,
+    WriteStandardFn, application_result, supervisor_command_args, supervisor_event_state,
 };
 use super::{DnDeviceConfig, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize, valid};
 use crate::DN_INVALID;
+use cip_semiconductor_objects::SensorCalibrationCommand;
 use core::{ffi::c_void, mem};
 use devicenet_core::{CipError, ObjectPath, ResetKind};
 use devicenet_mfc::{
@@ -13,25 +14,8 @@ use devicenet_mfc::{
     StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
 };
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DnMfcIntInputs {
-    pub status: u8,
-    pub override_mode: u8,
-    pub flow: i16,
-    pub setpoint: i16,
-    pub valve: i16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DnMfcRealInputs {
-    pub status: u8,
-    pub override_mode: u8,
-    pub flow: f32,
-    pub setpoint: f32,
-    pub valve: f32,
-}
+pub type DnMfcIntInputs = DnFlowIntInputs;
+pub type DnMfcRealInputs = DnFlowRealInputs;
 
 type ReadIntInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcIntInputs) -> u8;
 type ApplyIntOutputsFn = unsafe extern "C" fn(*mut c_void, *const DnIntOutputUpdate) -> u8;
@@ -59,6 +43,7 @@ pub struct DnMfcCallbacks {
 
 pub(crate) struct MfcBackend {
     callbacks: DnMfcCallbacks,
+    calibration: CalibrationHook,
 }
 
 impl MfcBackend {
@@ -75,7 +60,10 @@ impl MfcBackend {
         {
             return Err(DN_INVALID);
         }
-        Ok(Self { callbacks: cb })
+        Ok(Self {
+            callbacks: cb,
+            calibration: CalibrationHook::default(),
+        })
     }
 }
 
@@ -191,6 +179,14 @@ impl SemiconductorDevice for MfcBackend {
         application_result(unsafe { send(self.callbacks.ctx, op, test_id, next) })
     }
 
+    fn calibrate_sensor(&mut self, command: SensorCalibrationCommand) -> Result<(), CipError> {
+        let Some(cb) = self.calibration.cb else {
+            return Ok(());
+        };
+        let raw = DnSensorCalibration::from(command);
+        application_result(unsafe { cb(self.calibration.ctx, &raw) })
+    }
+
     fn reset_application(&mut self, kind: ResetKind) {
         if let Some(reset) = self.callbacks.reset_application {
             unsafe { reset(self.callbacks.ctx, kind.as_u8()) };
@@ -203,6 +199,10 @@ impl MfcBackend {
         self.callbacks
             .identity_status
             .map_or(0, |read| unsafe { read(self.callbacks.ctx) })
+    }
+
+    pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
+        self.calibration = hook;
     }
 }
 

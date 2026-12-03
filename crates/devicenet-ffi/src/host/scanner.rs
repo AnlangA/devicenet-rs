@@ -1,12 +1,12 @@
-//! Multi-peer scheduled scanner and configuration-tool proxy ABI (`DN_ABI_VERSION = 2`).
+//! Multi-peer scheduled scanner and configuration-tool proxy ABI.
 use super::session::DnSessionResult;
 use crate::{
-    DN_ABI, DN_ABI_VERSION, DN_BUSY, DN_CONFLICT, DN_EMPTY, DN_HOST_DUPLICATE, DN_HOST_FULL,
-    DN_HOST_UNKNOWN, DN_INVALID, DN_OK, DN_STATE, DN_TOO_SMALL, DnCanFrame, DnRequest,
-    read_input_slice, valid, write_output_slice,
+    DN_BUSY, DN_CONFLICT, DN_EMPTY, DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN, DN_INVALID,
+    DN_NET_AWAITING_IDENTITY, DN_NET_CHECKING, DN_NET_FAULT, DN_NET_ONLINE, DN_OK, DN_STATE,
+    DN_TOO_SMALL, DnCanFrame, DnRequest, read_input_slice, valid, write_output_slice,
 };
 use core::mem::{self, MaybeUninit};
-use devicenet_core::{CanFrame, MacId, Node, ObjectPath, Request};
+use devicenet_core::{MacId, Node, ObjectPath, Request};
 use devicenet_host::{
     ClientError,
     io::{IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoStatus},
@@ -54,23 +54,42 @@ fn mac(v: u8) -> Result<MacId, i32> {
 }
 
 fn kind(v: u8) -> Result<IoKind, i32> {
+    use devicenet_core::protocol::connection;
     match v {
-        2 => Ok(IoKind::Poll),
-        4 => Ok(IoKind::BitStrobe),
-        8 => Ok(IoKind::MulticastPoll),
-        16 => Ok(IoKind::ChangeOfState),
-        32 => Ok(IoKind::Cyclic),
+        connection::ALLOC_POLL => Ok(IoKind::Poll),
+        connection::ALLOC_BIT_STROBE => Ok(IoKind::BitStrobe),
+        connection::ALLOC_MULTICAST_POLL => Ok(IoKind::MulticastPoll),
+        connection::ALLOC_COS => Ok(IoKind::ChangeOfState),
+        connection::ALLOC_CYCLIC => Ok(IoKind::Cyclic),
         _ => Err(DN_INVALID),
     }
 }
 
+const DN_IO_ACKNOWLEDGED: u8 = 1;
+const DN_IO_PRODUCE: u8 = 2;
+const DN_IO_FLAGS_MASK: u8 = DN_IO_ACKNOWLEDGED | DN_IO_PRODUCE;
+
+const DN_PEER_OFFLINE: u8 = 0;
+const DN_PEER_DISCOVERING: u8 = 1;
+const DN_PEER_ALLOCATING: u8 = 2;
+const DN_PEER_CONFIGURING: u8 = 3;
+const DN_PEER_GROUP2_ONLINE: u8 = 4;
+const DN_PEER_UCMM_ONLINE: u8 = 5;
+const DN_PEER_RECOVERING: u8 = 6;
+const DN_PEER_REMOVING: u8 = 7;
+
+const DN_IO_ACTIVE: u8 = 0;
+const DN_IO_SUSPENDED: u8 = 1;
+const DN_IO_INPUT_TIMEOUT: u8 = 2;
+const DN_IO_RESPONSE_TIMEOUT: u8 = 3;
+
 impl DnIoConfig {
     fn decode(&self) -> Result<IoChannelConfig, i32> {
-        if self.flags & !3 != 0 {
+        if self.flags & !DN_IO_FLAGS_MASK != 0 {
             return Err(DN_INVALID);
         }
-        let acknowledged = self.flags & 1 != 0;
-        let produce = self.flags & 2 != 0;
+        let acknowledged = self.flags & DN_IO_ACKNOWLEDGED != 0;
+        let produce = self.flags & DN_IO_PRODUCE != 0;
         let mode = match kind(self.mode)? {
             IoKind::Poll => IoMode::Poll,
             IoKind::BitStrobe => IoMode::BitStrobe,
@@ -153,15 +172,7 @@ unsafe fn output<'a>(p: *mut u8, len: u16) -> Result<&'a mut [u8], i32> {
 /// # Safety
 /// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_init(
-    s: *mut DnScannerStorage,
-    bytes: usize,
-    abi: u32,
-    local: u8,
-) -> i32 {
-    if abi != DN_ABI_VERSION {
-        return DN_ABI;
-    }
+pub unsafe extern "C" fn dn_scanner_init(s: *mut DnScannerStorage, bytes: usize, local: u8) -> i32 {
     if !valid(s) || bytes < CAPACITY {
         return DN_INVALID;
     }
@@ -254,14 +265,14 @@ pub unsafe extern "C" fn dn_scanner_status(
     unsafe {
         engine(s, |e| {
             out.write(match e.status(mac(remote)?).ok_or(DN_HOST_UNKNOWN)? {
-                PeerStatus::Offline => 0,
-                PeerStatus::Discovering => 1,
-                PeerStatus::Allocating => 2,
-                PeerStatus::Configuring => 3,
-                PeerStatus::OnlineGroup2 => 4,
-                PeerStatus::OnlineUcmm => 5,
-                PeerStatus::Recovering => 6,
-                PeerStatus::Removing => 7,
+                PeerStatus::Offline => DN_PEER_OFFLINE,
+                PeerStatus::Discovering => DN_PEER_DISCOVERING,
+                PeerStatus::Allocating => DN_PEER_ALLOCATING,
+                PeerStatus::Configuring => DN_PEER_CONFIGURING,
+                PeerStatus::OnlineGroup2 => DN_PEER_GROUP2_ONLINE,
+                PeerStatus::OnlineUcmm => DN_PEER_UCMM_ONLINE,
+                PeerStatus::Recovering => DN_PEER_RECOVERING,
+                PeerStatus::Removing => DN_PEER_REMOVING,
             });
             Ok(())
         })
@@ -300,10 +311,10 @@ pub unsafe extern "C" fn dn_scanner_io_status(
                     .io_status(mac(remote)?, kind(mode)?)
                     .ok_or(DN_HOST_UNKNOWN)?
                 {
-                    IoStatus::Active => 0,
-                    IoStatus::Suspended => 1,
-                    IoStatus::TimedOut(IoFault::InputTimeout) => 2,
-                    IoStatus::TimedOut(IoFault::ResponseTimeout) => 3,
+                    IoStatus::Active => DN_IO_ACTIVE,
+                    IoStatus::Suspended => DN_IO_SUSPENDED,
+                    IoStatus::TimedOut(IoFault::InputTimeout) => DN_IO_INPUT_TIMEOUT,
+                    IoStatus::TimedOut(IoFault::ResponseTimeout) => DN_IO_RESPONSE_TIMEOUT,
                 },
             );
             Ok(())
@@ -347,7 +358,9 @@ pub unsafe extern "C" fn dn_scanner_read_input(
         written.write(0);
         engine(s, |e| {
             let bytes = e.input(mac(remote)?, kind(mode)?).ok_or(DN_EMPTY)?;
-            let dest = output(data, len)?.get_mut(..bytes.len()).ok_or(DN_TOO_SMALL)?;
+            let dest = output(data, len)?
+                .get_mut(..bytes.len())
+                .ok_or(DN_TOO_SMALL)?;
             dest.copy_from_slice(bytes);
             written.write(bytes.len() as u16);
             Ok(())
@@ -487,51 +500,13 @@ pub unsafe extern "C" fn dn_scanner_on_time(s: *mut DnScannerStorage, now: u64) 
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_next_deadline(
-    s: *mut DnScannerStorage,
-    out: *mut u64,
-) -> i32 {
+pub unsafe extern "C" fn dn_scanner_next_deadline(s: *mut DnScannerStorage, out: *mut u64) -> i32 {
     if !valid(out) {
         return DN_INVALID;
     }
     unsafe {
         engine(s, |e| {
             out.write(e.next_deadline().ok_or(DN_EMPTY)?);
-            Ok(())
-        })
-    }
-}
-
-/// # Safety
-/// Storage and `out` must be valid and disjoint.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_pending_tx(
-    s: *mut DnScannerStorage,
-    out: *mut DnCanFrame,
-) -> i32 {
-    if !valid(out) {
-        return DN_INVALID;
-    }
-    unsafe {
-        engine(s, |e| {
-            let frame: &CanFrame = e.pending_tx().ok_or(DN_EMPTY)?;
-            out.write(frame.into());
-            Ok(())
-        })
-    }
-}
-
-/// # Safety
-/// Storage must be live and serialized.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_tx_result(s: *mut DnScannerStorage, sent: u8) -> i32 {
-    if sent > 1 {
-        return DN_INVALID;
-    }
-    unsafe {
-        engine(s, |e| {
-            e.pending_tx().ok_or(DN_EMPTY)?;
-            e.tx_result(sent != 0);
             Ok(())
         })
     }
@@ -588,10 +563,7 @@ pub unsafe extern "C" fn dn_scanner_start_network(
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_network_state(
-    s: *mut DnScannerStorage,
-    out: *mut u8,
-) -> i32 {
+pub unsafe extern "C" fn dn_scanner_network_state(s: *mut DnScannerStorage, out: *mut u8) -> i32 {
     use devicenet_core::NetworkState;
     if !valid(out) {
         return DN_INVALID;
@@ -599,10 +571,10 @@ pub unsafe extern "C" fn dn_scanner_network_state(
     unsafe {
         engine(s, |e| {
             out.write(match e.network_state().ok_or(DN_EMPTY)? {
-                NetworkState::AwaitingIdentity => 0,
-                NetworkState::Checking => 1,
-                NetworkState::Online => 2,
-                NetworkState::CommunicationFault => 3,
+                NetworkState::AwaitingIdentity => DN_NET_AWAITING_IDENTITY,
+                NetworkState::Checking => DN_NET_CHECKING,
+                NetworkState::Online => DN_NET_ONLINE,
+                NetworkState::CommunicationFault => DN_NET_FAULT,
             });
             Ok(())
         })
@@ -698,21 +670,24 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
 }
 
 /// # Safety
-/// Storage, `out`, and `token` must be valid and disjoint.
+/// Storage and `out` must be valid and disjoint; `token` may be NULL if the caller does not
+/// track transmission completion tokens.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_pending_transmission(
+pub unsafe extern "C" fn dn_scanner_pending_tx(
     s: *mut DnScannerStorage,
     out: *mut DnCanFrame,
     token: *mut u32,
 ) -> i32 {
-    if !valid(out) || !valid(token) {
+    if !valid(out) || (!token.is_null() && !valid(token)) {
         return DN_INVALID;
     }
     unsafe {
         engine(s, |e| {
             let (id, frame) = e.pending_transmission().ok_or(DN_EMPTY)?;
             out.write(frame.into());
-            token.write(id);
+            if !token.is_null() {
+                token.write(id);
+            }
             Ok(())
         })
     }
@@ -721,7 +696,7 @@ pub unsafe extern "C" fn dn_scanner_pending_transmission(
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_complete_transmission(
+pub unsafe extern "C" fn dn_scanner_tx_complete(
     s: *mut DnScannerStorage,
     token: u32,
     sent: u8,
@@ -759,8 +734,9 @@ pub unsafe extern "C" fn dn_scanner_set_identity(
     name: *const u8,
     name_len: u8,
 ) -> i32 {
+    use devicenet_core::protocol::identity_status;
     use devicenet_host::local::LocalIdentity;
-    if !valid(identity) || name_len > 32 {
+    if !valid(identity) || usize::from(name_len) > identity_status::MAX_PRODUCT_NAME_LEN {
         return DN_INVALID;
     }
     unsafe {
@@ -801,21 +777,27 @@ mod tests {
         let mut token = 0u32;
         let mut len = 0u16;
         unsafe {
+            assert_eq!(dn_scanner_init(&mut storage, CAPACITY, 1), DN_OK);
             assert_eq!(
-                dn_scanner_init(&mut storage, CAPACITY, DN_ABI_VERSION, 1),
+                dn_scanner_start_network(&mut storage, 0x1234, 0x5678_9abc),
                 DN_OK
             );
-            assert_eq!(dn_scanner_start_network(&mut storage, 0x1234, 0x5678_9abc), DN_OK);
             assert_eq!(
-                dn_scanner_pending_transmission(&mut storage, &mut frame, &mut token),
+                dn_scanner_pending_tx(&mut storage, &mut frame, &mut token),
                 DN_OK
             );
             assert_eq!(dn_scanner_add(&mut storage, 2, 100, 500), DN_OK);
-            assert_eq!(dn_scanner_peek_response_len(&mut storage, 2, &mut len), DN_EMPTY);
-            assert_eq!(dn_scanner_peek_response_len(&mut storage, 3, &mut len), DN_HOST_UNKNOWN);
+            assert_eq!(
+                dn_scanner_peek_response_len(&mut storage, 2, &mut len),
+                DN_EMPTY
+            );
+            assert_eq!(
+                dn_scanner_peek_response_len(&mut storage, 3, &mut len),
+                DN_HOST_UNKNOWN
+            );
             // Reset network retires old token
             assert_eq!(dn_scanner_reset_network(&mut storage), DN_OK);
-            assert_eq!(dn_scanner_complete_transmission(&mut storage, token, 1), DN_STATE);
+            assert_eq!(dn_scanner_tx_complete(&mut storage, token, 1), DN_STATE);
             assert_eq!(dn_scanner_deinit(&mut storage), DN_OK);
         }
     }

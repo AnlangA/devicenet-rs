@@ -6,7 +6,7 @@
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 
 static const dn_device_config_t config = {
-    .abi_version = DN_ABI_VERSION, .mac_id = 2, .vendor_id = 0x1234,
+    .mac_id = 2, .vendor_id = 0x1234,
     .serial_number = 0x12345678, .product_code = 1, .major_revision = 1,
 };
 
@@ -24,10 +24,11 @@ static int exchange(dn_device_storage_t *node, const dn_can_frame_t *request,
                     const dn_can_frame_t *expected)
 {
     dn_can_frame_t response;
+    uint32_t token = 0;
     return dn_device_on_frame(node, request) == DN_OK
-        && dn_device_pending_tx(node, &response) == DN_OK
+        && dn_device_pending_tx(node, &response, &token) == DN_OK
         && matches(&response, expected)
-        && dn_device_tx_result(node, 1) == DN_OK;
+        && dn_device_tx_complete(node, token, 1) == DN_OK;
 }
 
 /* DeviceNet Vol. 3 Ed. 1.16 §2-3 and §3-14. Local MAC 2, scanner MAC 1. */
@@ -41,14 +42,15 @@ static int open_group2(dn_device_storage_t *node, uint8_t allocation)
     };
     const dn_can_frame_t allocated = {.id = 0x413, .len = 3, .data = {1, 0xcb, 0}};
     dn_can_frame_t frame;
+    uint32_t token = 0;
     uint64_t deadline;
 
     CHECK(dn_device_on_time(node, 0) == DN_OK);
     for (unsigned check = 0; check < 2; ++check) {
-        CHECK(dn_device_pending_tx(node, &frame) == DN_OK && matches(&frame, &duplicate));
-        CHECK(dn_device_tx_result(node, 0) == DN_OK);
-        CHECK(dn_device_pending_tx(node, &frame) == DN_OK && matches(&frame, &duplicate));
-        CHECK(dn_device_tx_result(node, 1) == DN_OK);
+        CHECK(dn_device_pending_tx(node, &frame, &token) == DN_OK && matches(&frame, &duplicate));
+        CHECK(dn_device_tx_complete(node, token, 0) == DN_OK);
+        CHECK(dn_device_pending_tx(node, &frame, &token) == DN_OK && matches(&frame, &duplicate));
+        CHECK(dn_device_tx_complete(node, token, 1) == DN_OK);
         CHECK(dn_device_next_deadline(node, &deadline) == DN_OK);
         CHECK(deadline == (check + 1u) * 1000u);
         CHECK(dn_device_on_time(node, deadline) == DN_OK);
@@ -177,7 +179,7 @@ int main(void)
     CHECK(dn_device_network_state(&generic, &state) == DN_OK && state == DN_NET_ONLINE);
     CHECK(dn_device_bus_off(&generic) == DN_OK);
     CHECK(dn_device_network_state(&generic, &state) == DN_OK && state == DN_NET_FAULT);
-    CHECK(dn_device_reset(&generic) == DN_OK);
+    CHECK(dn_device_reset(&generic, DN_RESET_POWER_CYCLE) == DN_OK);
     CHECK(dn_device_network_state(&generic, &state) == DN_OK && state == DN_NET_CHECKING);
     CHECK(dn_device_deinit(&generic) == DN_OK);
 

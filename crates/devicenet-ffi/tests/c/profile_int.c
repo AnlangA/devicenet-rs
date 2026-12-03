@@ -1,4 +1,4 @@
-/* Unified MFC & EMFC INT profile tests (DN_ABI_VERSION = 2):
+/* Unified MFC & EMFC INT profile tests:
  * - dn_mfc_init / dn_emfc_init callbacks_bytes & NULL-callback validation
  * - Snapshot anti-tearing on Assembly 2/6 (MFC) and Assembly 2/6/21 (EMFC)
  * - Atomic output validation & rejection
@@ -23,6 +23,8 @@ typedef struct {
     unsigned reads;
     unsigned writes;
     unsigned commands;
+    unsigned cal_calls;
+    dn_sensor_calibration_t last_cal;
 } plant_t;
 
 static uint8_t mfc_read_int(void *ctx, dn_mfc_int_inputs_t *out) {
@@ -82,6 +84,29 @@ static uint8_t sup_cmd(void *ctx, uint8_t command, uint8_t test_id, uint8_t next
     return DN_APP_OK;
 }
 
+static uint8_t read_std_exc(void *ctx, dn_standard_key_t key, dn_standard_value_t *val) {
+    (void)ctx;
+    if (key.class_id == 0x30 && key.instance_id == 1 &&
+        (key.attribute_id == 13 || key.attribute_id == 14)) {
+        val->kind = DN_STANDARD_EXCEPTION_DETAIL;
+        val->len = 5;
+        val->bytes[0] = (key.attribute_id == 13) ? 0x11u : 0x22u;
+        val->bytes[1] = 0x04u;
+        val->bytes[2] = 0x08u;
+        val->bytes[3] = 0x10u;
+        val->bytes[4] = 0x7au;
+        return DN_APP_OK;
+    }
+    return DN_APP_CIP_STATUS(0x14);
+}
+
+static uint8_t on_cal(void *ctx, const dn_sensor_calibration_t *cmd) {
+    plant_t *p = ctx;
+    p->cal_calls++;
+    p->last_cal = *cmd;
+    return DN_APP_OK;
+}
+
 static int test_mfc_int(void) {
     static dn_device_storage_t dev = DN_STORAGE_INIT;
     plant_t plant = {
@@ -93,7 +118,6 @@ static int test_mfc_int(void) {
         .sup_state = DN_SUP_IDLE,
     };
     const dn_device_config_t cfg = {
-        .abi_version = DN_ABI_VERSION,
         .mac_id = 4,
         .vendor_id = 0x1234,
         .product_code = 10,
@@ -104,6 +128,7 @@ static int test_mfc_int(void) {
         .ctx = &plant,
         .read_int_inputs = mfc_read_int,
         .apply_int_outputs = apply_int,
+        .read_standard = read_std_exc,
         .supervisor_state = sup_state,
         .supervisor_command = sup_cmd,
         .supports_actuator = 1,
@@ -151,15 +176,67 @@ static int test_mfc_int(void) {
     CHECK(dn_device_dispatch(&dev, &diag, good_diag, sizeof good_diag, NULL, 0, &written) == DN_OK);
     CHECK(plant.last_diag_id == 128 && plant.sup_state == DN_SUP_SELF_TESTING);
 
-    /* Recover -> Idle; Exception_Status 0x30/1/12 coherent INT (1 byte) */
+    /* Recover (0x4C) -> Idle; unsupported 0x4D / 0x4F -> 0x08; Exception_Status 0x30/1/12 coherent INT (1 byte) */
     const dn_request_t get_exc = {0x30, 1, 12, 0x0e, 1};
     const dn_request_t get_state = {0x30, 1, 11, 0x0e, 1};
-    const dn_request_t sup_recover = {0x30, 1, 0, 0x4f, 0};
+    const dn_request_t sup_recover = {0x30, 1, 0, 0x4c, 0};
+    const dn_request_t sup_4d = {0x30, 1, 0, 0x4d, 0};
+    const dn_request_t sup_4f = {0x30, 1, 0, 0x4f, 0};
+    CHECK(dn_device_dispatch(&dev, &sup_4d, NULL, 0, NULL, 0, &written) == 0x08);
+    CHECK(dn_device_dispatch(&dev, &sup_4f, NULL, 0, NULL, 0, &written) == 0x08);
     CHECK(dn_device_dispatch(&dev, &sup_recover, NULL, 0, NULL, 0, &written) == DN_OK);
     CHECK(dn_device_dispatch(&dev, &get_state, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 1 && buf[0] == DN_SUP_IDLE);
     CHECK(dn_device_dispatch(&dev, &get_exc, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 1 && buf[0] == 3);
+
+    /* Supervisor Start (0x06), Abort (0x4B), Recover (0x4C), Stop (0x07), Reset (0x05) */
+    const dn_request_t sup_start = {0x30, 1, 0, 0x06, 0};
+    const dn_request_t sup_stop = {0x30, 1, 0, 0x07, 0};
+    const dn_request_t sup_abort = {0x30, 1, 0, 0x4b, 0};
+    const dn_request_t sup_reset = {0x30, 1, 0, 0x05, 0};
+    CHECK(dn_device_dispatch(&dev, &sup_recover, NULL, 0, NULL, 0, &written) == 0x0c);
+    CHECK(dn_device_dispatch(&dev, &sup_start, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(plant.sup_state == DN_SUP_EXECUTING);
+    CHECK(dn_device_dispatch(&dev, &sup_start, NULL, 0, NULL, 0, &written) == 0x0b);
+    CHECK(dn_device_dispatch(&dev, &sup_abort, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(plant.sup_state == DN_SUP_ABORTED);
+    CHECK(dn_device_dispatch(&dev, &sup_recover, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(plant.sup_state == DN_SUP_IDLE);
+    CHECK(dn_device_dispatch(&dev, &sup_start, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(dn_device_dispatch(&dev, &sup_stop, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(plant.sup_state == DN_SUP_IDLE);
+    const uint8_t reset_zero[] = {0};
+    const uint8_t reset_one[] = {1};
+    const uint8_t reset_two[] = {0, 0};
+    CHECK(dn_device_dispatch(&dev, &sup_reset, reset_one, sizeof reset_one, NULL, 0, &written) == 0x20);
+    CHECK(dn_device_dispatch(&dev, &sup_reset, reset_two, sizeof reset_two, NULL, 0, &written) == 0x15);
+    CHECK(dn_device_dispatch(&dev, &sup_reset, reset_zero, sizeof reset_zero, NULL, 0, &written) == DN_OK);
+    CHECK(plant.sup_state == DN_SUP_IDLE);
+
+    /* MFC has extended_exception=false -> 0x30/1/13..=14 return AttributeNotSupported (0x14) */
+    const dn_request_t get_alarm = {0x30, 1, 13, 0x0e, 1};
+    const dn_request_t get_warn = {0x30, 1, 14, 0x0e, 1};
+    CHECK(dn_device_dispatch(&dev, &get_alarm, NULL, 0, buf, sizeof buf, &written) == 0x14);
+    CHECK(dn_device_dispatch(&dev, &get_warn, NULL, 0, buf, sizeof buf, &written) == 0x14);
+
+    /* 0x31 Zero_Adjust (0x4B) & Gain_Adjust (0x4C) in INT mode */
+    CHECK(dn_device_set_sensor_calibration_callback(&dev, on_cal, &plant) == DN_OK);
+    const dn_request_t zero_cal = {0x31, 1, 0, 0x4b, 0};
+    const dn_request_t gain_cal = {0x31, 1, 0, 0x4c, 0};
+    CHECK(dn_device_dispatch(&dev, &zero_cal, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(plant.cal_calls == 1 && plant.last_cal.instance_id == 1 &&
+          plant.last_cal.command == DN_CAL_ZERO_ADJUST &&
+          plant.last_cal.target_kind == DN_CAL_TARGET_NONE);
+    const uint8_t int_neg250[] = {0x06, 0xff}; /* -250 */
+    CHECK(dn_device_dispatch(&dev, &zero_cal, int_neg250, sizeof int_neg250, NULL, 0, &written) == DN_OK);
+    CHECK(plant.cal_calls == 2 && plant.last_cal.command == DN_CAL_ZERO_ADJUST &&
+          plant.last_cal.target_kind == DN_CAL_TARGET_INT && plant.last_cal.int_val == -250);
+    CHECK(dn_device_dispatch(&dev, &gain_cal, NULL, 0, NULL, 0, &written) == 0x13);
+    const uint8_t int_1500[] = {0xdc, 0x05}; /* 1500 */
+    CHECK(dn_device_dispatch(&dev, &gain_cal, int_1500, sizeof int_1500, NULL, 0, &written) == DN_OK);
+    CHECK(plant.cal_calls == 3 && plant.last_cal.command == DN_CAL_GAIN_ADJUST &&
+          plant.last_cal.target_kind == DN_CAL_TARGET_INT && plant.last_cal.int_val == 1500);
 
     CHECK(dn_device_deinit(&dev) == DN_OK);
     return 0;
@@ -178,7 +255,6 @@ static int test_emfc_int(void) {
         .sup_state = DN_SUP_IDLE,
     };
     const dn_device_config_t cfg = {
-        .abi_version = DN_ABI_VERSION,
         .mac_id = 5,
         .vendor_id = 0x1234,
         .product_code = 39,
@@ -189,6 +265,7 @@ static int test_emfc_int(void) {
         .ctx = &plant,
         .read_int_inputs = emfc_read_int,
         .apply_int_outputs = apply_int,
+        .read_standard = read_std_exc,
         .supports_actuator = 1,
     };
     uint8_t buf[32];
@@ -200,6 +277,16 @@ static int test_emfc_int(void) {
     CHECK(written == 7 && plant.reads == 1);
     CHECK(buf[0] == 1 && buf[1] == 0xf4 && buf[2] == 0x01 &&
           buf[3] == 0xdc && buf[4] == 0x05 && buf[5] == 0xec && buf[6] == 0xff);
+
+    /* EMFC ExceptionDetail (0x30/1/13..=14) -> 8 bytes */
+    const dn_request_t get_alarm = {0x30, 1, 13, 0x0e, 1};
+    const dn_request_t get_warn = {0x30, 1, 14, 0x0e, 1};
+    CHECK(dn_device_dispatch(&dev, &get_alarm, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 8 && buf[0] == 2 && buf[1] == 0x11 && buf[2] == 0x04 &&
+          buf[3] == 2 && buf[4] == 0x08 && buf[5] == 0x10 && buf[6] == 1 && buf[7] == 0x7a);
+    CHECK(dn_device_dispatch(&dev, &get_warn, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 8 && buf[3] == 2 && buf[1] == 0x22);
+
     CHECK(dn_device_deinit(&dev) == DN_OK);
     return 0;
 }

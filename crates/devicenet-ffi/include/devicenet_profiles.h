@@ -5,6 +5,14 @@
 
 #if !defined(DN_HOST_ONLY) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC))
 
+#include "devicenet_semiconductor.h"
+#ifdef DN_ENABLE_MFC
+#include "devicenet_mfc.h"
+#endif
+#ifdef DN_ENABLE_EMFC
+#include "devicenet_emfc.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -64,6 +72,14 @@ enum {
     DN_SUP_CRITICAL_FAULT = 6
 };
 
+/* EMFC ExceptionDetail reserved bit masks (CIP Vol. 1 Table 6-39.10). */
+enum {
+    DN_EMFC_EXC_COMMON_RESERVED_0 = 0xA0u,
+    DN_EMFC_EXC_COMMON_RESERVED_1 = 0x82u,
+    DN_EMFC_EXC_DEVICE_RESERVED_0 = 0xC0u,
+    DN_EMFC_EXC_DEVICE_RESERVED_1 = 0xC0u
+};
+
 typedef struct {
     uint16_t class_id;
     uint16_t instance_id;
@@ -78,7 +94,10 @@ typedef struct {
  * - REAL: real_val
  * - TEXT: len (<=64) + bytes[0..len]
  * - EXCEPTION_DETAIL: len=5, bytes[0..2]=common, bytes[2..4]=device, bytes[4]=manufacturer
- * - BYTES: len (<=32) + bytes[0..len]
+ * - BYTES: len (<=64) + bytes[0..len]
+ *   For 0x34/0/0x4B (GasCalibration Get_All_Instances), wire layout is:
+ *   [count: u16 LE] + N * [inst: u16 LE, gas_std: u16 LE, valid_sensor: u16 LE]
+ *   (up to 10 slots / 62 bytes inside the 64-byte buffer).
  */
 typedef struct {
     uint8_t kind;
@@ -119,6 +138,33 @@ typedef struct {
     float setpoint;
     float valve;
 } dn_mfc_real_inputs_t;
+
+/* S-Analog Sensor (0x31) Zero_Adjust (0x4B) / Gain_Adjust (0x4C) hook types. */
+enum {
+    DN_CAL_ZERO_ADJUST = 0,
+    DN_CAL_GAIN_ADJUST = 1
+};
+
+enum {
+    DN_CAL_TARGET_NONE = 0,
+    DN_CAL_TARGET_INT = 1,
+    DN_CAL_TARGET_REAL = 2
+};
+
+typedef struct {
+    uint16_t instance_id;
+    uint8_t command;     /* DN_CAL_ZERO_ADJUST / DN_CAL_GAIN_ADJUST */
+    uint8_t target_kind; /* DN_CAL_TARGET_NONE / DN_CAL_TARGET_INT / DN_CAL_TARGET_REAL */
+    int16_t int_val;
+    uint16_t reserved;
+    float real_val;
+} dn_sensor_calibration_t;
+
+typedef uint8_t (*dn_sensor_calibration_fn)(void *ctx, const dn_sensor_calibration_t *cmd);
+
+int32_t dn_device_set_sensor_calibration_callback(dn_device_storage_t *storage,
+                                                  dn_sensor_calibration_fn cb,
+                                                  void *ctx);
 
 #ifdef DN_ENABLE_MFC
 /* Callback struct is validated (callbacks_bytes == sizeof(*callbacks)) and

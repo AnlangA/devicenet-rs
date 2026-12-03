@@ -30,7 +30,7 @@ static int take(const dn_can_frame_t *expected)
 {
     dn_can_frame_t got;
     uint32_t token;
-    return dn_scanner_pending_tx_tagged(&scanner, &got, &token) == DN_OK && matches(&got, expected)
+    return dn_scanner_pending_tx(&scanner, &got, &token) == DN_OK && matches(&got, expected)
         && dn_scanner_tx_complete(&scanner, token, 1) == DN_OK;
 }
 
@@ -52,7 +52,7 @@ static int admit(uint64_t start)
     CHECK(is_state(DN_NET_CHECKING));
     CHECK(dn_scanner_on_time(&scanner, start) == DN_OK && take(&duplicate));
     CHECK(dn_scanner_on_frame(&scanner, &open) == DN_OK); /* No reply before admission. */
-    CHECK(dn_scanner_pending_tx(&scanner, &frame) == DN_EMPTY);
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, NULL) == DN_EMPTY);
     CHECK(dn_scanner_next_deadline(&scanner, &deadline) == DN_OK && deadline == start + 1000);
     CHECK(dn_scanner_on_time(&scanner, deadline) == DN_OK && take(&duplicate));
     CHECK(dn_scanner_next_deadline(&scanner, &deadline) == DN_OK && deadline == start + 2000);
@@ -72,7 +72,7 @@ static int short_identity(void)
     const dn_can_frame_t invalid_attr = {0x685, 5, {3, 0x0e, 1, 1, 0xee}};
     const dn_can_frame_t rejected_attr = {0x703, 4, {5, 0x94, 0x14, 0xff}};
 
-    CHECK(dn_scanner_init(&scanner, sizeof(scanner), DN_ABI_VERSION, 3) == DN_OK);
+    CHECK(dn_scanner_init(&scanner, sizeof(scanner), 3) == DN_OK);
     CHECK(dn_scanner_network_state(&scanner, &state) == DN_EMPTY);
     CHECK(dn_scanner_set_identity(&scanner, &identity, oversized, sizeof(oversized)) == DN_INVALID);
     CHECK(dn_scanner_set_identity(&scanner, &identity, (const uint8_t[]){0xff}, 1) == DN_INVALID);
@@ -87,7 +87,7 @@ static int short_identity(void)
     CHECK(exchange(&get_name, &name));
     CHECK(exchange(&close, &closed));
     CHECK(dn_scanner_on_frame(&scanner, &get_name) == DN_OK);
-    CHECK(dn_scanner_pending_tx(&scanner, &frame) == DN_EMPTY);
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, NULL) == DN_EMPTY);
     CHECK(dn_scanner_deinit(&scanner) == DN_OK);
     return 0;
 }
@@ -106,14 +106,14 @@ static int long_identity_and_reset(void)
     dn_can_frame_t frame;
     uint32_t token;
 
-    CHECK(dn_scanner_init(&scanner, sizeof(scanner), DN_ABI_VERSION, 3) == DN_OK);
+    CHECK(dn_scanner_init(&scanner, sizeof(scanner), 3) == DN_OK);
     CHECK(dn_scanner_set_identity(&scanner, &identity, name, sizeof(name) - 1) == DN_OK);
     CHECK(dn_scanner_start_network(&scanner, identity.vendor_id, identity.serial_number) == DN_OK);
     int result = admit(0);
     if (result) return result;
     CHECK(exchange(&open, &opened));
     CHECK(dn_scanner_on_frame(&scanner, &get_name) == DN_OK);
-    CHECK(dn_scanner_pending_tx_tagged(&scanner, &frame, &token) == DN_OK && matches(&frame, &first));
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, &token) == DN_OK && matches(&frame, &first));
     CHECK(dn_scanner_tx_complete(&scanner, token, 0) == DN_OK);
     CHECK(dn_scanner_on_frame(&scanner, &get_name) == DN_BUSY);
     CHECK(take(&first));
@@ -122,18 +122,18 @@ static int long_identity_and_reset(void)
     CHECK(exchange(&ack, &last));
     ack.data[1] = 0xc2;
     CHECK(dn_scanner_on_frame(&scanner, &ack) == DN_OK);
-    CHECK(dn_scanner_pending_tx(&scanner, &frame) == DN_EMPTY);
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, NULL) == DN_EMPTY);
 
     CHECK(exchange(&bad_reset, &rejected) && is_state(DN_NET_ONLINE));
     CHECK(dn_scanner_on_frame(&scanner, &reset) == DN_OK);
-    CHECK(dn_scanner_pending_tx_tagged(&scanner, &frame, &token) == DN_OK && matches(&frame, &resetting));
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, &token) == DN_OK && matches(&frame, &resetting));
     CHECK(dn_scanner_tx_complete(&scanner, token, 0) == DN_OK && is_state(DN_NET_ONLINE));
     CHECK(take(&resetting) && is_state(DN_NET_CHECKING));
     CHECK(dn_scanner_tx_complete(&scanner, token, 1) == DN_STATE); /* Old completion after Reset. */
     result = admit(2000);
     if (result) return result;
     CHECK(dn_scanner_on_frame(&scanner, &get_name) == DN_OK);
-    CHECK(dn_scanner_pending_tx(&scanner, &frame) == DN_EMPTY);
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, NULL) == DN_EMPTY);
     CHECK(exchange(&open, &opened) && exchange(&close, &closed));
     CHECK(dn_scanner_deinit(&scanner) == DN_OK);
     return 0;

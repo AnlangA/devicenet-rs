@@ -85,10 +85,10 @@ static uint8_t emfc_read_real(void *ctx, dn_emfc_real_inputs_t *out) {
 
 int main(void) {
     const dn_device_config_t mfc_cfg = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 2, .vendor_id = 0x1234, .serial_number = 1,
+        .mac_id = 2, .vendor_id = 0x1234, .serial_number = 1,
     };
     const dn_device_config_t emfc_cfg = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 3, .vendor_id = 0x1234, .serial_number = 2,
+        .mac_id = 3, .vendor_id = 0x1234, .serial_number = 2,
     };
     const dn_mfc_callbacks_t mfc_cb = {
         .ctx = &mfc_plant,
@@ -123,14 +123,15 @@ int main(void) {
     CHECK(written == 13 && buf[0] == 2);
 
     /* Exercise static Group 2, UCMM, and Scanner storage initialization */
-    CHECK(dn_group2_init(&g2_sess, sizeof g2_sess, DN_ABI_VERSION, 1, 2) == DN_OK);
-    CHECK(dn_ucmm_init(&ucmm_sess, sizeof ucmm_sess, DN_ABI_VERSION, 1, 3, 2) == DN_OK);
-    CHECK(dn_scanner_init(&scanner, sizeof scanner, DN_ABI_VERSION, 1) == DN_OK);
+    CHECK(dn_group2_init(&g2_sess, sizeof g2_sess, 1, 2) == DN_OK);
+    CHECK(dn_ucmm_init(&ucmm_sess, sizeof ucmm_sess, 1, 3, 3, 2) == DN_OK);
+    CHECK(dn_scanner_init(&scanner, sizeof scanner, 1) == DN_OK);
     CHECK(dn_scanner_start_network(&scanner, 0x1234, 99) == DN_OK);
 
     dn_can_frame_t frame;
-    CHECK(dn_scanner_pending_tx(&scanner, &frame) == DN_OK &&
-          dn_scanner_tx_result(&scanner, 1) == DN_OK);
+    uint32_t tok = 0;
+    CHECK(dn_scanner_pending_tx(&scanner, &frame, &tok) == DN_OK &&
+          dn_scanner_tx_complete(&scanner, tok, 1) == DN_OK);
 
     CHECK(dn_scanner_deinit(&scanner) == DN_OK);
     CHECK(dn_ucmm_deinit(&ucmm_sess) == DN_OK);

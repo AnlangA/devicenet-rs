@@ -2,7 +2,7 @@
 //! with built-in explicit and Poll fragmentation.
 
 use crate::{
-    DN_ABI, DN_ABI_VERSION, DN_BUSY, DN_COMPETING_CONTROLLER, DN_EMPTY, DN_FRAGMENTED_RESPONSE,
+    DN_BUSY, DN_COMPETING_CONTROLLER, DN_EMPTY, DN_FRAGMENTED_RESPONSE,
     DN_GROUP2_CLOSE_UNCONFIRMED, DN_GROUP2_OPEN_REJECTED, DN_GROUP2_UCMM_CAPABLE,
     DN_GROUP2_UNEXPECTED_RESPONSE, DN_INVALID, DN_LINK_LOST, DN_MALFORMED_RESPONSE, DN_OK,
     DN_POLL_NOT_CONFIGURED, DN_REMOTE_ERROR, DN_STATE, DN_TIMEOUT, DN_TOO_LARGE, DN_TOO_SMALL,
@@ -20,6 +20,19 @@ const GROUP2_STORAGE_BYTES: usize = 512;
 const UCMM_STORAGE_BYTES: usize = 512;
 const GROUP2_MARKER: u32 = u32::from_le_bytes(*b"DNG2");
 const UCMM_MARKER: u32 = u32::from_le_bytes(*b"DNUE");
+
+const DN_GROUP2_ADMITTING: u8 = 0;
+const DN_GROUP2_ALLOCATING: u8 = 1;
+const DN_GROUP2_CONFIGURING_POLL: u8 = 2;
+const DN_GROUP2_READY: u8 = 3;
+const DN_GROUP2_UNCERTAIN: u8 = 4;
+const DN_GROUP2_CLOSED: u8 = 5;
+
+const DN_UCMM_OPENING: u8 = 0;
+const DN_UCMM_OPEN: u8 = 1;
+const DN_UCMM_CLOSING: u8 = 2;
+const DN_UCMM_UNCERTAIN: u8 = 3;
+const DN_UCMM_CLOSED: u8 = 4;
 
 #[repr(C, align(8))]
 pub struct DnGroup2Storage {
@@ -170,7 +183,9 @@ impl Group2Slot {
 
     fn begin(
         &mut self,
-        f: impl FnOnce(&mut Group2Client<SESSION_EXPLICIT_CAP, SESSION_IO_CAP>) -> Result<(), ClientError>,
+        f: impl FnOnce(
+            &mut Group2Client<SESSION_EXPLICIT_CAP, SESSION_IO_CAP>,
+        ) -> Result<(), ClientError>,
     ) -> i32 {
         self.advance();
         match self.phase_mut() {
@@ -242,13 +257,9 @@ unsafe fn parse_request<'a>(
 pub unsafe extern "C" fn dn_group2_init(
     storage: *mut DnGroup2Storage,
     storage_bytes: usize,
-    abi_version: u32,
     local: u8,
     remote: u8,
 ) -> i32 {
-    if abi_version != DN_ABI_VERSION {
-        return DN_ABI;
-    }
     if !valid(storage) || storage_bytes < GROUP2_STORAGE_BYTES {
         return DN_INVALID;
     }
@@ -302,15 +313,15 @@ pub unsafe extern "C" fn dn_group2_state(storage: *mut DnGroup2Storage, out: *mu
         with_group2(storage, |s| {
             s.advance();
             let state = match s.phase() {
-                Group2Phase::Admitting(_) => 0,
+                Group2Phase::Admitting(_) => DN_GROUP2_ADMITTING,
                 Group2Phase::Client(node) => match node.state() {
-                    Group2State::Allocating => 1,
-                    Group2State::ConfiguringPoll => 2,
-                    Group2State::Ready => 3,
-                    Group2State::Uncertain => 4,
-                    Group2State::Closed => 5,
+                    Group2State::Allocating => DN_GROUP2_ALLOCATING,
+                    Group2State::ConfiguringPoll => DN_GROUP2_CONFIGURING_POLL,
+                    Group2State::Ready => DN_GROUP2_READY,
+                    Group2State::Uncertain => DN_GROUP2_UNCERTAIN,
+                    Group2State::Closed => DN_GROUP2_CLOSED,
                 },
-                Group2Phase::Stopped(_) => 5,
+                Group2Phase::Stopped(_) => DN_GROUP2_CLOSED,
             };
             out.write(state);
             DN_OK
@@ -439,7 +450,9 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> i
                 Group2Phase::Admitting(node) => {
                     let result = match node.pending_close_instance() {
                         Some(instance) => {
-                            DnSessionResult::admission(AdmissionError::CloseUnconfirmed { instance })
+                            DnSessionResult::admission(AdmissionError::CloseUnconfirmed {
+                                instance,
+                            })
                         }
                         None => DnSessionResult::with_status(DN_LINK_LOST),
                     };
@@ -616,39 +629,11 @@ pub unsafe extern "C" fn dn_group2_take_result(
 pub unsafe extern "C" fn dn_ucmm_init(
     storage: *mut DnUcmmStorage,
     storage_bytes: usize,
-    abi_version: u32,
-    local: u8,
-    remote: u8,
-    source_id: u8,
-) -> i32 {
-    unsafe {
-        dn_ucmm_init_group(
-            storage,
-            storage_bytes,
-            abi_version,
-            local,
-            remote,
-            ExplicitGroup::Three as u8,
-            source_id,
-        )
-    }
-}
-
-/// # Safety
-/// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_ucmm_init_group(
-    storage: *mut DnUcmmStorage,
-    storage_bytes: usize,
-    abi_version: u32,
     local: u8,
     remote: u8,
     group_select: u8,
     source_id: u8,
 ) -> i32 {
-    if abi_version != DN_ABI_VERSION {
-        return DN_ABI;
-    }
     if !valid(storage) || storage_bytes < UCMM_STORAGE_BYTES {
         return DN_INVALID;
     }
@@ -703,11 +688,11 @@ pub unsafe extern "C" fn dn_ucmm_state(storage: *mut DnUcmmStorage, out: *mut u8
         with_ucmm(storage, |s| {
             let client = s.client.assume_init_ref();
             out.write(match client.state() {
-                UcmmState::Opening => 0,
-                UcmmState::Open => 1,
-                UcmmState::Closing => 2,
-                UcmmState::Uncertain => 3,
-                UcmmState::Closed => 4,
+                UcmmState::Opening => DN_UCMM_OPENING,
+                UcmmState::Open => DN_UCMM_OPEN,
+                UcmmState::Closing => DN_UCMM_CLOSING,
+                UcmmState::Uncertain => DN_UCMM_UNCERTAIN,
+                UcmmState::Closed => DN_UCMM_CLOSED,
             });
             DN_OK
         })
@@ -748,10 +733,7 @@ pub unsafe extern "C" fn dn_ucmm_on_time(storage: *mut DnUcmmStorage, now_ms: u6
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_ucmm_next_deadline(
-    storage: *mut DnUcmmStorage,
-    out: *mut u64,
-) -> i32 {
+pub unsafe extern "C" fn dn_ucmm_next_deadline(storage: *mut DnUcmmStorage, out: *mut u64) -> i32 {
     if !valid(out) {
         return DN_INVALID;
     }
@@ -977,11 +959,11 @@ mod tests {
         let mut buf = [0u8; 64];
         unsafe {
             assert_eq!(
-                dn_ucmm_init(&mut storage, UCMM_STORAGE_BYTES, DN_ABI_VERSION, 1, 2, 5),
+                dn_ucmm_init(&mut storage, UCMM_STORAGE_BYTES, 1, 2, 3, 5),
                 DN_INVALID
             );
             assert_eq!(
-                dn_ucmm_init(&mut storage, UCMM_STORAGE_BYTES, DN_ABI_VERSION, 1, 2, 1),
+                dn_ucmm_init(&mut storage, UCMM_STORAGE_BYTES, 1, 2, 3, 1),
                 DN_OK
             );
             assert_eq!(
@@ -996,7 +978,12 @@ mod tests {
             assert_eq!(dn_ucmm_tx_result(&mut storage, 1), DN_OK);
             assert_eq!(dn_ucmm_on_frame(&mut storage, &opened), DN_OK);
             assert_eq!(
-                dn_ucmm_take_result(&mut storage, buf.as_mut_ptr(), buf.len() as u16, &mut result),
+                dn_ucmm_take_result(
+                    &mut storage,
+                    buf.as_mut_ptr(),
+                    buf.len() as u16,
+                    &mut result
+                ),
                 DN_OK
             );
             assert_eq!(result.status, DN_UNSUPPORTED_FORMAT);
@@ -1013,7 +1000,12 @@ mod tests {
             tx.data[1] = 0xcc;
             assert_eq!(dn_ucmm_on_frame(&mut storage, &tx), DN_OK);
             assert_eq!(
-                dn_ucmm_take_result(&mut storage, buf.as_mut_ptr(), buf.len() as u16, &mut result),
+                dn_ucmm_take_result(
+                    &mut storage,
+                    buf.as_mut_ptr(),
+                    buf.len() as u16,
+                    &mut result
+                ),
                 DN_OK
             );
             assert_eq!(result.status, DN_OK);
@@ -1037,7 +1029,7 @@ mod tests {
         let mut buf = [0u8; 64];
         unsafe {
             assert_eq!(
-                dn_group2_init(&mut storage, GROUP2_STORAGE_BYTES, DN_ABI_VERSION, 1, 2),
+                dn_group2_init(&mut storage, GROUP2_STORAGE_BYTES, 1, 2),
                 DN_OK
             );
             assert_eq!(dn_group2_tx_result(&mut storage, 1), DN_OK);
@@ -1045,11 +1037,21 @@ mod tests {
             assert_eq!(dn_group2_on_frame(&mut storage, &opened), DN_OK);
             assert_eq!(dn_group2_link_lost(&mut storage), DN_OK);
             assert_eq!(
-                dn_group2_take_result(&mut storage, buf.as_mut_ptr(), buf.len() as u16, core::ptr::null_mut()),
+                dn_group2_take_result(
+                    &mut storage,
+                    buf.as_mut_ptr(),
+                    buf.len() as u16,
+                    core::ptr::null_mut()
+                ),
                 DN_INVALID
             );
             assert_eq!(
-                dn_group2_take_result(&mut storage, buf.as_mut_ptr(), buf.len() as u16, &mut result),
+                dn_group2_take_result(
+                    &mut storage,
+                    buf.as_mut_ptr(),
+                    buf.len() as u16,
+                    &mut result
+                ),
                 DN_OK
             );
             assert_eq!(dn_group2_deinit(&mut storage), DN_OK);
@@ -1071,10 +1073,7 @@ mod tests {
             data: [0; 8],
         };
         unsafe {
-            assert_eq!(
-                dn_group2_init(&mut g2, GROUP2_STORAGE_BYTES, DN_ABI_VERSION, 1, 2),
-                DN_OK
-            );
+            assert_eq!(dn_group2_init(&mut g2, GROUP2_STORAGE_BYTES, 1, 2), DN_OK);
             assert_eq!(dn_group2_tx_result(&mut g2, 1), DN_OK);
             assert_eq!(dn_group2_on_time(&mut g2, 1_000), DN_OK);
             assert_eq!(dn_group2_tx_result(&mut g2, 1), DN_OK);

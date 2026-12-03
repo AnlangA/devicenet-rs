@@ -29,8 +29,7 @@ enum {
     DN_HOST_NO_RESPONSE = 4
 };
 
-int32_t dn_host_init(dn_host_storage_t *host, size_t storage_bytes,
-                     uint32_t abi_version, uint8_t mac_id);
+int32_t dn_host_init(dn_host_storage_t *host, size_t storage_bytes, uint8_t mac_id);
 int32_t dn_host_deinit(dn_host_storage_t *host);
 int32_t dn_host_set_link_online(dn_host_storage_t *host, uint8_t online);
 int32_t dn_host_add(dn_host_storage_t *host, uint8_t mac_id);
@@ -59,24 +58,6 @@ enum {
     DN_TOO_LARGE = -43,
     DN_COMPETING_CONTROLLER = -44
 };
-
-#define DN_GROUP2_TIMEOUT DN_TIMEOUT
-#define DN_GROUP2_UNSUPPORTED_FORMAT DN_UNSUPPORTED_FORMAT
-#define DN_GROUP2_FRAGMENTED_RESPONSE DN_FRAGMENTED_RESPONSE
-#define DN_GROUP2_MALFORMED_RESPONSE DN_MALFORMED_RESPONSE
-#define DN_GROUP2_REMOTE_ERROR DN_REMOTE_ERROR
-#define DN_GROUP2_POLL_NOT_CONFIGURED DN_POLL_NOT_CONFIGURED
-#define DN_GROUP2_LINK_LOST DN_LINK_LOST
-#define DN_GROUP2_TOO_LARGE DN_TOO_LARGE
-#define DN_GROUP2_COMPETING_CONTROLLER DN_COMPETING_CONTROLLER
-
-#define DN_UCMM_TIMEOUT DN_TIMEOUT
-#define DN_UCMM_UNSUPPORTED_FORMAT DN_UNSUPPORTED_FORMAT
-#define DN_UCMM_FRAGMENTED_RESPONSE DN_FRAGMENTED_RESPONSE
-#define DN_UCMM_MALFORMED_RESPONSE DN_MALFORMED_RESPONSE
-#define DN_UCMM_REMOTE_ERROR DN_REMOTE_ERROR
-#define DN_UCMM_LINK_LOST DN_LINK_LOST
-#define DN_UCMM_TOO_LARGE DN_TOO_LARGE
 
 /* ---- Standalone Group 2 Only & UCMM Client Sessions ---- */
 #define DN_SESSION_EXPLICIT_CAP 64u
@@ -121,7 +102,7 @@ typedef struct {
 typedef dn_group2_result_t dn_ucmm_result_t;
 
 int32_t dn_group2_init(dn_group2_storage_t *session, size_t storage_bytes,
-                       uint32_t abi_version, uint8_t local, uint8_t remote);
+                       uint8_t local, uint8_t remote);
 int32_t dn_group2_deinit(dn_group2_storage_t *session);
 int32_t dn_group2_state(dn_group2_storage_t *session, uint8_t *state);
 int32_t dn_group2_on_time(dn_group2_storage_t *session, uint64_t now_ms);
@@ -151,11 +132,8 @@ int32_t dn_group2_take_result(dn_group2_storage_t *session, uint8_t *data,
 /* UCMM Open group_select uses wire values 0 (Group 1), 1 (Group 2), or 3 (Group 3).
  * Supply source_id=0 for Group 2; the responder allocates both identifiers. */
 int32_t dn_ucmm_init(dn_ucmm_storage_t *session, size_t storage_bytes,
-                     uint32_t abi_version, uint8_t local, uint8_t remote,
-                     uint8_t source_message_id);
-int32_t dn_ucmm_init_group(dn_ucmm_storage_t *session, size_t storage_bytes,
-                           uint32_t abi_version, uint8_t local, uint8_t remote,
-                           uint8_t group_select, uint8_t source_id);
+                     uint8_t local, uint8_t remote,
+                     uint8_t group_select, uint8_t source_id);
 int32_t dn_ucmm_deinit(dn_ucmm_storage_t *session);
 int32_t dn_ucmm_state(dn_ucmm_storage_t *session, uint8_t *state);
 int32_t dn_ucmm_instance(dn_ucmm_storage_t *session, uint16_t *instance);
@@ -216,9 +194,6 @@ enum {
     DN_IO_RESPONSE_TIMEOUT = 3
 };
 
-#define DN_SCANNER_TOO_SMALL DN_TOO_SMALL
-#define DN_SCANNER_CONFLICT DN_CONFLICT
-
 typedef struct {
     uint32_t interval_ms, inhibit_ms, reply_timeout_ms, input_watchdog_ms;
     uint16_t input_size, output_size;
@@ -239,8 +214,7 @@ typedef struct {
 int32_t dn_scanner_set_identity(dn_scanner_storage_t *scanner,
                                 const dn_scanner_identity_t *identity,
                                 const uint8_t *name, uint8_t name_len);
-int32_t dn_scanner_init(dn_scanner_storage_t *scanner, size_t bytes,
-                        uint32_t abi, uint8_t local);
+int32_t dn_scanner_init(dn_scanner_storage_t *scanner, size_t bytes, uint8_t local);
 int32_t dn_scanner_start_network(dn_scanner_storage_t *scanner,
                                  uint16_t vendor_id, uint32_t serial);
 int32_t dn_scanner_network_state(dn_scanner_storage_t *scanner, uint8_t *state);
@@ -276,16 +250,11 @@ int32_t dn_scanner_take_response(dn_scanner_storage_t *scanner, uint8_t remote,
                                  dn_scanner_result_t *result);
 int32_t dn_scanner_on_frame(dn_scanner_storage_t *scanner, const dn_can_frame_t *frame);
 int32_t dn_scanner_on_time(dn_scanner_storage_t *scanner, uint64_t now_ms);
-int32_t dn_scanner_pending_tx(dn_scanner_storage_t *scanner, dn_can_frame_t *out);
-int32_t dn_scanner_tx_result(dn_scanner_storage_t *scanner, uint8_t sent);
-int32_t dn_scanner_pending_transmission(dn_scanner_storage_t *scanner,
-                                        dn_can_frame_t *out, uint32_t *token);
-int32_t dn_scanner_complete_transmission(dn_scanner_storage_t *scanner,
-                                         uint32_t token, uint8_t sent);
+int32_t dn_scanner_pending_tx(dn_scanner_storage_t *scanner,
+                              dn_can_frame_t *out, uint32_t *token);
+int32_t dn_scanner_tx_complete(dn_scanner_storage_t *scanner,
+                               uint32_t token, uint8_t sent);
 int32_t dn_scanner_next_deadline(dn_scanner_storage_t *scanner, uint64_t *deadline);
-
-#define dn_scanner_pending_tx_tagged dn_scanner_pending_transmission
-#define dn_scanner_tx_complete dn_scanner_complete_transmission
 
 #ifdef __cplusplus
 }

@@ -10,7 +10,7 @@ int main(void) {
     uint64_t deadline;
     uint8_t state;
 
-    if (dn_host_init(&host, sizeof(host), DN_ABI_VERSION, 1) != DN_OK ||
+    if (dn_host_init(&host, sizeof(host), 1) != DN_OK ||
         dn_host_add(&host, 2) != DN_OK ||
         dn_host_add(&host, 2) != DN_HOST_DUPLICATE)
         return 1;

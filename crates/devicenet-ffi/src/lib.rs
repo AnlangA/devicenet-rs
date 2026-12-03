@@ -1,11 +1,11 @@
-//! C11 ABI (`DN_ABI_VERSION = 2`) for statically allocated DeviceNet instances.
+//! C11 ABI for statically allocated DeviceNet instances.
 //! See `include/devicenet.h`, `include/devicenet_profiles.h`, and `include/devicenet_host.h`.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(any(feature = "device", feature = "host"))]
 use core::slice;
-use devicenet_core::CanFrame;
+use devicenet_core::{CanFrame, protocol::can_id};
 
 #[cfg(feature = "device")]
 mod device;
@@ -26,16 +26,13 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-pub const DN_ABI_VERSION: u32 = 2;
-
 pub const DN_OK: i32 = 0;
 pub const DN_EMPTY: i32 = -1;
 pub const DN_INVALID: i32 = -2;
 pub const DN_STATE: i32 = -3;
 pub const DN_BUSY: i32 = -4;
-pub const DN_ABI: i32 = -5;
-pub const DN_TOO_SMALL: i32 = -6;
-pub const DN_CONFLICT: i32 = -7;
+pub const DN_TOO_SMALL: i32 = -5;
+pub const DN_CONFLICT: i32 = -6;
 
 pub const DN_HOST_DUPLICATE: i32 = -16;
 pub const DN_HOST_FULL: i32 = -17;
@@ -55,6 +52,15 @@ pub const DN_LINK_LOST: i32 = -42;
 pub const DN_TOO_LARGE: i32 = -43;
 pub const DN_COMPETING_CONTROLLER: i32 = -44;
 
+#[cfg(any(feature = "device", feature = "host"))]
+pub(crate) const DN_NET_AWAITING_IDENTITY: u8 = 0;
+#[cfg(any(feature = "device", feature = "host"))]
+pub(crate) const DN_NET_CHECKING: u8 = 1;
+#[cfg(any(feature = "device", feature = "host"))]
+pub(crate) const DN_NET_ONLINE: u8 = 2;
+#[cfg(any(feature = "device", feature = "host"))]
+pub(crate) const DN_NET_FAULT: u8 = 3;
+
 #[repr(C)]
 pub struct DnRequest {
     pub class_id: u16,
@@ -68,7 +74,7 @@ pub struct DnRequest {
 pub struct DnCanFrame {
     pub id: u16,
     pub len: u8,
-    pub data: [u8; 8],
+    pub data: [u8; can_id::MAX_DLC],
 }
 
 impl DnCanFrame {
@@ -80,7 +86,7 @@ impl DnCanFrame {
         // CAN adapters need only initialize data[0..len]. Avoid forming a
         // reference to the entire FFI frame when unused bytes are uninitialized.
         let len = usize::from(unsafe { (&raw const (*frame).len).read() });
-        if len > 8 {
+        if len > can_id::MAX_DLC {
             return Err(DN_INVALID);
         }
         let id = unsafe { (&raw const (*frame).id).read() };
@@ -91,7 +97,7 @@ impl DnCanFrame {
 
 impl From<&CanFrame> for DnCanFrame {
     fn from(frame: &CanFrame) -> Self {
-        let mut data = [0; 8];
+        let mut data = [0; can_id::MAX_DLC];
         data[..frame.data().len()].copy_from_slice(frame.data());
         Self {
             id: frame.id(),

@@ -1,12 +1,16 @@
-//! Device lifecycle and caller-owned static storage for the `DN_ABI_VERSION = 2` C11 ABI.
+//! Device lifecycle and caller-owned static storage for the C11 ABI.
 
 use super::*;
 use core::{ffi::c_void, mem, ptr, str};
 use devicenet_core::{
     BaudRate, CipError, ExplicitError, MacId, Node, ObjectDictionary, ObjectPath, Request,
     ResetKind,
+    protocol::{attr, class_id, identity_status, service},
 };
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NetworkState, PredefinedConnection};
+use devicenet_device::{
+    BaudSwitchMode, Device, DeviceConfig, DeviceMode, Identity, MacSwitchMode, NetworkState,
+    PredefinedConnection, SwitchConfig,
+};
 
 mod capabilities;
 #[cfg(feature = "emfc")]
@@ -24,13 +28,26 @@ pub use emfc::dn_emfc_init;
 #[cfg(feature = "mfc")]
 pub use mfc::dn_mfc_init;
 pub use persistent::dn_device_bind_storage;
-pub use transmit::{dn_device_pending_tx_tagged, dn_device_tx_complete};
+#[cfg(any(feature = "mfc", feature = "emfc"))]
+pub use profiles::{DnSensorCalibration, dn_device_set_sensor_calibration_callback};
+pub use transmit::{dn_device_pending_tx, dn_device_tx_complete};
 
+const STORAGE_UNINITIALIZED: u32 = 0;
 const LIVE: u32 = 0x444e_0001;
 const IN_CALL: u32 = 0x444e_0002;
 const DEVICE_STORAGE_BYTES: usize = 1536;
 const EXP_CAP: usize = 64;
 const IO_CAP: usize = 16;
+
+const DN_MODE_DEFAULT: u8 = 0;
+#[cfg(feature = "group2-only")]
+const DN_MODE_GROUP2_ONLY: u8 = 1;
+#[cfg(feature = "ucmm")]
+const DN_MODE_UCMM: u8 = 2;
+
+const DN_SWITCH_DEFAULT: u8 = 0;
+const DN_SWITCH_HARDWARE: u8 = 1;
+const DN_SWITCH_SOFTWARE: u8 = 2;
 
 #[repr(C, align(8))]
 pub struct DnDeviceStorage {
@@ -38,8 +55,16 @@ pub struct DnDeviceStorage {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DnSwitchConfig {
+    pub mac_switch_mode: u8,
+    pub baud_switch_mode: u8,
+    pub mac_switch_value: u8,
+    pub baud_switch_value: u8,
+}
+
+#[repr(C)]
 pub struct DnDeviceConfig {
-    pub abi_version: u32,
     pub serial_number: u32,
     pub vendor_id: u16,
     pub product_code: u16,
@@ -49,6 +74,7 @@ pub struct DnDeviceConfig {
     pub mac_id: u8,
     pub baud_rate: u8,
     pub mode: u8,
+    pub switches: DnSwitchConfig,
 }
 
 #[repr(C)]
@@ -61,7 +87,7 @@ pub struct DnProductCallbacks {
 
 struct ProductInfo {
     has_name: bool,
-    name: [u8; 32],
+    name: [u8; identity_status::MAX_PRODUCT_NAME_LEN],
     length: u8,
     callbacks: Option<DnProductCallbacks>,
 }
@@ -70,7 +96,7 @@ impl ProductInfo {
     const fn empty() -> Self {
         Self {
             has_name: false,
-            name: [0; 32],
+            name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
             length: 0,
             callbacks: None,
         }
@@ -144,6 +170,20 @@ impl FfiDictionary {
 }
 
 impl ObjectDictionary for FfiDictionary {
+    fn supports_io_path_config(&self) -> bool {
+        self.inner
+            .objects()
+            .is_some_and(ObjectDictionary::supports_io_path_config)
+    }
+
+    fn resolve_io_assembly_size(&self, instance: u16, producing: bool) -> Result<usize, CipError> {
+        self.inner
+            .objects()
+            .map_or(Err(CipError::AttributeNotSettable), |app| {
+                app.resolve_io_assembly_size(instance, producing)
+            })
+    }
+
     fn validate_io_assemblies(
         &self,
         input: Option<u16>,
@@ -191,7 +231,7 @@ impl ObjectDictionary for FfiDictionary {
             #[cfg(feature = "emfc")]
             ProfileDictionary::Emfc(p) => p.app().extra_identity_status(),
         };
-        (base | profile_extra | self.product.status()) & 0x0f04
+        (base | profile_extra | self.product.status()) & identity_status::APPLICATION_MASK
     }
 
     fn reset_application(&mut self, kind: ResetKind) {
@@ -325,8 +365,13 @@ pub(crate) unsafe fn initialize(
         return DN_INVALID;
     }
     let config = unsafe { &*config };
-    if config.abi_version != DN_ABI_VERSION {
-        return DN_ABI;
+    let sw = config.switches;
+    if sw.mac_switch_mode > DN_SWITCH_SOFTWARE
+        || sw.baud_switch_mode > DN_SWITCH_SOFTWARE
+        || (sw.mac_switch_mode == DN_SWITCH_DEFAULT && sw.mac_switch_value != 0)
+        || (sw.baud_switch_mode == DN_SWITCH_DEFAULT && sw.baud_switch_value != 0)
+    {
+        return DN_INVALID;
     }
     let Some(mac) = MacId::new(config.mac_id) else {
         return DN_INVALID;
@@ -336,24 +381,22 @@ pub(crate) unsafe fn initialize(
     };
     let mode = match config.mode {
         #[cfg(feature = "group2-only")]
-        0 => DeviceMode::Group2Only,
+        DN_MODE_DEFAULT => DeviceMode::Group2Only,
         #[cfg(all(not(feature = "group2-only"), feature = "ucmm"))]
-        0 => DeviceMode::Ucmm,
+        DN_MODE_DEFAULT => DeviceMode::Ucmm,
         #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
-        0 => DeviceMode::Local,
+        DN_MODE_DEFAULT => DeviceMode::Local,
         #[cfg(feature = "group2-only")]
-        1 => DeviceMode::Group2Only,
+        DN_MODE_GROUP2_ONLY => DeviceMode::Group2Only,
         #[cfg(feature = "ucmm")]
-        2 => DeviceMode::Ucmm,
+        DN_MODE_UCMM => DeviceMode::Ucmm,
         _ => return DN_INVALID,
     };
-    let slot = storage.cast::<DeviceSlot>();
-    let tag = unsafe { &raw mut (*slot).state };
-    match unsafe { tag.read() } {
-        0 => {}
-        IN_CALL => return DN_BUSY,
-        _ => return DN_STATE,
-    }
+    let cos_period = if config.cos_sample_period_ms == 0 {
+        1
+    } else {
+        u64::from(config.cos_sample_period_ms)
+    };
     let identity = Identity {
         vendor_id: config.vendor_id,
         device_type,
@@ -362,15 +405,41 @@ pub(crate) unsafe fn initialize(
         minor_revision: config.minor_revision,
         serial_number: config.serial_number,
     };
-    let cos_period = if config.cos_sample_period_ms == 0 {
-        1
-    } else {
-        u64::from(config.cos_sample_period_ms)
+    let (mac_switch, mac_switch_raw) = match sw.mac_switch_mode {
+        DN_SWITCH_DEFAULT => (MacSwitchMode::Hardware(config.mac_id), config.mac_id),
+        DN_SWITCH_HARDWARE => (
+            MacSwitchMode::Hardware(sw.mac_switch_value),
+            sw.mac_switch_value,
+        ),
+        DN_SWITCH_SOFTWARE => (MacSwitchMode::Software, sw.mac_switch_value),
+        _ => return DN_INVALID,
+    };
+    let (baud_switch, baud_switch_raw) = match sw.baud_switch_mode {
+        DN_SWITCH_DEFAULT => (BaudSwitchMode::Hardware(config.baud_rate), config.baud_rate),
+        DN_SWITCH_HARDWARE => (
+            BaudSwitchMode::Hardware(sw.baud_switch_value),
+            sw.baud_switch_value,
+        ),
+        DN_SWITCH_SOFTWARE => (BaudSwitchMode::Software, sw.baud_switch_value),
+        _ => return DN_INVALID,
     };
     let dev_cfg = DeviceConfig::new(mac, identity)
         .with_baud_rate(baud_rate)
         .with_mode(mode)
-        .with_cos_sample_period_ms(cos_period);
+        .with_cos_sample_period_ms(cos_period)
+        .with_switches(SwitchConfig {
+            mac_switch,
+            baud_switch,
+            mac_switch_raw,
+            baud_switch_raw,
+        });
+    let slot = storage.cast::<DeviceSlot>();
+    let tag = unsafe { &raw mut (*slot).state };
+    match unsafe { tag.read() } {
+        STORAGE_UNINITIALIZED => {}
+        IN_CALL => return DN_BUSY,
+        _ => return DN_STATE,
+    }
 
     unsafe { (&raw mut (*slot).boi_accessed).write(false) };
     let device = Device::init_in_place(unsafe { &mut (*slot).device }, dev_cfg, dictionary);
@@ -424,7 +493,7 @@ pub unsafe extern "C" fn dn_device_deinit(storage: *mut DnDeviceStorage) -> i32 
         tag.write(IN_CALL);
         (*slot).device.assume_init_drop();
         (&raw mut (*slot).boi_accessed).write(false);
-        tag.write(0);
+        tag.write(STORAGE_UNINITIALIZED);
     }
     DN_OK
 }
@@ -440,7 +509,7 @@ pub unsafe extern "C" fn dn_device_set_product_info(
     callbacks: *const DnProductCallbacks,
     callbacks_bytes: usize,
 ) -> i32 {
-    if name.is_null() || !(1..=32).contains(&length) {
+    if name.is_null() || !(1..=identity_status::MAX_PRODUCT_NAME_LEN).contains(&length) {
         return DN_INVALID;
     }
     let cb = if callbacks.is_null() {
@@ -458,7 +527,7 @@ pub unsafe extern "C" fn dn_device_set_product_info(
     if str::from_utf8(data).is_err() {
         return DN_INVALID;
     }
-    let mut text = [0u8; 32];
+    let mut text = [0u8; identity_status::MAX_PRODUCT_NAME_LEN];
     text[..length].copy_from_slice(data);
     unsafe {
         run(storage, |device| {
@@ -503,8 +572,7 @@ pub unsafe extern "C" fn dn_device_set_cos_sample_period_ms(
 ) -> i32 {
     unsafe {
         run(storage, |device| {
-            if !cfg!(any(feature = "cos", feature = "cyclic"))
-                || device.mode() == DeviceMode::Local
+            if !cfg!(any(feature = "cos", feature = "cyclic")) || device.mode() == DeviceMode::Local
             {
                 return i32::from(CipError::ServiceNotSupported.code());
             }
@@ -520,8 +588,7 @@ pub unsafe extern "C" fn dn_device_set_cos_sample_period_ms(
 pub unsafe extern "C" fn dn_device_notify_cos_dirty(storage: *mut DnDeviceStorage) -> i32 {
     unsafe {
         run(storage, |device| {
-            if !cfg!(any(feature = "cos", feature = "cyclic"))
-                || device.mode() == DeviceMode::Local
+            if !cfg!(any(feature = "cos", feature = "cyclic")) || device.mode() == DeviceMode::Local
             {
                 return i32::from(CipError::ServiceNotSupported.code());
             }
@@ -543,33 +610,12 @@ pub unsafe extern "C" fn dn_device_take_retry_limit_reached(
     }
     unsafe {
         run(storage, |device| {
-            if !cfg!(any(feature = "cos", feature = "cyclic"))
-                || device.mode() == DeviceMode::Local
+            if !cfg!(any(feature = "cos", feature = "cyclic")) || device.mode() == DeviceMode::Local
             {
                 return i32::from(CipError::ServiceNotSupported.code());
             }
             out.write(u8::from(device.take_retry_limit_reached()));
             DN_OK
-        })
-    }
-}
-
-/// # Safety
-/// Storage must follow the live instance, serialization and lifetime contract.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_device_select_poll(
-    storage: *mut DnDeviceStorage,
-    input_instance: u16,
-    output_instance: u16,
-) -> i32 {
-    unsafe {
-        run(storage, |device| {
-            if !cfg!(feature = "poll") {
-                return i32::from(CipError::ServiceNotSupported.code());
-            }
-            device
-                .select_poll(input_instance, output_instance)
-                .map_or_else(|error| i32::from(error.code()), |()| DN_OK)
         })
     }
 }
@@ -664,31 +710,16 @@ pub unsafe extern "C" fn dn_device_bus_off(storage: *mut DnDeviceStorage) -> i32
 /// # Safety
 /// Storage must follow the live instance contract in `devicenet.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_device_reset(storage: *mut DnDeviceStorage) -> i32 {
-    unsafe {
-        run(storage, |dev| {
-            dev.reset();
-            DN_OK
-        })
-    }
-}
-
-/// # Safety
-/// Storage must follow the live instance contract in `devicenet.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_device_reset_with(
-    storage: *mut DnDeviceStorage,
-    reset_type: u8,
-) -> i32 {
+pub unsafe extern "C" fn dn_device_reset(storage: *mut DnDeviceStorage, reset_type: u8) -> i32 {
     if ResetKind::from_u8(reset_type).is_none() {
         return DN_INVALID;
     }
     unsafe {
         run(storage, |dev| {
             let req = Request {
-                service: 0x05,
+                service: service::RESET,
                 path: ObjectPath {
-                    class: 0x01,
+                    class: class_id::IDENTITY,
                     instance: 1,
                     attribute: None,
                 },
@@ -715,11 +746,75 @@ pub unsafe extern "C" fn dn_device_network_state(
     unsafe {
         run(storage, |dev| {
             out.write(match dev.state() {
-                NetworkState::AwaitingIdentity => 0,
-                NetworkState::Checking => 1,
-                NetworkState::Online => 2,
-                NetworkState::CommunicationFault => 3,
+                NetworkState::AwaitingIdentity => DN_NET_AWAITING_IDENTITY,
+                NetworkState::Checking => DN_NET_CHECKING,
+                NetworkState::Online => DN_NET_ONLINE,
+                NetworkState::CommunicationFault => DN_NET_FAULT,
             });
+            DN_OK
+        })
+    }
+}
+
+/// # Safety
+/// Storage must follow the live instance contract in `devicenet.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_update_hardware_switches(
+    storage: *mut DnDeviceStorage,
+    mac_switch: u8,
+    baud_switch: u8,
+) -> i32 {
+    unsafe {
+        run(storage, |dev| {
+            dev.update_hardware_switches(mac_switch, baud_switch);
+            DN_OK
+        })
+    }
+}
+
+/// # Safety
+/// Output and live storage must be valid and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_mac_id(storage: *mut DnDeviceStorage, out: *mut u8) -> i32 {
+    if !valid(out) {
+        return DN_INVALID;
+    }
+    unsafe {
+        run(storage, |dev| {
+            out.write(dev.mac().get());
+            DN_OK
+        })
+    }
+}
+
+/// # Safety
+/// Output and live storage must be valid and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_baud_rate(storage: *mut DnDeviceStorage, out: *mut u8) -> i32 {
+    if !valid(out) {
+        return DN_INVALID;
+    }
+    unsafe {
+        run(storage, |dev| {
+            out.write(dev.baud_rate().as_u8());
+            DN_OK
+        })
+    }
+}
+
+/// # Safety
+/// Output and live storage must be valid and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_pending_baud_rate(
+    storage: *mut DnDeviceStorage,
+    out: *mut u8,
+) -> i32 {
+    if !valid(out) {
+        return DN_INVALID;
+    }
+    unsafe {
+        run(storage, |dev| {
+            out.write(dev.pending_baud_rate().as_u8());
             DN_OK
         })
     }
@@ -741,45 +836,6 @@ pub unsafe extern "C" fn dn_device_next_deadline(
                 return DN_EMPTY;
             };
             out.write(deadline);
-            DN_OK
-        })
-    }
-}
-
-/// # Safety
-/// The writable frame and live storage must be valid and disjoint.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_device_pending_tx(
-    storage: *mut DnDeviceStorage,
-    out: *mut DnCanFrame,
-) -> i32 {
-    if !valid(out) {
-        return DN_INVALID;
-    }
-    unsafe {
-        run(storage, |dev| {
-            let Some(frame) = dev.pending_tx() else {
-                return DN_EMPTY;
-            };
-            out.write(frame.into());
-            DN_OK
-        })
-    }
-}
-
-/// # Safety
-/// Storage must follow the live instance contract. Confirm only the current pending frame.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_device_tx_result(storage: *mut DnDeviceStorage, sent: u8) -> i32 {
-    if sent > 1 {
-        return DN_INVALID;
-    }
-    unsafe {
-        run(storage, |dev| {
-            if dev.pending_tx().is_none() {
-                return DN_EMPTY;
-            }
-            dev.tx_result(sent == 1);
             DN_OK
         })
     }
@@ -821,7 +877,10 @@ pub unsafe extern "C" fn dn_device_dispatch(
                 1 => Some(req.attribute_id),
                 _ => return DN_INVALID,
             };
-            if req.class_id == 0x03 && req.instance_id == 1 && attribute == Some(3) {
+            if req.class_id == class_id::DEVICENET
+                && req.instance_id == 1
+                && attribute == Some(attr::devicenet::BOI)
+            {
                 slot.boi_accessed = true;
             }
             let request = Request {
@@ -872,17 +931,21 @@ mod tests {
             written: *mut usize,
         ) -> i32 {
             let nv = unsafe { &mut *(ctx.cast::<NvCtx>()) };
-            if key.class_id == 3 && key.instance_id == 1 && key.attribute_id == 3 && cap >= 1 {
-                if let Some(v) = nv.boi {
-                    unsafe {
-                        dest.write(v);
-                        written.write(1);
-                    }
-                    return 0;
-                }
-                return 1;
+            if cap < 1 {
+                return 2;
             }
-            2
+            if key.class_id == 3
+                && key.instance_id == 1
+                && key.attribute_id == 3
+                && let Some(v) = nv.boi
+            {
+                unsafe {
+                    dest.write(v);
+                    written.write(1);
+                }
+                return 0;
+            }
+            1
         }
         unsafe extern "C" fn nv_save(
             ctx: *mut c_void,
@@ -922,7 +985,6 @@ mod tests {
             bytes: [0; DEVICE_STORAGE_BYTES],
         };
         let cfg = DnDeviceConfig {
-            abi_version: DN_ABI_VERSION,
             serial_number: 0x1234_5678,
             vendor_id: 0x0042,
             product_code: 0x0099,
@@ -932,6 +994,7 @@ mod tests {
             mac_id: 5,
             baud_rate: 1,
             mode: 0,
+            switches: DnSwitchConfig::default(),
         };
         let mut nv_ctx = NvCtx {
             boi: Some(1),
@@ -956,17 +1019,22 @@ mod tests {
                 DN_OK
             );
             // Wrong callback size rejected.
+            assert_eq!(dn_device_bind_storage(&mut storage, &nv_cb, 4), DN_INVALID);
             assert_eq!(
-                dn_device_bind_storage(&mut storage, &nv_cb, 4),
-                DN_INVALID
-            );
-            assert_eq!(
-                dn_device_bind_storage(&mut storage, &nv_cb, mem::size_of::<persistent::DnNvCallbacks>()),
+                dn_device_bind_storage(
+                    &mut storage,
+                    &nv_cb,
+                    mem::size_of::<persistent::DnNvCallbacks>()
+                ),
                 DN_OK
             );
             // Cannot bind storage twice.
             assert_eq!(
-                dn_device_bind_storage(&mut storage, &nv_cb, mem::size_of::<persistent::DnNvCallbacks>()),
+                dn_device_bind_storage(
+                    &mut storage,
+                    &nv_cb,
+                    mem::size_of::<persistent::DnNvCallbacks>()
+                ),
                 DN_STATE
             );
             let name = b"Generic-DUT";
@@ -1030,9 +1098,25 @@ mod tests {
             assert_eq!(&buf[1..1 + name.len()], name);
 
             // Bring device Online -> set_product_info must fail with DN_STATE.
-            assert_eq!(dn_device_tx_result(&mut storage, 1), DN_OK);
+            let (mut frame, mut token) = (
+                DnCanFrame {
+                    id: 0,
+                    len: 0,
+                    data: [0; 8],
+                },
+                0u32,
+            );
+            assert_eq!(
+                dn_device_pending_tx(&mut storage, &mut frame, &mut token),
+                DN_OK
+            );
+            assert_eq!(dn_device_tx_complete(&mut storage, token, 1), DN_OK);
             assert_eq!(dn_device_on_time(&mut storage, 1_000), DN_OK);
-            assert_eq!(dn_device_tx_result(&mut storage, 1), DN_OK);
+            assert_eq!(
+                dn_device_pending_tx(&mut storage, &mut frame, &mut token),
+                DN_OK
+            );
+            assert_eq!(dn_device_tx_complete(&mut storage, token, 1), DN_OK);
             assert_eq!(dn_device_on_time(&mut storage, 2_000), DN_OK);
             let mut net_state = 0u8;
             assert_eq!(dn_device_network_state(&mut storage, &mut net_state), DN_OK);
@@ -1049,8 +1133,8 @@ mod tests {
             );
 
             // Reset Type 1 (RestoreDefaults) clears NV and passes reset_type=1 to product callback.
-            assert_eq!(dn_device_reset_with(&mut storage, 2), DN_INVALID);
-            assert_eq!(dn_device_reset_with(&mut storage, 1), DN_OK);
+            assert_eq!(dn_device_reset(&mut storage, 2), DN_INVALID);
+            assert_eq!(dn_device_reset(&mut storage, 1), DN_OK);
             assert_eq!(nv_ctx.clears, 1);
             assert_eq!(nv_ctx.boi, None);
             assert_eq!(prod_ctx.resets, 1);
@@ -1073,10 +1157,7 @@ mod tests {
             last_reset: Option<u8>,
         }
 
-        unsafe extern "C" fn read_mfc_int(
-            ctx: *mut c_void,
-            out: *mut mfc::DnMfcIntInputs,
-        ) -> u8 {
+        unsafe extern "C" fn read_mfc_int(ctx: *mut c_void, out: *mut mfc::DnMfcIntInputs) -> u8 {
             let app = unsafe { &*(ctx.cast::<AppCtx>()) };
             unsafe {
                 out.write(mfc::DnMfcIntInputs {
@@ -1096,7 +1177,7 @@ mod tests {
             let app = unsafe { &*(ctx.cast::<AppCtx>()) };
             unsafe {
                 out.write(emfc::DnEmfcIntInputs {
-                    base: emfc::DnEmfcFlowIntInputs {
+                    base: profiles::DnFlowIntInputs {
                         status: 2,
                         override_mode: 0,
                         flow: app.flow,
@@ -1176,7 +1257,6 @@ mod tests {
             supports_gas_calibration: 1,
         };
         let mfc_cfg = DnDeviceConfig {
-            abi_version: DN_ABI_VERSION,
             serial_number: 1,
             vendor_id: 1,
             product_code: 1,
@@ -1186,6 +1266,7 @@ mod tests {
             mac_id: 2,
             baud_rate: 0,
             mode: 0,
+            switches: DnSwitchConfig::default(),
         };
         let emfc_cfg = DnDeviceConfig {
             mac_id: 3,
@@ -1218,7 +1299,13 @@ mod tests {
             // set_product_info works on MFC/EMFC too!
             let mfc_name = b"My-MFC";
             assert_eq!(
-                dn_device_set_product_info(&mut mfc_dev, mfc_name.as_ptr(), mfc_name.len(), ptr::null(), 0),
+                dn_device_set_product_info(
+                    &mut mfc_dev,
+                    mfc_name.as_ptr(),
+                    mfc_name.len(),
+                    ptr::null(),
+                    0
+                ),
                 DN_OK
             );
 
@@ -1270,15 +1357,758 @@ mod tests {
             assert_eq!(i16::from_le_bytes([out[3], out[4]]), 700);
             assert_eq!(i16::from_le_bytes([out[5], out[6]]), 300);
 
-            assert_eq!(dn_device_reset_with(&mut mfc_dev, 0), DN_OK);
+            assert_eq!(dn_device_reset(&mut mfc_dev, 0), DN_OK);
             assert_eq!(mfc_ctx.last_reset, Some(0));
             assert_eq!(emfc_ctx.resets, 0);
 
-            assert_eq!(dn_device_reset_with(&mut emfc_dev, 1), DN_OK);
+            assert_eq!(dn_device_reset(&mut emfc_dev, 1), DN_OK);
             assert_eq!(emfc_ctx.last_reset, Some(1));
 
             assert_eq!(dn_device_deinit(&mut mfc_dev), DN_OK);
             assert_eq!(dn_device_deinit(&mut emfc_dev), DN_OK);
+        }
+    }
+
+    #[test]
+    fn switch_modes_update_hardware_switches_pending_baud_and_bus_off_counter() {
+        use core::ffi::c_void;
+
+        #[derive(Default)]
+        struct SwitchNv {
+            boi: Option<u8>,
+            mac: Option<u8>,
+            baud: Option<u8>,
+            clears: u32,
+        }
+
+        unsafe extern "C" fn nv_load(
+            ctx: *mut c_void,
+            key: persistent::DnNvKey,
+            dest: *mut u8,
+            cap: usize,
+            written: *mut usize,
+        ) -> i32 {
+            let nv = unsafe { &*(ctx.cast::<SwitchNv>()) };
+            if key.class_id == 3 && key.instance_id == 1 && cap >= 1 {
+                let slot = match key.attribute_id {
+                    1 => nv.mac,
+                    2 => nv.baud,
+                    3 => nv.boi,
+                    _ => return 2,
+                };
+                if let Some(v) = slot {
+                    unsafe {
+                        dest.write(v);
+                        written.write(1);
+                    }
+                    return 0;
+                }
+                return 1;
+            }
+            2
+        }
+
+        unsafe extern "C" fn nv_save(
+            ctx: *mut c_void,
+            key: persistent::DnNvKey,
+            data: *const u8,
+            len: usize,
+        ) -> i32 {
+            let nv = unsafe { &mut *(ctx.cast::<SwitchNv>()) };
+            if key.class_id == 3 && key.instance_id == 1 && len == 1 {
+                let v = unsafe { data.read() };
+                match key.attribute_id {
+                    1 => nv.mac = Some(v),
+                    2 => nv.baud = Some(v),
+                    3 => nv.boi = Some(v),
+                    _ => return 2,
+                }
+                return 0;
+            }
+            2
+        }
+
+        unsafe extern "C" fn nv_clear(ctx: *mut c_void) -> i32 {
+            let nv = unsafe { &mut *(ctx.cast::<SwitchNv>()) };
+            nv.boi = None;
+            nv.mac = None;
+            nv.baud = None;
+            nv.clears += 1;
+            0
+        }
+
+        let base_cfg = DnDeviceConfig {
+            serial_number: 0x1010_2020,
+            vendor_id: 0x1234,
+            product_code: 0x0027,
+            cos_sample_period_ms: 0,
+            major_revision: 1,
+            minor_revision: 0,
+            mac_id: 10,
+            baud_rate: 0,
+            mode: 0,
+            switches: DnSwitchConfig::default(),
+        };
+
+        let mut storage = DnDeviceStorage {
+            bytes: [0; DEVICE_STORAGE_BYTES],
+        };
+
+        // 1. Validation rejections on switch config.
+        let bad_default = DnSwitchConfig {
+            mac_switch_mode: 0,
+            baud_switch_mode: 0,
+            mac_switch_value: 5,
+            baud_switch_value: 0,
+        };
+        let bad_mode = DnSwitchConfig {
+            mac_switch_mode: 3,
+            baud_switch_mode: 0,
+            mac_switch_value: 0,
+            baud_switch_value: 0,
+        };
+        let bad_default_cfg = DnDeviceConfig {
+            switches: bad_default,
+            ..base_cfg
+        };
+        let bad_mode_cfg = DnDeviceConfig {
+            switches: bad_mode,
+            ..base_cfg
+        };
+        unsafe {
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, ptr::null(), 0x27),
+                DN_INVALID
+            );
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES - 1, &base_cfg, 0x27),
+                DN_INVALID
+            );
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &bad_default_cfg, 0x27),
+                DN_INVALID
+            );
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &bad_mode_cfg, 0x27),
+                DN_INVALID
+            );
+        }
+
+        // 2. Hardware out-of-range switch faults immediately.
+        let fault_hw = DnSwitchConfig {
+            mac_switch_mode: 1,
+            baud_switch_mode: 1,
+            mac_switch_value: 64,
+            baud_switch_value: 1,
+        };
+        let fault_hw_cfg = DnDeviceConfig {
+            switches: fault_hw,
+            ..base_cfg
+        };
+        unsafe {
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &fault_hw_cfg, 0x27),
+                DN_OK
+            );
+            let mut net_state = 0xff;
+            assert_eq!(dn_device_network_state(&mut storage, &mut net_state), DN_OK);
+            assert_eq!(net_state, 3);
+            assert_eq!(dn_device_deinit(&mut storage), DN_OK);
+        }
+
+        // 3. Hardware switches + runtime update_hardware_switches + 0x03/1/4 reset-to-0.
+        let hw_cfg = DnSwitchConfig {
+            mac_switch_mode: 1,
+            baud_switch_mode: 1,
+            mac_switch_value: 12,
+            baud_switch_value: 1,
+        };
+        let hw_dev_cfg = DnDeviceConfig {
+            switches: hw_cfg,
+            ..base_cfg
+        };
+        unsafe {
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &hw_dev_cfg, 0x27),
+                DN_OK
+            );
+            let (mut mac, mut baud, mut pending) = (0u8, 0u8, 0u8);
+            assert_eq!(dn_device_mac_id(&mut storage, &mut mac), DN_OK);
+            assert_eq!(dn_device_baud_rate(&mut storage, &mut baud), DN_OK);
+            assert_eq!(
+                dn_device_pending_baud_rate(&mut storage, &mut pending),
+                DN_OK
+            );
+            assert_eq!((mac, baud, pending), (12, 1, 1));
+
+            // Out-of-range runtime switch reading is accepted and latches mismatch + 0x0200.
+            assert_eq!(
+                dn_device_update_hardware_switches(&mut storage, 70, 2),
+                DN_OK
+            );
+            let mut buf = [0u8; 8];
+            let mut written = 0usize;
+            for (attr, expected) in [(6u16, 1u8), (7, 1), (8, 70), (9, 2)] {
+                let req = DnRequest {
+                    class_id: 3,
+                    instance_id: 1,
+                    attribute_id: attr,
+                    service: 0x0e,
+                    has_attribute: 1,
+                };
+                assert_eq!(
+                    dn_device_dispatch(
+                        &mut storage,
+                        &req,
+                        ptr::null(),
+                        0,
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut written,
+                    ),
+                    DN_OK
+                );
+                assert_eq!(written, 1);
+                assert_eq!(buf[0], expected);
+            }
+            let req_id_status = DnRequest {
+                class_id: 1,
+                instance_id: 1,
+                attribute_id: 5,
+                service: 0x0e,
+                has_attribute: 1,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_id_status,
+                    ptr::null(),
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(u16::from_le_bytes([buf[0], buf[1]]) & 0x0200, 0x0200);
+
+            // 0x03/1/4 SET resets bus_off_counter to 0 regardless of non-zero payload.
+            assert_eq!(dn_device_bus_off(&mut storage), DN_OK);
+            let req_bo_get = DnRequest {
+                class_id: 3,
+                instance_id: 1,
+                attribute_id: 4,
+                service: 0x0e,
+                has_attribute: 1,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_bo_get,
+                    ptr::null(),
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(buf[0], 1);
+            let req_bo_set = DnRequest {
+                service: 0x10,
+                ..req_bo_get
+            };
+            let reset_arg = [9u8];
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_bo_set,
+                    reset_arg.as_ptr(),
+                    1,
+                    ptr::null_mut(),
+                    0,
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_bo_get,
+                    ptr::null(),
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(buf[0], 0);
+            assert_eq!(dn_device_deinit(&mut storage), DN_OK);
+        }
+
+        // 4. Software (PGM) mode loads NV (3,1,1)/(3,1,2) and updates pending_baud_rate until reset.
+        let sw_cfg = DnSwitchConfig {
+            mac_switch_mode: 2,
+            baud_switch_mode: 2,
+            mac_switch_value: 64,
+            baud_switch_value: 3,
+        };
+        let mut nv_ctx = SwitchNv {
+            boi: None,
+            mac: Some(15),
+            baud: Some(1),
+            clears: 0,
+        };
+        let nv_cb = persistent::DnNvCallbacks {
+            ctx: (&raw mut nv_ctx).cast(),
+            load: Some(nv_load),
+            save: Some(nv_save),
+            clear_all: Some(nv_clear),
+        };
+        let sw_dev_cfg = DnDeviceConfig {
+            switches: sw_cfg,
+            ..base_cfg
+        };
+        unsafe {
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &sw_dev_cfg, 0x27),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_bind_storage(
+                    &mut storage,
+                    &nv_cb,
+                    mem::size_of::<persistent::DnNvCallbacks>()
+                ),
+                DN_OK
+            );
+            let (mut mac, mut baud, mut pending) = (0u8, 0u8, 0u8);
+            assert_eq!(dn_device_mac_id(&mut storage, &mut mac), DN_OK);
+            assert_eq!(dn_device_baud_rate(&mut storage, &mut baud), DN_OK);
+            assert_eq!(
+                dn_device_pending_baud_rate(&mut storage, &mut pending),
+                DN_OK
+            );
+            assert_eq!((mac, baud, pending), (15, 1, 1));
+
+            let req_set_baud = DnRequest {
+                class_id: 3,
+                instance_id: 1,
+                attribute_id: 2,
+                service: 0x10,
+                has_attribute: 1,
+            };
+            let new_baud = [2u8];
+            let mut written = 0usize;
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_set_baud,
+                    new_baud.as_ptr(),
+                    1,
+                    ptr::null_mut(),
+                    0,
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(nv_ctx.baud, Some(2));
+            assert_eq!(dn_device_baud_rate(&mut storage, &mut baud), DN_OK);
+            assert_eq!(
+                dn_device_pending_baud_rate(&mut storage, &mut pending),
+                DN_OK
+            );
+            assert_eq!((baud, pending), (1, 2));
+
+            assert_eq!(dn_device_reset(&mut storage, 0), DN_OK);
+            assert_eq!(dn_device_baud_rate(&mut storage, &mut baud), DN_OK);
+            assert_eq!(baud, 2);
+
+            assert_eq!(dn_device_reset(&mut storage, 1), DN_OK);
+            assert_eq!(nv_ctx.clears, 1);
+            assert_eq!(dn_device_mac_id(&mut storage, &mut mac), DN_OK);
+            assert_eq!(dn_device_baud_rate(&mut storage, &mut baud), DN_OK);
+            assert_eq!((mac, baud), (10, 0));
+            assert_eq!(dn_device_deinit(&mut storage), DN_OK);
+        }
+    }
+
+    #[cfg(all(feature = "mfc", feature = "emfc"))]
+    #[test]
+    fn sensor_calibration_gas_slots_and_supervisor_services_via_ffi() {
+        use cip_semiconductor_objects::{
+            GasCalibrationSlot, ShortText, gas_calibration_list_value,
+        };
+        use core::ffi::c_void;
+
+        struct CalPlant {
+            sup_state: u8,
+            cal_calls: u32,
+            last_cal: Option<profiles::DnSensorCalibration>,
+            gas_slots: [GasCalibrationSlot; 6],
+        }
+
+        impl Default for CalPlant {
+            fn default() -> Self {
+                Self {
+                    sup_state: 2,
+                    cal_calls: 0,
+                    last_cal: None,
+                    gas_slots: [
+                        GasCalibrationSlot::new(1, 13, 1)
+                            .with_symbol(ShortText::new("N2").unwrap()),
+                        GasCalibrationSlot::new(2, 4, 1).with_symbol(ShortText::new("Ar").unwrap()),
+                        GasCalibrationSlot::new(3, 1, 2).with_symbol(ShortText::new("He").unwrap()),
+                        GasCalibrationSlot::new(4, 7, 2).with_symbol(ShortText::new("O2").unwrap()),
+                        GasCalibrationSlot::new(5, 19, 3)
+                            .with_symbol(ShortText::new("H2").unwrap()),
+                        GasCalibrationSlot::new(6, 29, 3)
+                            .with_symbol(ShortText::new("CO2").unwrap()),
+                    ],
+                }
+            }
+        }
+
+        unsafe extern "C" fn read_emfc_int(
+            _ctx: *mut c_void,
+            out: *mut emfc::DnEmfcIntInputs,
+        ) -> u8 {
+            unsafe {
+                out.write(emfc::DnEmfcIntInputs {
+                    base: profiles::DnFlowIntInputs {
+                        status: 1,
+                        override_mode: 0,
+                        flow: 100,
+                        setpoint: 100,
+                        valve: 50,
+                    },
+                    pressure: 200,
+                    temperature: 25,
+                });
+            }
+            0
+        }
+
+        unsafe extern "C" fn apply_int(
+            _ctx: *mut c_void,
+            _upd: *const profiles::DnIntOutputUpdate,
+        ) -> u8 {
+            0
+        }
+
+        unsafe extern "C" fn read_std(
+            ctx: *mut c_void,
+            key: profiles::DnStandardKey,
+            out: *mut profiles::DnStandardValue,
+        ) -> u8 {
+            let plant = unsafe { &*(ctx.cast::<CalPlant>()) };
+            let val = match (key.class_id, key.instance_id, key.attribute_id) {
+                (0x30, 1, 13) => profiles::StandardValue::ExceptionDetail(
+                    profiles::ExceptionDetail::emfc([0x01, 0x00], [0x02, 0x04], 0x55),
+                ),
+                (0x30, 1, 14) => profiles::StandardValue::ExceptionDetail(
+                    profiles::ExceptionDetail::emfc([0x00, 0x08], [0x01, 0x00], 0x11),
+                ),
+                (0x34, 0, 0x4b) => gas_calibration_list_value(&plant.gas_slots).unwrap(),
+                (0x34, inst, attr) if inst >= 1 => {
+                    let path = ObjectPath {
+                        class: 0x34,
+                        instance: inst,
+                        attribute: Some(attr),
+                    };
+                    match cip_semiconductor_objects::read_gas_slot_attribute(&plant.gas_slots, path)
+                    {
+                        Ok(v) => v,
+                        Err(e) => return 0x80 | e.code(),
+                    }
+                }
+                _ => return 0x80 | CipError::AttributeNotSupported.code(),
+            };
+            unsafe { out.write(profiles::DnStandardValue::from(val)) };
+            0
+        }
+
+        unsafe extern "C" fn sup_state(ctx: *mut c_void, out: *mut u8) -> u8 {
+            let plant = unsafe { &*(ctx.cast::<CalPlant>()) };
+            unsafe { out.write(plant.sup_state) };
+            0
+        }
+
+        unsafe extern "C" fn sup_cmd(ctx: *mut c_void, _op: u8, _id: u8, next: u8) -> u8 {
+            let plant = unsafe { &mut *(ctx.cast::<CalPlant>()) };
+            plant.sup_state = next;
+            0
+        }
+
+        unsafe extern "C" fn on_cal(
+            ctx: *mut c_void,
+            cmd: *const profiles::DnSensorCalibration,
+        ) -> u8 {
+            let plant = unsafe { &mut *(ctx.cast::<CalPlant>()) };
+            plant.cal_calls += 1;
+            plant.last_cal = Some(unsafe { cmd.read() });
+            0
+        }
+
+        let mut generic = DnDeviceStorage {
+            bytes: [0; DEVICE_STORAGE_BYTES],
+        };
+        let mut emfc = DnDeviceStorage {
+            bytes: [0; DEVICE_STORAGE_BYTES],
+        };
+        let sw = DnSwitchConfig {
+            mac_switch_mode: 1,
+            baud_switch_mode: 1,
+            mac_switch_value: 6,
+            baud_switch_value: 2,
+        };
+        let cfg = DnDeviceConfig {
+            serial_number: 77,
+            vendor_id: 0x1234,
+            product_code: 39,
+            cos_sample_period_ms: 0,
+            major_revision: 1,
+            minor_revision: 0,
+            mac_id: 5,
+            baud_rate: 0,
+            mode: 0,
+            switches: DnSwitchConfig::default(),
+        };
+        let emfc_cfg = DnDeviceConfig {
+            switches: sw,
+            ..cfg
+        };
+        let mut plant = CalPlant::default();
+        let cb = emfc::DnEmfcCallbacks {
+            ctx: (&raw mut plant).cast(),
+            read_int_inputs: Some(read_emfc_int),
+            apply_int_outputs: Some(apply_int),
+            read_real_inputs: None,
+            apply_real_outputs: None,
+            read_standard: Some(read_std),
+            write_standard: None,
+            supervisor_state: Some(sup_state),
+            supervisor_command: Some(sup_cmd),
+            supervisor_io_state: None,
+            identity_status: None,
+            reset_application: None,
+            supports_actuator: 1,
+            supports_gas_calibration: 1,
+        };
+
+        unsafe {
+            // Generic device rejects calibration callback with DN_STATE.
+            assert_eq!(
+                dn_device_init(&mut generic, DEVICE_STORAGE_BYTES, &cfg, 0),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_set_sensor_calibration_callback(
+                    &mut generic,
+                    Some(on_cal),
+                    (&raw mut plant).cast(),
+                ),
+                DN_STATE
+            );
+            assert_eq!(dn_device_deinit(&mut generic), DN_OK);
+
+            // EMFC with switches + calibration hook.
+            assert_eq!(
+                dn_emfc_init(
+                    &mut emfc,
+                    DEVICE_STORAGE_BYTES,
+                    &emfc_cfg,
+                    &cb,
+                    mem::size_of::<emfc::DnEmfcCallbacks>(),
+                ),
+                DN_OK
+            );
+            let (mut mac, mut baud) = (0u8, 0u8);
+            assert_eq!(dn_device_mac_id(&mut emfc, &mut mac), DN_OK);
+            assert_eq!(dn_device_baud_rate(&mut emfc, &mut baud), DN_OK);
+            assert_eq!((mac, baud), (6, 2));
+
+            assert_eq!(
+                dn_device_set_sensor_calibration_callback(
+                    &mut emfc,
+                    Some(on_cal),
+                    (&raw mut plant).cast(),
+                ),
+                DN_OK
+            );
+
+            let mut out = [0u8; 64];
+            let mut written = 0usize;
+
+            // 0x31/2 Zero_Adjust empty target & 0x31/1 Gain_Adjust INT target.
+            let zero_req = DnRequest {
+                class_id: 0x31,
+                instance_id: 2,
+                attribute_id: 0,
+                service: 0x4b,
+                has_attribute: 0,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut emfc,
+                    &zero_req,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            let cal = plant.last_cal.unwrap();
+            assert_eq!((cal.instance_id, cal.command, cal.target_kind), (2, 0, 0));
+
+            let gain_req = DnRequest {
+                class_id: 0x31,
+                instance_id: 1,
+                attribute_id: 0,
+                service: 0x4c,
+                has_attribute: 0,
+            };
+            let target = 1234i16.to_le_bytes();
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut emfc,
+                    &gain_req,
+                    target.as_ptr(),
+                    target.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            let cal = plant.last_cal.unwrap();
+            assert_eq!(
+                (cal.instance_id, cal.command, cal.target_kind, cal.int_val),
+                (1, 1, 1, 1234)
+            );
+
+            // Clearing calibration callback reverts to silent Ok(()).
+            assert_eq!(
+                dn_device_set_sensor_calibration_callback(&mut emfc, None, ptr::null_mut()),
+                DN_OK
+            );
+            let prev_calls = plant.cal_calls;
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut emfc,
+                    &zero_req,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(plant.cal_calls, prev_calls);
+
+            // 0x34 with 6 slots (>32B = 38B).
+            let gas_list_req = DnRequest {
+                class_id: 0x34,
+                instance_id: 0,
+                attribute_id: 0,
+                service: 0x4b,
+                has_attribute: 0,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut emfc,
+                    &gas_list_req,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(written, 38);
+            assert_eq!(u16::from_le_bytes([out[0], out[1]]), 6);
+
+            let gas_max_req = DnRequest {
+                class_id: 0x34,
+                instance_id: 0,
+                attribute_id: 2,
+                service: 0x0e,
+                has_attribute: 1,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut emfc,
+                    &gas_max_req,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(u16::from_le_bytes([out[0], out[1]]), 6);
+
+            // 0x30/1/13..=14 8-byte EMFC ExceptionDetail.
+            let alarm_req = DnRequest {
+                class_id: 0x30,
+                instance_id: 1,
+                attribute_id: 13,
+                service: 0x0e,
+                has_attribute: 1,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut emfc,
+                    &alarm_req,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(written, 8);
+            assert_eq!(&out[..8], &[2, 0x01, 0x00, 2, 0x02, 0x04, 1, 0x55]);
+
+            // 0x30 services: Start(0x06), Stop(0x07), Abort(0x4B), Recover(0x4C), 0x4F->0x08.
+            for (svc, expected_rc, expected_state) in [
+                (0x06u8, DN_OK, 4u8),
+                (0x4b, DN_OK, 5),
+                (0x4c, DN_OK, 2),
+                (0x06, DN_OK, 4),
+                (0x07, DN_OK, 2),
+                (0x4f, 0x08, 2),
+            ] {
+                let req = DnRequest {
+                    class_id: 0x30,
+                    instance_id: 1,
+                    attribute_id: 0,
+                    service: svc,
+                    has_attribute: 0,
+                };
+                assert_eq!(
+                    dn_device_dispatch(
+                        &mut emfc,
+                        &req,
+                        ptr::null(),
+                        0,
+                        out.as_mut_ptr(),
+                        out.len(),
+                        &mut written,
+                    ),
+                    expected_rc
+                );
+                assert_eq!(plant.sup_state, expected_state);
+            }
+
+            assert_eq!(dn_device_deinit(&mut emfc), DN_OK);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! C11 adapter for `HostPing` (`Node Ping`), standalone sessions, and `Scanner`.
 use crate::{
-    DN_ABI, DN_ABI_VERSION, DN_BUSY, DN_EMPTY, DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN,
-    DN_INVALID, DN_OK, DN_STATE, DnCanFrame, valid,
+    DN_BUSY, DN_EMPTY, DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN, DN_INVALID, DN_OK,
+    DN_STATE, DnCanFrame, valid,
 };
 use core::mem::{MaybeUninit, align_of, size_of};
 use devicenet_core::{MacId, Node};
@@ -16,6 +16,12 @@ pub use session::*;
 const MARKER: u32 = u32::from_le_bytes(*b"DNHS");
 const CAPACITY: usize = 8;
 const STORAGE_SIZE: usize = 512;
+
+const DN_HOST_QUEUED: u8 = 0;
+const DN_HOST_SENDING: u8 = 1;
+const DN_HOST_WAITING: u8 = 2;
+const DN_HOST_UCMM_RESPONDED: u8 = 3;
+const DN_HOST_NO_RESPONSE: u8 = 4;
 
 #[repr(C, align(8))]
 pub struct DnHostStorage {
@@ -69,12 +75,8 @@ fn scan_error(error: ScanError) -> i32 {
 pub unsafe extern "C" fn dn_host_init(
     storage: *mut DnHostStorage,
     storage_bytes: usize,
-    abi_version: u32,
     mac_id: u8,
 ) -> i32 {
-    if abi_version != DN_ABI_VERSION {
-        return DN_ABI;
-    }
     if storage_bytes < STORAGE_SIZE {
         return DN_INVALID;
     }
@@ -116,10 +118,7 @@ pub unsafe extern "C" fn dn_host_deinit(storage: *mut DnHostStorage) -> i32 {
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_host_set_link_online(
-    storage: *mut DnHostStorage,
-    online: u8,
-) -> i32 {
+pub unsafe extern "C" fn dn_host_set_link_online(storage: *mut DnHostStorage, online: u8) -> i32 {
     if online > 1 {
         return DN_INVALID;
     }
@@ -187,11 +186,11 @@ pub unsafe extern "C" fn dn_host_status(
                 return DN_HOST_UNKNOWN;
             };
             out.write(match state {
-                ScanState::Queued => 0,
-                ScanState::Sending => 1,
-                ScanState::Waiting => 2,
-                ScanState::UcmmResponded => 3,
-                ScanState::NoResponse => 4,
+                ScanState::Queued => DN_HOST_QUEUED,
+                ScanState::Sending => DN_HOST_SENDING,
+                ScanState::Waiting => DN_HOST_WAITING,
+                ScanState::UcmmResponded => DN_HOST_UCMM_RESPONDED,
+                ScanState::NoResponse => DN_HOST_NO_RESPONSE,
             });
             DN_OK
         })
@@ -213,10 +212,7 @@ pub unsafe extern "C" fn dn_host_on_time(storage: *mut DnHostStorage, now_ms: u6
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_host_next_deadline(
-    storage: *mut DnHostStorage,
-    out: *mut u64,
-) -> i32 {
+pub unsafe extern "C" fn dn_host_next_deadline(storage: *mut DnHostStorage, out: *mut u64) -> i32 {
     if !valid(out) {
         return DN_INVALID;
     }

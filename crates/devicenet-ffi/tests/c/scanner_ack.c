@@ -61,7 +61,9 @@ static int pump(uint64_t now) {
             }
         }
         dn_can_frame_t a, b;
-        int32_t sa = dn_scanner_pending_tx(&scanner, &a), sb = dn_device_pending_tx(&device, &b);
+        uint32_t tok_a = 0, tok_b = 0;
+        int32_t sa = dn_scanner_pending_tx(&scanner, &a, &tok_a);
+        int32_t sb = dn_device_pending_tx(&device, &b, &tok_b);
         CHECK((sa == DN_EMPTY || sa == DN_OK) && (sb == DN_EMPTY || sb == DN_OK));
         if (sa == DN_EMPTY && sb == DN_EMPTY) {
             CHECK(inbox[0].count == 0 && inbox[1].count == 0);
@@ -70,13 +72,13 @@ static int pump(uint64_t now) {
         unsigned target;
         dn_can_frame_t f;
         if (sa == DN_OK && (sb == DN_EMPTY || a.id < b.id)) {
-            CHECK(dn_scanner_tx_result(&scanner, 1) == DN_OK);
+            CHECK(dn_scanner_tx_complete(&scanner, tok_a, 1) == DN_OK);
             f = a;
             target = DEVICE;
             if (f.id == 0x412 && f.len == 4 && equal(f.data, (uint8_t[]){0,0,0,0x40}, 4))
                 ++scanner_ack;
         } else {
-            CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+            CHECK(dn_device_tx_complete(&device, tok_b, 1) == DN_OK);
             f = b;
             target = SCANNER;
             if (f.id == 0x3c2 && f.len == 8 && f.data[0] == 0) ++ack_first;
@@ -97,7 +99,7 @@ int main(void) {
         .apply_real_outputs = apply_real,
         .read_standard = format,
     };
-    const dn_device_config_t config = { .abi_version = DN_ABI_VERSION, .mode = DN_MODE_GROUP2_ONLY,
+    const dn_device_config_t config = { .mode = DN_MODE_GROUP2_ONLY,
         .mac_id = PEER, .vendor_id = 1, .serial_number = 3 };
     const dn_io_config_t channel = { .remote = PEER, .mode = DN_IO_CYCLIC,
         .flags = DN_IO_ACKNOWLEDGED | DN_IO_PRODUCE, .input_size = 5, .output_size = 4,
@@ -110,7 +112,7 @@ int main(void) {
     CHECK(dn_emfc_init(&device, sizeof device, &config, &callbacks, sizeof callbacks) == DN_OK);
     CHECK(dn_device_select_predefined(&device, DN_CONNECTION_CYCLIC, 14, 19) == DN_OK);
     CHECK(dn_device_select_ack(&device, 23, 19) == DN_OK);
-    CHECK(dn_scanner_init(&scanner, sizeof scanner, DN_ABI_VERSION, 1) == DN_OK);
+    CHECK(dn_scanner_init(&scanner, sizeof scanner, 1) == DN_OK);
     CHECK(dn_scanner_start_network(&scanner, 10, 11) == DN_OK);
     for (; now <= 2000; ++now) { int rc = pump(now); if (rc) return rc; }
     CHECK(dn_scanner_add(&scanner, PEER, 100, 500) == DN_OK);
@@ -129,7 +131,7 @@ int main(void) {
     CHECK(ack_first > 0 && ack_last > 0);
     CHECK(dn_scanner_read_input(&scanner, PEER, DN_IO_CYCLIC, bytes, sizeof bytes, &size) == DN_OK);
     CHECK(size == 5 && equal(bytes, expected, size));
-    CHECK(dn_scanner_read_ack(&scanner, PEER, DN_IO_CYCLIC, bytes, 12, &size) == DN_SCANNER_TOO_SMALL);
+    CHECK(dn_scanner_read_ack(&scanner, PEER, DN_IO_CYCLIC, bytes, 12, &size) == DN_TOO_SMALL);
     CHECK(size == 0);
     CHECK(dn_scanner_read_ack(&scanner, PEER, DN_IO_CYCLIC, bytes, sizeof bytes, &size) == DN_OK);
     CHECK(size == sizeof expected && equal(bytes, expected, size));

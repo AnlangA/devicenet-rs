@@ -1,11 +1,12 @@
 use super::profiles::{
-    DnIntOutputUpdate, DnRealOutputUpdate, DnStandardKey, DnStandardValue, IdentityStatusFn,
-    ReadStandardFn, ResetApplicationFn, SupervisorCommandFn, SupervisorIoStateFn,
-    SupervisorStateFn, WriteStandardFn, application_result, supervisor_command_args,
-    supervisor_event_state,
+    CalibrationHook, DnFlowIntInputs, DnFlowRealInputs, DnIntOutputUpdate, DnRealOutputUpdate,
+    DnSensorCalibration, DnStandardKey, DnStandardValue, IdentityStatusFn, ReadStandardFn,
+    ResetApplicationFn, SupervisorCommandFn, SupervisorIoStateFn, SupervisorStateFn,
+    WriteStandardFn, application_result, supervisor_command_args, supervisor_event_state,
 };
 use super::{DnDeviceConfig, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize, valid};
 use crate::DN_INVALID;
+use cip_semiconductor_objects::SensorCalibrationCommand;
 use core::{ffi::c_void, mem};
 use devicenet_core::{CipError, ObjectPath, ResetKind};
 use devicenet_emfc::{
@@ -16,36 +17,16 @@ use devicenet_emfc::{
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct DnEmfcFlowIntInputs {
-    pub status: u8,
-    pub override_mode: u8,
-    pub flow: i16,
-    pub setpoint: i16,
-    pub valve: i16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 pub struct DnEmfcIntInputs {
-    pub base: DnEmfcFlowIntInputs,
+    pub base: DnFlowIntInputs,
     pub pressure: i16,
     pub temperature: i16,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct DnEmfcFlowRealInputs {
-    pub status: u8,
-    pub override_mode: u8,
-    pub flow: f32,
-    pub setpoint: f32,
-    pub valve: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 pub struct DnEmfcRealInputs {
-    pub base: DnEmfcFlowRealInputs,
+    pub base: DnFlowRealInputs,
     pub pressure: f32,
     pub temperature: f32,
 }
@@ -76,6 +57,7 @@ pub struct DnEmfcCallbacks {
 
 pub(crate) struct EmfcBackend {
     callbacks: DnEmfcCallbacks,
+    calibration: CalibrationHook,
 }
 
 impl EmfcBackend {
@@ -92,7 +74,10 @@ impl EmfcBackend {
         {
             return Err(DN_INVALID);
         }
-        Ok(Self { callbacks: cb })
+        Ok(Self {
+            callbacks: cb,
+            calibration: CalibrationHook::default(),
+        })
     }
 }
 
@@ -215,6 +200,14 @@ impl SemiconductorDevice for EmfcBackend {
         application_result(unsafe { send(self.callbacks.ctx, op, test_id, next) })
     }
 
+    fn calibrate_sensor(&mut self, command: SensorCalibrationCommand) -> Result<(), CipError> {
+        let Some(cb) = self.calibration.cb else {
+            return Ok(());
+        };
+        let raw = DnSensorCalibration::from(command);
+        application_result(unsafe { cb(self.calibration.ctx, &raw) })
+    }
+
     fn reset_application(&mut self, kind: ResetKind) {
         if let Some(reset) = self.callbacks.reset_application {
             unsafe { reset(self.callbacks.ctx, kind.as_u8()) };
@@ -227,6 +220,10 @@ impl EmfcBackend {
         self.callbacks
             .identity_status
             .map_or(0, |read| unsafe { read(self.callbacks.ctx) })
+    }
+
+    pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
+        self.calibration = hook;
     }
 }
 
@@ -245,7 +242,8 @@ pub unsafe extern "C" fn dn_emfc_init(
         Ok(backend) => backend,
         Err(status) => return status,
     };
-    let dictionary = FfiDictionary::new(ProfileDictionary::Emfc(devicenet_emfc::Emfc::new(backend)));
+    let dictionary =
+        FfiDictionary::new(ProfileDictionary::Emfc(devicenet_emfc::Emfc::new(backend)));
     unsafe {
         initialize(
             storage,

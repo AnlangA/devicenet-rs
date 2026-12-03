@@ -14,9 +14,21 @@ class Frame(c.Structure):
 
 
 class Config(c.Structure):
-    _fields_ = [("abi", c.c_uint32), ("serial", c.c_uint32), ("vendor", c.c_uint16),
-                ("product", c.c_uint16), ("major", c.c_uint8), ("minor", c.c_uint8),
-                ("mac", c.c_uint8), ("mode", c.c_uint8)]
+    _fields_ = [
+        ("serial_number", c.c_uint32),
+        ("vendor_id", c.c_uint16),
+        ("product_code", c.c_uint16),
+        ("cos_sample_period_ms", c.c_uint16),
+        ("major_revision", c.c_uint8),
+        ("minor_revision", c.c_uint8),
+        ("mac_id", c.c_uint8),
+        ("baud_rate", c.c_uint8),
+        ("mode", c.c_uint8),
+        ("mac_switch_mode", c.c_uint8),
+        ("baud_switch_mode", c.c_uint8),
+        ("mac_switch_value", c.c_uint8),
+        ("baud_switch_value", c.c_uint8),
+    ]
 
 
 def check(status, operation):
@@ -65,8 +77,9 @@ def main():
             cleanup.callback(bus.canBusOff, handle)
             channels.append(handle)
         device, controller = channels
-        storage = (c.c_uint64 * 32)()
-        config = Config(1, 123, 7, 1, 1, 0, 2, 1)
+        storage = (c.c_uint64 * 192)()
+        config = Config(serial_number=123, vendor_id=7, product_code=1, cos_sample_period_ms=0,
+                        major_revision=1, minor_revision=0, mac_id=2, baud_rate=0, mode=1)
         check(stack.dn_device_init(storage, c.c_size_t(c.sizeof(storage)), c.byref(config), 26), "init device")
         cleanup.callback(stack.dn_device_deinit, storage)
         start = monotonic_ns()
@@ -74,7 +87,7 @@ def main():
             check(stack.dn_device_on_time(storage, c.c_uint64((monotonic_ns() - start) // 1_000_000)), "clock")
         def send_device():
             frame, token = Frame(), c.c_uint32()
-            check(stack.dn_device_pending_tx_tagged(storage, c.byref(frame), c.byref(token)), "pending TX")
+            check(stack.dn_device_pending_tx(storage, c.byref(frame), c.byref(token)), "pending TX")
             received = transfer(bus, device, controller, frame)
             tick()
             check(stack.dn_device_tx_complete(storage, token, 1), "TX complete")

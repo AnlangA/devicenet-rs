@@ -15,8 +15,8 @@ static int is_boi(dn_nv_key_t key) {
 
 static int32_t load(void *ctx, dn_nv_key_t key, uint8_t *out, size_t cap, size_t *written) {
     memory_t *m = (memory_t *)ctx;
-    if (!is_boi(key) || cap < 1) return DN_NV_ERROR;
-    if (!m->valid) return DN_NV_NOT_FOUND;
+    if (cap < 1) return DN_NV_ERROR;
+    if (!is_boi(key) || !m->valid) return DN_NV_NOT_FOUND;
     out[0] = m->value;
     *written = 1;
     return DN_NV_OK;
@@ -43,7 +43,7 @@ static int32_t clear_all(void *ctx) {
 static dn_device_storage_t storage = DN_STORAGE_INIT;
 static const dn_nv_callbacks_t nv = { &memory, load, save, clear_all };
 static const dn_device_config_t config = {
-    .abi_version = DN_ABI_VERSION, .serial_number = 1, .vendor_id = 1, .mac_id = 2
+    .serial_number = 1, .vendor_id = 1, .mac_id = 2
 };
 
 int main(void) {
@@ -76,9 +76,9 @@ int main(void) {
     CHECK(written == 1 && stored == 1 && memory.saves == 1);
 
     /* Reset Type 0 retains NV BOI and invalidates stale TX tokens. */
-    CHECK(dn_device_pending_tx_tagged(&storage, &frame, &old) == DN_OK);
-    CHECK(dn_device_reset_with(&storage, DN_RESET_POWER_CYCLE) == DN_OK);
-    CHECK(dn_device_pending_tx_tagged(&storage, &frame, &fresh) == DN_OK && fresh != old);
+    CHECK(dn_device_pending_tx(&storage, &frame, &old) == DN_OK);
+    CHECK(dn_device_reset(&storage, DN_RESET_POWER_CYCLE) == DN_OK);
+    CHECK(dn_device_pending_tx(&storage, &frame, &fresh) == DN_OK && fresh != old);
     CHECK(dn_device_tx_complete(&storage, old, 1) == DN_STATE);
     CHECK(dn_device_tx_complete(&storage, fresh, 1) == DN_OK);
     CHECK(dn_device_tx_complete(&storage, fresh, 1) == DN_STATE);
@@ -87,7 +87,7 @@ int main(void) {
     CHECK(written == 1 && stored == 1);
 
     /* Reset Type 1 clears NV storage and restores BOI = 0. */
-    CHECK(dn_device_reset_with(&storage, DN_RESET_RESTORE_DEFAULTS) == DN_OK);
+    CHECK(dn_device_reset(&storage, DN_RESET_RESTORE_DEFAULTS) == DN_OK);
     CHECK(memory.clears == 1 && memory.valid == 0);
     CHECK(dn_device_dispatch(&storage, &boi, NULL, 0, &stored, 1, &written) == DN_OK);
     CHECK(written == 1 && stored == 0);

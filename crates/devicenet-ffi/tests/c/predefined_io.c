@@ -1,10 +1,11 @@
 /* DeviceNet Vol. 3 Ed. 1.16 §§3-8, 3-10, 3-12, 3-13; CIP Vol. 1
- * Ed. 3.37 §5A-31. Exercise all 5 predefined I/O modes through DN_ABI_VERSION = 2. */
+ * Ed. 3.37 §5A-31. Exercise all 5 predefined I/O modes through the C11 FFI. */
 #include "devicenet.h"
 
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 
 static dn_device_storage_t device = DN_STORAGE_INIT;
+static uint32_t last_tx_token;
 static struct process {
     int16_t flow, setpoint;
     unsigned writes;
@@ -12,7 +13,7 @@ static struct process {
 } app;
 
 static const dn_device_config_t config = {
-    .abi_version = DN_ABI_VERSION, .mac_id = 9, .mode = DN_MODE_GROUP2_ONLY,
+    .mac_id = 9, .mode = DN_MODE_GROUP2_ONLY,
     .vendor_id = 0x1234, .serial_number = 1, .major_revision = 1
 };
 
@@ -51,7 +52,7 @@ static int32_t receive(uint16_t id, const uint8_t *bytes, uint8_t length)
 static int pending(uint16_t id, const uint8_t *bytes, uint8_t length)
 {
     dn_can_frame_t frame;
-    if (dn_device_pending_tx(&device, &frame) != DN_OK || frame.id != id || frame.len != length)
+    if (dn_device_pending_tx(&device, &frame, &last_tx_token) != DN_OK || frame.id != id || frame.len != length)
         return 0;
     for (uint8_t i = 0; i < length; ++i)
         if (frame.data[i] != bytes[i])
@@ -61,13 +62,13 @@ static int pending(uint16_t id, const uint8_t *bytes, uint8_t length)
 
 static int take(uint16_t id, const uint8_t *bytes, uint8_t length)
 {
-    return pending(id, bytes, length) && dn_device_tx_result(&device, 1) == DN_OK;
+    return pending(id, bytes, length) && dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK;
 }
 
 static int empty(void)
 {
     dn_can_frame_t frame;
-    return dn_device_pending_tx(&device, &frame) == DN_EMPTY;
+    return dn_device_pending_tx(&device, &frame, NULL) == DN_EMPTY;
 }
 
 static int set_word(uint8_t instance, uint8_t attribute, uint16_t value)
@@ -119,7 +120,10 @@ static int strobed(void)
     CHECK(receive(0x448, bitmap, 8) == DN_OK && empty()); /* wrong controller */
     CHECK(receive(0x408, bitmap, 8) == DN_OK);
     CHECK(receive(0x408, bitmap, 8) == DN_BUSY);
-    CHECK(dn_device_tx_result(&device, 0) == DN_OK);
+    dn_can_frame_t retry_frame;
+    uint32_t retry_tok = 0;
+    CHECK(dn_device_pending_tx(&device, &retry_frame, &retry_tok) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, retry_tok, 0) == DN_OK);
     CHECK(receive(0x408, bitmap, 7) == DN_OK);
     CHECK(take(0x389, image, sizeof(image)));
     CHECK(receive(0x408, NULL, 0) == DN_OK);

@@ -37,15 +37,16 @@ static uint8_t apply_outputs(void *ctx, const dn_int_output_update_t *update)
 static int exchange(void)
 {
     dn_can_frame_t frame;
+    uint32_t token = 0;
     int32_t status;
     CHECK(dn_group2_pending_tx(&client, &frame) == DN_OK);
     CHECK(dn_group2_tx_result(&client, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, &frame) == DN_OK);
-    status = dn_device_pending_tx(&device, &frame);
+    status = dn_device_pending_tx(&device, &frame, &token);
     if (status == DN_EMPTY)
         return 0;
     CHECK(status == DN_OK);
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, token, 1) == DN_OK);
     CHECK(dn_group2_on_frame(&client, &frame) == DN_OK);
     return 0;
 }
@@ -54,7 +55,7 @@ int main(void)
 {
     static struct process process;
     const dn_device_config_t config = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 2, .vendor_id = 0x1234,
+        .mac_id = 2, .vendor_id = 0x1234,
         .product_code = 1, .major_revision = 1, .serial_number = 123,
     };
     const dn_mfc_callbacks_t callbacks = {
@@ -70,14 +71,15 @@ int main(void)
     uint8_t buf[DN_SESSION_EXPLICIT_CAP];
     dn_group2_result_t result;
     dn_can_frame_t frame;
+    uint32_t token = 0;
     uint64_t now = 0;
     uint8_t state;
 
     CHECK(dn_mfc_init(&device, sizeof device, &config, &callbacks, sizeof callbacks) == DN_OK);
     /* Vol. 3 Ed. 1.16 §2-3. There are no other nodes claiming MAC 2. */
     for (unsigned check = 0; check < 2; ++check) {
-        CHECK(dn_device_pending_tx(&device, &frame) == DN_OK && frame.id == 0x417);
-        CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+        CHECK(dn_device_pending_tx(&device, &frame, &token) == DN_OK && frame.id == 0x417);
+        CHECK(dn_device_tx_complete(&device, token, 1) == DN_OK);
         CHECK(dn_device_next_deadline(&device, &now) == DN_OK);
         CHECK(dn_device_on_time(&device, now) == DN_OK);
     }
@@ -85,7 +87,7 @@ int main(void)
 
     /* The adapter has already admitted the scanner's MAC 1. §3-15.1
      * admission sends two UCMM Open requests before Group 2 allocation. */
-    CHECK(dn_group2_init(&client, sizeof client, DN_ABI_VERSION, 1, 2) == DN_OK);
+    CHECK(dn_group2_init(&client, sizeof client, 1, 2) == DN_OK);
     CHECK(dn_group2_on_time(&client, now) == DN_OK);
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         CHECK(dn_group2_pending_tx(&client, &frame) == DN_OK && frame.id == 0x781);

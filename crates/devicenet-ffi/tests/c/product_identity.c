@@ -44,7 +44,7 @@ static int test_generic(void) {
     static dn_device_storage_t device = DN_STORAGE_INIT;
     identity_state_t st = {0};
     dn_device_config_t config = {
-        .abi_version = DN_ABI_VERSION, .serial_number = 0x44332211, .vendor_id = 7,
+        .serial_number = 0x44332211, .vendor_id = 7,
         .product_code = 23, .major_revision = 1, .minor_revision = 2, .mac_id = 3
     };
     dn_product_callbacks_t cb = {&st, status, reset};
@@ -65,7 +65,7 @@ static int test_generic(void) {
           st.status_reads == 1);
 
     req.has_attribute = 1; req.attribute_id = 5; req.service = 0x10;
-    CHECK(dn_device_dispatch(&device, &req, NULL, 0, NULL, 0, &written) == 0x0e &&
+    CHECK(dn_device_dispatch(&device, &req, NULL, 0, NULL, 0, &written) == 0x08 &&
           st.status_reads == 1);
 
     req.has_attribute = 0; req.service = 5;
@@ -93,7 +93,7 @@ static int test_mfc(void) {
     static dn_device_storage_t device = DN_STORAGE_INIT;
     identity_state_t st = {0};
     dn_device_config_t config = {
-        .abi_version = DN_ABI_VERSION, .serial_number = 0x11223344, .vendor_id = 9,
+        .serial_number = 0x11223344, .vendor_id = 9,
         .product_code = 42, .major_revision = 2, .minor_revision = 5, .mac_id = 4
     };
     dn_mfc_callbacks_t mfc_cb = {

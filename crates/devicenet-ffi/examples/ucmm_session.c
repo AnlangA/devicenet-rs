@@ -12,11 +12,12 @@ static int exchange(dn_can_frame_t *sent, uint8_t *buf, uint16_t cap,
                     dn_ucmm_result_t *result, int32_t expected_status)
 {
     dn_can_frame_t reply;
+    uint32_t token = 0;
     CHECK(dn_ucmm_pending_tx(&client, sent) == DN_OK);
     CHECK(dn_ucmm_tx_result(&client, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, sent) == DN_OK);
-    CHECK(dn_device_pending_tx(&device, &reply) == DN_OK);
-    CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+    CHECK(dn_device_pending_tx(&device, &reply, &token) == DN_OK);
+    CHECK(dn_device_tx_complete(&device, token, 1) == DN_OK);
     CHECK(dn_ucmm_on_frame(&client, &reply) == DN_OK);
     CHECK(dn_ucmm_take_result(&client, buf, cap, result) == DN_OK &&
           result->status == expected_status);
@@ -26,7 +27,7 @@ static int exchange(dn_can_frame_t *sent, uint8_t *buf, uint16_t cap,
 static int run_session(int wide_paths)
 {
     const dn_device_config_t config = {
-        .abi_version = DN_ABI_VERSION, .mode = DN_MODE_UCMM, .mac_id = 12,
+        .mode = DN_MODE_UCMM, .mac_id = 12,
         .vendor_id = 0x1234, .product_code = 3, .serial_number = 0x12345678,
         .major_revision = 1,
     };
@@ -41,6 +42,7 @@ static int run_session(int wide_paths)
     uint8_t buf[DN_SESSION_EXPLICIT_CAP];
     dn_can_frame_t sent;
     dn_ucmm_result_t result;
+    uint32_t token = 0;
     uint64_t now = 0;
     uint8_t state;
     uint16_t instance;
@@ -53,8 +55,8 @@ static int run_session(int wide_paths)
         CHECK(dn_device_set_ucmm_body_formats(&device, 0x80) == 0x20);
     }
     for (unsigned check = 0; check < 2; ++check) {
-        CHECK(dn_device_pending_tx(&device, &sent) == DN_OK && sent.id == 0x467);
-        CHECK(dn_device_tx_result(&device, 1) == DN_OK);
+        CHECK(dn_device_pending_tx(&device, &sent, &token) == DN_OK && sent.id == 0x467);
+        CHECK(dn_device_tx_complete(&device, token, 1) == DN_OK);
         CHECK(dn_device_next_deadline(&device, &now) == DN_OK);
         CHECK(dn_device_on_time(&device, now) == DN_OK);
     }
@@ -62,7 +64,7 @@ static int run_session(int wide_paths)
 
     /* Local MAC 3 is admitted. Reserve its Group 3 message ID 3 for this
      * connection (Vol. 3 Ed. 1.16 §§2-7.2, 2-7.3, 3-3). */
-    CHECK(dn_ucmm_init(&client, sizeof client, DN_ABI_VERSION, 3, 12, 3) == DN_OK);
+    CHECK(dn_ucmm_init(&client, sizeof client, 3, 12, 3, 3) == DN_OK);
     CHECK(dn_ucmm_on_time(&client, now) == DN_OK);
     CHECK(exchange(&sent, buf, sizeof buf, &result, DN_OK) == 0);
     CHECK(sent.id == 0x783 && sent.data[1] == 0x4b && sent.data[3] == 0x33);

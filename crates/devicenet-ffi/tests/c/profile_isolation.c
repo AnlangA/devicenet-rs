@@ -1,4 +1,4 @@
-/* Simultaneous multi-instance MFC + EMFC callback & context isolation test (DN_ABI_VERSION = 2).
+/* Simultaneous multi-instance MFC + EMFC callback & context isolation test.
  * Verifies two concurrent profile devices keep completely independent ctx pointers,
  * callbacks, product info, and state machines when interleaved on CAN frames & dispatch.
  */
@@ -73,24 +73,25 @@ static void emfc_reset(void *ctx, uint8_t reset_type) {
 
 static int bring_online_poll(dn_device_storage_t *dev, uint8_t mac) {
     dn_can_frame_t tx;
+    uint32_t tok = 0;
     uint16_t dup_id = (uint16_t)((0x407u) | ((uint16_t)mac << 3));
     uint16_t alloc_id = (uint16_t)((0x406u) | ((uint16_t)mac << 3));
     uint16_t exp_id = (uint16_t)((0x404u) | ((uint16_t)mac << 3));
     uint16_t rsp_id = (uint16_t)((0x403u) | ((uint16_t)mac << 3));
     CHECK(dn_device_on_time(dev, 0) == DN_OK);
     for (int i = 0; i < 2; ++i) {
-        CHECK(dn_device_pending_tx(dev, &tx) == DN_OK && tx.id == dup_id);
-        CHECK(dn_device_tx_result(dev, 1) == DN_OK);
+        CHECK(dn_device_pending_tx(dev, &tx, &tok) == DN_OK && tx.id == dup_id);
+        CHECK(dn_device_tx_complete(dev, tok, 1) == DN_OK);
         CHECK(dn_device_on_time(dev, (uint64_t)(i + 1) * 1000u) == DN_OK);
     }
     const dn_can_frame_t alloc = {alloc_id, 6, {1, 0x4b, 3, 1, 3, 1}};
     CHECK(dn_device_on_frame(dev, &alloc) == DN_OK);
-    CHECK(dn_device_pending_tx(dev, &tx) == DN_OK && tx.id == rsp_id);
-    CHECK(dn_device_tx_result(dev, 1) == DN_OK);
+    CHECK(dn_device_pending_tx(dev, &tx, &tok) == DN_OK && tx.id == rsp_id);
+    CHECK(dn_device_tx_complete(dev, tok, 1) == DN_OK);
     const dn_can_frame_t set_epr = {exp_id, 7, {1, 0x10, 5, 2, 9, 100, 0}};
     CHECK(dn_device_on_frame(dev, &set_epr) == DN_OK);
-    CHECK(dn_device_pending_tx(dev, &tx) == DN_OK && tx.id == rsp_id);
-    CHECK(dn_device_tx_result(dev, 1) == DN_OK);
+    CHECK(dn_device_pending_tx(dev, &tx, &tok) == DN_OK && tx.id == rsp_id);
+    CHECK(dn_device_tx_complete(dev, tok, 1) == DN_OK);
     return 0;
 }
 
@@ -101,10 +102,10 @@ int main(void) {
     slot_ctx_t emfc_ctx = {.magic = 0x33334444u, .flow = 222, .setpoint = 20, .pressure = 777};
 
     const dn_device_config_t mfc_cfg = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 2, .vendor_id = 0x1111, .serial_number = 1,
+        .mac_id = 2, .vendor_id = 0x1111, .serial_number = 1,
     };
     const dn_device_config_t emfc_cfg = {
-        .abi_version = DN_ABI_VERSION, .mac_id = 3, .vendor_id = 0x2222, .serial_number = 2,
+        .mac_id = 3, .vendor_id = 0x2222, .serial_number = 2,
     };
     const dn_mfc_callbacks_t mfc_cb = {
         .ctx = &mfc_ctx,
@@ -124,8 +125,8 @@ int main(void) {
     CHECK(dn_emfc_init(&emfc_dev, sizeof emfc_dev, &emfc_cfg, &emfc_cb, sizeof emfc_cb) == DN_OK);
     CHECK(dn_device_set_product_info(&mfc_dev, (const uint8_t *)"MFC-A", 5, NULL, 0) == DN_OK);
     CHECK(dn_device_set_product_info(&emfc_dev, (const uint8_t *)"EMFC-B", 6, NULL, 0) == DN_OK);
-    CHECK(dn_device_select_poll(&mfc_dev, 2, 7) == DN_OK);
-    CHECK(dn_device_select_poll(&emfc_dev, 21, 7) == DN_OK);
+    CHECK(dn_device_select_predefined(&mfc_dev, DN_CONNECTION_POLL, 2, 7) == DN_OK);
+    CHECK(dn_device_select_predefined(&emfc_dev, DN_CONNECTION_POLL, 21, 7) == DN_OK);
 
     if (bring_online_poll(&mfc_dev, 2) != 0) return __LINE__;
     if (bring_online_poll(&emfc_dev, 3) != 0) return __LINE__;
@@ -134,18 +135,19 @@ int main(void) {
     const dn_can_frame_t poll_mfc = {0x415, 2, {0x34, 0x12}};
     const dn_can_frame_t poll_emfc = {0x41d, 2, {0x78, 0x05}};
     dn_can_frame_t tx;
+    uint32_t tok = 0;
 
     CHECK(dn_device_on_frame(&mfc_dev, &poll_mfc) == DN_OK);
     CHECK(dn_device_on_frame(&emfc_dev, &poll_emfc) == DN_OK);
     CHECK(mfc_ctx.setpoint == 0x1234 && emfc_ctx.setpoint == 0x0578);
 
-    CHECK(dn_device_pending_tx(&mfc_dev, &tx) == DN_OK && tx.id == 0x3c2 && tx.len == 3 &&
+    CHECK(dn_device_pending_tx(&mfc_dev, &tx, &tok) == DN_OK && tx.id == 0x3c2 && tx.len == 3 &&
           tx.data[0] == 1 && tx.data[1] == 111 && tx.data[2] == 0);
-    CHECK(dn_device_tx_result(&mfc_dev, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&mfc_dev, tok, 1) == DN_OK);
 
-    CHECK(dn_device_pending_tx(&emfc_dev, &tx) == DN_OK && tx.id == 0x3c3 && tx.len == 7 &&
+    CHECK(dn_device_pending_tx(&emfc_dev, &tx, &tok) == DN_OK && tx.id == 0x3c3 && tx.len == 7 &&
           tx.data[0] == 2 && tx.data[1] == 222 && tx.data[3] == 0x09 && tx.data[4] == 0x03);
-    CHECK(dn_device_tx_result(&emfc_dev, 1) == DN_OK);
+    CHECK(dn_device_tx_complete(&emfc_dev, tok, 1) == DN_OK);
 
     /* Independent Identity Reset on EMFC only touches emfc_ctx */
     const dn_request_t reset_req = {1, 1, 0, 5, 0};

@@ -2,13 +2,12 @@
 
 use core::{mem::MaybeUninit, ptr};
 use devicenet_ffi::{
-    DN_ABI_VERSION, DN_INVALID, DN_OK, DN_STATE, DnDeviceConfig, DnDeviceStorage, dn_device_deinit,
+    DN_INVALID, DN_OK, DN_STATE, DnDeviceConfig, DnDeviceStorage, DnSwitchConfig, dn_device_deinit,
     dn_device_init, dn_device_predefined_capability,
 };
 
 fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
     let config = DnDeviceConfig {
-        abi_version: DN_ABI_VERSION,
         serial_number: 1,
         vendor_id: 2,
         product_code: 3,
@@ -18,6 +17,7 @@ fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
         mac_id: 4,
         baud_rate: 0,
         mode,
+        switches: DnSwitchConfig::default(),
     };
     let status = unsafe {
         dn_device_init(
