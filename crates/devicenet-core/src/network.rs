@@ -1,5 +1,8 @@
 //! Single-port network access, without QuickConnect (DeviceNet Vol. 3 Ed. 1.16 §2-3).
 
+use crate::protocol::can_id::{
+    DUP_MAC_FRAME_LEN, DUP_MAC_RESPONSE_BIT, GROUP2_DUP_MAC_BASE, MAC_SHIFT,
+};
 use crate::{CanFrame, MacId, Node, ReceiveBusy, TaggedNode};
 
 const DUPLICATE_WAIT_MS: u64 = 1_000;
@@ -60,6 +63,12 @@ impl NetworkAccess {
     /// driver-owned network transmission before replacing it with a new check.
     pub fn set_identity(&mut self, vendor: u16, serial: u32) {
         self.identity = Some((vendor, serial));
+        self.reset();
+    }
+
+    /// Updates the local MAC ID and restarts duplicate MAC ID admission.
+    pub fn set_mac(&mut self, mac: MacId) {
+        self.mac = mac;
         self.reset();
     }
 
@@ -139,9 +148,9 @@ impl NetworkAccess {
             return Ok(false);
         }
         let data = frame.data();
-        if data.len() == 7 {
+        if data.len() == DUP_MAC_FRAME_LEN {
             match self.access {
-                Access::Online if data[0] & 0x80 == 0 => {
+                Access::Online if data[0] & DUP_MAC_RESPONSE_BIT == 0 => {
                     if self.pending.is_some() {
                         return Err(ReceiveBusy);
                     }
@@ -162,13 +171,13 @@ impl NetworkAccess {
     }
 
     fn identifier(&self) -> u16 {
-        0x407 | (u16::from(self.mac.get()) << 3)
+        GROUP2_DUP_MAC_BASE | (u16::from(self.mac.get()) << MAC_SHIFT)
     }
 
     fn duplicate_frame(&self, response: bool) -> Option<CanFrame> {
         let (vendor, serial) = self.identity?;
-        let mut bytes = [0; 7];
-        bytes[0] = if response { 0x80 } else { 0 };
+        let mut bytes = [0; DUP_MAC_FRAME_LEN];
+        bytes[0] = if response { DUP_MAC_RESPONSE_BIT } else { 0 };
         bytes[1..3].copy_from_slice(&vendor.to_le_bytes());
         bytes[3..7].copy_from_slice(&serial.to_le_bytes());
         // The identifier is always 11 bits and a duplicate check is exactly 7 bytes.

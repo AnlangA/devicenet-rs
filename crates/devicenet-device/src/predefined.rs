@@ -3,9 +3,10 @@
 use crate::objects::{GET, SET, write_value as emit};
 use crate::{PollConfig, PredefinedConnection as Kind};
 use core::num::NonZeroU64;
-use devicenet_core::{
-    CanFrame, CipError, MacId, ObjectDictionary, Request, encode_padded_epath,
+use devicenet_core::protocol::{
+    additional_status, attr, can_id, class_id, connection, epath, identity_status,
 };
+use devicenet_core::{CanFrame, CipError, MacId, ObjectDictionary, Request, encode_padded_epath};
 
 const EXPLICIT: u8 = Kind::Explicit as u8;
 const POLL: u8 = Kind::Poll as u8;
@@ -16,21 +17,51 @@ const MULTICAST_POLL: u8 = Kind::MulticastPoll as u8;
 const CHANGE: u8 = Kind::ChangeOfState as u8;
 const CYCLIC: u8 = Kind::Cyclic as u8;
 const EVENT: u8 = CHANGE | CYCLIC;
-const SUPPRESS_ACK: u8 = 0x40;
+const SUPPRESS_ACK: u8 = connection::ALLOC_SUPPRESS_ACK;
+const BASIC_CHOICES_MASK: u8 = connection::ALLOC_BASIC_MASK;
+#[cfg(any(feature = "cos", feature = "cyclic"))]
+const TRIGGER_EVENT_COS_BIT: u8 = 0x10;
+#[cfg(any(feature = "cos", feature = "cyclic"))]
+const TRIGGER_CLASS_0: u8 = 0;
+#[cfg(any(feature = "cos", feature = "cyclic"))]
+const TRIGGER_CLASS_3: u8 = 3;
+#[cfg(any(feature = "cos", feature = "cyclic"))]
+const TRIGGER_EVENT_BASE_MASK: u8 = 0x80;
+#[cfg(feature = "multicast-poll")]
+const MULTICAST_ID_MASK: u16 = 0x01F8;
+#[cfg(feature = "multicast-poll")]
+const MULTICAST_ID_MATCH_MASK: u16 = 0x607;
+#[cfg(feature = "multicast-poll")]
+const MULTICAST_GROUP2_MSG1_BASE: u16 = can_id::GROUP2_BASE | can_id::GROUP2_MSG_MULTICAST_CMD;
+const MAX_BIT_STROBE_INPUT_BYTES: u8 = can_id::MAX_DLC as u8;
 
-const DEFAULT_EPR_MS: u16 = 2_500;
-const PRE_CONSUMPTION_MS: u64 = 10_000;
-const WATCHDOG_MULTIPLIER: u64 = 4;
-const ACK_HANDLER_PATH: [u8; 4] = [0x20, 0x2b, 0x24, 1];
+const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
+const PRE_CONSUMPTION_MS: u64 = connection::PRE_CONSUMPTION_MS;
+const WATCHDOG_MULTIPLIER: u64 = connection::WATCHDOG_MULTIPLIER;
+const ACK_HANDLER_PATH: [u8; 4] = [
+    epath::LOGICAL_CLASS_8,
+    class_id::ACK_HANDLER as u8,
+    epath::LOGICAL_INSTANCE_8,
+    1,
+];
+const INSTANCE_POLL: u16 = connection::INSTANCE_POLL;
+const ATTR_EXPECTED_PACKET_RATE: u16 = attr::connection::EXPECTED_PACKET_RATE;
+const ATTR_WATCHDOG_TIMEOUT_ACTION: u16 = attr::connection::WATCHDOG_TIMEOUT_ACTION;
+const ATTR_PRODUCTION_INHIBIT_TIME: u16 = attr::connection::PRODUCED_INHIBIT_TIME;
+const WTA_MAX_ACTION: u8 = connection::WTA_MAX_IO_ACTION;
+const OBJ_ERR_NONE: u8 = additional_status::NONE;
+#[cfg(feature = "multicast-poll")]
+const OBJ_ERR_MULTICAST_NO_CID: u8 = additional_status::MULTICAST_NO_CID;
+const OBJ_ERR_PIT_EXCEEDS_EPR: u8 = additional_status::PIT_EXCEEDS_EPR;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum State {
-    Absent = 0,
-    Configuring = 1,
-    Established = 3,
-    TimedOut = 4,
-    Deferred = 5,
+    Absent = connection::State::Absent as u8,
+    Configuring = connection::State::Configuring as u8,
+    Established = connection::State::Established as u8,
+    TimedOut = connection::State::TimedOut as u8,
+    Deferred = connection::State::Deferred as u8,
 }
 
 #[derive(Clone, Copy)]
@@ -73,8 +104,8 @@ impl Endpoint {
             return;
         }
         match self.action {
-            1 => *self = Self::new(0, 0), // Auto Delete
-            2 => self.arm(now, false),    // Auto Reset
+            connection::WTA_AUTO_DELETE => *self = Self::new(0, 0),
+            connection::WTA_AUTO_RESET => self.arm(now, false),
             _ => {
                 self.state = State::TimedOut;
                 self.deadline = None;
@@ -97,7 +128,7 @@ impl IoEndpoint {
             connection: Endpoint::new(0, 0),
             trigger: 0,
             pit: 0,
-            consumed_id: 0xffff,
+            consumed_id: can_id::UNASSIGNED,
         }
     }
 
@@ -131,7 +162,9 @@ impl IoEndpoint {
 enum Instance2Owner {
     Poll,
     #[cfg(any(feature = "cos", feature = "cyclic"))]
-    EventCompanion { ack_suppressed: bool },
+    EventCompanion {
+        ack_suppressed: bool,
+    },
 }
 
 /// Single source of truth for Connection Instance 2 (Poll or COS/Cyclic companion consumer).
@@ -233,7 +266,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         Self {
             owner: None,
             dynamic_parent: false,
-            explicit: Endpoint::new(DEFAULT_EPR_MS, 1),
+            explicit: Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE),
             #[cfg(feature = "poll")]
             poll_config: None,
             instance2: IoSlot::new(),
@@ -268,7 +301,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn reset(&mut self) {
         self.owner = None;
         self.dynamic_parent = false;
-        self.explicit = Endpoint::new(DEFAULT_EPR_MS, 1);
+        self.explicit = Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE);
         self.instance2.reset();
         #[cfg(feature = "bit-strobe")]
         {
@@ -305,14 +338,14 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     pub(crate) fn instance_present(&self, instance: u16) -> bool {
         match instance {
-            1 => self.explicit_available(),
-            2 => self.instance2.endpoint.is_present(),
+            connection::INSTANCE_EXPLICIT => self.explicit_available(),
+            connection::INSTANCE_POLL => self.instance2.endpoint.is_present(),
             #[cfg(feature = "bit-strobe")]
-            3 => self.strobe.is_present(),
+            connection::INSTANCE_BIT_STROBE => self.strobe.is_present(),
             #[cfg(any(feature = "cos", feature = "cyclic"))]
-            4 => self.producer_ep.is_present(),
+            connection::INSTANCE_COS_CYCLIC => self.producer_ep.is_present(),
             #[cfg(feature = "multicast-poll")]
-            5 => self.multicast.is_present(),
+            connection::INSTANCE_MULTICAST_POLL => self.multicast.is_present(),
             _ => false,
         }
     }
@@ -320,7 +353,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn instance_stats(&self) -> (u16, u16) {
         let mut max_id = 0u16;
         let mut count = 0u16;
-        for id in 1..=5u16 {
+        for id in connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL {
             if self.instance_present(id) {
                 max_id = id;
                 count += 1;
@@ -420,7 +453,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     pub(crate) fn capacity_slots(&self) -> u16 {
         let choices = self.supported_choices();
-        let slots = (choices & 0x0f).count_ones() + u32::from(choices & EVENT != 0);
+        let slots = (choices & BASIC_CHOICES_MASK).count_ones() + u32::from(choices & EVENT != 0);
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         let slots = slots
             + u32::from(
@@ -438,7 +471,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn allocation_information(&self) -> [u8; 2] {
         [
             self.allocation(),
-            self.owner.map_or(0xff, MacId::get),
+            self.owner.map_or(additional_status::NONE, MacId::get),
         ]
     }
 
@@ -450,7 +483,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             || usize::from(mapping.output_size) > IO_CAP
             || mapping.input_size != 0 && mapping.input_instance == 0
             || mapping.output_size != 0 && mapping.output_instance == 0
-            || kind == Kind::BitStrobe && (mapping.input_size > 8 || mapping.output_size > 1)
+            || kind == Kind::BitStrobe
+                && (mapping.input_size > MAX_BIT_STROBE_INPUT_BYTES || mapping.output_size > 1)
         {
             return Err(CipError::InvalidParameter);
         }
@@ -537,7 +571,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     fn effective_mapping(&self, instance: u16) -> Option<PollConfig> {
         match instance {
-            2 => match self.instance2.owner? {
+            connection::INSTANCE_POLL => match self.instance2.owner? {
                 #[cfg(feature = "poll")]
                 Instance2Owner::Poll => self.poll_config,
                 #[cfg(not(feature = "poll"))]
@@ -556,9 +590,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
             },
             #[cfg(feature = "bit-strobe")]
-            3 => self.strobe_config,
+            connection::INSTANCE_BIT_STROBE => self.strobe_config,
             #[cfg(any(feature = "cos", feature = "cyclic"))]
-            4 => {
+            connection::INSTANCE_COS_CYCLIC => {
                 let mut map = self.event_config(self.producer_kind?)?;
                 let ack = if self.producer_ack_suppressed {
                     None
@@ -570,7 +604,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 Some(map)
             }
             #[cfg(feature = "multicast-poll")]
-            5 => self.multicast_config,
+            connection::INSTANCE_MULTICAST_POLL => self.multicast_config,
             _ => None,
         }
     }
@@ -582,6 +616,46 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         self.effective_mapping(instance)
     }
 
+    pub(crate) fn poll_is_configuring(&self) -> bool {
+        self.instance_present(INSTANCE_POLL)
+            && self.instance2.endpoint.connection.state == State::Configuring
+    }
+
+    pub(crate) fn update_poll_endpoint(
+        &mut self,
+        producing: bool,
+        instance: u16,
+        size: u8,
+    ) -> Result<(), CipError> {
+        if !self.instance_present(INSTANCE_POLL) {
+            return Err(CipError::ObjectDoesNotExist);
+        }
+        if self.instance2.endpoint.connection.state != State::Configuring {
+            return Err(CipError::ObjectStateConflict);
+        }
+        if usize::from(size) > IO_CAP || (size != 0 && instance == 0) {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        #[cfg(feature = "poll")]
+        let Some(cfg) = self.poll_config.as_mut() else {
+            return Err(CipError::ObjectDoesNotExist);
+        };
+        #[cfg(not(feature = "poll"))]
+        return Err(CipError::ObjectDoesNotExist);
+
+        #[cfg(feature = "poll")]
+        {
+            if producing {
+                cfg.input_instance = instance;
+                cfg.input_size = size;
+            } else {
+                cfg.output_instance = instance;
+                cfg.output_size = size;
+            }
+            Ok(())
+        }
+    }
+
     pub(crate) fn allocation_request(
         &mut self,
         data: &[u8],
@@ -591,12 +665,19 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let [choice, allocator] = *data else {
             return Err(length_status(data.len(), 2));
         };
-        let allocator = MacId::new(allocator).ok_or((0x20, 0xff))?;
+        let allocator = MacId::new(allocator)
+            .ok_or((CipError::InvalidParameter.code(), additional_status::NONE))?;
         if self.owner.is_some_and(|owner| owner != allocator) {
-            return Err((0x0c, 1));
+            return Err((
+                CipError::ObjectStateConflict.code(),
+                additional_status::INVALID_ALLOCATION_CHOICE,
+            ));
         }
         if choice & SUPPRESS_ACK != 0 && choice & EVENT == 0 {
-            return Err((0x09, 2));
+            return Err((
+                CipError::InvalidAttributeValue.code(),
+                additional_status::INVALID_PORT,
+            ));
         }
         check_choice(choice, self.supported_choices())?;
 
@@ -605,7 +686,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         #[cfg(not(any(feature = "cos", feature = "cyclic")))]
         let present_event = 0u8;
         if (choice | present_event) & EVENT == EVENT {
-            return Err((0x09, 2));
+            return Err((
+                CipError::InvalidAttributeValue.code(),
+                additional_status::INVALID_PORT,
+            ));
         }
 
         // Symmetric Poll vs COS/Cyclic Instance 2 conflict rules:
@@ -616,7 +700,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             && self.instance2.endpoint.is_present()
             && self.instance2.owner != Some(Instance2Owner::Poll)
         {
-            return Err((0x02, 4));
+            return Err((
+                CipError::ResourceUnavailable.code(),
+                additional_status::COOLDOWN,
+            ));
         }
 
         #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -628,7 +715,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             };
             let need = self.event_needs_companion(kind, choice & SUPPRESS_ACK != 0);
             if need && self.instance2.endpoint.is_present() {
-                return Err((0x02, 4));
+                return Err((
+                    CipError::ResourceUnavailable.code(),
+                    additional_status::COOLDOWN,
+                ));
             }
             need
         } else {
@@ -638,20 +728,26 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if choice & self.allocation() & !SUPPRESS_ACK != 0
             || (choice & EXPLICIT != 0 && self.explicit_available())
         {
-            return Err((0x0b, 2));
+            return Err((
+                CipError::AlreadyInRequestedMode.code(),
+                additional_status::INVALID_RELEASE_CHOICE,
+            ));
         }
         if choice & EXPLICIT == 0
             && !self.explicit_available()
             && !dynamic_parent
             && !self.dynamic_parent
         {
-            return Err((0x09, 2));
+            return Err((
+                CipError::InvalidAttributeValue.code(),
+                additional_status::INVALID_PORT,
+            ));
         }
 
         // Commit all allocations atomically.
         self.owner = Some(allocator);
         if choice & EXPLICIT != 0 {
-            self.explicit = Endpoint::new(DEFAULT_EPR_MS, 1);
+            self.explicit = Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE);
             self.explicit.state = State::Established;
             self.explicit.arm(now, true);
             self.dynamic_parent = false;
@@ -660,17 +756,19 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
 
         if choice & POLL != 0 {
-            self.instance2.allocate(Instance2Owner::Poll, 0x83);
+            self.instance2
+                .allocate(Instance2Owner::Poll, connection::TRANSPORT_EXPLICIT_SERVER);
         }
 
         #[cfg(feature = "bit-strobe")]
         if choice & BIT_STROBE != 0 {
-            self.strobe.allocate(0x83);
+            self.strobe.allocate(connection::TRANSPORT_EXPLICIT_SERVER);
         }
 
         #[cfg(feature = "multicast-poll")]
         if choice & MULTICAST_POLL != 0 {
-            self.multicast.allocate(0x83);
+            self.multicast
+                .allocate(connection::TRANSPORT_EXPLICIT_SERVER);
             self.multicast_io.reset();
         }
 
@@ -678,14 +776,26 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if choice & EVENT != 0 {
             let cos = choice & CHANGE != 0;
             let ack_suppressed = choice & SUPPRESS_ACK != 0;
-            self.producer_kind = Some(if cos { Kind::ChangeOfState } else { Kind::Cyclic });
+            self.producer_kind = Some(if cos {
+                Kind::ChangeOfState
+            } else {
+                Kind::Cyclic
+            });
             self.producer_ack_suppressed = ack_suppressed;
-            let class = if ack_suppressed { 0 } else { 3 };
-            self.producer_ep.allocate(if cos { 0x10 | class } else { class });
+            let class = if ack_suppressed {
+                TRIGGER_CLASS_0
+            } else {
+                TRIGGER_CLASS_3
+            };
+            self.producer_ep.allocate(if cos {
+                TRIGGER_EVENT_COS_BIT | class
+            } else {
+                class
+            });
             if choice & POLL == 0 && companion {
                 self.instance2.allocate(
                     Instance2Owner::EventCompanion { ack_suppressed },
-                    0x80 | class,
+                    TRIGGER_EVENT_BASE_MASK | class,
                 );
             }
         }
@@ -699,10 +809,13 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         };
         check_choice(choice, self.supported_choices() & !SUPPRESS_ACK)?;
         if choice & !self.present() != 0 {
-            return Err((0x0b, 2));
+            return Err((
+                CipError::AlreadyInRequestedMode.code(),
+                additional_status::INVALID_RELEASE_CHOICE,
+            ));
         }
         if choice & EXPLICIT != 0 {
-            self.explicit = Endpoint::new(DEFAULT_EPR_MS, 1);
+            self.explicit = Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE);
         }
         if choice & POLL != 0 && self.instance2.owner == Some(Instance2Owner::Poll) {
             self.instance2.reset();
@@ -742,8 +855,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             return Err(CipError::ObjectDoesNotExist);
         }
         match instance {
-            1 => self.explicit = Endpoint::new(DEFAULT_EPR_MS, 1),
-            2 => {
+            connection::INSTANCE_EXPLICIT => {
+                self.explicit = Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE);
+            }
+            connection::INSTANCE_POLL => {
                 self.instance2.reset();
                 #[cfg(any(feature = "cos", feature = "cyclic"))]
                 if !self.producer_ep.is_present() {
@@ -752,9 +867,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
             }
             #[cfg(feature = "bit-strobe")]
-            3 => self.strobe = IoEndpoint::new(),
+            connection::INSTANCE_BIT_STROBE => self.strobe = IoEndpoint::new(),
             #[cfg(any(feature = "cos", feature = "cyclic"))]
-            4 => {
+            connection::INSTANCE_COS_CYCLIC => {
                 self.producer_ep = IoEndpoint::new();
                 self.producer.reset();
                 if !matches!(
@@ -767,7 +882,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
             }
             #[cfg(feature = "multicast-poll")]
-            5 => {
+            connection::INSTANCE_MULTICAST_POLL => {
                 self.multicast = IoEndpoint::new();
                 self.multicast_io.reset();
             }
@@ -884,11 +999,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             .next_deadline()
             .is_some_and(|deadline| now >= deadline)
         {
-            if self.explicit.action == 3 && self.has_established_io() {
+            if self.explicit.action == connection::WTA_DEFERRED_DELETE && self.has_established_io()
+            {
                 self.explicit.state = State::Deferred;
                 self.explicit.deadline = None;
             } else {
-                self.explicit = Endpoint::new(DEFAULT_EPR_MS, 1);
+                self.explicit = Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE);
             }
         }
         self.reap();
@@ -897,7 +1013,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn io_bindings(&self) -> Bindings {
         let mut bindings = Bindings::default();
         if self.instance2.endpoint.is_established()
-            && let Some(map) = self.effective_mapping(2)
+            && let Some(map) = self.effective_mapping(connection::INSTANCE_POLL)
         {
             bindings.0[0] = Some(assembly_pair(map));
         }
@@ -910,7 +1026,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         if self.producer_ep.is_established()
             && let Some(kind) = self.producer_kind
-            && let Some(map) = self.effective_mapping(4)
+            && let Some(map) = self.effective_mapping(connection::INSTANCE_COS_CYCLIC)
         {
             let idx = if kind == Kind::ChangeOfState { 2 } else { 3 };
             bindings.0[idx] = Some(assembly_pair(map));
@@ -950,7 +1066,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             s || m || p
         };
         if any_timed_out {
-            return (owned, 2);
+            return (owned, identity_status::EXT_IO_FAULT as u8);
         }
         let bindings = self.io_bindings();
         let kinds = [
@@ -969,11 +1085,11 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         (
             owned,
             if active == 0 {
-                3
+                identity_status::EXT_NO_IO as u8
             } else if active & self.run_bits != 0 {
-                6
+                identity_status::EXT_IO_RUN as u8
             } else {
-                7
+                identity_status::EXT_IO_IDLE as u8
             },
         )
     }
@@ -982,7 +1098,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn multicast_consumed_id(&self) -> Option<u16> {
         #[cfg(feature = "multicast-poll")]
         {
-            (self.multicast.is_present() && self.multicast.consumed_id != 0xffff)
+            (self.multicast.is_present() && self.multicast.consumed_id != can_id::UNASSIGNED)
                 .then_some(self.multicast.consumed_id)
         }
         #[cfg(not(feature = "multicast-poll"))]
@@ -991,12 +1107,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
     }
 
-    pub(crate) fn synchronize_io(&mut self, local: MacId, now: u64, dict: &mut impl ObjectDictionary) {
+    pub(crate) fn synchronize_io(
+        &mut self,
+        local: MacId,
+        now: u64,
+        dict: &mut impl ObjectDictionary,
+    ) {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
             let production = if self.producer_ep.is_established()
                 && let Some(kind) = self.producer_kind
-                && let Some(mapping) = self.effective_mapping(4)
+                && let Some(mapping) = self.effective_mapping(connection::INSTANCE_COS_CYCLIC)
             {
                 Some(crate::cos_cyclic::Production {
                     kind,
@@ -1039,7 +1160,11 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn producer_sent(&mut self, sent: bool, now: u64, dict: &mut impl ObjectDictionary) {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
-            let active = self.producer_ep.is_established().then_some(self.producer_kind).flatten();
+            let active = self
+                .producer_ep
+                .is_established()
+                .then_some(self.producer_kind)
+                .flatten();
             let run = self.producer.completion_run();
             self.producer.tx_result(sent, now);
             if sent && let (Some(kind), Some(run)) = (active, run) {
@@ -1055,12 +1180,15 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     pub(crate) fn next_io_continuation(&mut self, sent_id: u16, local: MacId) -> Option<CanFrame> {
         #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
-        if sent_id == (0x3c0 | u16::from(local.get())) && self.instance2.endpoint.is_established()
+        if sent_id == (can_id::GROUP1_POLL_BASE | u16::from(local.get()))
+            && self.instance2.endpoint.is_established()
         {
             return self.instance2.io.next_response(sent_id);
         }
         #[cfg(feature = "multicast-poll")]
-        if sent_id == (0x300 | u16::from(local.get())) && self.multicast.is_established() {
+        if sent_id == (can_id::GROUP1_MULTICAST_BASE | u16::from(local.get()))
+            && self.multicast.is_established()
+        {
             return self.multicast_io.next_response(sent_id);
         }
         let _ = (sent_id, local);
@@ -1100,17 +1228,20 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let _owner = self.owner?;
 
         #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
-        if frame.id() == (0x405 | (u16::from(local.get()) << 3))
+        if frame.id()
+            == (can_id::GROUP2_POLL_CMD_BASE | (u16::from(local.get()) << can_id::MAC_SHIFT))
             && self.instance2.endpoint.is_established()
-            && let Some(mapping) = self.effective_mapping(2)
+            && let Some(mapping) = self.effective_mapping(connection::INSTANCE_POLL)
         {
             if busy {
                 return Some(Err(devicenet_core::ReceiveBusy));
             }
-            let reply = self
-                .instance2
-                .io
-                .receive(frame, mapping, dict, 0x3c0 | u16::from(local.get()));
+            let reply = self.instance2.io.receive(
+                frame,
+                mapping,
+                dict,
+                can_id::GROUP1_POLL_BASE | u16::from(local.get()),
+            );
             let event = self.instance2.io.event();
             if reply.is_some() {
                 self.instance2.endpoint.connection.arm(now, false);
@@ -1131,24 +1262,25 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
 
         #[cfg(feature = "bit-strobe")]
-        if frame.id() == (0x400 | (u16::from(_owner.get()) << 3))
+        if frame.id() == (can_id::GROUP2_BASE | (u16::from(_owner.get()) << can_id::MAC_SHIFT))
             && self.strobe.is_established()
             && let Some(config) = self.strobe_config
         {
-            if !matches!(frame.data().len(), 0 | 8) {
+            if !matches!(frame.data().len(), 0 | can_id::MAX_DLC) {
                 return Some(Ok(None));
             }
             if busy {
                 return Some(Err(devicenet_core::ReceiveBusy));
             }
             self.strobe.connection.arm(now, false);
-            let reply = crate::predefined_commands::strobe_response(dict, config, local, frame.data());
+            let reply =
+                crate::predefined_commands::strobe_response(dict, config, local, frame.data());
             self.record_io(Kind::BitStrobe, !frame.data().is_empty());
             return Some(Ok(Some(reply)));
         }
 
         #[cfg(feature = "multicast-poll")]
-        if frame.id() & 0x607 == 0x401
+        if frame.id() & MULTICAST_ID_MATCH_MASK == MULTICAST_GROUP2_MSG1_BASE
             && self.multicast.is_established()
             && frame.id() == self.multicast.consumed_id
             && let Some(config) = self.multicast_config
@@ -1160,7 +1292,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 frame,
                 config,
                 dict,
-                0x300 | u16::from(local.get()),
+                can_id::GROUP1_MULTICAST_BASE | u16::from(local.get()),
             );
             let event = self.multicast_io.event();
             if reply.is_some() {
@@ -1177,30 +1309,31 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     }
 
     pub(crate) fn object_error(&self, req: Request<'_>) -> u8 {
-        if req.path.class != 5 || req.service != SET || req.path.attribute != Some(9) {
-            return 0xff;
+        if req.path.class != class_id::CONNECTION
+            || req.service != SET
+            || req.path.attribute != Some(ATTR_EXPECTED_PACKET_RATE)
+        {
+            return OBJ_ERR_NONE;
         }
         let [lo, hi] = *req.data else {
-            return 0xff;
+            return OBJ_ERR_NONE;
         };
         let rate = u16::from_le_bytes([lo, hi]);
         #[cfg(feature = "multicast-poll")]
-        if req.path.instance == 5
+        if req.path.instance == connection::INSTANCE_MULTICAST_POLL
             && self.multicast.is_present()
-            && self.multicast.consumed_id == 0xffff
+            && self.multicast.consumed_id == can_id::UNASSIGNED
         {
-            return 5;
+            return OBJ_ERR_MULTICAST_NO_CID;
         }
-        #[cfg(any(feature = "cos", feature = "cyclic"))]
-        if req.path.instance == 4
-            && self.producer_ep.is_present()
+        if let Some(ep) = self.endpoint_ref(req.path.instance)
+            && ep.is_present()
             && rate != 0
-            && rate < self.producer_ep.pit
+            && rate < ep.pit
         {
-            return 17;
+            return OBJ_ERR_PIT_EXCEEDS_EPR;
         }
-        let _ = rate;
-        0xff
+        OBJ_ERR_NONE
     }
 
     pub(crate) fn dispatch(
@@ -1211,7 +1344,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         out: &mut [u8],
         now: u64,
     ) -> Result<usize, CipError> {
-        if req.path.instance == 1 {
+        if req.path.instance == connection::INSTANCE_EXPLICIT {
             return self.dispatch_explicit_instance(mac, exp_cap, req, out, now);
         }
         if !self.instance_present(req.path.instance) {
@@ -1220,6 +1353,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let mapping = self
             .effective_mapping(req.path.instance)
             .ok_or(CipError::ObjectDoesNotExist)?;
+        if !matches!(req.service, GET | SET) {
+            return Err(CipError::ServiceNotSupported);
+        }
         let attr = req.path.attribute.ok_or(CipError::NotEnoughData)?;
         match req.service {
             GET => {
@@ -1229,12 +1365,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 self.get_io_attr(req.path.instance, mapping, mac, attr, out)
             }
             SET => {
-                if self.object_error(req) != 0xff {
+                if self.object_error(req) != OBJ_ERR_NONE {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 self.set_io_attr(req.path.instance, mapping, attr, req.data, out, now)
             }
-            _ => Err(CipError::ServiceNotSupported),
+            _ => unreachable!("guarded above"),
         }
     }
 
@@ -1249,30 +1385,52 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if !self.explicit_available() {
             return Err(CipError::ObjectDoesNotExist);
         }
+        if !matches!(req.service, GET | SET) {
+            return Err(CipError::ServiceNotSupported);
+        }
         let attr = req.path.attribute.ok_or(CipError::NotEnoughData)?;
         match req.service {
             GET => {
                 if !req.data.is_empty() {
                     return Err(CipError::TooMuchData);
                 }
-                let explicit_port = 0x400 | (u16::from(mac.get()) << 3);
+                let explicit_port =
+                    can_id::GROUP2_BASE | (u16::from(mac.get()) << can_id::MAC_SHIFT);
                 match attr {
-                    1 => emit(out, &[self.explicit.state as u8]),
-                    2 => emit(out, &[0]),
-                    3 => emit(out, &[0x83]),
-                    4 => emit(out, &(explicit_port | 3).to_le_bytes()),
-                    5 => emit(out, &(explicit_port | 4).to_le_bytes()),
-                    6 => emit(out, &[0x21]),
-                    7 | 8 => emit(out, &exp_cap.to_le_bytes()),
-                    9 => emit(out, &self.explicit.rate.to_le_bytes()),
-                    12 => emit(out, &[self.explicit.action]),
-                    13 | 15 | 17 => emit(out, &0u16.to_le_bytes()),
-                    14 | 16 => Ok(0),
+                    attr::connection::STATE => emit(out, &[self.explicit.state as u8]),
+                    attr::connection::INSTANCE_TYPE => emit(out, &[connection::TYPE_EXPLICIT]),
+                    attr::connection::TRANSPORT_CLASS_TRIGGER => {
+                        emit(out, &[connection::TRANSPORT_EXPLICIT_SERVER])
+                    }
+                    attr::connection::PRODUCED_CONN_ID => emit(
+                        out,
+                        &(explicit_port | can_id::GROUP2_MSG_EXPLICIT_RSP).to_le_bytes(),
+                    ),
+                    attr::connection::CONSUMED_CONN_ID => emit(
+                        out,
+                        &(explicit_port | can_id::GROUP2_MSG_EXPLICIT_REQ).to_le_bytes(),
+                    ),
+                    attr::connection::INITIAL_COMM_CHAR => {
+                        emit(out, &[connection::INIT_COMM_GROUP2])
+                    }
+                    attr::connection::PRODUCED_CONN_SIZE | attr::connection::CONSUMED_CONN_SIZE => {
+                        emit(out, &exp_cap.to_le_bytes())
+                    }
+                    attr::connection::EXPECTED_PACKET_RATE => {
+                        emit(out, &self.explicit.rate.to_le_bytes())
+                    }
+                    attr::connection::WATCHDOG_TIMEOUT_ACTION => emit(out, &[self.explicit.action]),
+                    attr::connection::PRODUCED_CONN_PATH_LEN
+                    | attr::connection::CONSUMED_CONN_PATH_LEN
+                    | attr::connection::PRODUCED_INHIBIT_TIME => emit(out, &0u16.to_le_bytes()),
+                    attr::connection::PRODUCED_CONN_PATH | attr::connection::CONSUMED_CONN_PATH => {
+                        Ok(0)
+                    }
                     _ => Err(CipError::AttributeNotSupported),
                 }
             }
             SET => match attr {
-                9 => {
+                ATTR_EXPECTED_PACKET_RATE => {
                     let [lo, hi] = *req.data else {
                         return Err(length_error(req.data.len(), 2));
                     };
@@ -1281,17 +1439,24 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     self.touch_explicit(now);
                     Ok(n)
                 }
-                12 => {
+                ATTR_WATCHDOG_TIMEOUT_ACTION => {
                     let [action] = *req.data else {
                         return Err(length_error(req.data.len(), 1));
                     };
-                    if !matches!(action, 1 | 3) {
+                    if !matches!(
+                        action,
+                        connection::WTA_AUTO_DELETE | connection::WTA_DEFERRED_DELETE
+                    ) {
                         return Err(CipError::InvalidAttributeValue);
                     }
                     self.explicit.action = action;
                     Ok(0)
                 }
-                1..=8 | 13..=17 => Err(CipError::AttributeNotSettable),
+                attr::connection::STATE..=attr::connection::CONSUMED_CONN_SIZE
+                | attr::connection::PRODUCED_CONN_PATH_LEN
+                    ..=attr::connection::PRODUCED_INHIBIT_TIME => {
+                    Err(CipError::AttributeNotSettable)
+                }
                 _ => Err(CipError::AttributeNotSupported),
             },
             _ => Err(CipError::ServiceNotSupported),
@@ -1300,26 +1465,26 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     fn endpoint_ref(&self, instance: u16) -> Option<&IoEndpoint> {
         match instance {
-            2 => Some(&self.instance2.endpoint),
+            connection::INSTANCE_POLL => Some(&self.instance2.endpoint),
             #[cfg(feature = "bit-strobe")]
-            3 => Some(&self.strobe),
+            connection::INSTANCE_BIT_STROBE => Some(&self.strobe),
             #[cfg(any(feature = "cos", feature = "cyclic"))]
-            4 => Some(&self.producer_ep),
+            connection::INSTANCE_COS_CYCLIC => Some(&self.producer_ep),
             #[cfg(feature = "multicast-poll")]
-            5 => Some(&self.multicast),
+            connection::INSTANCE_MULTICAST_POLL => Some(&self.multicast),
             _ => None,
         }
     }
 
     fn endpoint_mut(&mut self, instance: u16) -> Option<&mut IoEndpoint> {
         match instance {
-            2 => Some(&mut self.instance2.endpoint),
+            connection::INSTANCE_POLL => Some(&mut self.instance2.endpoint),
             #[cfg(feature = "bit-strobe")]
-            3 => Some(&mut self.strobe),
+            connection::INSTANCE_BIT_STROBE => Some(&mut self.strobe),
             #[cfg(any(feature = "cos", feature = "cyclic"))]
-            4 => Some(&mut self.producer_ep),
+            connection::INSTANCE_COS_CYCLIC => Some(&mut self.producer_ep),
             #[cfg(feature = "multicast-poll")]
-            5 => Some(&mut self.multicast),
+            connection::INSTANCE_MULTICAST_POLL => Some(&mut self.multicast),
             _ => None,
         }
     }
@@ -1351,60 +1516,70 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let inst4_suppressed = false;
 
         match attr {
-            1 => emit(out, &[endpoint.connection.state as u8]),
-            2 => emit(out, &[1]),
-            3 => emit(out, &[endpoint.trigger]),
-            4 => {
+            attr::connection::STATE => emit(out, &[endpoint.connection.state as u8]),
+            attr::connection::INSTANCE_TYPE => emit(out, &[connection::TYPE_IO]),
+            attr::connection::TRANSPORT_CLASS_TRIGGER => emit(out, &[endpoint.trigger]),
+            attr::connection::PRODUCED_CONN_ID => {
                 let id = match instance {
-                    2 if inst2_suppressed => 0xffff,
-                    2 => 0x3c0 | local,
-                    3 => 0x380 | local,
-                    4 => 0x340 | local,
-                    _ => 0x300 | local,
+                    connection::INSTANCE_POLL if inst2_suppressed => can_id::UNASSIGNED,
+                    connection::INSTANCE_POLL => can_id::GROUP1_POLL_BASE | local,
+                    connection::INSTANCE_BIT_STROBE => can_id::GROUP1_BIT_STROBE_BASE | local,
+                    connection::INSTANCE_COS_CYCLIC => can_id::GROUP1_COS_CYCLIC_BASE | local,
+                    _ => can_id::GROUP1_MULTICAST_BASE | local,
                 };
                 emit(out, &id.to_le_bytes())
             }
-            5 => {
+            attr::connection::CONSUMED_CONN_ID => {
                 let id = match instance {
-                    2 => 0x405 | (local << 3),
-                    3 => {
-                        0x400 | (u16::from(self.owner.ok_or(CipError::ObjectStateConflict)?.get()) << 3)
+                    connection::INSTANCE_POLL => {
+                        can_id::GROUP2_POLL_CMD_BASE | (local << can_id::MAC_SHIFT)
                     }
-                    4 if inst4_suppressed => 0xffff,
-                    4 => 0x402 | (local << 3),
+                    connection::INSTANCE_BIT_STROBE => {
+                        can_id::GROUP2_BASE
+                            | (u16::from(self.owner.ok_or(CipError::ObjectStateConflict)?.get())
+                                << can_id::MAC_SHIFT)
+                    }
+                    connection::INSTANCE_COS_CYCLIC if inst4_suppressed => can_id::UNASSIGNED,
+                    connection::INSTANCE_COS_CYCLIC => {
+                        can_id::GROUP2_COS_ACK_BASE | (local << can_id::MAC_SHIFT)
+                    }
                     _ => endpoint.consumed_id,
                 };
                 emit(out, &id.to_le_bytes())
             }
-            6 => emit(
+            attr::connection::INITIAL_COMM_CHAR => emit(
                 out,
                 &[match instance {
-                    2 if inst2_suppressed => 0xf1,
-                    3 => 2,
-                    4 if inst4_suppressed => 0x0f,
-                    _ => 1,
+                    connection::INSTANCE_POLL if inst2_suppressed => connection::INIT_COMM_EVENT,
+                    connection::INSTANCE_BIT_STROBE => connection::INIT_COMM_BIT_STROBE,
+                    connection::INSTANCE_COS_CYCLIC if inst4_suppressed => {
+                        connection::INIT_COMM_POLL
+                    }
+                    _ => connection::INIT_COMM_PREDEF_IO,
                 }],
             ),
-            7 => emit(out, &u16::from(mapping.input_size).to_le_bytes()),
-            8 => {
-                let size = if instance == 3 {
-                    8
+            attr::connection::PRODUCED_CONN_SIZE => {
+                emit(out, &u16::from(mapping.input_size).to_le_bytes())
+            }
+            attr::connection::CONSUMED_CONN_SIZE => {
+                let size = if instance == connection::INSTANCE_BIT_STROBE {
+                    MAX_BIT_STROBE_INPUT_BYTES
                 } else {
                     mapping.output_size
                 };
                 emit(out, &u16::from(size).to_le_bytes())
             }
-            9 => emit(out, &endpoint.connection.rate.to_le_bytes()),
-            12 => emit(out, &[endpoint.connection.action]),
-            13..=16 => {
-                let mut buf = [0u8; 8];
-                let producing = attr <= 14;
+            ATTR_EXPECTED_PACKET_RATE => emit(out, &endpoint.connection.rate.to_le_bytes()),
+            ATTR_WATCHDOG_TIMEOUT_ACTION => emit(out, &[endpoint.connection.action]),
+            attr::connection::PRODUCED_CONN_PATH_LEN..=attr::connection::CONSUMED_CONN_PATH => {
+                let mut buf = [0u8; can_id::MAX_DLC];
+                let producing = attr <= attr::connection::PRODUCED_CONN_PATH;
                 let target_inst = if producing {
                     mapping.input_instance
                 } else {
                     mapping.output_instance
                 };
-                let path: &[u8] = if !producing && instance == 4 {
+                let path: &[u8] = if !producing && instance == connection::INSTANCE_COS_CYCLIC {
                     if inst4_suppressed {
                         &[]
                     } else {
@@ -1413,7 +1588,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 } else if target_inst == 0 {
                     &[]
                 } else {
-                    let len = encode_padded_epath(4, target_inst, Some(3), &mut buf)?;
+                    let len = encode_padded_epath(
+                        class_id::ASSEMBLY,
+                        target_inst,
+                        Some(attr::assembly::DATA),
+                        &mut buf,
+                    )?;
                     &buf[..len]
                 };
                 if attr & 1 == 0 {
@@ -1422,7 +1602,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     emit(out, &(path.len() as u16).to_le_bytes())
                 }
             }
-            17 => emit(out, &endpoint.pit.to_le_bytes()),
+            ATTR_PRODUCTION_INHIBIT_TIME => emit(out, &endpoint.pit.to_le_bytes()),
             _ => Err(CipError::AttributeNotSupported),
         }
     }
@@ -1430,14 +1610,15 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     fn set_io_attr(
         &mut self,
         instance: u16,
-        mapping: PollConfig,
+        _mapping: PollConfig,
         attr: u16,
         data: &[u8],
         out: &mut [u8],
         now: u64,
     ) -> Result<usize, CipError> {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
-        let inst4_suppressed = instance == 4 && self.producer_ack_suppressed;
+        let inst4_suppressed =
+            instance == connection::INSTANCE_COS_CYCLIC && self.producer_ack_suppressed;
         #[cfg(not(any(feature = "cos", feature = "cyclic")))]
         let inst4_suppressed = false;
 
@@ -1446,23 +1627,18 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             .ok_or(CipError::ObjectDoesNotExist)?;
         match attr {
             #[cfg(feature = "multicast-poll")]
-            5 if instance == 5 => {
+            attr::connection::CONSUMED_CONN_ID
+                if instance == connection::INSTANCE_MULTICAST_POLL =>
+            {
                 let id = read_u16(data)?;
-                if id & !0x01f8 != 0x401 {
+                if id & !MULTICAST_ID_MASK != MULTICAST_GROUP2_MSG1_BASE {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 endpoint.consumed_id = id;
                 self.multicast_io.reset();
                 Ok(0)
             }
-            7 if endpoint.connection.state == State::Configuring => {
-                let len = read_u16(data)?;
-                if len != u16::from(mapping.input_size) {
-                    return Err(CipError::InvalidAttributeValue);
-                }
-                Ok(0)
-            }
-            9 => {
+            ATTR_EXPECTED_PACKET_RATE => {
                 let rate = read_u16(data)?;
                 let n = emit(out, data)?;
                 let first = endpoint.connection.state == State::Configuring;
@@ -1475,30 +1651,29 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
                 Ok(n)
             }
-            12 => {
+            ATTR_WATCHDOG_TIMEOUT_ACTION => {
                 let [action] = *data else {
                     return Err(length_error(data.len(), 1));
                 };
-                if action > 2 {
+                if action > WTA_MAX_ACTION {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 endpoint.connection.action = action;
                 Ok(0)
             }
-            #[cfg(any(feature = "cos", feature = "cyclic"))]
-            17 if instance == 4 => {
+            ATTR_PRODUCTION_INHIBIT_TIME => {
                 let pit = read_u16(data)?;
-                if endpoint.connection.state == State::Established
-                    && endpoint.connection.rate != 0
-                    && pit > endpoint.connection.rate
-                {
+                if endpoint.connection.rate != 0 && pit > endpoint.connection.rate {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 let n = emit(out, data)?;
                 endpoint.pit = pit;
                 Ok(n)
             }
-            1..=9 | 12..=17 => Err(CipError::AttributeNotSettable),
+            attr::connection::STATE..=ATTR_EXPECTED_PACKET_RATE
+            | ATTR_WATCHDOG_TIMEOUT_ACTION..=ATTR_PRODUCTION_INHIBIT_TIME => {
+                Err(CipError::AttributeNotSettable)
+            }
             _ => Err(CipError::AttributeNotSupported),
         }
     }
@@ -1506,9 +1681,15 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
 fn check_choice(choice: u8, supported: u8) -> Result<(), (u8, u8)> {
     if choice == 0 {
-        Err((0x09, 2))
+        Err((
+            CipError::InvalidAttributeValue.code(),
+            additional_status::INVALID_PORT,
+        ))
     } else if choice & !supported != 0 {
-        Err((0x02, 2))
+        Err((
+            CipError::ResourceUnavailable.code(),
+            additional_status::ALREADY_ALLOCATED,
+        ))
     } else {
         Ok(())
     }
@@ -1521,9 +1702,9 @@ fn read_u16(data: &[u8]) -> Result<u16, CipError> {
 
 fn length_status(actual: usize, expected: usize) -> (u8, u8) {
     if actual < expected {
-        (0x13, 0xff)
+        (CipError::NotEnoughData.code(), additional_status::NONE)
     } else {
-        (0x15, 0xff)
+        (CipError::TooMuchData.code(), additional_status::NONE)
     }
 }
 
@@ -1619,7 +1800,10 @@ mod tests {
         fn set_epr(&mut self, instance: u16, rate: u16, now: u64) {
             let value = rate.to_le_bytes();
             let mut reply = [0; 2];
-            assert_eq!(self.access(SET, instance, 9, &value, &mut reply, now), Ok(2));
+            assert_eq!(
+                self.access(SET, instance, 9, &value, &mut reply, now),
+                Ok(2)
+            );
             assert_eq!(reply, value);
         }
     }
@@ -1845,9 +2029,7 @@ mod tests {
         #[test]
         fn deleting_the_final_dynamic_parents_child_releases_predefined_ownership() {
             let mut f = Fixture::new();
-            f.set
-                .allocation_request(&[0x0c, OWNER], 0, true)
-                .unwrap();
+            f.set.allocation_request(&[0x0c, OWNER], 0, true).unwrap();
             f.set.delete_instance(3).unwrap();
             assert_eq!(f.set.owner(), MacId::new(OWNER));
             assert_eq!(f.set.allocation(), 8);
@@ -1889,10 +2071,7 @@ mod tests {
             };
             f.set.configure_ack(ack).unwrap();
             f.allocate(0x11, 0).unwrap();
-            assert_eq!(
-                f.set.configure_ack(ack),
-                Err(CipError::ObjectStateConflict)
-            );
+            assert_eq!(f.set.configure_ack(ack), Err(CipError::ObjectStateConflict));
             f.read(2, 7, &[9, 0]);
             f.read(2, 8, &[MAP.output_size, 0]);
             f.read(2, 13, &[8, 0]);
@@ -1904,8 +2083,14 @@ mod tests {
             f.set_epr(2, 0, 1);
             f.set_epr(4, 0, 1);
             let bindings = f.set.io_bindings();
-            assert_eq!(bindings.0[0], Some((Some(ack.input_instance), Some(MAP.output_instance))));
-            assert_eq!(bindings.0[2], Some((Some(MAP.input_instance), Some(ack.output_instance))));
+            assert_eq!(
+                bindings.0[0],
+                Some((Some(ack.input_instance), Some(MAP.output_instance)))
+            );
+            assert_eq!(
+                bindings.0[2],
+                Some((Some(MAP.input_instance), Some(ack.output_instance)))
+            );
             f.release(0x11).unwrap();
             assert_eq!(f.set.ack_config, Some(ack));
             f.allocate(0x61, 3).unwrap();
@@ -2150,8 +2335,15 @@ mod tests {
                 Err(CipError::InvalidAttributeValue)
             );
             assert!(!f.set.producer_ep.is_established());
-            f.set_epr(4, 100, 0);
             f.access(SET, 4, 12, &[1], &mut [], 0).unwrap();
+            f.set_epr(4, 100, 0);
+            // CIP Vol. 1 §3-4 / CIP PCTS §4.4 (2.16, 2.20): WTA (0..=2) remains settable in Established.
+            assert_eq!(f.access(SET, 4, 12, &[0], &mut [], 0), Ok(0));
+            assert_eq!(
+                f.access(SET, 4, 12, &[0xff], &mut [], 0),
+                Err(CipError::InvalidAttributeValue)
+            );
+            assert_eq!(f.access(SET, 4, 12, &[1], &mut [], 0), Ok(0));
             f.set_epr(2, 0, 0);
             f.set.on_time(10_000);
             assert_eq!(f.set.owner(), MacId::new(OWNER));
@@ -2165,6 +2357,74 @@ mod tests {
             assert_eq!(f.set.present(), 0);
             assert!(f.set.mapping_for_instance(2).is_none());
             assert_eq!(f.set.owner(), None);
+        }
+
+        #[test]
+        fn wta_configuring_guard_pit_le_epr_and_service_first_on_missing_attr() {
+            let mut f = Fixture::new();
+            f.allocate(0x11, 0).unwrap();
+            let mac = MacId::new(LOCAL).unwrap();
+
+            // Reset(0x05) and Apply(0x0D) without attribute must return ServiceNotSupported (0x08).
+            for inst in [1u16, 2, 4] {
+                for svc in [0x05u8, 0x0d] {
+                    let req = Request {
+                        service: svc,
+                        path: ObjectPath {
+                            class: 5,
+                            instance: inst,
+                            attribute: None,
+                        },
+                        data: &[],
+                    };
+                    assert_eq!(
+                        f.set.dispatch(mac, 64, req, &mut [], 0),
+                        Err(CipError::ServiceNotSupported)
+                    );
+                }
+            }
+
+            // Configuring state with EPR=0 allows setting PIT, then rejects EPR < PIT.
+            assert_eq!(
+                f.access(SET, 4, 17, &3000u16.to_le_bytes(), &mut [0; 2], 0),
+                Ok(2)
+            );
+            assert_eq!(
+                f.access(SET, 4, 9, &100u16.to_le_bytes(), &mut [0; 2], 0),
+                Err(CipError::InvalidAttributeValue)
+            );
+            assert_eq!(
+                f.access(SET, 4, 17, &50u16.to_le_bytes(), &mut [0; 2], 0),
+                Ok(2)
+            );
+
+            // WTA (Attr 12) accepts 0..=2 in Configuring, Established, and TimedOut (CIP PCTS §4.4 2.6/2.16/2.22).
+            assert_eq!(f.access(SET, 2, 12, &[1], &mut [], 0), Ok(0));
+            f.set_epr(2, 100, 0);
+            assert_eq!(f.access(SET, 2, 12, &[0], &mut [], 0), Ok(0));
+            assert_eq!(
+                f.access(SET, 2, 12, &[3], &mut [], 0),
+                Err(CipError::InvalidAttributeValue)
+            );
+            // TimedOut (action=0) on Instance 4 allows WTA and still enforces PIT <= EPR.
+            f.set_epr(1, 0, 0);
+            f.access(SET, 4, 12, &[0], &mut [], 0).unwrap();
+            f.set_epr(4, 100, 0);
+            assert_eq!(
+                f.access(SET, 4, 17, &101u16.to_le_bytes(), &mut [0; 2], 0),
+                Err(CipError::InvalidAttributeValue)
+            );
+            f.set.on_time(10_000);
+            assert!(f.set.producer_ep.is_timed_out());
+            assert_eq!(f.access(SET, 4, 12, &[1], &mut [], 0), Ok(0));
+            assert_eq!(
+                f.access(SET, 4, 12, &[0xff], &mut [], 0),
+                Err(CipError::InvalidAttributeValue)
+            );
+            assert_eq!(
+                f.access(SET, 4, 17, &101u16.to_le_bytes(), &mut [0; 2], 0),
+                Err(CipError::InvalidAttributeValue)
+            );
         }
     }
 }

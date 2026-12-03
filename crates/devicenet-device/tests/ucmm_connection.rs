@@ -1,7 +1,9 @@
 #![cfg(feature = "ucmm")]
 
 use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NetworkState, NoStorage, ReceiveBusy};
+use devicenet_device::{
+    Device, DeviceConfig, DeviceMode, Identity, NetworkState, NoStorage, ReceiveBusy,
+};
 
 const OPEN_PORT: u16 = 0x780; // client MAC 0
 const REPLY_PORT: u16 = 0x745; // server MAC 5

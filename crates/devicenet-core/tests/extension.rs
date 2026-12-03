@@ -161,3 +161,68 @@ fn adds_instance_attribute_and_service_and_preserves_base_access_and_errors() {
     assert_eq!(dictionary.base.reads, 1);
     assert_eq!(dictionary.extension.calls, 3);
 }
+
+#[test]
+fn extended_dictionary_class_ids_tight_capacity_with_overlap() {
+    struct CounterClass<const ID: u16>;
+    impl<const ID: u16> CipClass for CounterClass<ID> {
+        const CLASS_ID: u16 = ID;
+        fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
+            Ok(0)
+        }
+    }
+
+    let base_dict = StaticDictionary::new()
+        .with(CounterClass::<0x04>)
+        .unwrap()
+        .with(CounterClass::<0x30>)
+        .unwrap();
+    let ext_dict = StaticDictionary::new()
+        .with(CounterClass::<0x30>)
+        .unwrap()
+        .with(CounterClass::<0x70>)
+        .unwrap();
+    let composed = ExtendedDictionary::new(base_dict, ext_dict);
+    let mut exact = [0u16; 3];
+    let len = composed.class_ids(&mut exact);
+    assert_eq!(len, 3);
+    assert_eq!(exact, [0x04, 0x30, 0x70]);
+}
+
+#[test]
+fn extended_dictionary_class_ids_clamps_oversized_extension_count() {
+    struct OversizedExt;
+    impl RoutedDictionary for OversizedExt {
+        fn declares(&self, _: ObjectPath, _: u8) -> bool {
+            false
+        }
+    }
+    impl ObjectDictionary for OversizedExt {
+        fn class_ids(&self, out: &mut [u16]) -> usize {
+            for (idx, slot) in out.iter_mut().enumerate() {
+                *slot = 0x100 + idx as u16;
+            }
+            out.len().saturating_add(32)
+        }
+
+        fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
+            Err(CipError::PathDestinationUnknown)
+        }
+    }
+
+    struct BaseClass;
+    impl CipClass for BaseClass {
+        const CLASS_ID: u16 = 0x04;
+        fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
+            Ok(0)
+        }
+    }
+    let composed = ExtendedDictionary::new(
+        StaticDictionary::new().with(BaseClass).unwrap(),
+        OversizedExt,
+    );
+    let mut out = [0u16; 4];
+    let len = composed.class_ids(&mut out);
+    assert_eq!(len, 4);
+    assert_eq!(out, [0x04, 0x100, 0x101, 0x102]);
+}

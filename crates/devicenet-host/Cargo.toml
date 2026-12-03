@@ -8,3 +8,8 @@ devicenet-core.workspace = true
 
 [dev-dependencies]
 devicenet-device = { workspace = true, features = ["group2-only", "poll", "ucmm", "bit-strobe", "multicast-poll", "cos", "cyclic"] }
+devicenet-emfc.workspace = true
+cip-semiconductor-objects.workspace = true
+
+[lints]
+workspace = true

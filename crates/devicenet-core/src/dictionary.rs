@@ -1,3 +1,4 @@
+use crate::protocol::{attr, class_id, service};
 use crate::{CipClass, CipError, ExplicitError, ObjectDictionary, ObjectPath, Request, ResetKind};
 
 /// A dictionary that can identify its operations without executing a request.
@@ -116,19 +117,22 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ExtendedDictionary<Bas
     fn io_owners(&self, input: Option<u16>, output: Option<u16>) -> (Endpoints, Endpoints) {
         let mut base = Endpoints::default();
         let mut extension = Endpoints::default();
-        for (instance, service) in [(input, 0x0e), (output, 0x10)] {
+        for (instance, svc) in [
+            (input, service::GET_ATTRIBUTE_SINGLE),
+            (output, service::SET_ATTRIBUTE_SINGLE),
+        ] {
             let Some(id) = instance else { continue };
             let path = ObjectPath {
-                class: 4,
+                class: class_id::ASSEMBLY,
                 instance: id,
-                attribute: Some(3),
+                attribute: Some(attr::assembly::DATA),
             };
-            let owner = if self.base_owns(path, service) {
+            let owner = if self.base_owns(path, svc) {
                 &mut base
             } else {
                 &mut extension
             };
-            if service == 0x0e {
+            if svc == service::GET_ATTRIBUTE_SINGLE {
                 owner.input = Some(id);
             } else {
                 owner.output = Some(id);
@@ -156,11 +160,18 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         self.extension.reset_application(kind);
     }
     fn class_ids(&self, out: &mut [u16]) -> usize {
+        const EXT_CLASS_ID_CAP: usize = 64;
         let base_len = self.base.class_ids(out);
-        let ext_len = self.extension.class_ids(&mut out[base_len..]);
+        if base_len >= out.len() {
+            return out.len();
+        }
+        let mut ext_buf = [0u16; EXT_CLASS_ID_CAP];
+        let ext_len = self.extension.class_ids(&mut ext_buf);
         let mut total = base_len;
-        for idx in base_len..base_len + ext_len {
-            let class_id = out[idx];
+        for &class_id in &ext_buf[..ext_len.min(EXT_CLASS_ID_CAP)] {
+            if total == out.len() {
+                break;
+            }
             if !out[..total].contains(&class_id) {
                 out[total] = class_id;
                 total += 1;

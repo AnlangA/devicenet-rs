@@ -33,6 +33,7 @@ dependencies = [
 name = "devicenet-ffi"
 version = "0.1.0"
 dependencies = [
+ "cip-semiconductor-objects",
  "devicenet-core",
  "devicenet-device",
  "devicenet-emfc",
@@ -44,8 +45,10 @@ dependencies = [
 name = "devicenet-host"
 version = "0.1.0"
 dependencies = [
+ "cip-semiconductor-objects",
  "devicenet-core",
  "devicenet-device",
+ "devicenet-emfc",
 ]
 
 [[package]]

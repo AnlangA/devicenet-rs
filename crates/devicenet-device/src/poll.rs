@@ -1,6 +1,7 @@
 //! One half-duplex Poll exchange (Volume 3 Ed. 1.16 §§2-9.2, 3-11).
 
 use crate::PollConfig;
+use devicenet_core::protocol::{attr, can_id, class_id, service};
 use devicenet_core::{CanFrame, IoFragmenter, IoReassembly, ObjectDictionary, ObjectPath, Request};
 
 pub(crate) struct PollIo<const IO_CAP: usize> {
@@ -24,9 +25,9 @@ fn assembly(instance: u16, service: u8, data: &[u8]) -> Request<'_> {
     Request {
         service,
         path: ObjectPath {
-            class: 4,
+            class: class_id::ASSEMBLY,
             instance,
-            attribute: Some(3),
+            attribute: Some(attr::assembly::DATA),
         },
         data,
     }
@@ -64,7 +65,7 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
     ) -> Option<CanFrame> {
         self.event = None;
         let limit = usize::from(config.output_size);
-        let data = if limit > 8 {
+        let data = if limit > can_id::MAX_DLC {
             let Sequence::Receiving(rx) = &mut self.sequence else {
                 return None;
             };
@@ -79,8 +80,10 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         // command must match the application's static layout.
         let valid = data.is_empty()
             || (data.len() == limit
-                && application.dispatch(assembly(config.output_instance, 0x10, data), &mut [])
-                    == Ok(0));
+                && application.dispatch(
+                    assembly(config.output_instance, service::SET_ATTRIBUTE_SINGLE, data),
+                    &mut [],
+                ) == Ok(0));
 
         if valid {
             self.event = Some(!data.is_empty());
@@ -92,10 +95,12 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         let input = self.image.get_mut(..input_len)?;
         let sampled = valid
             && (input.is_empty()
-                || application.dispatch(assembly(config.input_instance, 0x0e, &[]), input)
-                    == Ok(input.len()));
+                || application.dispatch(
+                    assembly(config.input_instance, service::GET_ATTRIBUTE_SINGLE, &[]),
+                    input,
+                ) == Ok(input.len()));
         let len = if sampled { config.input_size } else { 0 };
-        if config.input_size > 8 {
+        if usize::from(config.input_size) > can_id::MAX_DLC {
             self.sequence = Sequence::Producing {
                 cursor: IoFragmenter::new(),
                 len,

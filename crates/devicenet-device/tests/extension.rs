@@ -70,7 +70,7 @@ fn declared_operations_extend_builtins_and_preserve_existing_checks() {
     );
     assert_eq!(out, 0x1234u16.to_le_bytes());
     for (req, expected) in [
-        (request(1, 1, Some(1), 0x10), CipError::AttributeNotSettable),
+        (request(1, 1, Some(1), 0x10), CipError::ServiceNotSupported),
         (
             Request {
                 data: &[1],

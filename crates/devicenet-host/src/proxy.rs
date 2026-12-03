@@ -1,14 +1,22 @@
 //! Group 2 Only controller proxy for a single owned server (Vol. 3 Ed. 1.16 §3-15.2–3).
 use crate::{ClientError, ExplicitExchange, ExplicitRoute, MessageBodyFormat};
-use devicenet_core::{CanFrame, ExplicitFragmentEngine as Port, MacId, Node, ReceiveBusy, Request};
+use devicenet_core::{
+    CanFrame, ExplicitFragmentEngine as Port, ExplicitGroup, MacId, Node, ReceiveBusy, Request,
+    protocol::{
+        additional_status, attr::connection as conn_attr, can_id, class_id, connection, fragment,
+        general_status, service,
+    },
+};
 
-const GET: u8 = 0x0e;
-const SET: u8 = 0x10;
-const DELETE: u8 = 9;
-const DEFAULT_EPR: u16 = 2_500;
+const GET: u8 = service::GET_ATTRIBUTE_SINGLE;
+const SET: u8 = service::SET_ATTRIBUTE_SINGLE;
+const DELETE: u8 = service::DELETE;
+const DEFAULT_EPR: u16 = connection::DEFAULT_EPR_MS;
+/// Downstream forwarded explicit response timeout (ms).
+const FORWARD_TIMEOUT_MS: u64 = 3_000;
 
 fn group3(mac: MacId, id: u8) -> u16 {
-    0x600 | (u16::from(id) << 6) | u16::from(mac.get())
+    can_id::GROUP3_BASE | (u16::from(id) << can_id::GROUP3_MSG_SHIFT) | u16::from(mac.get())
 }
 
 struct Tool<const B: usize> {
@@ -29,10 +37,10 @@ impl<const B: usize> Tool<B> {
     const EMPTY: Self = Self {
         expires: 0,
         port: Port::new(),
-        mac: MacId::new(0).unwrap(),
+        mac: MacId::new(0).expect("MAC ID 0 is valid"),
         source: 0,
         epr: DEFAULT_EPR,
-        timeout_action: 1,
+        timeout_action: connection::WTA_AUTO_DELETE,
         len: 0,
         xid: 0,
         has_expires: false,
@@ -50,7 +58,8 @@ impl<const B: usize> Tool<B> {
 
     fn touch(&mut self, now: u64) {
         if self.epr != 0 {
-            self.expires = now.saturating_add(u64::from(self.epr) * 4);
+            self.expires =
+                now.saturating_add(u64::from(self.epr) * connection::WATCHDOG_MULTIPLIER);
             self.has_expires = true;
         } else {
             self.has_expires = false;
@@ -67,9 +76,16 @@ impl<const B: usize> Tool<B> {
     }
 
     fn error(&mut self, server: MacId, code: u8) {
-        self.port.response_buffer()[..3].copy_from_slice(&[0x94, code, 0xff]);
-        self.port
-            .finish_response(3, group3(server, 4), self.mac.get() | self.xid);
+        self.port.response_buffer()[..3].copy_from_slice(&[
+            service::ERROR_RESPONSE,
+            code,
+            additional_status::NONE,
+        ]);
+        self.port.finish_response(
+            3,
+            group3(server, can_id::GROUP3_MSG_UCMM_SERVER as u8),
+            self.mac.get() | self.xid,
+        );
     }
 
     fn connection(&mut self, server: MacId, format: MessageBodyFormat, now: u64) {
@@ -94,58 +110,99 @@ impl<const B: usize> Tool<B> {
                 self.retiring = true;
                 Ok(0)
             }
-            (DELETE, _) => Err(0x15),
-            (GET | SET, []) => Err(0x13),
-            (GET, [attr]) => match attr {
-                1 | 2 | 3 | 6 | 12 => {
-                    data[0] = match attr {
-                        1 => 3,
-                        2 => 0,
-                        3 => 0x83,
-                        6 => 0x33,
+            (DELETE, _) => Err(general_status::TOO_MUCH_DATA),
+            (GET | SET, []) => Err(general_status::NOT_ENOUGH_DATA),
+            (GET, [attr]) => match u16::from(*attr) {
+                conn_attr::STATE
+                | conn_attr::INSTANCE_TYPE
+                | conn_attr::TRANSPORT_CLASS_TRIGGER
+                | conn_attr::INITIAL_COMM_CHAR
+                | conn_attr::WATCHDOG_TIMEOUT_ACTION => {
+                    data[0] = match u16::from(*attr) {
+                        conn_attr::STATE => connection::State::Established as u8,
+                        conn_attr::INSTANCE_TYPE => connection::TYPE_EXPLICIT,
+                        conn_attr::TRANSPORT_CLASS_TRIGGER => connection::TRANSPORT_EXPLICIT_SERVER,
+                        conn_attr::INITIAL_COMM_CHAR => connection::INIT_COMM_GROUP3,
                         _ => self.timeout_action,
                     };
                     Ok(1)
                 }
-                4 | 5 | 7 | 8 | 9 | 13 | 15 => {
-                    let val = match attr {
-                        4 => group3(server, 4),
-                        5 => group3(self.mac, self.source),
-                        7 | 8 => B as u16,
-                        9 => self.epr,
+                conn_attr::PRODUCED_CONN_ID
+                | conn_attr::CONSUMED_CONN_ID
+                | conn_attr::PRODUCED_CONN_SIZE
+                | conn_attr::CONSUMED_CONN_SIZE
+                | conn_attr::EXPECTED_PACKET_RATE
+                | conn_attr::PRODUCED_CONN_PATH_LEN
+                | conn_attr::CONSUMED_CONN_PATH_LEN => {
+                    let val = match u16::from(*attr) {
+                        conn_attr::PRODUCED_CONN_ID => {
+                            group3(server, can_id::GROUP3_MSG_UCMM_SERVER as u8)
+                        }
+                        conn_attr::CONSUMED_CONN_ID => group3(self.mac, self.source),
+                        conn_attr::PRODUCED_CONN_SIZE | conn_attr::CONSUMED_CONN_SIZE => B as u16,
+                        conn_attr::EXPECTED_PACKET_RATE => self.epr,
                         _ => 0,
                     };
                     data = val.to_le_bytes();
                     Ok(2)
                 }
-                14 | 16 => Ok(0),
-                _ => Err(0x14),
+                conn_attr::PRODUCED_CONN_PATH | conn_attr::CONSUMED_CONN_PATH => Ok(0),
+                _ => Err(general_status::ATTRIBUTE_NOT_SUPPORTED),
             },
-            (GET, _) => Err(0x15),
-            (SET, [9, lo, hi]) => {
+            (GET, _) => Err(general_status::TOO_MUCH_DATA),
+            (SET, [attr, lo, hi]) if u16::from(*attr) == conn_attr::EXPECTED_PACKET_RATE => {
                 data = [*lo, *hi];
                 self.epr = u16::from_le_bytes(data);
                 Ok(2)
             }
-            (SET, [9, tail @ ..]) => Err(if tail.len() < 2 { 0x13 } else { 0x15 }),
-            (SET, [12, value]) if matches!(value, 1 | 3) => {
+            (SET, [attr, tail @ ..]) if u16::from(*attr) == conn_attr::EXPECTED_PACKET_RATE => {
+                Err(if tail.len() < 2 {
+                    general_status::NOT_ENOUGH_DATA
+                } else {
+                    general_status::TOO_MUCH_DATA
+                })
+            }
+            (SET, [attr, value])
+                if u16::from(*attr) == conn_attr::WATCHDOG_TIMEOUT_ACTION
+                    && (*value == connection::WTA_AUTO_DELETE
+                        || *value == connection::WTA_DEFERRED_DELETE) =>
+            {
                 self.timeout_action = *value;
                 Ok(0)
             }
-            (SET, [12, _]) => Err(9),
-            (SET, [12, tail @ ..]) => Err(if tail.is_empty() { 0x13 } else { 0x15 }),
-            (SET, [1..=8 | 13..=16, ..]) => Err(0x0e),
-            (SET, _) => Err(0x14),
-            _ => Err(8),
+            (SET, [attr, _]) if u16::from(*attr) == conn_attr::WATCHDOG_TIMEOUT_ACTION => {
+                Err(general_status::INVALID_ATTRIBUTE_VALUE)
+            }
+            (SET, [attr, tail @ ..]) if u16::from(*attr) == conn_attr::WATCHDOG_TIMEOUT_ACTION => {
+                Err(if tail.is_empty() {
+                    general_status::NOT_ENOUGH_DATA
+                } else {
+                    general_status::TOO_MUCH_DATA
+                })
+            }
+            (SET, [attr, ..])
+                if matches!(
+                    u16::from(*attr),
+                    conn_attr::STATE..=conn_attr::CONSUMED_CONN_SIZE
+                        | conn_attr::PRODUCED_CONN_PATH_LEN..=conn_attr::CONSUMED_CONN_PATH
+                ) =>
+            {
+                Err(general_status::ATTRIBUTE_NOT_SETTABLE)
+            }
+            (SET, _) => Err(general_status::ATTRIBUTE_NOT_SUPPORTED),
+            _ => Err(general_status::SERVICE_NOT_SUPPORTED),
         };
         self.len = 0;
         match size {
             Ok(n) => {
                 let out = self.port.response_buffer();
-                out[0] = service | 0x80;
+                out[0] = service | service::REPLY_BIT;
                 out[1..1 + n].copy_from_slice(&data[..n]);
-                self.port
-                    .finish_response(1 + n, group3(server, 4), self.mac.get() | self.xid);
+                self.port.finish_response(
+                    1 + n,
+                    group3(server, can_id::GROUP3_MSG_UCMM_SERVER as u8),
+                    self.mac.get() | self.xid,
+                );
             }
             Err(code) => self.error(server, code),
         }
@@ -189,11 +246,11 @@ pub struct Group2Proxy<const TOOLS: usize, const BYTES: usize = 64> {
 
 impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     const EMPTY: Self = Self {
-        local: MacId::new(0).unwrap(),
-        server: MacId::new(0).unwrap(),
+        local: MacId::new(0).expect("MAC ID 0 is valid"),
+        server: MacId::new(0).expect("MAC ID 0 is valid"),
         format: MessageBodyFormat::EightEight,
         tools: [const { None }; T],
-        reuse: [(MacId::new(0).unwrap(), 0); T],
+        reuse: [(MacId::new(0).expect("MAC ID 0 is valid"), 0); T],
         management: None,
         down: ExplicitExchange::new(),
         forward: None,
@@ -295,7 +352,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     }
 
     fn down_id(&self, port: u16) -> u16 {
-        0x400 | (u16::from(self.server.get()) << 3) | port
+        can_id::GROUP2_BASE | (u16::from(self.server.get()) << can_id::MAC_SHIFT) | port
     }
 
     fn record_cooldown(&mut self, mac: MacId, until: u64) {
@@ -327,7 +384,9 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
 
     fn remove(&mut self, slot: usize) {
         if let Some(t) = self.tools[slot].take() {
-            let until = self.clock.saturating_add(u64::from(t.epr) * 4);
+            let until = self
+                .clock
+                .saturating_add(u64::from(t.epr) * connection::WATCHDOG_MULTIPLIER);
             self.record_cooldown(t.mac, until);
             if let Some(f) = &mut self.forward
                 && f.slot == Some(slot)
@@ -341,8 +400,8 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         let &[header, service, ref args @ ..] = data else {
             return Ok(());
         };
-        if header & 0xbf != self.server.get()
-            || service & 0x80 != 0
+        if header & fragment::EXPLICIT_NO_XID_MASK != self.server.get()
+            || service & service::REPLY_BIT != 0
             || source == self.local
             || source == self.server
         {
@@ -352,43 +411,64 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             return Err(ReceiveBusy);
         }
         let mut out = [0; 8];
-        out[0] = source.get() | (header & 0x40);
-        out[1] = service | 0x80;
+        out[0] = source.get() | (header & fragment::EXPLICIT_XID_BIT);
+        out[1] = service | service::REPLY_BIT;
         let slot = self
             .tools
             .iter()
             .position(|t| t.as_ref().is_some_and(|t| t.mac == source));
         let result = match (service, args) {
-            (0x4b, [_, ids]) => {
-                let group = ids >> 4;
-                let source_id = ids & 15;
-                if group != 3 {
-                    Err((if group <= 1 { 2 } else { 0x20 }, 1))
-                } else if source_id > 4 {
-                    Err((0x20, 2))
+            (service::UCMM_OPEN, [_, ids]) => {
+                let group = ids >> can_id::UCMM_GROUP_SHIFT;
+                let source_id = ids & can_id::GROUP3_SOURCE_MASK;
+                if group != ExplicitGroup::Three as u8 {
+                    Err((
+                        if group <= 1 {
+                            general_status::RESOURCE_UNAVAILABLE
+                        } else {
+                            general_status::INVALID_PARAMETER
+                        },
+                        additional_status::INVALID_BODY_FORMAT,
+                    ))
+                } else if source_id > ExplicitGroup::Three.max_id() {
+                    Err((
+                        general_status::INVALID_PARAMETER,
+                        additional_status::INVALID_PORT,
+                    ))
                 } else if let Some(slot) = slot {
                     Err((
-                        2,
+                        general_status::RESOURCE_UNAVAILABLE,
                         if self.tools[slot]
                             .as_ref()
                             .is_some_and(|t| t.source == source_id)
                         {
-                            4
+                            additional_status::COOLDOWN
                         } else {
-                            2
+                            additional_status::ALREADY_ALLOCATED
                         },
                     ))
                 } else if self.in_cooldown(source) {
-                    Err((2, 3))
+                    Err((
+                        general_status::RESOURCE_UNAVAILABLE,
+                        additional_status::NO_MORE_IDENTIFIERS,
+                    ))
                 } else if let Some(s) = self.tools.iter_mut().find(|s| s.is_none()) {
                     Tool::open(s, source, source_id, self.clock);
-                    out[2..6].copy_from_slice(&[self.format.as_u8(), 4, 1, 0]);
+                    out[2..6].copy_from_slice(&[
+                        self.format.as_u8(),
+                        can_id::GROUP3_MSG_UCMM_SERVER as u8,
+                        1,
+                        0,
+                    ]);
                     Ok(6)
                 } else {
-                    Err((2, 2))
+                    Err((
+                        general_status::RESOURCE_UNAVAILABLE,
+                        additional_status::ALREADY_ALLOCATED,
+                    ))
                 }
             }
-            (0x4c, [1, 0]) if slot.is_some() => {
+            (service::UCMM_CLOSE, [1, 0]) if slot.is_some() => {
                 let i = slot.expect("checked slot");
                 if self.sending == Some(Sender::Tool(i)) {
                     return Err(ReceiveBusy);
@@ -396,18 +476,35 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                 self.remove(i);
                 Ok(2)
             }
-            (0x4c, [_, _]) => Err((0x16, 0xff)),
-            (0x4b | 0x4c, _) => Err((if args.len() < 2 { 0x13 } else { 0x15 }, 0xff)),
-            _ => Err((8, 0xff)),
+            (service::UCMM_CLOSE, [_, _]) => Err((
+                general_status::OBJECT_DOES_NOT_EXIST,
+                additional_status::NONE,
+            )),
+            (service::UCMM_OPEN | service::UCMM_CLOSE, _) => Err((
+                if args.len() < 2 {
+                    general_status::NOT_ENOUGH_DATA
+                } else {
+                    general_status::TOO_MUCH_DATA
+                },
+                additional_status::NONE,
+            )),
+            _ => Err((
+                general_status::SERVICE_NOT_SUPPORTED,
+                additional_status::NONE,
+            )),
         };
         let n = match result {
             Ok(n) => n,
             Err((g, a)) => {
-                out[1..4].copy_from_slice(&[0x94, g, a]);
+                out[1..4].copy_from_slice(&[service::ERROR_RESPONSE, g, a]);
                 4
             }
         };
-        self.management = CanFrame::new(group3(self.server, 5), &out[..n]).ok();
+        self.management = CanFrame::new(
+            group3(self.server, can_id::GROUP3_MSG_UCMM_MGMT as u8),
+            &out[..n],
+        )
+        .ok();
         Ok(())
     }
 
@@ -415,16 +512,16 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         let Some((&header, body)) = frame.data().split_first() else {
             return Ok(());
         };
-        if header & 0x3f != self.server.get() {
+        if header & can_id::MAC_MASK != self.server.get() {
             return Ok(());
         }
         let tool = self.tools[slot].as_mut().expect("routed by open tool");
         if tool.retiring {
             return Ok(());
         }
-        let xid = header & 0x40;
+        let xid = header & fragment::EXPLICIT_XID_BIT;
         let active = self.forward.as_ref().is_some_and(|f| f.slot == Some(slot)) || tool.len != 0;
-        let fragment = header & 0x80 != 0;
+        let fragment = header & fragment::EXPLICIT_FRAG_BIT != 0;
         if fragment {
             let Some(&ctrl) = body.first() else {
                 return Ok(());
@@ -432,8 +529,8 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             // An ACK or a retransmitted last fragment can belong to the current
             // operation. A new request cannot displace a queued/in-flight one.
             if active
-                && ctrl >> 6 != 3
-                && !(ctrl >> 6 == 2
+                && ctrl >> fragment::KIND_SHIFT != fragment::KIND_ACK
+                && !(ctrl >> fragment::KIND_SHIFT == fragment::KIND_LAST
                     && xid == tool.xid
                     && tool.fragmented
                     && tool.port.last_rx_receipt() == Some((tool.mac.get() | xid, ctrl)))
@@ -442,10 +539,11 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             }
             let received = tool.port.receive_fragment(
                 frame.data(),
-                group3(self.server, 4),
+                group3(self.server, can_id::GROUP3_MSG_UCMM_SERVER as u8),
                 tool.mac.get() | xid,
                 self.clock,
             )?;
+            let empty_complete = received.as_ref().is_some_and(|m| m.is_empty());
             if let Some(message) = received
                 && !active
             {
@@ -456,8 +554,11 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             if tool.port.take_received_activity() {
                 tool.touch(self.clock);
             }
+            if empty_complete && !active {
+                tool.error(self.server, general_status::NOT_ENOUGH_DATA);
+            }
         } else {
-            if active || body.is_empty() || body[0] & 0x80 != 0 {
+            if active || body.is_empty() || body[0] & service::REPLY_BIT != 0 {
                 return Ok(());
             }
             tool.port.accept_unfragmented()?;
@@ -475,10 +576,12 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                 .and_then(|rest| self.format.decode_path(rest))
                 .map(|(c, i, _)| (c, i));
             match decoded {
-                Some((5, 1)) => tool.connection(self.server, self.format, self.clock),
+                Some((class_id::CONNECTION, connection::INSTANCE_EXPLICIT)) => {
+                    tool.connection(self.server, self.format, self.clock)
+                }
                 None => {
                     tool.len = 0;
-                    tool.error(self.server, 0x13);
+                    tool.error(self.server, general_status::NOT_ENOUGH_DATA);
                 }
                 _ => {}
             }
@@ -492,7 +595,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             && self.forward.is_none()
             && self.down.engine().pending().is_none()
         {
-            let down_id = self.down_id(4);
+            let down_id = self.down_id(can_id::GROUP2_MSG_EXPLICIT_REQ);
             let local_mac = self.local.get();
             for distance in 0..T {
                 let slot = (self.cursor + distance) % T;
@@ -504,13 +607,14 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                 }
                 let len = usize::from(core::mem::take(&mut tool.len));
                 if self.uncertain {
-                    tool.error(self.server, 2);
+                    tool.error(self.server, general_status::RESOURCE_UNAVAILABLE);
                     continue;
                 }
                 let xid = tool.xid;
                 let request = tool.request_slice(len);
                 let service = request[0];
-                if service & 0x80 != 0 {
+                if service & service::REPLY_BIT != 0 {
+                    tool.error(self.server, general_status::SERVICE_NOT_SUPPORTED);
                     continue;
                 }
                 let local_hdr = local_mac | xid;
@@ -556,39 +660,60 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         let Some((&header, body)) = frame.data().split_first() else {
             return Ok(());
         };
-        let xid = header & 0x40;
-        if header & 0x3f != self.local.get() || self.last_xid != Some(xid) {
+        let xid = header & fragment::EXPLICIT_XID_BIT;
+        if header & can_id::MAC_MASK != self.local.get() || self.last_xid != Some(xid) {
             return Ok(());
         }
-        if self.forward.as_ref().is_some_and(|f| !f.has_deadline) {
+        let is_frag_ack = header & fragment::EXPLICIT_FRAG_BIT != 0
+            && body
+                .first()
+                .is_some_and(|&c| c >> fragment::KIND_SHIFT == fragment::KIND_ACK);
+        if self.forward.as_ref().is_some_and(|f| !f.has_deadline) && !is_frag_ack {
             return Ok(());
         }
-        let down_id = self.down_id(4);
+        let down_id = self.down_id(can_id::GROUP2_MSG_EXPLICIT_REQ);
         let destination = self.forward.as_ref().and_then(|f| f.slot);
         let service = self.forward.as_ref().map(|f| f.service);
         // After delivering a response, re-ACK only a repeated final
         // fragment if the previous sender missed its confirmation.
         if service.is_none()
-            && !(header & 0x80 != 0
+            && !(header & fragment::EXPLICIT_FRAG_BIT != 0
                 && body.first().is_some_and(|&c| {
-                    c >> 6 == 2
-                        && self.down.engine().last_rx_receipt()
-                            == Some((self.local.get() | xid, c))
+                    c >> fragment::KIND_SHIFT == fragment::KIND_LAST
+                        && self.down.engine().last_rx_receipt() == Some((self.local.get() | xid, c))
                 }))
         {
             return Ok(());
         }
-        let payload = if header & 0x80 != 0 {
+        let payload = if header & fragment::EXPLICIT_FRAG_BIT != 0 {
             let local_hdr = self.local.get() | xid;
             let down = self.down.engine_mut();
             let response = down.receive_fragment(frame.data(), down_id, local_hdr, self.clock)?;
             if let Some(m) = response {
                 m
             } else {
-                if down.take_received_activity()
+                let activity = down.take_received_activity();
+                let complete_tx = down.pending().is_none() && down.next_deadline().is_none();
+                if activity
+                    && is_frag_ack
+                    && body.get(1) != Some(&fragment::ACK_OK)
+                    && let Some(f) = self.forward.take()
+                {
+                    let code = if body.get(1) == Some(&fragment::ACK_TOO_MUCH_DATA) {
+                        general_status::TOO_MUCH_DATA
+                    } else {
+                        general_status::CONNECTION_FAILURE
+                    };
+                    if let Some(t) = f.slot.and_then(|s| self.tools[s].as_mut()) {
+                        t.error(self.server, code);
+                    }
+                    return Ok(());
+                }
+                if activity
+                    && complete_tx
                     && let Some(f) = &mut self.forward
                 {
-                    f.deadline = self.clock.saturating_add(3_000);
+                    f.deadline = self.clock.saturating_add(FORWARD_TIMEOUT_MS);
                     f.has_deadline = true;
                 }
                 return Ok(());
@@ -599,7 +724,9 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         let Some(service) = service else {
             return Ok(());
         };
-        if !matches!(payload, [0x94, _, _]) && payload.first() != Some(&(service | 0x80)) {
+        if !matches!(payload, [s, _, _] if *s == service::ERROR_RESPONSE)
+            && payload.first() != Some(&(service | service::REPLY_BIT))
+        {
             return Ok(());
         }
         if let Some(slot) = destination
@@ -608,7 +735,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             tool.port.response_buffer()[..payload.len()].copy_from_slice(payload);
             tool.port.finish_response(
                 payload.len(),
-                group3(self.server, 4),
+                group3(self.server, can_id::GROUP3_MSG_UCMM_SERVER as u8),
                 tool.mac.get() | tool.xid,
             );
         }
@@ -620,12 +747,12 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
 impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
         let id = frame.id();
-        if id >> 6 == 0x1e {
+        if id >> can_id::GROUP3_MSG_SHIFT == can_id::UCMM_REQUEST_PREFIX {
             self.management(
-                MacId::new((id & 63) as u8).expect("six-bit source"),
+                MacId::new((id as u8) & can_id::MAC_MASK).expect("six-bit source"),
                 frame.data(),
             )?;
-        } else if id == self.down_id(3) {
+        } else if id == self.down_id(can_id::GROUP2_MSG_EXPLICIT_RSP) {
             self.server_frame(frame)?;
         } else if let Some(slot) = self
             .tools
@@ -643,7 +770,22 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
         if self.local_active {
             self.down.on_time(self.clock);
         } else {
+            let ack_due = self
+                .down
+                .engine()
+                .next_deadline()
+                .is_some_and(|d| self.clock >= d);
             self.down.engine_mut().on_time(self.clock);
+            if ack_due
+                && self.down.engine().pending().is_none()
+                && self.down.engine().next_deadline().is_none()
+                && let Some(f) = self.forward.take()
+            {
+                if let Some(t) = f.slot.and_then(|s| self.tools[s].as_mut()) {
+                    t.error(self.server, general_status::CONNECTION_FAILURE);
+                }
+                self.uncertain = true;
+            }
         }
         for slot in 0..T {
             let Some(tool) = &mut self.tools[slot] else {
@@ -665,7 +807,7 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
         {
             let f = self.forward.take().expect("expired transaction");
             if let Some(t) = f.slot.and_then(|s| self.tools[s].as_mut()) {
-                t.error(self.server, 1);
+                t.error(self.server, general_status::CONNECTION_FAILURE);
             }
             self.uncertain = true;
             // An already submitted downstream frame must keep its generation
@@ -724,8 +866,11 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                     if self.uncertain {
                         self.down.engine_mut().reset();
                     }
-                    if let Some(f) = &mut self.forward {
-                        f.deadline = self.clock.saturating_add(3_000);
+                    if self.down.engine().pending().is_none()
+                        && self.down.engine().next_deadline().is_none()
+                        && let Some(f) = &mut self.forward
+                    {
+                        f.deadline = self.clock.saturating_add(FORWARD_TIMEOUT_MS);
                         f.has_deadline = true;
                     }
                 }
@@ -758,21 +903,28 @@ mod tests {
     fn proxy_forwards_fragmented_request_without_request_copy_buffer_and_enforces_cooldown() {
         let local = MacId::new(1).unwrap();
         let server = MacId::new(2).unwrap();
-        let mut proxy = Group2Proxy::<2, 32>::new(local, server, MessageBodyFormat::EightEight).unwrap();
+        let mut proxy =
+            Group2Proxy::<2, 32>::new(local, server, MessageBodyFormat::EightEight).unwrap();
 
         // Open tool session.
         proxy
             .on_frame(&CanFrame::new(0x78a, &[2, 0x4b, 0, 0x30]).unwrap())
             .unwrap();
         let open_rsp = send(&mut proxy);
-        assert_eq!(open_rsp, CanFrame::new(0x602 | (5 << 6), &[10, 0xcb, 0, 4, 1, 0]).unwrap());
+        assert_eq!(
+            open_rsp,
+            CanFrame::new(0x602 | (5 << 6), &[10, 0xcb, 0, 4, 1, 0]).unwrap()
+        );
 
         // Tool reads local proxy Connection Object Instance 1 Attribute 7 (size = 32).
         proxy
             .on_frame(&CanFrame::new(0x60a, &[2, 0x0e, 5, 1, 7]).unwrap())
             .unwrap();
         let conn_rsp = send(&mut proxy);
-        assert_eq!(conn_rsp, CanFrame::new(0x602 | (4 << 6), &[10, 0x8e, 32, 0]).unwrap());
+        assert_eq!(
+            conn_rsp,
+            CanFrame::new(0x602 | (4 << 6), &[10, 0x8e, 32, 0]).unwrap()
+        );
 
         // Tool sends a fragmented request (10 bytes) -> proxy forwards to Group 2 Port 4 (0x414).
         proxy

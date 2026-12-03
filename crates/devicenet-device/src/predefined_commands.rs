@@ -3,6 +3,8 @@
 #[cfg(feature = "bit-strobe")]
 use crate::PollConfig;
 #[cfg(feature = "bit-strobe")]
+use devicenet_core::protocol::{attr, can_id, class_id, service};
+#[cfg(feature = "bit-strobe")]
 use devicenet_core::{CanFrame, MacId, ObjectDictionary, ObjectPath, Request};
 
 #[cfg(feature = "bit-strobe")]
@@ -13,9 +15,9 @@ pub(crate) fn strobe_response<D: ObjectDictionary>(
     bytes: &[u8],
 ) -> CanFrame {
     let assembly = |instance| ObjectPath {
-        class: 4,
+        class: class_id::ASSEMBLY,
         instance,
-        attribute: Some(3),
+        attribute: Some(attr::assembly::DATA),
     };
     // The configured output Assembly consumes either no data (trigger only)
     // or one byte representing just this node's bit. Idle holds the last output.
@@ -24,7 +26,7 @@ pub(crate) fn strobe_response<D: ObjectDictionary>(
         let address = usize::from(local.get());
         let bit = (bytes[address / 8] >> (address % 8)) & 1;
         let request = Request {
-            service: 0x10,
+            service: service::SET_ATTRIBUTE_SINGLE,
             path: assembly(config.output_instance),
             data: &[bit],
         };
@@ -33,16 +35,20 @@ pub(crate) fn strobe_response<D: ObjectDictionary>(
     if valid && !bytes.is_empty() {
         dictionary.io_data_received();
     }
-    let mut image = [0; 8];
+    let mut image = [0; can_id::MAX_DLC];
     let input = &mut image[..usize::from(config.input_size)];
     if valid && !input.is_empty() {
         let request = Request {
-            service: 0x0e,
+            service: service::GET_ATTRIBUTE_SINGLE,
             path: assembly(config.input_instance),
             data: &[],
         };
         valid = dictionary.dispatch(request, input) == Ok(input.len());
     }
     let data = if valid { &input[..] } else { &[] };
-    CanFrame::new(0x380 | u16::from(local.get()), data).expect("valid Bit-Strobe response")
+    CanFrame::new(
+        can_id::GROUP1_BIT_STROBE_BASE | u16::from(local.get()),
+        data,
+    )
+    .expect("valid Bit-Strobe response")
 }

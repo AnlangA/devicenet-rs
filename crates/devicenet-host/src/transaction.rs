@@ -36,11 +36,13 @@ pub(crate) fn encode_request(
     request: Request<'_>,
     out: &mut [u8],
 ) -> Result<usize, ClientError> {
-    format.encode_request(request, out).map_err(|err| match err {
-        CipError::InvalidParameter => ClientError::InvalidRequest,
-        CipError::PathSegmentError | CipError::ReplyDataTooLarge => ClientError::TooLarge,
-        _ => ClientError::InvalidRequest,
-    })
+    format
+        .encode_request(request, out)
+        .map_err(|err| match err {
+            CipError::InvalidParameter => ClientError::InvalidRequest,
+            CipError::PathSegmentError | CipError::ReplyDataTooLarge => ClientError::TooLarge,
+            _ => ClientError::InvalidRequest,
+        })
 }
 
 pub(crate) fn encode_request_frame(
@@ -57,14 +59,18 @@ pub(crate) fn encode_request_frame(
 
 /// Match the negotiated response route and XID before decoding the service body.
 pub(crate) fn matches_explicit(frame: &CanFrame, id: u16, header: u8, success: u8) -> bool {
+    use devicenet_core::protocol::{
+        fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK},
+        service::ERROR_RESPONSE,
+    };
     let [received, service, ..] = frame.data() else {
         return false;
     };
     frame.id() == id
-        && received & 0x7f == header
-        && (received & 0x80 != 0
+        && received & EXPLICIT_HEADER_MASK == header
+        && (received & EXPLICIT_FRAG_BIT != 0
             || *service == success
-            || (*service == 0x94 && frame.data().len() == 4))
+            || (*service == ERROR_RESPONSE && frame.data().len() == 4))
 }
 
 pub(crate) struct Transaction<O> {

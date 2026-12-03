@@ -1,8 +1,9 @@
 //! Acknowledged explicit message fragmentation (DeviceNet Vol. 3 Ed. 1.16 §2-9.3).
 
-use crate::{CanFrame, ReceiveBusy};
+use crate::protocol::{additional_status, can_id, fragment, service};
+use crate::{CanFrame, CipError, ReceiveBusy};
 
-const CHUNK: usize = 6;
+const CHUNK: usize = fragment::EXPLICIT_FRAG_CHUNK;
 // The interval is application-specific. This matches the CT31.4 GT-2000-D capture.
 const ACK_TIMEOUT_MS: u64 = 1_000;
 
@@ -17,12 +18,20 @@ impl Route {
     fn new(id: u16, header: u8) -> Self {
         Self {
             id,
-            header: header & 0x7f,
+            header: header & fragment::EXPLICIT_HEADER_MASK,
         }
     }
 
     fn acknowledgment(self, count: u8, status: u8) -> Option<CanFrame> {
-        CanFrame::new(self.id, &[self.header | 0x80, 0xc0 | count, status]).ok()
+        CanFrame::new(
+            self.id,
+            &[
+                self.header | fragment::EXPLICIT_FRAG_BIT,
+                fragment::KIND_ACK_BITS | count,
+                status,
+            ],
+        )
+        .ok()
     }
 }
 
@@ -43,13 +52,13 @@ struct Transmission {
 
 impl Transmission {
     fn count(&self) -> u8 {
-        ((usize::from(self.offset) / CHUNK) & 0x3f) as u8
+        ((usize::from(self.offset) / CHUNK) & usize::from(fragment::COUNT_MASK)) as u8
     }
 
     fn frame(&self, body: &[u8]) -> Option<CanFrame> {
-        let mut bytes = [0; 8];
+        let mut bytes = [0; can_id::MAX_DLC];
         let len = usize::from(self.len);
-        if len <= 7 {
+        if len <= fragment::EXPLICIT_UNFRAG_MAX {
             bytes[0] = self.route.header;
             bytes[1..1 + len].copy_from_slice(&body[..len]);
             return CanFrame::new(self.route.id, &bytes[..1 + len]).ok();
@@ -57,13 +66,13 @@ impl Transmission {
         let offset = usize::from(self.offset);
         let end = (offset + CHUNK).min(len);
         let kind = if offset == 0 {
-            0
+            fragment::KIND_FIRST_BITS
         } else if end == len {
-            0x80
+            fragment::KIND_LAST_BITS
         } else {
-            0x40
+            fragment::KIND_MIDDLE_BITS
         };
-        bytes[0] = self.route.header | 0x80;
+        bytes[0] = self.route.header | fragment::EXPLICIT_FRAG_BIT;
         bytes[1] = kind | self.count();
         let chunk = &body[offset..end];
         bytes[2..2 + chunk.len()].copy_from_slice(chunk);
@@ -96,7 +105,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     pub const fn with_ack_timeout(ack_timeout_ms: u64) -> Self {
         const {
-            assert!(N >= 7 && N <= u16::MAX as usize);
+            assert!(N >= fragment::EXPLICIT_UNFRAG_MAX && N <= u16::MAX as usize);
         }
         Self {
             input: [0; N],
@@ -125,7 +134,8 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// A first or middle fragment has been accepted and more request data is expected.
     pub fn receiving(&self) -> bool {
-        self.reception.is_some_and(|rx| rx.control >> 6 != 2)
+        self.reception
+            .is_some_and(|rx| rx.control >> fragment::KIND_SHIFT != fragment::KIND_LAST)
     }
 
     pub fn pending(&self) -> Option<&CanFrame> {
@@ -144,7 +154,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             return;
         }
         if let Some(tx) = self.transmission.as_mut() {
-            if tx.len <= 7 {
+            if usize::from(tx.len) <= fragment::EXPLICIT_UNFRAG_MAX {
                 self.transmission = None;
             } else {
                 tx.deadline = Some(now.saturating_add(self.ack_timeout_ms));
@@ -203,7 +213,11 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         let len = if len == 0 || len > N || len > usize::from(u16::MAX) {
             // Even a misreported application length must not index outside the send buffer.
             // The adapter requires N >= 7 when constructing this engine.
-            self.output[..3].copy_from_slice(&[0x94, 0x11, 0xff]);
+            self.output[..3].copy_from_slice(&[
+                service::ERROR_RESPONSE,
+                CipError::ReplyDataTooLarge.code(),
+                additional_status::NONE,
+            ]);
             3
         } else {
             len as u16
@@ -230,13 +244,16 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         let &[header, control, ref data @ ..] = bytes else {
             return Ok(None);
         };
-        if header & 0x80 == 0 || (header ^ reply_header) & 0x40 != 0 || data.len() > CHUNK {
+        if header & fragment::EXPLICIT_FRAG_BIT == 0
+            || (header ^ reply_header) & fragment::EXPLICIT_XID_BIT != 0
+            || data.len() > CHUNK
+        {
             return Ok(None);
         }
         let route = Route::new(reply_id, reply_header);
-        let kind = control >> 6;
-        let count = control & 0x3f;
-        if kind == 3 {
+        let kind = control >> fragment::KIND_SHIFT;
+        let count = control & fragment::COUNT_MASK;
+        if kind == fragment::KIND_ACK {
             if let [status] = *data {
                 self.received_activity = self.receive_ack(route, count, status)?;
             }
@@ -245,7 +262,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         if self.pending().is_some() {
             return Err(ReceiveBusy);
         }
-        let offset = if kind == 0 {
+        let offset = if kind == fragment::KIND_FIRST {
             // Table 2-9.6 requires count zero for the first explicit fragment.
             self.reception = None;
             if count != 0 {
@@ -262,11 +279,13 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             }
             if rx.control == control {
                 // Includes retransmission of a completed final fragment, without redelivery.
-                self.ack = route.acknowledgment(count, 0);
+                self.ack = route.acknowledgment(count, fragment::ACK_OK);
                 self.received_activity = true;
                 return Ok(None);
             }
-            if rx.control >> 6 == 2 || count != (rx.control.wrapping_add(1) & 0x3f) {
+            if rx.control >> fragment::KIND_SHIFT == fragment::KIND_LAST
+                || count != (rx.control.wrapping_add(1) & fragment::COUNT_MASK)
+            {
                 self.reception = None;
                 return Ok(None);
             }
@@ -279,7 +298,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             .get_mut(offset..end)
             .filter(|_| end <= usize::from(u16::MAX))
         else {
-            self.ack = route.acknowledgment(count, 1);
+            self.ack = route.acknowledgment(count, fragment::ACK_TOO_MUCH_DATA);
             self.reception = None;
             return Ok(None);
         };
@@ -289,16 +308,19 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             control,
             len: end as u16,
         });
-        self.ack = route.acknowledgment(count, 0);
+        self.ack = route.acknowledgment(count, fragment::ACK_OK);
         self.received_activity = true;
-        Ok((kind == 2).then_some(&self.input[..end]))
+        Ok((kind == fragment::KIND_LAST).then_some(&self.input[..end]))
     }
 
     fn receive_ack(&mut self, route: Route, count: u8, status: u8) -> Result<bool, ReceiveBusy> {
         let Some(tx) = self.transmission.as_mut() else {
             return Ok(false);
         };
-        if tx.route != route || tx.len <= 7 || tx.count() != count {
+        if tx.route != route
+            || usize::from(tx.len) <= fragment::EXPLICIT_UNFRAG_MAX
+            || tx.count() != count
+        {
             return Ok(false);
         }
         if self.outgoing.is_some() {
@@ -309,7 +331,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             return Ok(false);
         }
         let end = usize::from(tx.offset) + CHUNK;
-        if status != 0 || end >= usize::from(tx.len) {
+        if status != fragment::ACK_OK || end >= usize::from(tx.len) {
             self.transmission = None;
         } else {
             tx.offset = end as u16;

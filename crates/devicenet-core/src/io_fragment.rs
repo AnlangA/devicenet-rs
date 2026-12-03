@@ -3,6 +3,7 @@
 //! The caller provides storage and a connection-specific CAN identifier.
 
 use crate::CanFrame;
+use crate::protocol::{can_id, fragment};
 
 /// Reassembly state for one connection. The receive buffer must be the same
 /// buffer (limited to consumed_connection_size) throughout a transfer.
@@ -32,14 +33,14 @@ impl IoReassembly {
             self.reset();
             return None;
         };
-        let kind = header >> 6;
-        let count = header & 0x3f;
-        if kind == 0 {
+        let kind = header >> fragment::KIND_SHIFT;
+        let count = header & fragment::COUNT_MASK;
+        if kind == fragment::KIND_FIRST {
             self.reset();
-            if count != 0 && count != 0x3f {
+            if count != 0 && count != fragment::IO_SINGLE_HEADER {
                 return None;
             }
-        } else if kind == 3 || self.next != Some(count) {
+        } else if kind == fragment::KIND_ACK || self.next != Some(count) {
             self.reset();
             return None;
         }
@@ -54,12 +55,12 @@ impl IoReassembly {
             return None;
         };
         destination.copy_from_slice(payload);
-        if kind == 2 || header == 0x3f {
+        if kind == fragment::KIND_LAST || header == fragment::IO_SINGLE_HEADER {
             self.reset();
             return Some(&buffer[..end]);
         }
         self.used = used;
-        self.next = Some((count + 1) & 0x3f);
+        self.next = Some((count + 1) & fragment::COUNT_MASK);
         None
     }
 }
@@ -93,16 +94,16 @@ impl IoFragmenter {
         }
         let start = usize::from(self.offset);
         let remaining = snapshot.get(start..)?;
-        let n = remaining.len().min(7);
+        let n = remaining.len().min(fragment::IO_FRAG_CHUNK);
         let last = n == remaining.len();
-        let count = ((start / 7) & 0x3f) as u8;
+        let count = ((start / fragment::IO_FRAG_CHUNK) & usize::from(fragment::COUNT_MASK)) as u8;
         let header = match (start == 0, last) {
-            (true, true) => 0x3f,
-            (true, false) => 0,
-            (false, true) => 0x80 | count,
-            (false, false) => 0x40 | count,
+            (true, true) => fragment::IO_SINGLE_HEADER,
+            (true, false) => fragment::KIND_FIRST_BITS,
+            (false, true) => fragment::KIND_LAST_BITS | count,
+            (false, false) => fragment::KIND_MIDDLE_BITS | count,
         };
-        let mut bytes = [0; 8];
+        let mut bytes = [0; can_id::MAX_DLC];
         bytes[0] = header;
         bytes[1..=n].copy_from_slice(&remaining[..n]);
         let frame = CanFrame::new(id, &bytes[..=n]).ok()?;

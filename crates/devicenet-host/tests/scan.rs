@@ -1,5 +1,5 @@
 use devicenet_core::{CanFrame, MacId, Node};
-use devicenet_host::{Host, ScanError, ScanState};
+use devicenet_host::{HostPing, ScanError, ScanState};
 
 fn mac(id: u8) -> MacId {
     MacId::new(id).unwrap()
@@ -11,7 +11,7 @@ fn reply(id: u16, data: &[u8]) -> CanFrame {
 
 #[test]
 fn fixed_list_and_link_admission() {
-    let mut host = Host::<2>::new(mac(1));
+    let mut host = HostPing::<2>::new(mac(1));
     assert_eq!(host.add(mac(1)), Err(ScanError::LocalAddress));
     host.add(mac(2)).unwrap();
     assert_eq!(host.add(mac(2)), Err(ScanError::Duplicate));
@@ -32,13 +32,13 @@ fn fixed_list_and_link_admission() {
     host.remove(mac(2)).unwrap();
     host.set_link_online(true);
     assert_eq!(host.status(mac(4)), Some(ScanState::Sending));
-    assert_eq!(Host::<0>::new(mac(1)).add(mac(2)), Err(ScanError::Full));
+    assert_eq!(HostPing::<0>::new(mac(1)).add(mac(2)), Err(ScanError::Full));
 }
 
 #[test]
 fn matches_only_the_targeted_ucmm_node_ping_response() {
     // Vol. 3 Ed. 1.16 §2-7.1.1, table 2-7.5 (ping), §2-7.3.4.
-    let mut host = Host::<2>::new(mac(1));
+    let mut host = HostPing::<2>::new(mac(1));
     host.set_link_online(true);
     host.add(mac(2)).unwrap();
     host.add(mac(3)).unwrap();
@@ -68,7 +68,7 @@ fn matches_only_the_targeted_ucmm_node_ping_response() {
 #[test]
 fn timeout_begins_at_confirmed_transmission_and_finishes_after_retry() {
     // Vol. 3 Ed. 1.16 §2-10.1. No response to ping does not prove absence.
-    let mut host = Host::<1>::new(mac(63));
+    let mut host = HostPing::<1>::new(mac(63));
     host.add(mac(0)).unwrap();
     host.set_link_online(true);
     let first = *host.pending_tx().unwrap();
@@ -99,7 +99,7 @@ fn timeout_begins_at_confirmed_transmission_and_finishes_after_retry() {
 
 #[test]
 fn late_response_does_not_replace_a_retry_in_the_driver_mailbox() {
-    let mut host = Host::<2>::new(mac(1));
+    let mut host = HostPing::<2>::new(mac(1));
     host.set_link_online(true);
     host.add(mac(2)).unwrap();
     host.add(mac(3)).unwrap();

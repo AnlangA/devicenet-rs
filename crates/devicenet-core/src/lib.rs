@@ -11,6 +11,7 @@ mod io_fragment;
 mod message_group;
 mod network;
 pub mod objects;
+pub mod protocol;
 mod ucmm;
 
 pub use can::{BaudRate, CanFrame, FrameError, MacId, Node, ReceiveBusy, TaggedNode};

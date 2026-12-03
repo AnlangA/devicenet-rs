@@ -1,7 +1,10 @@
 use devicenet_core::{CipError, MacId, ObjectPath, Request, ResetKind, StaticDictionary};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, NoStorage, NonvolatileStore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use {devicenet_core::{CanFrame, Node}, devicenet_device::NetworkState};
+use {
+    devicenet_core::{CanFrame, Node},
+    devicenet_device::NetworkState,
+};
 
 const BOI: ObjectPath = ObjectPath {
     class: 3,
@@ -17,7 +20,9 @@ struct Store<'a> {
 
 impl NonvolatileStore for Store<'_> {
     fn load(&mut self, path: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
-        assert_eq!(path, BOI);
+        if path != BOI {
+            return Ok(None);
+        }
         Ok(self.value.map(|value| {
             out[0] = value;
             1
@@ -110,8 +115,8 @@ fn boi_validates_before_saving_and_restores_across_instances() {
 fn boi_without_storage_validates_value_before_returning_not_settable() {
     // DeviceNet PCTS BOI invalid-value case: SET > 1 => 0x09 even with NoStorage;
     // valid SET [0|1] with NoStorage => 0x0E AttributeNotSettable.
-    let cfg = DeviceConfig::new(MacId::new(2).unwrap(), default_identity())
-        .with_mode(DeviceMode::Local);
+    let cfg =
+        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()).with_mode(DeviceMode::Local);
     let mut device: Device<_, NoStorage> = Device::new(cfg, StaticDictionary::new());
     let mut out = [0xff];
     assert_eq!(device.dispatch(get(), &mut out), Ok(1));
@@ -136,8 +141,8 @@ fn boi_without_storage_validates_value_before_returning_not_settable() {
 
 #[test]
 fn identity_reset_type0_retains_nv_boi_while_type1_clears_nv_boi() {
-    let cfg = DeviceConfig::new(MacId::new(2).unwrap(), default_identity())
-        .with_mode(DeviceMode::Local);
+    let cfg =
+        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()).with_mode(DeviceMode::Local);
     let mut saved = None;
     let mut clears = 0;
     let mut device: Device<_, Store<'_>> = Device::new(cfg, StaticDictionary::new());
@@ -254,4 +259,43 @@ fn duplicate_mac_probe_while_defense_pending_returns_receive_busy() {
     assert!(device.pending_tx().is_some());
     device.tx_result(true);
     assert!(device.pending_tx().is_none());
+}
+
+#[test]
+fn device_bind_storage_propagates_mac_and_baud_errors() {
+    struct FailingLoadStore {
+        fail_path: ObjectPath,
+    }
+
+    impl NonvolatileStore for FailingLoadStore {
+        fn load(&mut self, path: ObjectPath, _out: &mut [u8]) -> Result<Option<usize>, CipError> {
+            if path == self.fail_path {
+                Err(CipError::StoreOperationFailure)
+            } else {
+                Ok(None)
+            }
+        }
+        fn save(&mut self, _path: ObjectPath, _data: &[u8]) -> Result<(), CipError> {
+            Ok(())
+        }
+        fn clear_all(&mut self) -> Result<(), CipError> {
+            Ok(())
+        }
+    }
+
+    let cfg =
+        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()).with_mode(DeviceMode::Local);
+    for attr in [1u16, 2, 3] {
+        let mut device: Device<_, FailingLoadStore> = Device::new(cfg, StaticDictionary::new());
+        let fail_path = ObjectPath {
+            class: 3,
+            instance: 1,
+            attribute: Some(attr),
+        };
+        assert_eq!(
+            device.bind_storage(FailingLoadStore { fail_path }),
+            Err(CipError::StoreOperationFailure)
+        );
+        assert!(!device.has_storage());
+    }
 }

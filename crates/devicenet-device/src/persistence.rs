@@ -1,3 +1,4 @@
+use devicenet_core::protocol::{attr, class_id};
 use devicenet_core::{CipError, ObjectPath};
 
 /// Synchronous, instance-local storage for nonvolatile CIP attributes. A missing
@@ -28,8 +29,20 @@ impl NonvolatileStore for NoStorage {
     }
 }
 
-pub(crate) const BUS_OFF_INTERRUPT: ObjectPath = ObjectPath {
-    class: 3,
+pub(crate) const DEVICENET_MAC: ObjectPath = ObjectPath {
+    class: class_id::DEVICENET,
     instance: 1,
-    attribute: Some(3),
+    attribute: Some(attr::devicenet::MAC_ID),
+};
+
+pub(crate) const DEVICENET_BAUD: ObjectPath = ObjectPath {
+    class: class_id::DEVICENET,
+    instance: 1,
+    attribute: Some(attr::devicenet::BAUD_RATE),
+};
+
+pub(crate) const BUS_OFF_INTERRUPT: ObjectPath = ObjectPath {
+    class: class_id::DEVICENET,
+    instance: 1,
+    attribute: Some(attr::devicenet::BOI),
 };

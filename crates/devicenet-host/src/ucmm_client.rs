@@ -2,8 +2,17 @@
 
 use crate::admission::{close_request, open_request, parse_open_instance};
 use crate::transaction::{Transaction, decode_format, matches_explicit};
-use crate::{ClientError, ClientResponse, ExplicitExchange, ExplicitRoute, MessageBodyFormat, UCMM_RESPONSE};
-use devicenet_core::{CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy, Request};
+use crate::{
+    ClientError, ClientResponse, ExplicitExchange, ExplicitRoute, MessageBodyFormat, UCMM_RESPONSE,
+};
+use devicenet_core::{
+    CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy, Request,
+    protocol::{
+        additional_status, can_id, class_id,
+        fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_XID_BIT},
+        general_status, service,
+    },
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UcmmState {
@@ -82,7 +91,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
             instance: None,
             format: MessageBodyFormat::SixteenSixteen,
             response_id: 0,
-            next_xid: 0x40,
+            next_xid: EXPLICIT_XID_BIT,
             now_ms: 0,
             transaction: Some(Transaction::new(
                 MgmtOperation::Open,
@@ -126,7 +135,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         }
         let xid = self.next_xid;
         let route = self.build_route(xid)?;
-        self.next_xid ^= 0x40;
+        self.next_xid ^= EXPLICIT_XID_BIT;
         Ok(route)
     }
 
@@ -149,16 +158,15 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
     /// `Err(ClientError::TooLarge)` without consuming the pending result.
     pub fn take_result(&mut self, out: &mut [u8]) -> Result<Option<ClientResponse>, ClientError> {
         if self.explicit.has_result() {
-            let service = self.explicit.service() | 0x80;
+            let service = self.explicit.service() | service::REPLY_BIT;
             let instance = self.instance.unwrap_or(0);
-            return self
-                .explicit
-                .take_response(out)
-                .map(|opt| opt.map(|len| ClientResponse {
+            return self.explicit.take_response(out).map(|opt| {
+                opt.map(|len| ClientResponse {
                     service,
                     len,
                     instance,
-                }));
+                })
+            });
         }
         match self.result {
             None => Ok(None),
@@ -196,15 +204,15 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
             return Err(ClientError::NotConnected);
         }
         // Use Close so deletion of this session's Connection Object updates the local state.
-        if request.path.class == 5
+        if request.path.class == class_id::CONNECTION
             && Some(request.path.instance) == self.instance
-            && request.service == 9
+            && request.service == service::DELETE
         {
             return Err(ClientError::InvalidRequest);
         }
         let route = self.build_route(self.next_xid)?;
         self.explicit.start(route, request)?;
-        self.next_xid ^= 0x40;
+        self.next_xid ^= EXPLICIT_XID_BIT;
         self.explicit.on_time(self.now_ms);
         Ok(())
     }
@@ -216,7 +224,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         }
         let instance = self.instance.ok_or(ClientError::NotConnected)?;
         let frame = close_request(self.local, self.remote, self.next_xid, instance);
-        self.next_xid ^= 0x40;
+        self.next_xid ^= EXPLICIT_XID_BIT;
         self.transaction = Some(Transaction::new(MgmtOperation::Close, frame));
         self.state = UcmmState::Closing;
         Ok(())
@@ -250,12 +258,12 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         // The instance can be closed even if negotiation of the data port failed.
         self.instance = Some(instance);
         self.format = decode_format(format)?;
-        let remote_source = ids & 0x0f;
+        let remote_source = ids & can_id::GROUP3_SOURCE_MASK;
         if remote_source > self.group.max_id() {
             return Err(ClientError::MalformedResponse);
         }
         if self.group == ExplicitGroup::Two {
-            let dest = ids >> 4;
+            let dest = ids >> can_id::UCMM_GROUP_SHIFT;
             if dest > self.group.max_id() || dest == remote_source {
                 return Err(ClientError::MalformedResponse);
             }
@@ -267,7 +275,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
             .ok_or(ClientError::MalformedResponse)?;
         self.state = UcmmState::Open;
         Ok(MgmtSuccess {
-            service: 0xcb,
+            service: service::UCMM_OPEN_REPLY,
             instance,
             len: 4,
             data: [format, ids, lo, hi],
@@ -279,13 +287,18 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
             return;
         };
         let data = frame.data();
-        let outcome = if data[0] & 0x80 != 0 {
+        let outcome = if data[0] & EXPLICIT_FRAG_BIT != 0 {
             self.state = UcmmState::Uncertain;
             Err(ClientError::FragmentedResponse)
-        } else if let &[_, 0x94, general, additional] = data {
+        } else if let &[_, s, general, additional] = data
+            && s == service::ERROR_RESPONSE
+        {
             match tx.operation {
                 MgmtOperation::Open => self.state = UcmmState::Closed,
-                MgmtOperation::Close if general == 0x16 && additional == 0xff => {
+                MgmtOperation::Close
+                    if general == general_status::OBJECT_DOES_NOT_EXIST
+                        && additional == additional_status::NONE =>
+                {
                     self.instance = None;
                     self.state = UcmmState::Closed;
                     self.explicit.reset();
@@ -304,7 +317,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
                     self.state = UcmmState::Closed;
                     self.explicit.reset();
                     Ok(MgmtSuccess {
-                        service: 0xcc,
+                        service: service::UCMM_CLOSE_REPLY,
                         instance,
                         len: 0,
                         data: [0; 4],
@@ -325,12 +338,12 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
         if let Some(tx) = &mut self.transaction {
             let management_id = UCMM_RESPONSE | u16::from(self.remote.get());
             let service = match tx.operation {
-                MgmtOperation::Open => 0xcb,
-                MgmtOperation::Close => 0xcc,
+                MgmtOperation::Open => service::UCMM_OPEN_REPLY,
+                MgmtOperation::Close => service::UCMM_CLOSE_REPLY,
             };
             // Group 3 uses each producer's MAC in the CAN ID and the consumer's
             // in the header; only the transaction ID is echoed (Vol. 3 §2-7.1.1).
-            let header = self.local.get() | (tx.frame.data()[0] & 0x40);
+            let header = self.local.get() | (tx.frame.data()[0] & EXPLICIT_XID_BIT);
             if matches_explicit(frame, management_id, header, service)
                 && let Some(reply) = tx.receive(*frame)
             {

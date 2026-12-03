@@ -1,28 +1,28 @@
 use crate::{Device, NonvolatileStore};
-use devicenet_core::ObjectDictionary;
+use devicenet_core::{ObjectDictionary, protocol::connection};
 
 /// Individual connections in the Allocation Choice byte (Vol. 3 Ed. 1.16, Table 3-5.2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum PredefinedConnection {
-    Explicit = 0x01,
-    Poll = 0x02,
-    BitStrobe = 0x04,
-    MulticastPoll = 0x08,
-    ChangeOfState = 0x10,
-    Cyclic = 0x20,
+    Explicit = connection::ALLOC_EXPLICIT,
+    Poll = connection::ALLOC_POLL,
+    BitStrobe = connection::ALLOC_BIT_STROBE,
+    MulticastPoll = connection::ALLOC_MULTICAST_POLL,
+    ChangeOfState = connection::ALLOC_COS,
+    Cyclic = connection::ALLOC_CYCLIC,
 }
 
 impl PredefinedConnection {
     /// Parses one connection bit. ACK suppression is a modifier on other connections.
     pub const fn from_choice(choice: u8) -> Option<Self> {
         match choice {
-            0x01 => Some(Self::Explicit),
-            0x02 => Some(Self::Poll),
-            0x04 => Some(Self::BitStrobe),
-            0x08 => Some(Self::MulticastPoll),
-            0x10 => Some(Self::ChangeOfState),
-            0x20 => Some(Self::Cyclic),
+            connection::ALLOC_EXPLICIT => Some(Self::Explicit),
+            connection::ALLOC_POLL => Some(Self::Poll),
+            connection::ALLOC_BIT_STROBE => Some(Self::BitStrobe),
+            connection::ALLOC_MULTICAST_POLL => Some(Self::MulticastPoll),
+            connection::ALLOC_COS => Some(Self::ChangeOfState),
+            connection::ALLOC_CYCLIC => Some(Self::Cyclic),
             _ => None,
         }
     }

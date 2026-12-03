@@ -1,10 +1,16 @@
+use crate::protocol::can_id::{MAX_CAN_ID, MAX_DLC, MAX_MAC_ID};
+
 /// A DeviceNet node address (Volume 3, Ed. 1.16, §1-4).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MacId(u8);
 
 impl MacId {
     pub const fn new(raw: u8) -> Option<Self> {
-        if raw <= 63 { Some(Self(raw)) } else { None }
+        if raw <= MAX_MAC_ID {
+            Some(Self(raw))
+        } else {
+            None
+        }
     }
 
     pub const fn get(self) -> u8 {
@@ -62,15 +68,15 @@ pub enum FrameError {
 pub struct CanFrame {
     id: u16,
     len: u8,
-    bytes: [u8; 8],
+    bytes: [u8; MAX_DLC],
 }
 
 impl CanFrame {
     pub fn new(id: u16, data: &[u8]) -> Result<Self, FrameError> {
-        if id > 0x7ff {
+        if id > MAX_CAN_ID {
             return Err(FrameError::IdentifierOutOfRange);
         }
-        let mut bytes = [0; 8];
+        let mut bytes = [0; MAX_DLC];
         let payload = bytes.get_mut(..data.len()).ok_or(FrameError::DataTooLong)?;
         payload.copy_from_slice(data);
         Ok(Self {

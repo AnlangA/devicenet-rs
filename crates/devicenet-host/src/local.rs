@@ -3,10 +3,43 @@
 
 pub use devicenet_core::Identity as LocalIdentity;
 use devicenet_core::objects::{GET, SET, read_only, write_value};
+use devicenet_core::protocol::{
+    additional_status, attr, can_id, class_id,
+    fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_NO_XID_MASK, EXPLICIT_XID_BIT},
+    identity_status, service,
+};
 use devicenet_core::{
     CanFrame, CipError, ExplicitFragmentEngine, MacId, Node, ObjectPath, ReceiveBusy, Request,
     UCMM_INSTANCE, UcmmResponder, decode_explicit_path,
 };
+
+const LOCAL_EXPLICIT_CAP: usize = 64;
+const DEFAULT_CLASS_REVISION: u16 = 1;
+const DEVICENET_CLASS_REVISION: u16 = 2;
+const LOCAL_NUMBER_AVAILABLE: u16 = 1;
+const LOCAL_OBJECT_CLASSES: [u16; 4] = [
+    class_id::IDENTITY,
+    class_id::MESSAGE_ROUTER,
+    class_id::DEVICENET,
+    class_id::CONNECTION,
+];
+
+const fn build_object_list() -> [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] {
+    let mut bytes = [0u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2];
+    let count = (LOCAL_OBJECT_CLASSES.len() as u16).to_le_bytes();
+    bytes[0] = count[0];
+    bytes[1] = count[1];
+    let mut i = 0;
+    while i < LOCAL_OBJECT_CLASSES.len() {
+        let id = LOCAL_OBJECT_CLASSES[i].to_le_bytes();
+        bytes[2 + i * 2] = id[0];
+        bytes[2 + i * 2 + 1] = id[1];
+        i += 1;
+    }
+    bytes
+}
+
+const LOCAL_OBJECT_LIST: [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] = build_object_list();
 
 pub struct LocalServer {
     mac: MacId,
@@ -14,10 +47,10 @@ pub struct LocalServer {
     status: u16,
     reset_after_reply: bool,
     reset_requested: bool,
-    name: [u8; 32],
+    name: [u8; identity_status::MAX_PRODUCT_NAME_LEN],
     name_len: usize,
     connection: UcmmResponder,
-    fragments: ExplicitFragmentEngine<64>,
+    fragments: ExplicitFragmentEngine<LOCAL_EXPLICIT_CAP>,
     management: Option<CanFrame>,
     retired: Option<CanFrame>,
     now: u64,
@@ -31,7 +64,7 @@ impl LocalServer {
             status: 0,
             reset_after_reply: false,
             reset_requested: false,
-            name: [0; 32],
+            name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
             name_len: 0,
             connection: UcmmResponder::for_scanner(),
             fragments: ExplicitFragmentEngine::new(),
@@ -102,37 +135,42 @@ impl LocalServer {
         let &[header, service, ref data @ ..] = frame.data() else {
             return Ok(false);
         };
-        if (0x780..=0x7bf).contains(&frame.id()) {
-            if header & 0xbf != self.mac.get() || service & 0x80 != 0 {
+        if (can_id::UCMM_REQUEST_BASE..=can_id::UCMM_REQUEST_END).contains(&frame.id()) {
+            if header & EXPLICIT_NO_XID_MASK != self.mac.get() || service & service::REPLY_BIT != 0
+            {
                 return Ok(false);
             }
             if self.pending_tx().is_some() {
                 return Err(ReceiveBusy);
             }
-            let peer = (frame.id() & 0x3f) as u8;
+            let peer = (frame.id() as u8) & can_id::MAC_MASK;
             let was_open = self.connection.is_open();
             let mut bytes = [0; 8];
-            bytes[0] = (header & 0x40) | peer;
+            bytes[0] = (header & EXPLICIT_XID_BIT) | peer;
             let result = self
                 .connection
                 .management(peer, service, data, self.now, &mut bytes[2..]);
             let len = match result {
                 Ok(n) => {
-                    bytes[1] = service | 0x80;
+                    bytes[1] = service | service::REPLY_BIT;
                     n + 2
                 }
                 Err((general, additional)) => {
-                    bytes[1..4].copy_from_slice(&[0x94, general, additional]);
+                    bytes[1..4].copy_from_slice(&[service::ERROR_RESPONSE, general, additional]);
                     4
                 }
             };
             if self.connection.is_open() != was_open {
                 self.fragments.reset();
             }
-            self.management = CanFrame::new(0x740 | u16::from(self.mac.get()), &bytes[..len]).ok();
+            self.management = CanFrame::new(
+                can_id::UCMM_RESPONSE_BASE | u16::from(self.mac.get()),
+                &bytes[..len],
+            )
+            .ok();
             return Ok(true);
         }
-        if header & 0x80 == 0 && service & 0x80 != 0 {
+        if header & EXPLICIT_FRAG_BIT == 0 && service & service::REPLY_BIT != 0 {
             return Ok(false);
         }
         let Some((reply_id, reply_header)) =
@@ -143,7 +181,7 @@ impl LocalServer {
         if self.management.is_some() || self.retired.is_some() {
             return Err(ReceiveBusy);
         }
-        let ready = if header & 0x80 != 0 {
+        let ready = if header & EXPLICIT_FRAG_BIT != 0 {
             let complete = self
                 .fragments
                 .receive_fragment(frame.data(), reply_id, reply_header, self.now)?
@@ -159,48 +197,65 @@ impl LocalServer {
         };
         if ready {
             let (assembled, output) = self.fragments.buffers();
-            let body = if header & 0x80 != 0 {
+            let body = if header & EXPLICIT_FRAG_BIT != 0 {
                 assembled
             } else {
                 &frame.data()[1..]
             };
-            if let Some((&service, args)) = body.split_first()
-                && service & 0x80 == 0
-            {
-                let name = core::str::from_utf8(&self.name[..self.name_len])
-                    .expect("name copied from str");
-                let result = parse(self.connection.body_format(), service, args).and_then(|req| {
-                    if req.path.class == 1 && req.service == 5 && req.path.instance == 1 {
-                        match req.data {
-                            [] | [0] => {
-                                self.reset_after_reply = true;
-                                return Ok(0);
+            match body.split_first() {
+                Some((&service, args)) if service & service::REPLY_BIT == 0 => {
+                    let name = core::str::from_utf8(&self.name[..self.name_len])
+                        .expect("name copied from str");
+                    let result =
+                        parse(self.connection.body_format(), service, args).and_then(|req| {
+                            if req.path.class == class_id::IDENTITY
+                                && req.service == service::RESET
+                                && req.path.instance == 1
+                            {
+                                match req.data {
+                                    [] | [0] => {
+                                        self.reset_after_reply = true;
+                                        return Ok(0);
+                                    }
+                                    [_] => return Err(CipError::InvalidParameter),
+                                    _ => return Err(CipError::TooMuchData),
+                                }
                             }
-                            [_] => return Err(CipError::InvalidParameter),
-                            _ => return Err(CipError::TooMuchData),
+                            dispatch(
+                                self.mac,
+                                self.now,
+                                self.identity.map(|id| (id, self.status)),
+                                name,
+                                &mut self.connection,
+                                req,
+                                &mut output[1..],
+                            )
+                        });
+                    let len = match result {
+                        Ok(n) => {
+                            output[0] = service | service::REPLY_BIT;
+                            n + 1
                         }
-                    }
-                    dispatch(
-                        self.mac,
-                        self.now,
-                        self.identity.map(|id| (id, self.status)),
-                        name,
-                        &mut self.connection,
-                        req,
-                        &mut output[1..],
-                    )
-                });
-                let len = match result {
-                    Ok(n) => {
-                        output[0] = service | 0x80;
-                        n + 1
-                    }
-                    Err(e) => {
-                        output[..3].copy_from_slice(&[0x94, e.code(), 0xff]);
-                        3
-                    }
-                };
-                self.fragments.finish_response(len, reply_id, reply_header);
+                        Err(e) => {
+                            output[..3].copy_from_slice(&[
+                                service::ERROR_RESPONSE,
+                                e.code(),
+                                additional_status::NONE,
+                            ]);
+                            3
+                        }
+                    };
+                    self.fragments.finish_response(len, reply_id, reply_header);
+                }
+                None if header & EXPLICIT_FRAG_BIT != 0 => {
+                    output[..3].copy_from_slice(&[
+                        service::ERROR_RESPONSE,
+                        CipError::NotEnoughData.code(),
+                        additional_status::NONE,
+                    ]);
+                    self.fragments.finish_response(3, reply_id, reply_header);
+                }
+                _ => {}
             }
         }
         Ok(true)
@@ -242,55 +297,86 @@ fn dispatch(
         attribute,
     } = req.path;
     match class {
-        1 => {
+        class_id::IDENTITY => {
             let (identity, status) = identity.ok_or(CipError::ResourceUnavailable)?;
             identity.dispatch(req, out, status, name)
         }
         // Vol. 1 §3-4.2 and §4: revision, highest instantiated number,
         // and count. This responder represents one UCMM connection slot.
-        5 if instance == 0 => {
+        class_id::CONNECTION if instance == 0 => {
             read_only(req)?;
             let value = match attribute {
-                Some(1) => 1,
-                Some(2) => {
+                Some(attr::CLASS_REVISION) => DEFAULT_CLASS_REVISION,
+                Some(attr::CLASS_MAX_INSTANCE) => {
                     if link.is_open() {
                         UCMM_INSTANCE
                     } else {
                         0
                     }
                 }
-                Some(3) => u16::from(link.is_open()),
+                Some(attr::CLASS_NUM_INSTANCES) => u16::from(link.is_open()),
                 _ => return Err(CipError::AttributeNotSupported),
             };
             write_value(out, &value.to_le_bytes())
         }
-        5 if instance == UCMM_INSTANCE => {
+        class_id::CONNECTION if instance == UCMM_INSTANCE => {
             // Actual fixed-buffer message body capacity includes the service byte.
-            if matches!(attribute, Some(7 | 8)) && req.service == GET {
+            if matches!(
+                attribute,
+                Some(attr::connection::PRODUCED_CONN_SIZE | attr::connection::CONSUMED_CONN_SIZE)
+            ) && req.service == GET
+            {
                 read_only(req)?;
-                write_value(out, &64u16.to_le_bytes())
+                write_value(out, &(LOCAL_EXPLICIT_CAP as u16).to_le_bytes())
             } else {
                 link.object(mac, req, out, now)
             }
         }
-        5 => Err(CipError::ObjectDoesNotExist),
-        2 | 3 if instance <= 1 => {
+        class_id::CONNECTION => Err(CipError::ObjectDoesNotExist),
+        class_id::MESSAGE_ROUTER | class_id::DEVICENET if instance <= 1 => {
             read_only(req)?;
             match (class, instance, attribute) {
-                (2, 0, Some(1..=3)) | (3, 0, Some(2 | 3)) => write_value(out, &1u16.to_le_bytes()),
+                (
+                    class_id::MESSAGE_ROUTER,
+                    0,
+                    Some(attr::CLASS_REVISION..=attr::CLASS_NUM_INSTANCES),
+                )
+                | (
+                    class_id::DEVICENET,
+                    0,
+                    Some(attr::CLASS_MAX_INSTANCE | attr::CLASS_NUM_INSTANCES),
+                ) => write_value(out, &DEFAULT_CLASS_REVISION.to_le_bytes()),
                 // Object list: a UINT count followed by UINT class IDs (§5A-3.2).
-                (2, 1, Some(1)) => write_value(out, &[4, 0, 1, 0, 2, 0, 3, 0, 5, 0]),
-                (2, 1, Some(2)) => write_value(out, &1u16.to_le_bytes()),
-                (2, 1, Some(3)) => write_value(out, &u16::from(link.is_open()).to_le_bytes()),
-                (2, 1, Some(4)) if link.is_open() => write_value(out, &UCMM_INSTANCE.to_le_bytes()),
-                (2, 1, Some(4)) => Ok(0),
-                (3, 0, Some(1)) => write_value(out, &2u16.to_le_bytes()),
-                (3, 1, Some(1)) => write_value(out, &[mac.get()]),
-                (3, 1, Some(5)) => write_value(out, &[0, 0xff]),
+                (class_id::MESSAGE_ROUTER, 1, Some(attr::message_router::OBJECT_LIST)) => {
+                    write_value(out, &LOCAL_OBJECT_LIST)
+                }
+                (class_id::MESSAGE_ROUTER, 1, Some(attr::message_router::NUMBER_AVAILABLE)) => {
+                    write_value(out, &LOCAL_NUMBER_AVAILABLE.to_le_bytes())
+                }
+                (class_id::MESSAGE_ROUTER, 1, Some(attr::message_router::NUMBER_ACTIVE)) => {
+                    write_value(out, &u16::from(link.is_open()).to_le_bytes())
+                }
+                (class_id::MESSAGE_ROUTER, 1, Some(attr::message_router::ACTIVE_CONNECTIONS))
+                    if link.is_open() =>
+                {
+                    write_value(out, &UCMM_INSTANCE.to_le_bytes())
+                }
+                (class_id::MESSAGE_ROUTER, 1, Some(attr::message_router::ACTIVE_CONNECTIONS)) => {
+                    Ok(0)
+                }
+                (class_id::DEVICENET, 0, Some(attr::CLASS_REVISION)) => {
+                    write_value(out, &DEVICENET_CLASS_REVISION.to_le_bytes())
+                }
+                (class_id::DEVICENET, 1, Some(attr::devicenet::MAC_ID)) => {
+                    write_value(out, &[mac.get()])
+                }
+                (class_id::DEVICENET, 1, Some(attr::devicenet::ALLOCATION_INFO)) => {
+                    write_value(out, &[0, additional_status::NONE])
+                }
                 _ => Err(CipError::AttributeNotSupported),
             }
         }
-        2 | 3 => Err(CipError::ObjectDoesNotExist),
+        class_id::MESSAGE_ROUTER | class_id::DEVICENET => Err(CipError::ObjectDoesNotExist),
         _ => Err(CipError::PathDestinationUnknown),
     }
 }
@@ -323,9 +409,16 @@ impl Node for LocalServer {
             return;
         }
         if self.reset_after_reply
-            && self
-                .pending_tx()
-                .is_some_and(|f| matches!(f.data(),[header,0x85] if header&0x80==0))
+            && self.pending_tx().is_some_and(|f| {
+                matches!(
+                    f.data(),
+                    [header, s]
+                        if header & devicenet_core::protocol::fragment::EXPLICIT_FRAG_BIT == 0
+                            && *s
+                                == (devicenet_core::protocol::service::RESET
+                                    | devicenet_core::protocol::service::REPLY_BIT)
+                )
+            })
         {
             self.reset();
             self.reset_requested = true;
@@ -493,5 +586,23 @@ mod tests {
             [5, 0x94, 0x08, 0xff]
         );
         assert!(!node.take_reset());
+    }
+
+    #[test]
+    fn fragmented_empty_explicit_request_returns_not_enough_data() {
+        let mut node = online();
+        assert_eq!(
+            request(&mut node, 0x685, &[0x83, 0x00]),
+            frame(0x703, &[0x85, 0xc0, 0])
+        );
+        assert!(node.try_receive(&frame(0x685, &[0x83, 0x81])).unwrap());
+        assert_eq!(node.pending_tx(), Some(&frame(0x703, &[0x85, 0xc1, 0])));
+        node.tx_result(true);
+        assert_eq!(
+            node.pending_tx(),
+            Some(&frame(0x703, &[5, 0x94, 0x13, 0xff]))
+        );
+        node.tx_result(true);
+        assert!(node.pending_tx().is_none());
     }
 }

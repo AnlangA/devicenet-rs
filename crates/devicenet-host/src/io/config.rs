@@ -1,4 +1,7 @@
-use devicenet_core::MacId;
+use devicenet_core::{
+    MacId,
+    protocol::{can_id, connection},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IoKind {
@@ -40,30 +43,47 @@ impl IoMode {
     /// Contribution to the allocation choice (Vol. 3 Ed. 1.16 §3-5).
     pub fn allocation_bits(self) -> u8 {
         match self {
-            Self::Poll => 2,
-            Self::BitStrobe => 4,
-            Self::MulticastPoll { .. } => 8,
-            Self::ChangeOfState { acknowledged, .. } => 0x10 | if acknowledged { 0 } else { 0x40 },
-            Self::Cyclic { acknowledged, .. } => 0x20 | if acknowledged { 0 } else { 0x40 },
+            Self::Poll => connection::ALLOC_POLL,
+            Self::BitStrobe => connection::ALLOC_BIT_STROBE,
+            Self::MulticastPoll { .. } => connection::ALLOC_MULTICAST_POLL,
+            Self::ChangeOfState { acknowledged, .. } => {
+                connection::IO_TRIGGER_COS
+                    | if acknowledged {
+                        0
+                    } else {
+                        connection::IO_UNACKNOWLEDGED
+                    }
+            }
+            Self::Cyclic { acknowledged, .. } => {
+                connection::IO_TRIGGER_CYCLIC
+                    | if acknowledged {
+                        0
+                    } else {
+                        connection::IO_UNACKNOWLEDGED
+                    }
+            }
         }
     }
     /// Connection instances to configure, including their EPR, before attachment.
     pub fn connection_instances(self) -> &'static [u8] {
         match self {
-            Self::Poll => &[2],
-            Self::BitStrobe => &[3],
-            Self::MulticastPoll { .. } => &[5],
+            Self::Poll => &[connection::INSTANCE_POLL as u8],
+            Self::BitStrobe => &[connection::INSTANCE_BIT_STROBE as u8],
+            Self::MulticastPoll { .. } => &[connection::INSTANCE_MULTICAST_POLL as u8],
             Self::ChangeOfState { produce: true, .. } | Self::Cyclic { produce: true, .. } => {
                 // Establish output before enabling unsolicited production from instance 4.
-                &[2, 4]
+                &[
+                    connection::INSTANCE_POLL as u8,
+                    connection::INSTANCE_COS_CYCLIC as u8,
+                ]
             }
-            _ => &[4],
+            _ => &[connection::INSTANCE_COS_CYCLIC as u8],
         }
     }
     /// Write this CAN identifier to Connection 5 attribute 5 before applying EPR (§3-12.3).
     pub fn multicast_consumed_id(self) -> Option<u16> {
         if let Self::MulticastPoll { group } = self {
-            Some(group2(group, 1))
+            Some(group2(group, can_id::GROUP2_MSG_MULTICAST_CMD))
         } else {
             None
         }
@@ -95,7 +115,7 @@ impl IoMode {
 }
 
 pub(super) fn group2(mac: MacId, message: u16) -> u16 {
-    0x400 | (u16::from(mac.get()) << 3) | message
+    can_id::GROUP2_BASE | (u16::from(mac.get()) << can_id::MAC_SHIFT) | message
 }
 
 /// Sizes are from the host's perspective. A strobe's command size is 8 and
@@ -126,7 +146,9 @@ impl IoChannelConfig {
         }
         match self.mode {
             IoMode::BitStrobe => {
-                self.output_size == 8 && self.input_size <= 8 && self.interval_ms != 0
+                usize::from(self.output_size) == can_id::MAX_DLC
+                    && usize::from(self.input_size) <= can_id::MAX_DLC
+                    && self.interval_ms != 0
             }
             mode => {
                 usize::from(self.output_size) <= B
@@ -153,17 +175,17 @@ impl IoChannelConfig {
     }
     pub(super) fn command_id(self, local: MacId) -> u16 {
         match self.mode {
-            IoMode::BitStrobe => group2(local, 0),
-            IoMode::MulticastPoll { group } => group2(group, 1),
-            _ => group2(self.remote, 5),
+            IoMode::BitStrobe => group2(local, can_id::GROUP2_MSG_BIT_STROBE_CMD),
+            IoMode::MulticastPoll { group } => group2(group, can_id::GROUP2_MSG_MULTICAST_CMD),
+            _ => group2(self.remote, can_id::GROUP2_MSG_IO_CMD),
         }
     }
     pub(super) fn input_id(self) -> u16 {
         let base = match self.mode {
-            IoMode::Poll => 0x3c0,
-            IoMode::BitStrobe => 0x380,
-            IoMode::MulticastPoll { .. } => 0x300,
-            _ => 0x340,
+            IoMode::Poll => can_id::GROUP1_POLL_BASE,
+            IoMode::BitStrobe => can_id::GROUP1_BIT_STROBE_BASE,
+            IoMode::MulticastPoll { .. } => can_id::GROUP1_MULTICAST_BASE,
+            _ => can_id::GROUP1_COS_CYCLIC_BASE,
         };
         base | u16::from(self.remote.get())
     }

@@ -3,12 +3,16 @@
 
 use crate::objects::{GET, SET, read_only, write_value};
 use crate::{PollConfig, PredefinedConnection};
+use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment};
 use devicenet_core::{
     CanFrame, CipError, IoFragmenter, IoReassembly, MacId, ObjectDictionary, ObjectPath, Request,
     encode_padded_epath,
 };
 
 const DEFAULT_COS_SAMPLE_MS: u64 = 1;
+const DEFAULT_ACK_TIMER_MS: u16 = 16;
+const DEFAULT_RETRY_LIMIT: u8 = 1;
+const ACK_HANDLER_SINGLE_PATH_CAP: usize = 16;
 
 /// Effective settings of established connection 4. EPR and PIT are milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +44,9 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
         let request = Request {
             service: GET,
             path: ObjectPath {
-                class: 4,
+                class: class_id::ASSEMBLY,
                 instance: config.input_instance,
-                attribute: Some(3),
+                attribute: Some(attr::assembly::DATA),
             },
             data: &[],
         };
@@ -111,8 +115,8 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             heartbeat_at: None,
             inhibit_until: 0,
             ack_at: None,
-            ack_ms: 16,
-            retry_limit: 1,
+            ack_ms: DEFAULT_ACK_TIMER_MS,
+            retry_limit: DEFAULT_RETRY_LIMIT,
             retries: 0,
             retry_limit_reached: false,
             ack_seen: false,
@@ -221,8 +225,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let cos = config.kind == PredefinedConnection::ChangeOfState;
         let heartbeat = self.heartbeat_at.is_some_and(|at| now >= at);
         let ack_expired = self.ack_at.is_some_and(|at| now >= at);
-        let cos_sample_due =
-            cos && (self.dirty || self.sample_at.is_some_and(|at| now >= at));
+        let cos_sample_due = cos && (self.dirty || self.sample_at.is_some_and(|at| now >= at));
         if initial || cos_sample_due || (!cos && heartbeat) {
             let next = Image::sample(config.mapping, application);
             self.changed |= next != self.sampled;
@@ -239,7 +242,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         }
         let new_allowed = self.ack_at.is_none() && now >= self.inhibit_until;
         let new_event = cos && self.changed && new_allowed;
-        let id = 0x340 | u16::from(local.get());
+        let id = can_id::GROUP1_COS_CYCLIC_BASE | u16::from(local.get());
         if initial || new_event || heartbeat {
             // A transmission-trigger expiry while inhibited or awaiting acknowledgment
             // repeats the frozen production (Vol. 1 Ed. 3.37 §§3-4.6.1, 5A-31.6.3).
@@ -268,7 +271,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     fn begin_send(&mut self, id: u16, config: Production) {
         self.ack_seen = false;
         self.cursor = IoFragmenter::new();
-        self.pending = if config.mapping.input_size > 8 {
+        self.pending = if usize::from(config.mapping.input_size) > can_id::MAX_DLC {
             self.cursor.next_frame(id, self.sent.data())
         } else {
             CanFrame::new(id, self.sent.data()).ok()
@@ -283,11 +286,11 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     pub(crate) fn completion_run(&self) -> Option<bool> {
         let frame = self.pending.as_ref()?;
         let config = self.active?;
-        let last = config.mapping.input_size <= 8
-            || frame
-                .data()
-                .first()
-                .is_some_and(|h| *h == 0x3f || h >> 6 == 2);
+        let last = usize::from(config.mapping.input_size) <= can_id::MAX_DLC
+            || frame.data().first().is_some_and(|h| {
+                *h == fragment::IO_SINGLE_HEADER
+                    || (h >> fragment::KIND_SHIFT) == fragment::KIND_LAST
+            });
         last.then_some(self.sent.len != 0)
     }
 
@@ -298,7 +301,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let (Some(frame), Some(config)) = (self.pending.take(), self.active) else {
             return;
         };
-        if config.mapping.input_size > 8 {
+        if usize::from(config.mapping.input_size) > can_id::MAX_DLC {
             self.pending = self.cursor.next_frame(frame.id(), self.sent.data());
         }
         // Start the remote ACK wait only after the final local CAN completion.
@@ -316,12 +319,13 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         application: &mut impl ObjectDictionary,
     ) -> bool {
         if self.active.is_none_or(|config| config.ack_suppressed)
-            || frame.id() != (0x402 | (u16::from(local.get()) << 3))
+            || frame.id()
+                != (can_id::GROUP2_COS_ACK_BASE | (u16::from(local.get()) << can_id::MAC_SHIFT))
         {
             return false;
         }
         let size = usize::from(self.ack_output_size);
-        let payload = if size > 8 {
+        let payload = if size > can_id::MAX_DLC {
             let Some(buffer) = self.ack_image.get_mut(..size) else {
                 return false;
             };
@@ -340,9 +344,9 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             let set = Request {
                 service: SET,
                 path: ObjectPath {
-                    class: 4,
+                    class: class_id::ASSEMBLY,
                     instance: self.ack_output_instance,
-                    attribute: Some(3),
+                    attribute: Some(attr::assembly::DATA),
                 },
                 data: payload,
             };
@@ -382,11 +386,17 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             return Err(CipError::ObjectDoesNotExist);
         }
         if req.path.instance == 0 {
+            if !matches!(req.service, GET | SET) {
+                return Err(CipError::ServiceNotSupported);
+            }
+            if !matches!(
+                req.path.attribute,
+                Some(attr::CLASS_REVISION..=attr::CLASS_NUM_INSTANCES)
+            ) {
+                return Err(CipError::AttributeNotSupported);
+            }
             read_only(req)?;
-            return match req.path.attribute {
-                Some(1..=3) => write_value(out, &1u16.to_le_bytes()),
-                _ => Err(CipError::AttributeNotSupported),
-            };
+            return write_value(out, &1u16.to_le_bytes());
         }
         if !matches!(req.service, GET | SET) {
             return Err(CipError::ServiceNotSupported);
@@ -397,16 +407,18 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 return Err(CipError::TooMuchData);
             }
             return match attr {
-                1 => write_value(out, &self.ack_ms.to_le_bytes()),
-                2 => write_value(out, &[self.retry_limit]),
-                3 => write_value(out, &4u16.to_le_bytes()),
-                6 => write_value(out, &[1]), // One statically configurable forwarding entry.
-                7 => self.ack_paths(out),
+                attr::ack_handler::ACK_TIMER => write_value(out, &self.ack_ms.to_le_bytes()),
+                attr::ack_handler::RETRY_LIMIT => write_value(out, &[self.retry_limit]),
+                attr::ack_handler::COS_PRODUCING_CONN_INST => {
+                    write_value(out, &connection::INSTANCE_COS_CYCLIC.to_le_bytes())
+                }
+                attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE => write_value(out, &[1]), // One statically configurable forwarding entry.
+                attr::ack_handler::DATA_WITH_ACK_PATH_LIST => self.ack_paths(out),
                 _ => Err(CipError::AttributeNotSupported),
             };
         }
         match attr {
-            1 => {
+            attr::ack_handler::ACK_TIMER => {
                 let [lo, hi] = *req.data else {
                     return Err(if req.data.len() < 2 {
                         CipError::NotEnoughData
@@ -422,7 +434,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 self.ack_ms = ms;
                 Ok(len)
             }
-            2 => {
+            attr::ack_handler::RETRY_LIMIT => {
                 let [limit] = *req.data else {
                     return Err(if req.data.is_empty() {
                         CipError::NotEnoughData
@@ -434,7 +446,9 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 self.retries = 0;
                 Ok(0)
             }
-            3 | 6 | 7 => Err(CipError::AttributeNotSettable),
+            attr::ack_handler::COS_PRODUCING_CONN_INST
+            | attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE
+            | attr::ack_handler::DATA_WITH_ACK_PATH_LIST => Err(CipError::AttributeNotSettable),
             _ => Err(CipError::AttributeNotSupported),
         }
     }
@@ -445,10 +459,15 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         if self.ack_output_size == 0 {
             return write_value(out, &[0]);
         }
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; ACK_HANDLER_SINGLE_PATH_CAP];
         buf[0] = 1;
-        buf[1..3].copy_from_slice(&4u16.to_le_bytes());
-        let path_len = encode_padded_epath(4, self.ack_output_instance, Some(3), &mut buf[4..])?;
+        buf[1..3].copy_from_slice(&connection::INSTANCE_COS_CYCLIC.to_le_bytes());
+        let path_len = encode_padded_epath(
+            class_id::ASSEMBLY,
+            self.ack_output_instance,
+            Some(attr::assembly::DATA),
+            &mut buf[4..],
+        )?;
         buf[3] = (path_len / 2) as u8;
         write_value(out, &buf[..4 + path_len])
     }

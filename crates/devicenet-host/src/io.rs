@@ -5,7 +5,10 @@
 mod config;
 use config::group2;
 pub use config::{IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoStatus};
-use devicenet_core::{CanFrame, IoFragmenter, IoReassembly, MacId, Node, ReceiveBusy};
+use devicenet_core::{
+    CanFrame, IoFragmenter, IoReassembly, MacId, Node, ReceiveBusy,
+    protocol::{can_id, identity_status},
+};
 
 #[derive(Clone, Copy)]
 struct Image<const B: usize> {
@@ -45,7 +48,7 @@ impl<const B: usize> Receiver<B> {
     }
     fn accept(&mut self, size: u16, frame: &CanFrame) -> bool {
         let size = usize::from(size);
-        let data = if size > 8 {
+        let data = if size > can_id::MAX_DLC {
             let Some(complete) = self.rx.receive(frame, &mut self.partial[..size]) else {
                 return false;
             };
@@ -292,7 +295,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
-        let channel = self.channels[i].as_mut().unwrap();
+        let Some(channel) = self.channels[i].as_mut() else {
+            return Err(IoError::Unknown);
+        };
         if channel.state == IoStatus::Active {
             return Err(IoError::Conflict);
         }
@@ -330,9 +335,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let Some(tx) = &self.tx else {
             return false;
         };
-        let ch = self.channels[index].as_ref().unwrap();
-        self.channels[tx.slot].as_ref().unwrap().config.mode == ch.config.mode
-            && tx.members & (1u64 << ch.config.remote.get()) != 0
+        let (Some(ch), Some(active)) = (&self.channels[index], &self.channels[tx.slot]) else {
+            return false;
+        };
+        active.config.mode == ch.config.mode && tx.members & (1u64 << ch.config.remote.get()) != 0
     }
 
     /// Strobe accepts one logical bit (`[0]` or `[1]`); empty sets idle for
@@ -344,7 +350,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         data: &[u8],
     ) -> Result<(), IoError> {
         let i = self.index(remote, kind)?;
-        let cfg = self.channels[i].as_ref().unwrap().config;
+        let Some(cfg) = self.channels[i].as_ref().map(|ch| ch.config) else {
+            return Err(IoError::Unknown);
+        };
         if !cfg.mode.produces() {
             return Err(IoError::InvalidConfig);
         }
@@ -396,7 +404,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
-        let ch = self.channels[i].as_mut().unwrap();
+        let Some(ch) = self.channels[i].as_mut() else {
+            return Err(IoError::Unknown);
+        };
         if !ch.config.mode.acknowledged() {
             return Err(IoError::InvalidConfig);
         }
@@ -416,7 +426,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
 
     pub fn write_ack(&mut self, remote: MacId, kind: IoKind, data: &[u8]) -> Result<(), IoError> {
         let i = self.index(remote, kind)?;
-        let ch = self.channels[i].as_mut().unwrap();
+        let Some(ch) = self.channels[i].as_mut() else {
+            return Err(IoError::Unknown);
+        };
         if !ch.config.mode.acknowledged() {
             return Err(IoError::InvalidConfig);
         }
@@ -448,18 +460,18 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let mut active_data = false;
         for ch in self.channels.iter().flatten() {
             if ch.state != IoStatus::Active {
-                return 2;
+                return identity_status::EXT_IO_FAULT;
             }
             established = true;
             active_data |= !ch.last_output.as_slice().is_empty()
                 || ch.input.latest().is_some_and(|value| !value.is_empty());
         }
         if active_data {
-            6
+            identity_status::EXT_IO_RUN
         } else if established {
-            7
+            identity_status::EXT_IO_IDLE
         } else {
-            3
+            identity_status::EXT_NO_IO
         }
     }
 
@@ -503,15 +515,20 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     }
 
     fn start(&mut self, i: usize) {
-        let ch = self.channels[i].as_mut().unwrap();
+        let Some(ch) = self.channels[i].as_mut() else {
+            return;
+        };
         let cfg = ch.config;
         let mut members = 1u64 << cfg.remote.get();
         if ch.ack_due {
             ch.ack_due = false;
             let mut image = Image::EMPTY;
             image.store(ch.ack_output.as_slice());
-            let (frame, fragments) =
-                begin_image(group2(cfg.remote, 2), ch.ack_output_size, image.as_slice());
+            let (frame, fragments) = begin_image(
+                group2(cfg.remote, can_id::GROUP2_MSG_COS_ACK),
+                ch.ack_output_size,
+                image.as_slice(),
+            );
             self.tx = Some(Transmission {
                 slot: i,
                 members,
@@ -548,7 +565,8 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let (frame, fragments) = if cfg.mode == IoMode::BitStrobe {
             let bits = self.strobe_bits.to_le_bytes();
             (
-                CanFrame::new(id, if self.strobe_idle { &[] } else { &bits }).unwrap(),
+                CanFrame::new(id, if self.strobe_idle { &[] } else { &bits })
+                    .expect("bit-strobe CAN frame has standard ID and <= 8 bytes"),
                 None,
             )
         } else {
@@ -568,11 +586,19 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
 }
 
 fn begin_image(id: u16, size: u16, data: &[u8]) -> (CanFrame, Option<IoFragmenter>) {
-    if size > 8 {
+    if size > can_id::MAX_DLC as u16 {
         let mut cursor = IoFragmenter::new();
-        (cursor.next_frame(id, data).unwrap(), Some(cursor))
+        (
+            cursor
+                .next_frame(id, data)
+                .expect("multi-frame I/O image produces initial CAN frame"),
+            Some(cursor),
+        )
     } else {
-        (CanFrame::new(id, data).unwrap(), None)
+        (
+            CanFrame::new(id, data).expect("single-frame I/O image has standard ID and <= 8 bytes"),
+            None,
+        )
     }
 }
 
@@ -590,7 +616,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             let cfg = ch.config;
             if cfg.mode.acknowledged()
                 && cfg.mode.produces()
-                && frame.id() == 0x3c0 | u16::from(cfg.remote.get())
+                && frame.id()
+                    == devicenet_core::protocol::can_id::GROUP1_POLL_BASE
+                        | u16::from(cfg.remote.get())
             {
                 let retry_in_driver = self
                     .tx
@@ -668,7 +696,11 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
         };
         // The in-flight frame remains owned by the CAN driver even when its
         // peer is suspended. Only continue a series with surviving recipients.
-        let mode = self.channels[tx.slot].as_ref().unwrap().config.mode;
+        let mode = self.channels[tx.slot]
+            .as_ref()
+            .expect("active tx slot holds an attached channel")
+            .config
+            .mode;
         let active = self.channels.iter().flatten().any(|ch| {
             ch.config.mode == mode
                 && ch.state == IoStatus::Active
@@ -681,7 +713,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             tx.frame = frame;
             return;
         }
-        let tx = self.tx.take().unwrap();
+        let tx = self
+            .tx
+            .take()
+            .expect("in-flight tx verified present before completion");
         if !tx.ack {
             for ch in self.channels.iter_mut().flatten().filter(|ch| {
                 ch.config.mode == mode

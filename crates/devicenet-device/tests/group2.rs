@@ -130,12 +130,7 @@ fn group2_ownership_routing_and_errors() {
         &[0xc1, 0, 0x0e, 1, 1, 1, 0, 0],
         &[0xc1, 0xc0, 0],
     );
-    exchange(
-        &mut small,
-        0x414,
-        &[0xc1, 0x81, 0, 0],
-        &[0xc1, 0xc1, 1],
-    );
+    exchange(&mut small, 0x414, &[0xc1, 0x81, 0, 0], &[0xc1, 0xc1, 1]);
 
     // Default 64-byte capacity supports fragmented explicit requests natively while preserving routing/errors.
     let mut device = online();

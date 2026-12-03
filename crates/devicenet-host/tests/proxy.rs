@@ -217,3 +217,93 @@ fn actual_ucmm_tool_reads_identity_on_actual_group2_only_server() {
     rx(&mut server, 0x484, &[3, 0x0e, 3, 1, 5]);
     tx(&mut server, 0x483, &[3, 0x8e, 1, 3]);
 }
+
+#[test]
+fn proxy_multifrag_request_defers_deadline_and_rejects_early_reply() {
+    let mut proxy =
+        Group2Proxy::<2, 64>::new(mac(3), mac(0x10), MessageBodyFormat::EightEight).unwrap();
+    open(&mut proxy, 5, 0);
+
+    // Tool sends a 2-fragment Set_Attribute_Single request (> 6 bytes).
+    rx(&mut proxy, 0x605, &[0xd0, 0x00, 0x10, 0x31, 1, 4, 10, 11]);
+    tx(&mut proxy, 0x710, &[0xc5, 0xc0, 0]);
+    rx(&mut proxy, 0x605, &[0xd0, 0x81, 12, 13, 14]);
+    tx(&mut proxy, 0x484, &[0xc3, 0x00, 0x10, 0x31, 1, 4, 10, 11]);
+    tx(&mut proxy, 0x710, &[0xc5, 0xc1, 0]);
+
+    // Fragment 0 TX completed, but Fragment 1 has not yet been ACKed/transmitted.
+    // The 3000 ms downstream response deadline must NOT be armed yet.
+    assert!(proxy.downstream_busy());
+    assert!(proxy.next_deadline().is_some_and(|d| d < 3_000));
+    proxy.on_time(3_000);
+    assert!(!proxy.downstream_uncertain());
+
+    // Early/spurious reply from server while downstream request is still in-flight
+    // must be rejected without completing the transaction or notifying the tool.
+    rx(&mut proxy, 0x483, &[0x43, 0x90]);
+    assert!(proxy.downstream_busy());
+    assert_ne!(proxy.pending_tx().map(CanFrame::id), Some(0x710));
+
+    // Complete the retried Fragment 0 -> ACK -> Fragment 1 -> ACK -> genuine reply.
+    tx(&mut proxy, 0x484, &[0xc3, 0x00, 0x10, 0x31, 1, 4, 10, 11]);
+    rx(&mut proxy, 0x483, &[0xc3, 0xc0, 0]);
+    tx(&mut proxy, 0x484, &[0xc3, 0x81, 12, 13, 14]);
+    rx(&mut proxy, 0x483, &[0xc3, 0xc1, 0]);
+    assert_eq!(proxy.next_deadline(), Some(6_000));
+
+    rx(&mut proxy, 0x483, &[0x43, 0x90]);
+    tx(&mut proxy, 0x710, &[0x45, 0x90]);
+    assert!(!proxy.downstream_busy());
+}
+
+#[test]
+fn fragmented_empty_explicit_and_proxy_reply_bit_error_responses() {
+    use devicenet_host::local::{LocalIdentity, LocalServer};
+
+    // LocalServer fragmented 0-byte explicit request returns ERROR_RESPONSE (NOT_ENOUGH_DATA).
+    let mut local = LocalServer::new(mac(3));
+    local
+        .configure(
+            LocalIdentity {
+                vendor_id: 1,
+                device_type: 12,
+                product_code: 2,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 9,
+            },
+            "scanner",
+        )
+        .unwrap();
+    rx(&mut local, 0x785, &[3, 0x4b, 0, 0x32]);
+    tx(
+        &mut local,
+        0x743,
+        &[5, 0xcb, 0, 4, devicenet_core::UCMM_INSTANCE as u8, 0],
+    );
+    rx(&mut local, 0x685, &[0x83, 0x00]);
+    tx(&mut local, 0x703, &[0x85, 0xc0, 0]);
+    rx(&mut local, 0x685, &[0x83, 0x81]);
+    tx(&mut local, 0x703, &[0x85, 0xc1, 0]);
+    tx(&mut local, 0x703, &[5, 0x94, 0x13, 0xff]);
+
+    // Group2Proxy fragmented request with REPLY_BIT set (0x8E) returns SERVICE_NOT_SUPPORTED.
+    let mut proxy = new_proxy();
+    open(&mut proxy, 5, 0);
+    rx(&mut proxy, 0x605, &[0x90, 0x00, 0x8e, 0x31, 1, 1, 2, 3]);
+    tx(&mut proxy, 0x710, &[0x85, 0xc0, 0]);
+    rx(&mut proxy, 0x605, &[0x90, 0x81, 4, 5]);
+    tx(&mut proxy, 0x710, &[0x85, 0xc1, 0]);
+    tx(&mut proxy, 0x710, &[5, 0x94, 0x08, 0xff]);
+    assert!(!proxy.downstream_busy());
+    assert!(proxy.pending_tx().is_none());
+
+    // Group2Proxy fragmented 0-byte explicit request returns NOT_ENOUGH_DATA.
+    rx(&mut proxy, 0x605, &[0x90, 0x00]);
+    tx(&mut proxy, 0x710, &[0x85, 0xc0, 0]);
+    rx(&mut proxy, 0x605, &[0x90, 0x81]);
+    tx(&mut proxy, 0x710, &[0x85, 0xc1, 0]);
+    tx(&mut proxy, 0x710, &[5, 0x94, 0x13, 0xff]);
+    assert!(!proxy.downstream_busy());
+    assert!(proxy.pending_tx().is_none());
+}

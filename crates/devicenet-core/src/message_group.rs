@@ -1,4 +1,7 @@
+use crate::protocol::{can_id, epath, service};
 use crate::{CipError, MacId, Request};
+
+const FORMAT_NIBBLE_MASK: u8 = 0x0F;
 
 /// Short explicit message body format (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -14,7 +17,7 @@ pub enum MessageBodyFormat {
 impl MessageBodyFormat {
     /// Decode the low nibble, ignoring the reserved high nibble (Vol. 3 §3-5.1.4).
     pub const fn decode_nibble(byte: u8) -> Option<Self> {
-        match byte & 0x0f {
+        match byte & FORMAT_NIBBLE_MASK {
             0 => Some(Self::EightEight),
             1 => Some(Self::EightSixteen),
             2 => Some(Self::SixteenSixteen),
@@ -29,8 +32,11 @@ impl MessageBodyFormat {
 
     /// Encode the service byte, short explicit path, and service arguments into `out`.
     pub fn encode_request(&self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
-        if req.service & 0x80 != 0
-            || (matches!(req.service, 0x0e | 0x10) && req.path.attribute.is_none())
+        if req.service & service::REPLY_BIT != 0
+            || (matches!(
+                req.service,
+                service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
+            ) && req.path.attribute.is_none())
         {
             return Err(CipError::InvalidParameter);
         }
@@ -88,7 +94,7 @@ pub fn encode_padded_epath(
             len += 2;
         } else {
             let [lo, hi] = value.to_le_bytes();
-            buf[len] = base_type | 0x01;
+            buf[len] = base_type | epath::WIDTH_16_BIT;
             buf[len + 1] = 0;
             buf[len + 2] = lo;
             buf[len + 3] = hi;
@@ -96,10 +102,10 @@ pub fn encode_padded_epath(
         }
     };
 
-    push_segment(0x20, class);
-    push_segment(0x24, instance);
+    push_segment(epath::LOGICAL_CLASS_8, class);
+    push_segment(epath::LOGICAL_INSTANCE_8, instance);
     if let Some(attr) = attribute {
-        push_segment(0x30, attr);
+        push_segment(epath::LOGICAL_ATTR_8, attr);
     }
 
     let dest = out.get_mut(..len).ok_or(CipError::ReplyDataTooLarge)?;
@@ -161,9 +167,9 @@ impl ExplicitGroup {
 
     pub const fn max_id(self) -> u8 {
         match self {
-            Self::One => 15,
-            Self::Two => 5,
-            Self::Three => 4,
+            Self::One => can_id::GROUP1_MAX_MSG_ID,
+            Self::Two => can_id::GROUP2_MAX_MSG_ID,
+            Self::Three => can_id::GROUP3_MAX_MSG_ID,
         }
     }
 
@@ -173,9 +179,15 @@ impl ExplicitGroup {
             return None;
         }
         Some(match self {
-            Self::One => ((id as u16) << 6) | producer.get() as u16,
-            Self::Two => 0x400 | ((server.get() as u16) << 3) | id as u16,
-            Self::Three => 0x600 | ((id as u16) << 6) | producer.get() as u16,
+            Self::One => ((id as u16) << can_id::GROUP3_MSG_SHIFT) | producer.get() as u16,
+            Self::Two => {
+                can_id::GROUP2_BASE | ((server.get() as u16) << can_id::MAC_SHIFT) | id as u16
+            }
+            Self::Three => {
+                can_id::GROUP3_BASE
+                    | ((id as u16) << can_id::GROUP3_MSG_SHIFT)
+                    | producer.get() as u16
+            }
         })
     }
 

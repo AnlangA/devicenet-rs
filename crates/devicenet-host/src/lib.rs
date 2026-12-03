@@ -27,11 +27,8 @@ pub use group2::{Group2Client, Group2State};
 pub use transaction::{ClientError, ClientError as Group2Error, ClientResponse};
 pub use ucmm_client::{UcmmClient, UcmmState};
 
-/// Compatibility alias for [`HostPing`].
-pub type Host<const N: usize> = HostPing<N>;
-
-const UCMM_REQUEST: u16 = 0x780;
-const UCMM_RESPONSE: u16 = 0x740;
+const UCMM_REQUEST: u16 = devicenet_core::protocol::can_id::UCMM_REQUEST_BASE;
+const UCMM_RESPONSE: u16 = devicenet_core::protocol::can_id::UCMM_RESPONSE_BASE;
 // Scanner policy: wait one second after transmission and retry once.
 const RESPONSE_WAIT_MS: u64 = 1_000;
 
@@ -188,7 +185,11 @@ impl<const N: usize> HostPing<N> {
             return;
         };
         let bit = 1u64 << entry.mac.get();
-        let xid = if self.xid_by_mac & bit == 0 { 0 } else { 0x40 };
+        let xid = if self.xid_by_mac & bit == 0 {
+            0
+        } else {
+            devicenet_core::protocol::fragment::EXPLICIT_XID_BIT
+        };
         self.xid_by_mac ^= bit;
         entry.state = ScanState::Sending;
         self.active = Some(Probe {
@@ -202,8 +203,15 @@ impl<const N: usize> HostPing<N> {
 }
 
 fn ping(local: MacId, target: MacId, xid: u8) -> CanFrame {
+    use devicenet_core::protocol::service;
+    const NODE_PING_GROUP_PORT: u8 = 0xf0;
     // Vol. 3 Ed. 1.16 §2-7.2.1, table 2-7.5: Group Select F is Node Ping.
-    let data = [target.get() | xid, 0x4b, 0, 0xf0];
+    let data = [
+        target.get() | xid,
+        service::UCMM_OPEN,
+        0,
+        NODE_PING_GROUP_PORT,
+    ];
     CanFrame::new(UCMM_REQUEST | u16::from(local.get()), &data)
         .expect("group 3 request identifier and four data bytes fit classic CAN")
 }
@@ -222,7 +230,13 @@ impl<const N: usize> Node for HostPing<N> {
         // Vol. 3 Ed. 1.16 §2-7.2.7 and §2-7.3.4. Match both MAC IDs, XID,
         // service, error and length before accepting the ping response.
         if frame.id() == (UCMM_RESPONSE | u16::from(entry.mac.get()))
-            && frame.data() == [self.local.get() | probe.xid, 0x94, 0x20, 0x01]
+            && frame.data()
+                == [
+                    self.local.get() | probe.xid,
+                    devicenet_core::protocol::service::ERROR_RESPONSE,
+                    devicenet_core::protocol::general_status::INVALID_PARAMETER,
+                    devicenet_core::protocol::additional_status::INVALID_BODY_FORMAT,
+                ]
         {
             // The first reply can arrive while the driver owns a retry. Keep
             // the mailbox stable until its completion (or rejection).
@@ -319,13 +333,19 @@ mod tests {
         ping.tx_result(true);
         ping.on_frame(&CanFrame::new(0x744, &[1, 0x94, 0x20, 0x01]).unwrap())
             .unwrap();
-        assert_eq!(ping.status(MacId::new(4).unwrap()), Some(ScanState::UcmmResponded));
+        assert_eq!(
+            ping.status(MacId::new(4).unwrap()),
+            Some(ScanState::UcmmResponded)
+        );
 
         assert_eq!(ping.pending_tx().unwrap().data(), &[5, 0x4b, 0, 0xf0]);
         ping.tx_result(true);
         ping.on_time(1_000);
         ping.tx_result(true);
         ping.on_time(2_000);
-        assert_eq!(ping.status(MacId::new(5).unwrap()), Some(ScanState::NoResponse));
+        assert_eq!(
+            ping.status(MacId::new(5).unwrap()),
+            Some(ScanState::NoResponse)
+        );
     }
 }

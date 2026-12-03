@@ -397,12 +397,9 @@ fn negotiated_message_format_sets_the_class_and_instance_widths() {
             &[0x34, 0x12, 0x78],
         ),
     ] {
-        let mut host = Group2Client::<64, 16>::attach(
-            MacId::new(1).unwrap(),
-            MacId::new(2).unwrap(),
-            format,
-        )
-        .unwrap();
+        let mut host =
+            Group2Client::<64, 16>::attach(MacId::new(1).unwrap(), MacId::new(2).unwrap(), format)
+                .unwrap();
         host.explicit(request(0x0e, class, instance, 3, &[]))
             .unwrap();
         let data = host.pending_tx().unwrap().data();

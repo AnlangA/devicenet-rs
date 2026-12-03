@@ -289,8 +289,7 @@ fn ucmm_device_natively_runs_predefined_poll_alongside_ucmm_explicit() {
     node.on_time(1000);
     node.tx_result(true);
     node.on_time(2000);
-    node.on_frame(&frame(0x781, &[5, 0x4b, 0, 0x34]))
-        .unwrap();
+    node.on_frame(&frame(0x781, &[5, 0x4b, 0, 0x34])).unwrap();
     expect_tx(&mut node, 0x745, &[1, 0xcb, 0, 0, DYNAMIC.instance, 0]);
     exchange(
         &mut node,
@@ -480,4 +479,22 @@ fn duplicate_final_is_reacknowledged_independently_per_port() {
         expect_tx(&mut node, route.response, &[0x81, 0xc1, 0]);
     }
     assert_eq!(node.dictionary().writes, 2);
+}
+
+#[test]
+fn fragmented_empty_explicit_returns_not_enough_data() {
+    for route in [PREDEFINED, DYNAMIC] {
+        let mut node = connected();
+        exchange(
+            &mut node,
+            route,
+            &[route.header | 0x80, 0x00],
+            &[0x81, 0xc0, 0],
+        );
+        node.on_frame(&frame(route.request, &[route.header | 0x80, 0x81]))
+            .unwrap();
+        expect_tx(&mut node, route.response, &[0x81, 0xc1, 0]);
+        expect_tx(&mut node, route.response, &[1, 0x94, 0x13, 0xff]);
+        assert!(node.pending_tx().is_none());
+    }
 }

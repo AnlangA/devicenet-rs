@@ -149,7 +149,10 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
     let mut device = online(3, 0);
     device.dictionary_mut().sample = 0x55;
     device.on_frame(&frame(0x415, &[])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x55, 0x55, 0x55])));
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(0x3c2, &[0x55, 0x55, 0x55]))
+    );
     device.tx_result(true);
     assert_eq!(device.dictionary().reads, 1);
 
@@ -171,7 +174,10 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
     device.on_time(2035);
     device.dictionary_mut().sample = 0x66;
     device.on_frame(&frame(0x415, &[])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x66, 0x66, 0x66])));
+    assert_eq!(
+        device.pending_tx(),
+        Some(&frame(0x3c2, &[0x66, 0x66, 0x66]))
+    );
     device.tx_result(true);
 
     // Custom compile-time IO_CAP > 16 works cleanly.

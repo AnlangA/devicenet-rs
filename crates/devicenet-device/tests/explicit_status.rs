@@ -34,7 +34,9 @@ impl CipClass for VendorClass<'_> {
     }
 }
 
-fn device<const EXP_CAP: usize>(calls: &Cell<u8>) -> Device<impl ObjectDictionary + '_, NoStorage, EXP_CAP> {
+fn device<const EXP_CAP: usize>(
+    calls: &Cell<u8>,
+) -> Device<impl ObjectDictionary + '_, NoStorage, EXP_CAP> {
     let classes = StaticDictionary::new().with(VendorClass(calls)).unwrap();
     let extension = DeclaredDictionary::new(classes, |path: ObjectPath, _| {
         matches!(path.class, 0x01 | 0x64)
@@ -88,6 +90,8 @@ fn class_status_survives_connected_and_fragmented_dispatch() {
     receive(&mut simple, 0x414, &[1, 0x61, 0x64, 1]);
     sent(&mut simple, &[1, 0x94, 0x11, 0xff]);
     receive(&mut simple, 0x414, &[1, 0x10, 1, 1, 1, 4, 0]);
+    sent(&mut simple, &[1, 0x94, 0x08, 0xff]);
+    receive(&mut simple, 0x414, &[1, 0x10, 3, 1, 6, 0]);
     sent(&mut simple, &[1, 0x94, 0x0e, 0xff]);
     assert_eq!(calls.get(), 1);
 

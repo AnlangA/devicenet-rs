@@ -173,12 +173,13 @@ impl<const N: usize> ExplicitExchange<N> {
     }
 
     fn decode_body(service: u8, body: &[u8]) -> Result<u16, ClientError> {
+        use devicenet_core::protocol::service::{ERROR_RESPONSE, REPLY_BIT};
         match body {
-            [0x94, g, a] => Err(ClientError::Remote {
+            [s, g, a] if *s == ERROR_RESPONSE => Err(ClientError::Remote {
                 general: *g,
                 additional: *a,
             }),
-            [s, rest @ ..] if *s == service | 0x80 => {
+            [s, rest @ ..] if *s == service | REPLY_BIT => {
                 u16::try_from(rest.len()).map_err(|_| ClientError::TooLarge)
             }
             _ => Err(ClientError::MalformedResponse),
@@ -188,19 +189,29 @@ impl<const N: usize> ExplicitExchange<N> {
 
 impl<const N: usize> Node for ExplicitExchange<N> {
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        use devicenet_core::protocol::{
+            fragment::{
+                ACK_OK, ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, KIND_ACK,
+                KIND_LAST, KIND_SHIFT,
+            },
+            service::{ERROR_RESPONSE, REPLY_BIT},
+        };
         let Some(route) = self.route else {
             return Ok(());
         };
         let [header, control, ..] = frame.data() else {
             return Ok(());
         };
-        if !self.sent || frame.id() != route.response_id || header & 0x7f != route.response_header {
+        if !self.sent
+            || frame.id() != route.response_id
+            || header & EXPLICIT_HEADER_MASK != route.response_header
+        {
             return Ok(());
         }
-        if header & 0x80 == 0 {
+        if header & EXPLICIT_FRAG_BIT == 0 {
             if self.result.is_some()
                 || self.consumed
-                || (*control != self.service | 0x80 && *control != 0x94)
+                || (*control != self.service | REPLY_BIT && *control != ERROR_RESPONSE)
             {
                 return Ok(());
             }
@@ -217,17 +228,17 @@ impl<const N: usize> Node for ExplicitExchange<N> {
             && frame
                 .data()
                 .get(2)
-                .is_none_or(|s| *s != self.service | 0x80 && *s != 0x94)
+                .is_none_or(|s| *s != self.service | REPLY_BIT && *s != ERROR_RESPONSE)
         {
             return Ok(());
         }
         // During the duplicate-final window only exact retransmissions of the
         // completed last fragment may be accepted without clearing reception.
         if (self.consumed || self.result.is_some())
-            && (control >> 6 != 2
+            && (control >> KIND_SHIFT != KIND_LAST
                 || self.unfragmented
                 || self.engine.last_rx_receipt()
-                    != Some((route.request_header & 0x7f, *control)))
+                    != Some((route.request_header & EXPLICIT_HEADER_MASK, *control)))
         {
             return Ok(());
         }
@@ -245,10 +256,14 @@ impl<const N: usize> Node for ExplicitExchange<N> {
             self.has_response_deadline = false;
         }
         let activity = self.engine.take_received_activity();
-        if activity && control >> 6 == 3 && frame.data().get(2) != Some(&0) {
+        if activity && control >> KIND_SHIFT == KIND_ACK && frame.data().get(2) != Some(&ACK_OK) {
             self.fail(ClientError::TooLarge);
         } else if self.engine.pending().is_some_and(|ack| {
-            ack.data().get(2) == Some(&1) && ack.data().get(1).is_some_and(|c| c >> 6 == 3)
+            ack.data().get(2) == Some(&ACK_TOO_MUCH_DATA)
+                && ack
+                    .data()
+                    .get(1)
+                    .is_some_and(|c| c >> KIND_SHIFT == KIND_ACK)
         }) {
             // Send the negative ACK before returning the capacity error.
             self.result = Some(Err(ClientError::TooLarge));
@@ -278,11 +293,7 @@ impl<const N: usize> Node for ExplicitExchange<N> {
 
     fn next_deadline(&self) -> Option<u64> {
         let resp = self.has_response_deadline.then_some(self.response_deadline);
-        self.engine
-            .next_deadline()
-            .into_iter()
-            .chain(resp)
-            .min()
+        self.engine.next_deadline().into_iter().chain(resp).min()
     }
 
     fn pending_tx(&self) -> Option<&CanFrame> {

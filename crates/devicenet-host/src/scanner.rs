@@ -8,7 +8,23 @@ use crate::{
 };
 use devicenet_core::{
     CanFrame, ExplicitGroup, MacId, Node, ObjectPath, ReceiveBusy, Request, TaggedNode,
+    protocol::{
+        additional_status, attr, can_id, class_id, connection,
+        fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_XID_BIT},
+        general_status, identity_status, service,
+    },
 };
+
+/// Number of Group 3 source IDs reserved for outgoing scanner dynamic sessions (`0..=3`).
+const DYNAMIC_GROUP3_SOURCE_COUNT: u8 = 4;
+/// Highest Group 3 source ID reserved for outgoing scanner dynamic sessions.
+const LAST_DYNAMIC_GROUP3_SOURCE: u8 = DYNAMIC_GROUP3_SOURCE_COUNT - 1;
+/// Total source IDs (`4` Group 3 + `8` Group 1) reserved for outgoing dynamic sessions (`0..12`).
+const DYNAMIC_SOURCE_ID_COUNT: u8 = 12;
+/// Default delay before probing an offline/failed peer again (ms).
+const DEFAULT_RETRY_MS: u32 = 1000;
+/// Default explicit connection EPR and idle health-check interval (ms).
+const DEFAULT_HEARTBEAT_MS: u16 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerConfig {
@@ -21,8 +37,8 @@ pub struct PeerConfig {
 impl Default for PeerConfig {
     fn default() -> Self {
         Self {
-            retry_ms: 1000,
-            heartbeat_ms: 1000,
+            retry_ms: DEFAULT_RETRY_MS,
+            heartbeat_ms: DEFAULT_HEARTBEAT_MS,
         }
     }
 }
@@ -76,9 +92,9 @@ enum ControlOp {
 impl ControlOp {
     fn response_service(self) -> u8 {
         match self {
-            Self::Open | Self::Allocate => 0xcb,
-            Self::Close | Self::Release => 0xcc,
-            Self::Explicit(s) => s | 0x80,
+            Self::Open | Self::Allocate => service::UCMM_OPEN_REPLY,
+            Self::Close | Self::Release => service::UCMM_CLOSE_REPLY,
+            Self::Explicit(s) => s | service::REPLY_BIT,
         }
     }
 }
@@ -97,19 +113,33 @@ struct Group2Control {
 
 impl Group2Control {
     fn allocate_set(local: MacId, remote: MacId, allocation: u8) -> Result<Self, ClientError> {
-        if allocation & 1 == 0 || allocation & 0x80 != 0 {
+        if allocation & connection::ALLOC_EXPLICIT_BIT == 0
+            || allocation & connection::ALLOC_DISALLOWED_MASK != 0
+        {
             return Err(ClientError::InvalidRequest);
         }
-        let data = [local.get(), 0x4b, 3, 1, allocation, local.get()];
-        let frame = CanFrame::new(0x400 | (u16::from(remote.get()) << 3) | 6, &data)
-            .map_err(|_| ClientError::TooLarge)?;
+        let data = [
+            local.get(),
+            service::ALLOCATE_MASTER_SLAVE,
+            class_id::DEVICENET as u8,
+            1,
+            allocation,
+            local.get(),
+        ];
+        let frame = CanFrame::new(
+            can_id::GROUP2_BASE
+                | (u16::from(remote.get()) << can_id::MAC_SHIFT)
+                | can_id::GROUP2_MSG_ALLOC,
+            &data,
+        )
+        .map_err(|_| ClientError::TooLarge)?;
         Ok(Self {
             local,
             remote,
             format: MessageBodyFormat::EightEight,
             allocation,
             state: Group2State::Allocating,
-            next_xid: 0x40,
+            next_xid: EXPLICIT_XID_BIT,
             now_ms: 0,
             tx: Some(Transaction::new(ControlOp::Allocate, frame)),
             result: None,
@@ -128,12 +158,17 @@ impl Group2Control {
         }
         let frame = encode_request_frame(
             self.format,
-            0x400 | (u16::from(self.remote.get()) << 3) | 4,
+            can_id::GROUP2_BASE
+                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
+                | can_id::GROUP2_MSG_EXPLICIT_REQ,
             self.local.get() | self.next_xid,
             request,
         )?;
-        self.next_xid ^= 0x40;
-        self.tx = Some(Transaction::new(ControlOp::Explicit(request.service), frame));
+        self.next_xid ^= EXPLICIT_XID_BIT;
+        self.tx = Some(Transaction::new(
+            ControlOp::Explicit(request.service),
+            frame,
+        ));
         Ok(())
     }
 
@@ -146,14 +181,19 @@ impl Group2Control {
         }
         let data = [
             self.local.get() | self.next_xid,
-            0x4c,
-            3,
+            service::RELEASE_MASTER_SLAVE,
+            class_id::DEVICENET as u8,
             1,
             self.allocation,
         ];
-        self.next_xid ^= 0x40;
-        let frame = CanFrame::new(0x400 | (u16::from(self.remote.get()) << 3) | 6, &data)
-            .map_err(|_| ClientError::TooLarge)?;
+        self.next_xid ^= EXPLICIT_XID_BIT;
+        let frame = CanFrame::new(
+            can_id::GROUP2_BASE
+                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
+                | can_id::GROUP2_MSG_ALLOC,
+            &data,
+        )
+        .map_err(|_| ClientError::TooLarge)?;
         self.tx = Some(Transaction::new(ControlOp::Release, frame));
         Ok(())
     }
@@ -169,10 +209,14 @@ impl Group2Control {
             return Err(ClientError::NotConnected);
         }
         let header = self.local.get() | self.next_xid;
-        self.next_xid ^= 0x40;
+        self.next_xid ^= EXPLICIT_XID_BIT;
         Ok(ExplicitRoute {
-            request_id: 0x400 | (u16::from(self.remote.get()) << 3) | 4,
-            response_id: 0x400 | (u16::from(self.remote.get()) << 3) | 3,
+            request_id: can_id::GROUP2_BASE
+                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
+                | can_id::GROUP2_MSG_EXPLICIT_REQ,
+            response_id: can_id::GROUP2_BASE
+                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
+                | can_id::GROUP2_MSG_EXPLICIT_RSP,
             request_header: header,
             response_header: header,
             format: self.format,
@@ -184,13 +228,19 @@ impl Group2Control {
             return;
         };
         let data = frame.data();
-        let outcome = if data[0] & 0x80 != 0 {
+        let outcome = if data[0] & EXPLICIT_FRAG_BIT != 0 {
             self.state = Group2State::Uncertain;
             Err(ClientError::FragmentedResponse)
-        } else if let [_, 0x94, general, additional] = *data {
+        } else if let [_, s, general, additional] = *data
+            && s == service::ERROR_RESPONSE
+        {
             match tx.operation {
                 ControlOp::Allocate => {
-                    self.state = if (general, additional) == (0x0b, 2) {
+                    self.state = if (general, additional)
+                        == (
+                            general_status::ALREADY_IN_REQUESTED_MODE,
+                            additional_status::INVALID_RELEASE_CHOICE,
+                        ) {
                         Group2State::Uncertain
                     } else {
                         Group2State::Closed
@@ -238,7 +288,9 @@ impl Node for Group2Control {
         };
         if matches_explicit(
             frame,
-            0x400 | (u16::from(self.remote.get()) << 3) | 3,
+            can_id::GROUP2_BASE
+                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
+                | can_id::GROUP2_MSG_EXPLICIT_RSP,
             tx.frame.data()[0],
             tx.operation.response_service(),
         ) && let Some(reply) = tx.receive(*frame)
@@ -315,7 +367,7 @@ impl UcmmControl {
             instance: None,
             format: MessageBodyFormat::SixteenSixteen,
             response_id: 0,
-            next_xid: 0x40,
+            next_xid: EXPLICIT_XID_BIT,
             now_ms: 0,
             tx: Some(Transaction::new(
                 ControlOp::Open,
@@ -340,8 +392,11 @@ impl UcmmControl {
             self.group.request_mac(self.local, self.remote).get() | self.next_xid,
             request,
         )?;
-        self.next_xid ^= 0x40;
-        self.tx = Some(Transaction::new(ControlOp::Explicit(request.service), frame));
+        self.next_xid ^= EXPLICIT_XID_BIT;
+        self.tx = Some(Transaction::new(
+            ControlOp::Explicit(request.service),
+            frame,
+        ));
         Ok(())
     }
 
@@ -354,7 +409,7 @@ impl UcmmControl {
         }
         let instance = self.instance.ok_or(ClientError::NotConnected)?;
         let frame = close_request(self.local, self.remote, self.next_xid, instance);
-        self.next_xid ^= 0x40;
+        self.next_xid ^= EXPLICIT_XID_BIT;
         self.tx = Some(Transaction::new(ControlOp::Close, frame));
         self.state = UcmmState::Closing;
         Ok(())
@@ -378,7 +433,7 @@ impl UcmmControl {
             response_header: self.local.get() | xid,
             format: self.format,
         };
-        self.next_xid ^= 0x40;
+        self.next_xid ^= EXPLICIT_XID_BIT;
         Ok(route)
     }
 
@@ -390,12 +445,12 @@ impl UcmmControl {
         let instance = parse_open_instance(lo, hi).ok_or(ClientError::MalformedResponse)?;
         self.instance = Some(instance);
         self.format = decode_format(format)?;
-        let remote_source = ids & 0x0f;
+        let remote_source = ids & can_id::GROUP3_SOURCE_MASK;
         if remote_source > self.group.max_id() {
             return Err(ClientError::MalformedResponse);
         }
         if self.group == ExplicitGroup::Two {
-            let dest = ids >> 4;
+            let dest = ids >> can_id::UCMM_GROUP_SHIFT;
             if dest > self.group.max_id() || dest == remote_source {
                 return Err(ClientError::MalformedResponse);
             }
@@ -414,13 +469,18 @@ impl UcmmControl {
             return;
         };
         let data = frame.data();
-        let outcome = if data[0] & 0x80 != 0 {
+        let outcome = if data[0] & EXPLICIT_FRAG_BIT != 0 {
             self.state = UcmmState::Uncertain;
             Err(ClientError::FragmentedResponse)
-        } else if let &[_, 0x94, general, additional] = data {
+        } else if let &[_, s, general, additional] = data
+            && s == service::ERROR_RESPONSE
+        {
             match tx.operation {
                 ControlOp::Open => self.state = UcmmState::Closed,
-                ControlOp::Close if general == 0x16 && additional == 0xff => {
+                ControlOp::Close
+                    if general == general_status::OBJECT_DOES_NOT_EXIST
+                        && additional == additional_status::NONE =>
+                {
                     self.instance = None;
                     self.state = UcmmState::Closed;
                 }
@@ -460,7 +520,7 @@ impl Node for UcmmControl {
             ControlOp::Open | ControlOp::Close => management_id,
             _ => self.response_id,
         };
-        let header = self.local.get() | (tx.frame.data()[0] & 0x40);
+        let header = self.local.get() | (tx.frame.data()[0] & EXPLICIT_XID_BIT);
         if matches_explicit(frame, id, header, tx.operation.response_service())
             && let Some(reply) = tx.receive(*frame)
         {
@@ -626,7 +686,7 @@ struct Peer<const EXP_CAP: usize, const T: usize> {
 
 impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
     const EMPTY: Self = Self {
-        mac: MacId::new(0).unwrap(),
+        mac: MacId::new(0).expect("MAC ID 0 is valid"),
         config: PeerConfig {
             retry_ms: 0,
             heartbeat_ms: 0,
@@ -707,7 +767,7 @@ pub struct Scanner<
     channels: [Option<IoChannelConfig>; C],
     ack_sizes: [(u16, u16); C],
     io: IoScanner<C, IO_CAP, ACK_CAP>,
-    reusable_at: [u64; 12],
+    reusable_at: [u64; DYNAMIC_SOURCE_ID_COUNT as usize],
     cursor: usize,
     wire: Option<(Producer, CanFrame)>,
     generation: u32,
@@ -722,7 +782,7 @@ impl<
     const ACK_CAP: usize,
 > Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>
 {
-    pub const EMPTY: Self = Self::new(MacId::new(0).unwrap());
+    pub const EMPTY: Self = Self::new(MacId::new(0).expect("MAC ID 0 is valid"));
 
     pub const fn new(local: MacId) -> Self {
         const {
@@ -740,7 +800,7 @@ impl<
             channels: [None; C],
             ack_sizes: [(0, 0); C],
             io: IoScanner::new(local),
-            reusable_at: [0; 12],
+            reusable_at: [0; DYNAMIC_SOURCE_ID_COUNT as usize],
             cursor: 0,
             wire: None,
             generation: 0,
@@ -768,7 +828,7 @@ impl<
         self.local = local;
         self.local_server.set_address(local);
         self.io.set_empty_address(local);
-        self.reusable_at = [0; 12];
+        self.reusable_at = [0; DYNAMIC_SOURCE_ID_COUNT as usize];
         Ok(())
     }
 
@@ -798,7 +858,10 @@ impl<
 
     /// Register a channel before the peer's predefined connection set is allocated.
     pub fn configure_io(&mut self, cfg: IoChannelConfig) -> Result<(), ScannerError> {
-        let peer = self.peers[self.index(cfg.remote)?].as_ref().unwrap();
+        let i = self.index(cfg.remote)?;
+        let Some(peer) = self.peers[i].as_ref() else {
+            return Err(ScannerError::Unknown);
+        };
         if !matches!(
             peer.status,
             PeerStatus::Offline | PeerStatus::Discovering | PeerStatus::Recovering
@@ -936,11 +999,18 @@ impl<
         // allocated anchor until its other members have been removed (§3-12).
         if self.channels.iter().flatten().any(|cfg| {
             cfg.remote != remote
-                && cfg.mode.multicast_consumed_id() == Some(0x401 | (u16::from(remote.get()) << 3))
+                && cfg.mode.multicast_consumed_id()
+                    == Some(
+                        can_id::GROUP2_BASE
+                            | can_id::GROUP2_MSG_MULTICAST_CMD
+                            | (u16::from(remote.get()) << can_id::MAC_SHIFT),
+                    )
         }) {
             return Err(ScannerError::Io(IoError::Conflict));
         }
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return Err(ScannerError::Unknown);
+        };
         p.want_remove = true;
         self.progress();
         Ok(())
@@ -982,7 +1052,9 @@ impl<
             .iter()
             .position(|c| c.is_some_and(|v| v.remote == remote && v.mode.kind() == kind))
             .ok_or(ScannerError::Unknown)?;
-        let cfg = self.channels[idx].unwrap();
+        let Some(cfg) = self.channels[idx] else {
+            return Err(ScannerError::Unknown);
+        };
         if !matches!(
             cfg.mode,
             crate::io::IoMode::ChangeOfState {
@@ -1022,7 +1094,9 @@ impl<
 
     pub fn explicit(&mut self, remote: MacId, request: Request<'_>) -> Result<(), ScannerError> {
         let i = self.index(remote)?;
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return Err(ScannerError::Unknown);
+        };
         if !p.online() || p.want_remove {
             return Err(ScannerError::Offline);
         }
@@ -1030,8 +1104,11 @@ impl<
             return Err(ScannerError::Busy);
         }
         // Ownership is controlled by the scanner; application access cannot invalidate it.
-        if matches!(request.service, 0x4b | 0x4c) && request.path.class == 3
-            || request.service == 9 && request.path.class == 5
+        if matches!(
+            request.service,
+            service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
+        ) && request.path.class == class_id::DEVICENET
+            || request.service == service::DELETE && request.path.class == class_id::CONNECTION
         {
             return Err(ScannerError::Invalid);
         }
@@ -1072,7 +1149,9 @@ impl<
         out: &mut [u8],
     ) -> Result<Option<usize>, ScannerError> {
         let i = self.index(remote)?;
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return Err(ScannerError::Unknown);
+        };
         if let Some(err) = p.pending_error.take() {
             return Err(ScannerError::Protocol(err));
         }
@@ -1094,7 +1173,9 @@ impl<
     }
 
     fn recover(&mut self, i: usize, error: ClientError) {
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return;
+        };
         if p.app_active
             && !p
                 .channel
@@ -1128,8 +1209,8 @@ impl<
                     if p.owned != 0
                         && link
                             .explicit(Request {
-                                service: 0x4c,
-                                path: path(3, 1, None),
+                                service: service::RELEASE_MASTER_SLAVE,
+                                path: path(class_id::DEVICENET, 1, None),
                                 data: &[p.owned],
                             })
                             .is_ok()
@@ -1154,9 +1235,10 @@ impl<
         if let Some(id) = p.source.take()
             && p.used_source
         {
-            self.reusable_at[usize::from(id)] = self
-                .now
-                .saturating_add(u64::from(p.config.heartbeat_ms).max(2500) * 4);
+            self.reusable_at[usize::from(id)] = self.now.saturating_add(
+                u64::from(p.config.heartbeat_ms).max(u64::from(connection::DEFAULT_EPR_MS))
+                    * connection::WATCHDOG_MULTIPLIER,
+            );
         }
         p.used_source = false;
         p.channel = None;
@@ -1166,7 +1248,7 @@ impl<
     // Producer IDs reserved for outgoing dynamic sessions: four Group 3 IDs,
     // eight Group 1 IDs. Remaining server-local IDs can serve configuration tools.
     fn free_source(&self, first: u8) -> Option<u8> {
-        (first..12).find(|id| {
+        (first..DYNAMIC_SOURCE_ID_COUNT).find(|id| {
             self.reusable_at[usize::from(*id)] <= self.now
                 && !self.peers.iter().flatten().any(|p| p.source == Some(*id))
         })
@@ -1178,17 +1260,24 @@ impl<
         source: Option<u8>,
     ) -> Result<UcmmControl, ClientError> {
         match source {
-            Some(id @ 0..=3) => {
+            Some(id @ 0..=LAST_DYNAMIC_GROUP3_SOURCE) => {
                 UcmmControl::open_in_group(local, remote, ExplicitGroup::Three, id)
             }
-            Some(id) => UcmmControl::open_in_group(local, remote, ExplicitGroup::One, id - 4),
+            Some(id) => UcmmControl::open_in_group(
+                local,
+                remote,
+                ExplicitGroup::One,
+                id - DYNAMIC_GROUP3_SOURCE_COUNT,
+            ),
             None => UcmmControl::open_in_group(local, remote, ExplicitGroup::Two, 0),
         }
     }
 
     fn begin(&mut self, i: usize) {
         let source = self.free_source(0);
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return;
+        };
         let Ok(mut node) = Self::originator(self.local, p.mac, source) else {
             return;
         };
@@ -1203,27 +1292,43 @@ impl<
     }
 
     fn configuration(&self, i: usize) -> Option<(u16, u16, u16)> {
-        let p = self.peers[i].as_ref().unwrap();
+        let p = self.peers[i].as_ref()?;
         if p.step == 0 {
-            return Some((p.channel.as_ref()?.instance(), 9, p.config.heartbeat_ms));
+            return Some((
+                p.channel.as_ref()?.instance(),
+                attr::connection::EXPECTED_PACKET_RATE,
+                p.config.heartbeat_ms,
+            ));
         }
         let mut step = p.step - 1;
         for ch in self.channels.iter().flatten().filter(|c| c.remote == p.mac) {
             if let Some(id) = ch.mode.multicast_consumed_id() {
                 if step == 0 {
-                    return Some((5, 5, id));
+                    return Some((
+                        connection::INSTANCE_MULTICAST_POLL,
+                        attr::connection::CONSUMED_CONN_ID,
+                        id,
+                    ));
                 }
                 step -= 1;
             }
             for &instance in ch.mode.connection_instances() {
-                if ch.inhibit_ms != 0 && instance == 4 {
+                if ch.inhibit_ms != 0 && u16::from(instance) == connection::INSTANCE_COS_CYCLIC {
                     if step == 0 {
-                        return Some((4, 17, ch.inhibit_ms as u16));
+                        return Some((
+                            connection::INSTANCE_COS_CYCLIC,
+                            attr::connection::PRODUCED_INHIBIT_TIME,
+                            ch.inhibit_ms as u16,
+                        ));
                     }
                     step -= 1;
                 }
                 if step == 0 {
-                    return Some((u16::from(instance), 9, ch.interval_ms as u16));
+                    return Some((
+                        u16::from(instance),
+                        attr::connection::EXPECTED_PACKET_RATE,
+                        ch.interval_ms as u16,
+                    ));
                 }
                 step -= 1;
             }
@@ -1232,7 +1337,9 @@ impl<
     }
 
     fn configured(&mut self, i: usize) -> Result<(), ClientError> {
-        let p = self.peers[i].as_mut().unwrap();
+        let p = self.peers[i]
+            .as_mut()
+            .expect("peer slot validated by service_peer");
         for (cfg, sizes) in self
             .channels
             .iter()
@@ -1256,7 +1363,7 @@ impl<
                     .map_err(|_| ClientError::InvalidRequest)?;
             }
         }
-        p.status = match p.channel.as_mut().unwrap() {
+        p.status = match p.channel.as_mut().ok_or(ClientError::NotConnected)? {
             PeerChannel::Group2 { link, proxy } => {
                 Group2Proxy::insert(proxy, self.local, p.mac, link.format)?;
                 PeerStatus::OnlineGroup2
@@ -1274,19 +1381,29 @@ impl<
         op: Control,
         result: Result<CanFrame, ClientError>,
     ) -> Result<(), ClientError> {
-        let bits = self.allocation(self.peers[i].as_ref().unwrap().mac);
+        let mac = self.peers[i]
+            .as_ref()
+            .expect("peer slot validated by service_peer")
+            .mac;
+        let bits = self.allocation(mac);
         // 02/01 reports that this server cannot provide the selected group.
         // Try another group without treating a known UCMM server as Group 2 Only.
         if matches!(op, Control::Open { .. })
             && result
                 == Err(ClientError::Remote {
-                    general: 2,
-                    additional: 1,
+                    general: general_status::RESOURCE_UNAVAILABLE,
+                    additional: additional_status::UNSPECIFIED,
                 })
-            && let Some(id) = self.peers[i].as_ref().unwrap().source
+            && let Some(id) = self.peers[i].as_ref().and_then(|p| p.source)
         {
-            let next = if id < 4 { self.free_source(4) } else { None };
-            let p = self.peers[i].as_mut().unwrap();
+            let next = if id < DYNAMIC_GROUP3_SOURCE_COUNT {
+                self.free_source(DYNAMIC_GROUP3_SOURCE_COUNT)
+            } else {
+                None
+            };
+            let p = self.peers[i]
+                .as_mut()
+                .expect("peer slot validated by service_peer");
             let mut n = Self::originator(self.local, p.mac, next)?;
             n.on_time(self.now);
             p.source = next;
@@ -1295,7 +1412,9 @@ impl<
             p.control = Control::Open { retry: false };
             return Ok(());
         }
-        let p = self.peers[i].as_mut().unwrap();
+        let p = self.peers[i]
+            .as_mut()
+            .expect("peer slot validated by service_peer");
         p.control = Control::Idle;
         if let Control::Open { retry } = op {
             if result == Err(ClientError::Timeout) {
@@ -1314,7 +1433,8 @@ impl<
                 }
                 // Only two unanswered UCMM Opens permit access to this unconnected port (§3-15.1).
                 p.source = None;
-                let mut ch = PeerChannel::group2(self.local, p.mac, 1 | bits)?;
+                let mut ch =
+                    PeerChannel::group2(self.local, p.mac, connection::ALLOC_EXPLICIT | bits)?;
                 ch.control_node_mut().on_time(self.now);
                 p.channel = Some(ch);
                 p.control = Control::Allocate { reconciled: false };
@@ -1324,11 +1444,14 @@ impl<
             result?;
             p.used_source = true;
             if bits != 0 {
-                p.channel.as_mut().unwrap().explicit(Request {
-                    service: 0x4b,
-                    path: path(3, 1, None),
-                    data: &[bits, self.local.get()],
-                })?;
+                p.channel
+                    .as_mut()
+                    .ok_or(ClientError::NotConnected)?
+                    .explicit(Request {
+                        service: service::ALLOCATE_MASTER_SLAVE,
+                        path: path(class_id::DEVICENET, 1, None),
+                        data: &[bits, self.local.get()],
+                    })?;
                 p.control = Control::Allocate { reconciled: false };
                 p.status = PeerStatus::Allocating;
             } else {
@@ -1340,16 +1463,16 @@ impl<
         if op == (Control::Allocate { reconciled: false })
             && result
                 == Err(ClientError::Remote {
-                    general: 0x0b,
-                    additional: 2,
+                    general: general_status::ALREADY_IN_REQUESTED_MODE,
+                    additional: additional_status::INVALID_RELEASE_CHOICE,
                 })
         {
             // §3-5.2: previous allocation to this same allocator survived a lost response.
-            match p.channel.as_mut().unwrap() {
+            match p.channel.as_mut().ok_or(ClientError::NotConnected)? {
                 PeerChannel::Group2 { link, .. } => link.release()?,
                 PeerChannel::Ucmm { link, .. } => link.explicit(Request {
-                    service: 0x4c,
-                    path: path(3, 1, None),
+                    service: service::RELEASE_MASTER_SLAVE,
+                    path: path(class_id::DEVICENET, 1, None),
                     data: &[bits],
                 })?,
             }
@@ -1360,7 +1483,7 @@ impl<
         match op {
             Control::Allocate { .. } => {
                 p.owned = if matches!(p.channel, Some(PeerChannel::Group2 { .. })) {
-                    bits | 1
+                    bits | connection::ALLOC_EXPLICIT
                 } else {
                     bits
                 };
@@ -1386,7 +1509,11 @@ impl<
                 } else {
                     match p.channel.as_mut() {
                         Some(PeerChannel::Group2 { .. }) => {
-                            let mut ch = PeerChannel::group2(self.local, p.mac, 1 | bits)?;
+                            let mut ch = PeerChannel::group2(
+                                self.local,
+                                p.mac,
+                                connection::ALLOC_EXPLICIT | bits,
+                            )?;
                             ch.control_node_mut().on_time(self.now);
                             p.channel = Some(ch);
                             p.control = Control::Allocate { reconciled: true };
@@ -1394,8 +1521,8 @@ impl<
                         }
                         Some(PeerChannel::Ucmm { link, .. }) if bits != 0 => {
                             link.explicit(Request {
-                                service: 0x4b,
-                                path: path(3, 1, None),
+                                service: service::ALLOCATE_MASTER_SLAVE,
+                                path: path(class_id::DEVICENET, 1, None),
                                 data: &[bits, self.local.get()],
                             })?;
                             p.control = Control::Allocate { reconciled: true };
@@ -1425,12 +1552,16 @@ impl<
     }
 
     fn service_peer(&mut self, i: usize) -> Result<(), ClientError> {
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return Ok(());
+        };
         if let Some(result) = p.channel.as_mut().and_then(PeerChannel::result) {
             let op = p.control;
             self.control_result(i, op, result)?;
         }
-        let p = self.peers[i].as_mut().unwrap();
+        let Some(p) = self.peers[i].as_mut() else {
+            return Ok(());
+        };
         if p.app_active
             && p.channel
                 .as_ref()
@@ -1463,10 +1594,7 @@ impl<
         }
         if p.want_remove {
             if let Some(channel) = &mut p.channel {
-                if channel
-                    .proxy()
-                    .is_some_and(Group2Proxy::downstream_busy)
-                {
+                if channel.proxy().is_some_and(Group2Proxy::downstream_busy) {
                     return Ok(());
                 }
                 self.io.suspend_remote(p.mac);
@@ -1478,8 +1606,8 @@ impl<
                     }
                     PeerChannel::Ucmm { link, .. } if p.owned != 0 => {
                         link.explicit(Request {
-                            service: 0x4c,
-                            path: path(3, 1, None),
+                            service: service::RELEASE_MASTER_SLAVE,
+                            path: path(class_id::DEVICENET, 1, None),
                             data: &[p.owned],
                         })?;
                         Control::Release
@@ -1496,12 +1624,17 @@ impl<
             PeerStatus::Offline | PeerStatus::Recovering if self.now >= p.due => self.begin(i),
             PeerStatus::Configuring => {
                 if let Some((instance, attr, value)) = self.configuration(i) {
-                    let p = self.peers[i].as_mut().unwrap();
-                    p.channel.as_mut().unwrap().explicit(Request {
-                        service: 0x10,
-                        path: path(5, instance, Some(attr)),
-                        data: &value.to_le_bytes(),
-                    })?;
+                    let p = self.peers[i]
+                        .as_mut()
+                        .expect("peer slot validated in service_peer");
+                    p.channel
+                        .as_mut()
+                        .ok_or(ClientError::NotConnected)?
+                        .explicit(Request {
+                            service: service::SET_ATTRIBUTE_SINGLE,
+                            path: path(class_id::CONNECTION, instance, Some(attr)),
+                            data: &value.to_le_bytes(),
+                        })?;
                     p.control = Control::SetAttribute;
                 } else {
                     self.configured(i)?;
@@ -1528,11 +1661,14 @@ impl<
                     {
                         return Ok(());
                     }
-                    p.channel.as_mut().unwrap().explicit(Request {
-                        service: 0x0e,
-                        path: path(1, 1, Some(1)),
-                        data: &[],
-                    })?;
+                    p.channel
+                        .as_mut()
+                        .ok_or(ClientError::NotConnected)?
+                        .explicit(Request {
+                            service: service::GET_ATTRIBUTE_SINGLE,
+                            path: path(class_id::IDENTITY, 1, Some(attr::identity::VENDOR_ID)),
+                            data: &[],
+                        })?;
                     p.control = Control::Heartbeat;
                 }
             }
@@ -1590,16 +1726,17 @@ impl<
             Producer::Network => Some(self.network.as_ref()?),
             Producer::Local => Some(&self.local_server),
             Producer::Io => Some(&self.io),
-            Producer::Control(i) => {
-                Some(self.peers[i].as_ref()?.channel.as_ref()?.control_node())
-            }
-            Producer::Application(i) => {
-                match self.peers[i].as_ref()?.channel.as_ref()? {
-                    PeerChannel::Ucmm { exchange, .. } => Some(exchange),
-                    PeerChannel::Group2 { .. } => None,
-                }
-            }
-            Producer::Proxy(i) => self.peers[i].as_ref()?.channel.as_ref()?.proxy().map(|p| p as &dyn Node),
+            Producer::Control(i) => Some(self.peers[i].as_ref()?.channel.as_ref()?.control_node()),
+            Producer::Application(i) => match self.peers[i].as_ref()?.channel.as_ref()? {
+                PeerChannel::Ucmm { exchange, .. } => Some(exchange),
+                PeerChannel::Group2 { .. } => None,
+            },
+            Producer::Proxy(i) => self.peers[i]
+                .as_ref()?
+                .channel
+                .as_ref()?
+                .proxy()
+                .map(|p| p as &dyn Node),
         }
     }
 
@@ -1611,13 +1748,16 @@ impl<
             Producer::Control(i) => {
                 Some(self.peers[i].as_mut()?.channel.as_mut()?.control_node_mut())
             }
-            Producer::Application(i) => {
-                match self.peers[i].as_mut()?.channel.as_mut()? {
-                    PeerChannel::Ucmm { exchange, .. } => Some(exchange),
-                    PeerChannel::Group2 { .. } => None,
-                }
-            }
-            Producer::Proxy(i) => self.peers[i].as_mut()?.channel.as_mut()?.proxy_mut().map(|p| p as &mut dyn Node),
+            Producer::Application(i) => match self.peers[i].as_mut()?.channel.as_mut()? {
+                PeerChannel::Ucmm { exchange, .. } => Some(exchange),
+                PeerChannel::Group2 { .. } => None,
+            },
+            Producer::Proxy(i) => self.peers[i]
+                .as_mut()?
+                .channel
+                .as_mut()?
+                .proxy_mut()
+                .map(|p| p as &mut dyn Node),
         }
     }
 
@@ -1699,7 +1839,8 @@ impl<
         }
         // The controller originates these I/O connections. They describe its
         // extended status without claiming a third party owns the controller.
-        self.local_server.set_status(self.io.extended_status() << 4);
+        self.local_server
+            .set_status(self.io.extended_status() << identity_status::EXTENDED_SHIFT);
         if self.local_server.try_receive(frame)? {
             self.progress();
             return Ok(());
@@ -2070,7 +2211,10 @@ mod tests {
         scanner.on_time(2_000);
 
         let alloc1 = send(&mut scanner);
-        assert_eq!(alloc1, CanFrame::new(0x416, &[1, 0x4b, 3, 1, 3, 1]).unwrap());
+        assert_eq!(
+            alloc1,
+            CanFrame::new(0x416, &[1, 0x4b, 3, 1, 3, 1]).unwrap()
+        );
         assert_eq!(scanner.status(mac(2)), Some(PeerStatus::Allocating));
 
         // Target replies 0x0B / 0x02 (Already In Requested Mode).
@@ -2089,7 +2233,10 @@ mod tests {
             .unwrap();
         assert_eq!(scanner.status(mac(2)), Some(PeerStatus::Allocating));
         let alloc2 = send(&mut scanner);
-        assert_eq!(alloc2, CanFrame::new(0x416, &[1, 0x4b, 3, 1, 3, 1]).unwrap());
+        assert_eq!(
+            alloc2,
+            CanFrame::new(0x416, &[1, 0x4b, 3, 1, 3, 1]).unwrap()
+        );
 
         // Second Allocate succeeds -> moves directly to Configuring.
         scanner

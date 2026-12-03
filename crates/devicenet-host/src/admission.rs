@@ -1,4 +1,12 @@
-use devicenet_core::{CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy};
+use devicenet_core::{
+    CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy,
+    protocol::{
+        additional_status, can_id,
+        connection::UCMM_BODY_FORMAT_16_16,
+        fragment::{EXPLICIT_NO_XID_MASK, EXPLICIT_XID_BIT},
+        general_status, service,
+    },
+};
 
 use crate::{Group2Error, RESPONSE_WAIT_MS, UCMM_REQUEST, UCMM_RESPONSE};
 
@@ -34,20 +42,25 @@ pub(crate) fn open_request(
 ) -> CanFrame {
     management_request(
         local,
-        [remote.get(), 0x4b, 2, ((group as u8) << 4) | source_id],
+        [
+            remote.get(),
+            service::UCMM_OPEN,
+            UCMM_BODY_FORMAT_16_16,
+            ((group as u8) << can_id::UCMM_GROUP_SHIFT) | source_id,
+        ],
     )
 }
 
 pub(crate) fn close_request(local: MacId, remote: MacId, xid: u8, instance: u16) -> CanFrame {
     let [lo, hi] = instance.to_le_bytes();
-    management_request(local, [remote.get() | xid, 0x4c, lo, hi])
+    management_request(local, [remote.get() | xid, service::UCMM_CLOSE, lo, hi])
 }
 
 /// Detect whether another controller with a strictly lower MAC ID is attempting
 /// to acquire the same remote node via UCMM Open (Vol. 3 Ed. 1.16 §3-15.4.2).
 pub(crate) fn is_competing_open(local: MacId, remote: MacId, frame: &CanFrame) -> bool {
     (UCMM_REQUEST..UCMM_REQUEST + u16::from(local.get())).contains(&frame.id())
-        && matches!(frame.data(), [header, 0x4b, _, _] if header & 0xbf == remote.get())
+        && matches!(frame.data(), [header, s, _, _] if *s == service::UCMM_OPEN && header & EXPLICIT_NO_XID_MASK == remote.get())
 }
 
 pub(crate) fn parse_open_instance(lo: u8, hi: u8) -> Option<u16> {
@@ -125,7 +138,7 @@ impl Group2Admission {
 
     fn receive(&mut self, frame: &CanFrame) {
         let result = match (self.operation, frame.data()) {
-            (Operation::Open, &[_, 0xcb, _, _, lo, hi]) => {
+            (Operation::Open, &[_, s, _, _, lo, hi]) if s == service::UCMM_OPEN_REPLY => {
                 let Some(instance) = parse_open_instance(lo, hi) else {
                     self.phase = Phase::Complete(Some(Err(AdmissionError::UnexpectedResponse)));
                     return;
@@ -133,17 +146,27 @@ impl Group2Admission {
                 // §2-7.2.2 and §2-7.2.4: the instance is always little-endian
                 // UINT, independent of the negotiated explicit body format.
                 self.operation = Operation::Close(instance);
-                self.frame = close_request(self.local, self.remote, 0x40, instance);
+                self.frame = close_request(self.local, self.remote, EXPLICIT_XID_BIT, instance);
                 self.phase = Phase::Transmit;
                 self.retried = false;
                 return;
             }
-            (Operation::Open, &[_, 0x94, general, additional]) => AdmissionError::OpenRejected {
-                general,
-                additional,
-            },
+            (Operation::Open, &[_, s, general, additional]) if s == service::ERROR_RESPONSE => {
+                AdmissionError::OpenRejected {
+                    general,
+                    additional,
+                }
+            }
             (Operation::Open, _) => AdmissionError::UnexpectedResponse,
-            (Operation::Close(_), [_, 0xcc] | [_, 0x94, 0x16, 0xff]) => {
+            (Operation::Close(_), [_, s]) if *s == service::UCMM_CLOSE_REPLY => {
+                // A repeated Close may report that the instance no longer exists.
+                AdmissionError::RemoteUcmm
+            }
+            (Operation::Close(_), [_, s, g, a])
+                if *s == service::ERROR_RESPONSE
+                    && *g == general_status::OBJECT_DOES_NOT_EXIST
+                    && *a == additional_status::NONE =>
+            {
                 // A repeated Close may report that the instance no longer exists.
                 AdmissionError::RemoteUcmm
             }
@@ -165,14 +188,14 @@ impl Node for Group2Admission {
         }
         let xid = match self.operation {
             Operation::Open => 0,
-            Operation::Close(_) => 0x40,
+            Operation::Close(_) => EXPLICIT_XID_BIT,
         };
         let [header, service, ..] = frame.data() else {
             return Ok(());
         };
         if frame.id() != (UCMM_RESPONSE | u16::from(self.remote.get()))
             || *header != (self.local.get() | xid)
-            || service & 0x80 == 0
+            || service & service::REPLY_BIT == 0
         {
             return Ok(());
         }
@@ -332,8 +355,8 @@ mod tests {
     #[test]
     fn competing_controller_with_lower_mac_blocks_admission() {
         // Vol. 3 Ed. 1.16 §3-15.4.2.
-        let mut node = Group2Admission::new(MacId::new(5).unwrap(), MacId::new(10).unwrap())
-            .unwrap();
+        let mut node =
+            Group2Admission::new(MacId::new(5).unwrap(), MacId::new(10).unwrap()).unwrap();
         node.tx_result(true);
         // Higher-MAC controller (MAC 6) does not contest.
         reply(&mut node, 0x786, &[10, 0x4b, 2, 0x30]);

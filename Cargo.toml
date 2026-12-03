@@ -28,3 +28,6 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(devicenet_staticlib)'] }

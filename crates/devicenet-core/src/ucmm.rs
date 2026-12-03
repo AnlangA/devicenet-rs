@@ -2,11 +2,18 @@
 //! connection with negotiated short-form addresses and a bounded source-ID pool.
 
 use crate::objects::{GET, SET, read_only, write_value};
-use crate::{CanFrame, CipError, ExplicitGroup, MacId, Request};
+use crate::protocol::{additional_status, attr, can_id, class_id, connection, fragment, service};
+use crate::{CanFrame, CipError, ExplicitGroup, MacId, MessageBodyFormat, Request};
 
 /// Connection Object instance owned by the UCMM server. IDs 1–5 are predefined.
 pub const UCMM_INSTANCE: u16 = 6;
-const DEFAULT_EPR_MS: u16 = 2_500;
+const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
+const BODY_FORMAT_COUNT: u8 = 4;
+const BODY_FORMAT_MASK: u8 = 0x0F;
+const GROUP_SOURCE_ID_MASK: u8 = 0x0F;
+const SCANNER_FIRST_ID: usize = 4;
+const SOURCE_ID_COUNT: usize = 5;
+const DEFAULT_CONN_SIZE: u16 = 7;
 
 struct Connection {
     client: MacId,
@@ -33,7 +40,8 @@ impl Connection {
         (produced, consumed)
     }
     fn touch(&mut self, now: u64) {
-        self.deadline = (self.epr != 0).then(|| now.saturating_add(4 * u64::from(self.epr)));
+        self.deadline = (self.epr != 0)
+            .then(|| now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(self.epr)));
     }
 }
 
@@ -41,7 +49,7 @@ impl Connection {
 pub struct UcmmResponder {
     scanner: bool,
     active: Option<Connection>,
-    reusable_at: [u64; 5],
+    reusable_at: [u64; SOURCE_ID_COUNT],
     formats: u8,
 }
 
@@ -53,7 +61,7 @@ impl UcmmResponder {
     /// Select supported short body formats before opening a connection. Bits
     /// 0–3 correspond to the four formats in DeviceNet Table 2-7.4.
     pub fn set_body_formats(&mut self, mask: u8) -> Result<(), CipError> {
-        if mask == 0 || mask & !0x0f != 0 {
+        if mask == 0 || mask & !BODY_FORMAT_MASK != 0 {
             return Err(CipError::InvalidParameter);
         }
         if self.is_open() {
@@ -79,8 +87,8 @@ impl UcmmResponder {
         Self {
             scanner: false,
             active: None,
-            reusable_at: [0; 5],
-            formats: 1,
+            reusable_at: [0; SOURCE_ID_COUNT],
+            formats: 1 << (MessageBodyFormat::EightEight as u8),
         }
     }
 
@@ -96,7 +104,7 @@ impl UcmmResponder {
         if let Some(connection) = self.active.take() {
             // Delay reuse of this produced identifier by one watchdog interval (§3-3).
             self.reusable_at[usize::from(connection.server_id)] =
-                now.saturating_add(4 * u64::from(connection.epr));
+                now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(connection.epr));
             if connection.group == ExplicitGroup::Two {
                 self.reusable_at[usize::from(connection.client_id)] =
                     self.reusable_at[usize::from(connection.server_id)];
@@ -129,67 +137,100 @@ impl UcmmResponder {
         now: u64,
         out: &mut [u8],
     ) -> Result<usize, (u8, u8)> {
-        let peer = MacId::new(peer).ok_or((0x20, 0xff))?;
-        if !matches!(service, 0x4b | 0x4c) {
-            return Err((0x08, 0xff));
+        let peer =
+            MacId::new(peer).ok_or((CipError::InvalidParameter.code(), additional_status::NONE))?;
+        if !matches!(service, service::UCMM_OPEN | service::UCMM_CLOSE) {
+            return Err((
+                CipError::ServiceNotSupported.code(),
+                additional_status::NONE,
+            ));
         }
         let [first, second] = *args else {
-            return Err((if args.len() < 2 { 0x13 } else { 0x15 }, 0xff));
+            let general = if args.len() < 2 {
+                CipError::NotEnoughData.code()
+            } else {
+                CipError::TooMuchData.code()
+            };
+            return Err((general, additional_status::NONE));
         };
-        if service == 0x4c {
+        if service == service::UCMM_CLOSE {
             if u16::from_le_bytes([first, second]) != UCMM_INSTANCE || self.active.is_none() {
-                return Err((0x16, 0xff));
+                return Err((CipError::ObjectDoesNotExist.code(), additional_status::NONE));
             }
             self.close(now);
             return Ok(0);
         }
 
-        let group = ExplicitGroup::from_select(second >> 4).ok_or((0x20, 1))?;
+        let group = ExplicitGroup::from_select(second >> can_id::UCMM_GROUP_SHIFT).ok_or((
+            CipError::InvalidParameter.code(),
+            additional_status::INVALID_BODY_FORMAT,
+        ))?;
         if self.scanner && group != ExplicitGroup::Three {
-            return Err((0x02, 1));
+            return Err((
+                CipError::ResourceUnavailable.code(),
+                additional_status::UNSPECIFIED,
+            ));
         }
-        let requested_id = second & 0x0f;
+        let requested_id = second & GROUP_SOURCE_ID_MASK;
         if group != ExplicitGroup::Two && requested_id > group.max_id() {
-            return Err((0x20, 2));
+            return Err((
+                CipError::InvalidParameter.code(),
+                additional_status::INVALID_PORT,
+            ));
         }
         if let Some(existing) = &self.active {
             if existing.client == peer
                 && existing.group == group
                 && (group == ExplicitGroup::Two || existing.client_id == requested_id)
             {
-                return Err((0x02, 4));
+                return Err((
+                    CipError::ResourceUnavailable.code(),
+                    additional_status::COOLDOWN,
+                ));
             }
-            return Err((0x02, 2));
+            return Err((
+                CipError::ResourceUnavailable.code(),
+                additional_status::ALREADY_ALLOCATED,
+            ));
         }
         // Reserve Group 2 identifiers 2..7 for the predefined ports. The two
         // remaining identifiers form one dynamic bidirectional link.
         let (server_id, client_id) = if group == ExplicitGroup::Two {
             if self.reusable_at[..2].iter().any(|&at| at > now) {
-                return Err((0x02, 3));
+                return Err((
+                    CipError::ResourceUnavailable.code(),
+                    additional_status::NO_MORE_IDENTIFIERS,
+                ));
             }
             (0, 1)
         } else {
-            let first = if self.scanner { 4 } else { 0 };
+            let first = if self.scanner { SCANNER_FIRST_ID } else { 0 };
             let available = (first..self.reusable_at.len())
                 .find(|&id| self.reusable_at[id] <= now)
-                .ok_or((0x02, 3))?;
+                .ok_or((
+                    CipError::ResourceUnavailable.code(),
+                    additional_status::NO_MORE_IDENTIFIERS,
+                ))?;
             (available as u8, requested_id)
         };
         // Vol. 3 Table 2-7.4. Accept a supported preference, or offer the lowest
         // supported short format, including when the client requests a CIP path.
-        let requested_format = first & 0x0f;
-        let format = if requested_format < 4 && self.formats & (1 << requested_format) != 0 {
+        let requested_format = first & BODY_FORMAT_MASK;
+        let format = if requested_format < BODY_FORMAT_COUNT
+            && self.formats & (1 << requested_format) != 0
+        {
             requested_format
         } else {
             self.formats.trailing_zeros() as u8
         };
         let [lo, hi] = UCMM_INSTANCE.to_le_bytes();
         let ids = if group == ExplicitGroup::Two {
-            (client_id << 4) | server_id
+            (client_id << can_id::UCMM_GROUP_SHIFT) | server_id
         } else {
             server_id
         };
-        write_value(out, &[format, ids, lo, hi]).map_err(|error| (error.code(), 0xff))?;
+        write_value(out, &[format, ids, lo, hi])
+            .map_err(|error| (error.code(), additional_status::NONE))?;
         self.active = Some(Connection {
             client: peer,
             group,
@@ -197,8 +238,10 @@ impl UcmmResponder {
             server_id,
             format,
             epr: DEFAULT_EPR_MS,
-            timeout_action: 1,
-            deadline: Some(now.saturating_add(4 * u64::from(DEFAULT_EPR_MS))),
+            timeout_action: connection::WTA_AUTO_DELETE,
+            deadline: Some(
+                now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(DEFAULT_EPR_MS)),
+            ),
         });
         Ok(4)
     }
@@ -210,11 +253,11 @@ impl UcmmResponder {
         let (produced, consumed) = connection.port_ids(local);
         let client = connection.client;
         if frame.id() != consumed
-            || (header & 0x3f) != connection.group.request_mac(client, local).get()
+            || (header & can_id::MAC_MASK) != connection.group.request_mac(client, local).get()
         {
             return None;
         }
-        Some((produced, header & 0x40 | client.get()))
+        Some((produced, header & fragment::EXPLICIT_XID_BIT | client.get()))
     }
 
     pub fn touch(&mut self, now: u64) {
@@ -226,25 +269,28 @@ impl UcmmResponder {
     /// Connection Object (Class 0x05) Instance 0 class attributes 1..=3 for a
     /// standalone UCMM responder (CIP Vol. 1 Ed. 3.37 §3-4.2).
     pub fn class_object(&self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
-        if req.path.class != 5 {
+        if req.path.class != class_id::CONNECTION {
             return Err(CipError::PathDestinationUnknown);
         }
         if req.path.instance != 0 {
             return Err(CipError::ObjectDoesNotExist);
         }
-        read_only(req)?;
+        if !matches!(req.service, GET | SET) {
+            return Err(CipError::ServiceNotSupported);
+        }
         let value = match req.path.attribute {
-            Some(1) => 1,
-            Some(2) => {
+            Some(attr::CLASS_REVISION) => 1,
+            Some(attr::CLASS_MAX_INSTANCE) => {
                 if self.is_open() {
                     UCMM_INSTANCE
                 } else {
                     0
                 }
             }
-            Some(3) => u16::from(self.is_open()),
+            Some(attr::CLASS_NUM_INSTANCES) => u16::from(self.is_open()),
             _ => return Err(CipError::AttributeNotSupported),
         };
+        read_only(req)?;
         write_value(out, &value.to_le_bytes())
     }
 
@@ -255,7 +301,7 @@ impl UcmmResponder {
         out: &mut [u8],
         now: u64,
     ) -> Result<usize, CipError> {
-        if req.path.class != 5 {
+        if req.path.class != class_id::CONNECTION {
             return Err(CipError::PathDestinationUnknown);
         }
         if req.path.instance == 0 {
@@ -265,7 +311,7 @@ impl UcmmResponder {
             return Err(CipError::ObjectDoesNotExist);
         }
         let link = self.active.as_mut().ok_or(CipError::ObjectDoesNotExist)?;
-        if req.service == 0x09 {
+        if req.service == service::DELETE {
             // Delete the connection instance (Vol. 1 §3-4).
             if !req.data.is_empty() {
                 return Err(CipError::TooMuchData);
@@ -280,29 +326,51 @@ impl UcmmResponder {
                     return Err(CipError::TooMuchData);
                 }
                 match attr {
-                    1 => write_value(out, &[3]), // Established
-                    2 => write_value(out, &[0]), // Explicit
-                    3 => write_value(out, &[0x83]),
-                    4 => write_value(out, &link.port_ids(local).0.to_le_bytes()),
-                    5 => write_value(out, &link.port_ids(local).1.to_le_bytes()),
-                    6 => write_value(
+                    attr::connection::STATE => {
+                        write_value(out, &[connection::State::Established as u8])
+                    }
+                    attr::connection::INSTANCE_TYPE => {
+                        write_value(out, &[connection::TYPE_EXPLICIT])
+                    }
+                    attr::connection::TRANSPORT_CLASS_TRIGGER => {
+                        write_value(out, &[connection::TRANSPORT_EXPLICIT_SERVER])
+                    }
+                    attr::connection::PRODUCED_CONN_ID => {
+                        write_value(out, &link.port_ids(local).0.to_le_bytes())
+                    }
+                    attr::connection::CONSUMED_CONN_ID => {
+                        write_value(out, &link.port_ids(local).1.to_le_bytes())
+                    }
+                    attr::connection::INITIAL_COMM_CHAR => write_value(
                         out,
                         &[match link.group {
-                            ExplicitGroup::One => 0x00,
-                            ExplicitGroup::Two => 0x21,
-                            ExplicitGroup::Three => 0x33,
+                            ExplicitGroup::One => connection::INIT_COMM_GROUP1,
+                            ExplicitGroup::Two => connection::INIT_COMM_GROUP2,
+                            ExplicitGroup::Three => connection::INIT_COMM_GROUP3,
                         }],
                     ),
-                    7 | 8 => write_value(out, &7u16.to_le_bytes()),
-                    9 => write_value(out, &link.epr.to_le_bytes()),
-                    12 => write_value(out, &[link.timeout_action]),
-                    13 | 15 | 17 => write_value(out, &0u16.to_le_bytes()),
-                    14 | 16 => Ok(0),
+                    attr::connection::PRODUCED_CONN_SIZE | attr::connection::CONSUMED_CONN_SIZE => {
+                        write_value(out, &DEFAULT_CONN_SIZE.to_le_bytes())
+                    }
+                    attr::connection::EXPECTED_PACKET_RATE => {
+                        write_value(out, &link.epr.to_le_bytes())
+                    }
+                    attr::connection::WATCHDOG_TIMEOUT_ACTION => {
+                        write_value(out, &[link.timeout_action])
+                    }
+                    attr::connection::PRODUCED_CONN_PATH_LEN
+                    | attr::connection::CONSUMED_CONN_PATH_LEN
+                    | attr::connection::PRODUCED_INHIBIT_TIME => {
+                        write_value(out, &0u16.to_le_bytes())
+                    }
+                    attr::connection::PRODUCED_CONN_PATH | attr::connection::CONSUMED_CONN_PATH => {
+                        Ok(0)
+                    }
                     _ => Err(CipError::AttributeNotSupported),
                 }
             }
             SET => match req.path.attribute.ok_or(CipError::NotEnoughData)? {
-                9 => {
+                attr::connection::EXPECTED_PACKET_RATE => {
                     let [lo, hi] = *req.data else {
                         return Err(if req.data.len() < 2 {
                             CipError::NotEnoughData
@@ -315,7 +383,7 @@ impl UcmmResponder {
                     link.touch(now);
                     Ok(length)
                 }
-                12 => {
+                attr::connection::WATCHDOG_TIMEOUT_ACTION => {
                     let [action] = *req.data else {
                         return Err(if req.data.is_empty() {
                             CipError::NotEnoughData
@@ -323,13 +391,20 @@ impl UcmmResponder {
                             CipError::TooMuchData
                         });
                     };
-                    if !matches!(action, 1 | 3) {
+                    if !matches!(
+                        action,
+                        connection::WTA_AUTO_DELETE | connection::WTA_DEFERRED_DELETE
+                    ) {
                         return Err(CipError::InvalidAttributeValue);
                     }
                     link.timeout_action = action;
                     Ok(0)
                 }
-                1..=8 | 13..=17 => Err(CipError::AttributeNotSettable),
+                attr::connection::STATE..=attr::connection::CONSUMED_CONN_SIZE
+                | attr::connection::PRODUCED_CONN_PATH_LEN
+                    ..=attr::connection::PRODUCED_INHIBIT_TIME => {
+                    Err(CipError::AttributeNotSettable)
+                }
                 _ => Err(CipError::AttributeNotSupported),
             },
             _ => Err(CipError::ServiceNotSupported),
@@ -384,5 +459,32 @@ mod tests {
         assert_eq!(&out[..2], &0u16.to_le_bytes());
         assert_eq!(ucmm.class_object(read_attr(3), &mut out), Ok(2));
         assert_eq!(&out[..2], &0u16.to_le_bytes());
+
+        let unsupported_set = Request {
+            service: SET,
+            path: ObjectPath {
+                class: 5,
+                instance: 0,
+                attribute: Some(99),
+            },
+            data: &[0],
+        };
+        assert_eq!(
+            ucmm.class_object(unsupported_set, &mut out),
+            Err(CipError::AttributeNotSupported)
+        );
+        let ro_set = Request {
+            service: SET,
+            path: ObjectPath {
+                class: 5,
+                instance: 0,
+                attribute: Some(1),
+            },
+            data: &[0],
+        };
+        assert_eq!(
+            ucmm.class_object(ro_set, &mut out),
+            Err(CipError::AttributeNotSettable)
+        );
     }
 }

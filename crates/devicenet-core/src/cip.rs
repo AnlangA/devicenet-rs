@@ -144,6 +144,19 @@ impl From<CipError> for ExplicitError {
 /// buffer. Success returns the number of bytes written, including zero for an
 /// empty response. The caller discards the buffer on error.
 pub trait ObjectDictionary {
+    /// Returns `true` if `Connection` (`0x05/2`) path attributes (`14`/`16`) may select assemblies.
+    fn supports_io_path_config(&self) -> bool {
+        false
+    }
+    /// Resolves the byte length of an I/O assembly endpoint (`producing == true` for produced
+    /// input assemblies, `false` for consumed output assemblies) when configuring `0x05/2/14..=16`.
+    fn resolve_io_assembly_size(
+        &self,
+        _instance: u16,
+        _producing: bool,
+    ) -> Result<usize, CipError> {
+        Err(CipError::AttributeNotSettable)
+    }
     /// Validate both I/O endpoint IDs before committing the connection.
     fn validate_io_assemblies(
         &self,
