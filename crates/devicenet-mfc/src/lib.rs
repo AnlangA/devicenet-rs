@@ -9,6 +9,14 @@
 
 use core::mem::MaybeUninit;
 
+pub use cip_semiconductor_objects::protocol::{
+    ActuatorAttr, ActuatorOverride, ActuatorSafeState, ActuatorStatusBit, CommonException0Bit,
+    CommonException1Bit, ControllerAttr, ControllerControlMode, ControllerSafeState,
+    ControllerStatusBit, EngineeringUnitGroup, ExceptionStatusBit, GasCalAttr, GasCalService,
+    GasCalSubclass, SemiClassId, SensorAttr, SensorSafeState, SensorService, SensorStatusBit,
+    SensorSubclass, SupervisorAttr, SupervisorDeviceStatus, SupervisorService,
+};
+use cip_semiconductor_objects::protocol::{MFC_SENSOR_INSTANCES, assembly};
 pub use cip_semiconductor_objects::{
     ActuatorSnapshot, AssemblyBinding, AssemblyLayout, AssemblySpec, DataType, DeviceCapabilities,
     ExceptionDetail, FlowControllerProfile, FlowSnapshot, IntInputs, NumericState, OutputUpdate,
@@ -16,6 +24,15 @@ pub use cip_semiconductor_objects::{
     ShortText, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
 };
 pub use devicenet_core::ResetKind;
+use devicenet_core::protocol::can_id;
+pub use devicenet_core::protocol::{
+    AckHandlerAttr, AckHandlerService, AssemblyAttr, CipClassAttr, CipClassId, CipDataType,
+    CipGeneralStatus, CipInstanceId, CipService, ConnectionAttr, ConnectionInstanceType,
+    ConnectionState, ConnectionWatchdogAction, DeviceNetAdditionalStatus, DeviceNetAllocFlag,
+    DeviceNetAttr, DeviceNetBoi, DeviceNetService, IdentityAttr, IdentityExtStatus,
+    IdentityResetType, IdentityStatusBit, MessageRouterAttr, PredefinedConnectionInstance,
+    UcmmService,
+};
 use devicenet_core::{
     CipError, ExplicitError, ObjectDictionary, ObjectPath, Request, RoutedDictionary,
 };
@@ -24,22 +41,165 @@ pub use devicenet_device::{
     PredefinedConnection,
 };
 
+/// CIP Device Type for Mass Flow Controller (`0x1A`, Vol. 1 Ed. 3.37 §6-29).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfcDeviceType {
+    /// Mass Flow Controller (`0x1A` = `26`).
+    Mfc = 0x1A,
+}
+
 /// CIP Device Type for Mass Flow Controller (Vol. 1 Ed. 3.37 §6-29).
-pub const DEVICE_TYPE: u16 = 0x1a;
+pub const DEVICE_TYPE: u16 = 0x1A;
+
+/// Number of S-Analog Sensor (`0x31`) instances for MFC (`1`, Vol. 1 §6-29.1 Table 6-29.1).
+pub const SENSOR_COUNT: u16 = 1;
+
+/// S-Analog Sensor (`0x31`) instance IDs for MFC (Vol. 1 §6-29.1.2 Table 6-29.2).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfcSensorInstance {
+    Flow = 1,
+}
+
+/// S-Analog Actuator (`0x32`) instance IDs for MFC (Vol. 1 §6-29.1 Table 6-29.1).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfcActuatorInstance {
+    Valve = 1,
+}
+
+/// S-Single-Stage Controller (`0x33`) instance IDs for MFC (Vol. 1 §6-29.1 Table 6-29.1).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfcControllerInstance {
+    Flow = 1,
+}
+
+/// Standard MFC Assembly (`0x04`) instance IDs (CIP Vol. 1 Ed. 3.37 §6-29.4 Table 6-29.6/6-29.7).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfcAssembly {
+    InputFlow = 1,
+    InputStatusFlow = 2,
+    InputStatusFlowValve = 3,
+    InputStatusFlowSp = 4,
+    InputStatusFlowSpValve = 5,
+    InputExtended = 6,
+    OutputSetpoint = 7,
+    OutputOverrideSetpoint = 8,
+    InputStatus = 9,
+    InputExcAlarm = 10,
+    InputExcWarning = 11,
+    InputExcAlarmWarning = 12,
+    InputRealFlow = 13,
+    InputRealStatusFlow = 14,
+    InputRealStatusFlowValve = 15,
+    InputRealStatusFlowSp = 16,
+    InputRealStatusFlowSpValve = 17,
+    InputRealExtended = 18,
+    OutputRealSetpoint = 19,
+    OutputRealOverrideSetpoint = 20,
+}
+
+impl MfcAssembly {
+    /// Returns the fixed byte length of this MFC Assembly (CIP Vol. 1 Table 6-29.7).
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::InputFlow => assembly_size::SIZE_INPUT_1,
+            Self::InputStatusFlow => assembly_size::SIZE_INPUT_2,
+            Self::InputStatusFlowValve => assembly_size::SIZE_INPUT_3,
+            Self::InputStatusFlowSp => assembly_size::SIZE_INPUT_4,
+            Self::InputStatusFlowSpValve => assembly_size::SIZE_INPUT_5,
+            Self::InputExtended => assembly_size::SIZE_INPUT_6,
+            Self::OutputSetpoint => assembly_size::SIZE_OUTPUT_7,
+            Self::OutputOverrideSetpoint => assembly_size::SIZE_OUTPUT_8,
+            Self::InputStatus => assembly_size::SIZE_INPUT_9,
+            Self::InputExcAlarm => assembly_size::SIZE_INPUT_10,
+            Self::InputExcWarning => assembly_size::SIZE_INPUT_11,
+            Self::InputExcAlarmWarning => assembly_size::SIZE_INPUT_12,
+            Self::InputRealFlow => assembly_size::SIZE_INPUT_13,
+            Self::InputRealStatusFlow => assembly_size::SIZE_INPUT_14,
+            Self::InputRealStatusFlowValve => assembly_size::SIZE_INPUT_15,
+            Self::InputRealStatusFlowSp => assembly_size::SIZE_INPUT_16,
+            Self::InputRealStatusFlowSpValve => assembly_size::SIZE_INPUT_17,
+            Self::InputRealExtended => assembly_size::SIZE_INPUT_18,
+            Self::OutputRealSetpoint => assembly_size::SIZE_OUTPUT_19,
+            Self::OutputRealOverrideSetpoint => assembly_size::SIZE_OUTPUT_20,
+        }
+    }
+
+    /// Returns `true` if this assembly is a consuming output assembly.
+    #[must_use]
+    pub const fn is_output(self) -> bool {
+        matches!(
+            self,
+            Self::OutputSetpoint
+                | Self::OutputOverrideSetpoint
+                | Self::OutputRealSetpoint
+                | Self::OutputRealOverrideSetpoint
+        )
+    }
+
+    /// Returns `true` if this assembly uses `REAL` (`0xCA`) process values.
+    #[must_use]
+    pub const fn is_real(self) -> bool {
+        (self as u16) >= (Self::InputRealFlow as u16)
+    }
+}
+
+/// Standard MFC Assembly (`0x04`) fixed byte sizes (CIP Vol. 1 Ed. 3.37 §6-29.4 Table 6-29.7).
+pub mod assembly_size {
+    pub const SIZE_INPUT_1: usize = 2;
+    pub const SIZE_INPUT_2: usize = 3;
+    pub const SIZE_INPUT_3: usize = 5;
+    pub const SIZE_INPUT_4: usize = 5;
+    pub const SIZE_INPUT_5: usize = 7;
+    pub const SIZE_INPUT_6: usize = 8;
+    pub const SIZE_OUTPUT_7: usize = 2;
+    pub const SIZE_OUTPUT_8: usize = 3;
+    pub const SIZE_INPUT_9: usize = 1;
+    pub const SIZE_INPUT_10: usize = 8;
+    pub const SIZE_INPUT_11: usize = 8;
+    pub const SIZE_INPUT_12: usize = 15;
+    pub const SIZE_INPUT_13: usize = 4;
+    pub const SIZE_INPUT_14: usize = 5;
+    pub const SIZE_INPUT_15: usize = 9;
+    pub const SIZE_INPUT_16: usize = 9;
+    pub const SIZE_INPUT_17: usize = 13;
+    pub const SIZE_INPUT_18: usize = 14;
+    pub const SIZE_OUTPUT_19: usize = 4;
+    pub const SIZE_OUTPUT_20: usize = 5;
+}
+
+/// MFC Device Exception Detail byte bitmasks (CIP Vol. 1 §6-29.7.1.2 Table 6-29.10).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfcDeviceExceptionBit {
+    ReadingValid = 0x01,
+    FlowLow = 0x02,
+    FlowHigh = 0x04,
+    FlowControl = 0x08,
+    ValveLow = 0x10,
+    ValveHigh = 0x20,
+}
 
 /// Default Poll mapping, CIP Volume 1 Ed. 3.37, Tables 6-29.6/7.
+///
+/// cbindgen:ignore
 pub const DEFAULT_POLL: PollConfig = PollConfig {
-    input_instance: 2,
-    output_instance: 7,
-    input_size: 3,
-    output_size: 2,
+    input_instance: assembly::INPUT_2,
+    output_instance: assembly::OUTPUT_7,
+    input_size: assembly::SIZE_INPUT_2 as u8,
+    output_size: assembly::SIZE_OUTPUT_7 as u8,
 };
 
 /// Mass Flow Controller (`DEVICE_TYPE = 0x1A`) object dictionary wrapper over
 /// [`FlowControllerProfile<A, 1>`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mfc<A> {
-    profile: FlowControllerProfile<A, 1>,
+    profile: FlowControllerProfile<A, MFC_SENSOR_INSTANCES>,
 }
 
 /// [`Device`] specialized for an [`Mfc`] profile application.
@@ -129,12 +289,15 @@ impl<A: SemiconductorDevice> Mfc<A> {
         input: u16,
         output: u16,
     ) -> Result<PollConfig, CipError> {
-        let (output_len, input_len) = self
-            .profile
-            .predefined_binding((input != 0).then_some(input), (output != 0).then_some(output))?;
+        let (output_len, input_len) = self.profile.predefined_binding(
+            (input != 0).then_some(input),
+            (output != 0).then_some(output),
+        )?;
         let input_size = u8::try_from(input_len).map_err(|_| CipError::InvalidParameter)?;
         let output_size = u8::try_from(output_len).map_err(|_| CipError::InvalidParameter)?;
-        if kind == PredefinedConnection::BitStrobe && (input_size > 8 || output_size > 1) {
+        if kind == PredefinedConnection::BitStrobe
+            && (usize::from(input_size) > can_id::MAX_DLC || output_size > 1)
+        {
             return Err(CipError::InvalidParameter);
         }
         if kind == PredefinedConnection::Explicit && (input != 0 || output != 0) {
@@ -192,6 +355,14 @@ impl<A: SemiconductorDevice> PollAssemblyMap for Mfc<A> {
 }
 
 impl<A: SemiconductorDevice> ObjectDictionary for Mfc<A> {
+    fn supports_io_path_config(&self) -> bool {
+        self.profile.supports_io_path_config()
+    }
+
+    fn resolve_io_assembly_size(&self, instance: u16, producing: bool) -> Result<usize, CipError> {
+        self.profile.resolve_io_assembly_size(instance, producing)
+    }
+
     fn validate_io_assemblies(
         &self,
         input: Option<u16>,
@@ -259,7 +430,13 @@ mod tests {
     const GET: u8 = 0x0e;
     const SET: u8 = 0x10;
 
-    fn req(service: u8, class: u16, instance: u16, attribute: Option<u16>, data: &[u8]) -> Request<'_> {
+    fn req(
+        service: u8,
+        class: u16,
+        instance: u16,
+        attribute: Option<u16>,
+        data: &[u8],
+    ) -> Request<'_> {
         Request {
             service,
             path: ObjectPath {
@@ -271,7 +448,13 @@ mod tests {
         }
     }
 
-    fn attr_req(service: u8, class: u16, instance: u16, attribute: u16, data: &[u8]) -> Request<'_> {
+    fn attr_req(
+        service: u8,
+        class: u16,
+        instance: u16,
+        attribute: u16,
+        data: &[u8],
+    ) -> Request<'_> {
         req(service, class, instance, Some(attribute), data)
     }
 
@@ -497,12 +680,9 @@ mod tests {
         let mut mfc = Mfc::new(TestMfcApp::new(full_caps));
 
         // All 4 paired Poll configurations + reversed/mixed/EMFC rejections.
-        for (input, output, in_len, out_len) in [
-            (2, 7, 3, 2),
-            (6, 8, 8, 3),
-            (14, 19, 5, 4),
-            (18, 20, 14, 5),
-        ] {
+        for (input, output, in_len, out_len) in
+            [(2, 7, 3, 2), (6, 8, 8, 3), (14, 19, 5, 4), (18, 20, 14, 5)]
+        {
             let cfg = mfc.poll_config(input, output).unwrap();
             assert_eq!(
                 cfg,
@@ -521,7 +701,10 @@ mod tests {
         assert_eq!(mfc.poll_config(2, 19), Err(CipError::InvalidAttributeValue));
         assert_eq!(mfc.poll_config(14, 7), Err(CipError::InvalidAttributeValue));
         assert_eq!(mfc.poll_config(21, 7), Err(CipError::InvalidAttributeValue));
-        assert_eq!(mfc.poll_config(23, 19), Err(CipError::InvalidAttributeValue));
+        assert_eq!(
+            mfc.poll_config(23, 19),
+            Err(CipError::InvalidAttributeValue)
+        );
 
         // Predefined configs allow omitted direction (`0`) and validate BitStrobe <= 8B.
         assert_eq!(
@@ -571,7 +754,10 @@ mod tests {
 
         // Assembly 8 (INT Override + Setpoint output, 3B)
         assert_eq!(
-            mfc.dispatch(attr_req(SET, 4, 8, 3, &[ValveOverride::Open as u8, 0x10, 0x01]), &mut out),
+            mfc.dispatch(
+                attr_req(SET, 4, 8, 3, &[ValveOverride::Open as u8, 0x10, 0x01]),
+                &mut out
+            ),
             Ok(0)
         );
         assert_eq!(mfc.dispatch(attr_req(GET, 4, 8, 3, &[]), &mut out), Ok(3));
@@ -622,8 +808,14 @@ mod tests {
                 Err(CipError::ObjectDoesNotExist)
             );
         }
-        assert_eq!(minimal.poll_config(6, 8), Err(CipError::InvalidAttributeValue));
-        assert_eq!(minimal.poll_config(14, 19), Err(CipError::InvalidAttributeValue));
+        assert_eq!(
+            minimal.poll_config(6, 8),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            minimal.poll_config(14, 19),
+            Err(CipError::InvalidAttributeValue)
+        );
     }
 
     #[test]
@@ -659,24 +851,29 @@ mod tests {
         assert_eq!(full.dispatch(attr_req(GET, 4, 0, 3, &[]), &mut out), Ok(2));
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 8);
 
-        for (inst, expected_size) in [
-            (2, 3u16),
-            (6, 8),
-            (7, 2),
-            (8, 3),
-            (14, 5),
-            (18, 14),
-            (19, 4),
-            (20, 5),
+        for (inst, expected_size, is_output) in [
+            (2u16, 3u16, false),
+            (6, 8, false),
+            (7, 2, true),
+            (8, 3, true),
+            (14, 5, false),
+            (18, 14, false),
+            (19, 4, true),
+            (20, 5, true),
         ] {
             assert_eq!(
                 full.dispatch(attr_req(GET, 4, inst, 4, &[]), &mut out),
                 Ok(2)
             );
             assert_eq!(u16::from_le_bytes([out[0], out[1]]), expected_size);
+            let expected_err = if is_output {
+                CipError::AttributeNotSettable
+            } else {
+                CipError::ServiceNotSupported
+            };
             assert_eq!(
                 full.dispatch(attr_req(SET, 4, inst, 4, &[0, 0]), &mut out),
-                Err(CipError::AttributeNotSettable)
+                Err(expected_err)
             );
         }
     }
@@ -699,7 +896,10 @@ mod tests {
         // Set all Data_Type instances to REAL (0xCA) when idle and no I/O is open.
         for class in [0x31, 0x32, 0x33] {
             assert_eq!(
-                mfc.dispatch(attr_req(SET, class, 1, 3, &[DataType::Real.to_raw()]), &mut out),
+                mfc.dispatch(
+                    attr_req(SET, class, 1, 3, &[DataType::Real.to_raw()]),
+                    &mut out
+                ),
                 Ok(0)
             );
         }
@@ -730,7 +930,10 @@ mod tests {
 
         // Explicit Data_Type change & REAL output write blocked while INT I/O active.
         assert_eq!(
-            mfc.dispatch(attr_req(SET, 0x31, 1, 3, &[DataType::Real.to_raw()]), &mut out),
+            mfc.dispatch(
+                attr_req(SET, 0x31, 1, 3, &[DataType::Real.to_raw()]),
+                &mut out
+            ),
             Err(CipError::ObjectStateConflict)
         );
         assert_eq!(
@@ -810,12 +1013,18 @@ mod tests {
         // Configure non-default NV parameters: Data_Type = REAL (0xCA) and Sensor Units = 0x2002.
         for class in [0x31, 0x32, 0x33] {
             assert_eq!(
-                dev.dispatch(attr_req(SET, class, 1, 3, &[DataType::Real.to_raw()]), &mut out),
+                dev.dispatch(
+                    attr_req(SET, class, 1, 3, &[DataType::Real.to_raw()]),
+                    &mut out
+                ),
                 Ok(0)
             );
         }
         assert_eq!(
-            dev.dispatch(attr_req(SET, 0x31, 1, 4, &0x2002u16.to_le_bytes()), &mut out),
+            dev.dispatch(
+                attr_req(SET, 0x31, 1, 4, &0x2002u16.to_le_bytes()),
+                &mut out
+            ),
             Ok(0)
         );
         assert_eq!(
@@ -831,7 +1040,10 @@ mod tests {
 
         // Type 0 (PowerCycle): retains NV DataType (0xCA), NV Units (0x2002), and BOI (1).
         assert_eq!(dev.dispatch(req(0x05, 1, 1, None, &[0]), &mut out), Ok(0));
-        assert_eq!(dev.dictionary().app().resets[0], Some(ResetKind::PowerCycle));
+        assert_eq!(
+            dev.dictionary().app().resets[0],
+            Some(ResetKind::PowerCycle)
+        );
         assert_eq!(dev.dictionary().app().real_setpoint, 0.0);
         assert_eq!(
             dev.dispatch(attr_req(GET, 0x31, 1, 3, &[]), &mut out),
@@ -843,10 +1055,7 @@ mod tests {
             Ok(2)
         );
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0x2002);
-        assert_eq!(
-            dev.dispatch(attr_req(GET, 3, 1, 3, &[]), &mut out),
-            Ok(1)
-        );
+        assert_eq!(dev.dispatch(attr_req(GET, 3, 1, 3, &[]), &mut out), Ok(1));
         assert_eq!(out[0], 1);
 
         // Type 1 (RestoreDefaults): clears NV store, resets BOI=0, DataType=INT (0xC3), Units=0x1001.
@@ -867,10 +1076,7 @@ mod tests {
             Ok(2)
         );
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0x1001);
-        assert_eq!(
-            dev.dispatch(attr_req(GET, 3, 1, 3, &[]), &mut out),
-            Ok(1)
-        );
+        assert_eq!(dev.dispatch(attr_req(GET, 3, 1, 3, &[]), &mut out), Ok(1));
         assert_eq!(out[0], 0);
     }
 
@@ -909,5 +1115,26 @@ mod tests {
         let mut ids = [0u16; 8];
         let count = ext.class_ids(&mut ids);
         assert_eq!(&ids[..count], &[0x04, 0x30, 0x31, 0x33, 0x70]);
+    }
+
+    #[test]
+    fn standard_mfc_enums_match_vol1_section_6_29() {
+        assert_eq!(MfcDeviceType::Mfc as u16, DEVICE_TYPE);
+        assert_eq!(SENSOR_COUNT, MFC_SENSOR_INSTANCES);
+        assert_eq!(MfcSensorInstance::Flow as u16, 1);
+        assert_eq!(MfcActuatorInstance::Valve as u16, 1);
+        assert_eq!(MfcControllerInstance::Flow as u16, 1);
+        assert_eq!(MfcAssembly::InputStatusFlow.byte_len(), 3);
+        assert_eq!(MfcAssembly::InputExtended.byte_len(), 8);
+        assert_eq!(MfcAssembly::OutputSetpoint.byte_len(), 2);
+        assert_eq!(MfcAssembly::OutputOverrideSetpoint.byte_len(), 3);
+        assert_eq!(MfcAssembly::InputRealStatusFlow.byte_len(), 5);
+        assert_eq!(MfcAssembly::InputRealExtended.byte_len(), 14);
+        assert_eq!(MfcAssembly::OutputRealSetpoint.byte_len(), 4);
+        assert_eq!(MfcAssembly::OutputRealOverrideSetpoint.byte_len(), 5);
+        assert!(MfcAssembly::InputRealStatusFlow.is_real());
+        assert!(!MfcAssembly::InputStatusFlow.is_real());
+        assert!(MfcAssembly::OutputSetpoint.is_output());
+        assert!(!MfcAssembly::InputStatusFlow.is_output());
     }
 }

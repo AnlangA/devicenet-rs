@@ -337,7 +337,10 @@ fn application_can_reject_an_entire_update_and_hide_actuator_when_unsupported() 
         request(SET, 4, 8, 3, &[0, 0, 0]),
         request(SET, 0x32, 1, 5, &[0]),
     ] {
-        assert_eq!(minimal.dispatch(req, &mut out), Err(CipError::ObjectDoesNotExist));
+        assert_eq!(
+            minimal.dispatch(req, &mut out),
+            Err(CipError::ObjectDoesNotExist)
+        );
         assert_eq!(out, [0xaa; 8]);
     }
 }

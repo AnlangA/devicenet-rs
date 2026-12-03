@@ -1,8 +1,10 @@
+use devicenet_core::protocol::service;
 use devicenet_core::{CipError, Request, ResetKind};
 
+use crate::protocol::{EMFC_SENSOR_INSTANCES, attr, class_id, limits, s_service, sensor_instance};
 use crate::standard::{
-    StandardValue, SupervisorState, attr_path, decode_usint, dispatch_standard, ensure_empty,
-    ensure_output_writable, write_slice,
+    StandardValue, SupervisorState, attr_path, decode_usint, dispatch_sensor_calibration,
+    dispatch_standard, ensure_actuator_writable, ensure_empty, ensure_output_writable, write_slice,
 };
 use crate::{
     AssemblyLayout, DeviceCapabilities, OutputUpdate, SemiconductorDevice, ValveOverride,
@@ -24,8 +26,8 @@ impl DataType {
     /// Decodes a CIP `USINT` data type code (`0xC3` = `INT`, `0xCA` = `REAL`).
     pub const fn from_raw(value: u8) -> Result<Self, CipError> {
         match value {
-            0xC3 => Ok(Self::Int),
-            0xCA => Ok(Self::Real),
+            limits::DATA_TYPE_INT => Ok(Self::Int),
+            limits::DATA_TYPE_REAL => Ok(Self::Real),
             _ => Err(CipError::InvalidAttributeValue),
         }
     }
@@ -266,7 +268,13 @@ pub struct NumericState {
 }
 
 impl NumericState {
-    const ALL_SLOTS: [(u16, u16); 5] = [(0x31, 1), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)];
+    const ALL_SLOTS: [(u16, u16); 5] = [
+        (class_id::SENSOR, sensor_instance::MASSFLOW),
+        (class_id::SENSOR, sensor_instance::PRESSURE),
+        (class_id::SENSOR, sensor_instance::TEMPERATURE),
+        (class_id::ACTUATOR, 1),
+        (class_id::CONTROLLER, 1),
+    ];
 
     /// Creates a fresh `NumericState` with no active I/O connection and unprobed cache slots.
     #[must_use]
@@ -310,7 +318,7 @@ impl NumericState {
         if let Some(fmt) = self.formats[idx] {
             return Ok(fmt);
         }
-        match device.read_standard(attr_path(class, instance, 3)) {
+        match device.read_standard(attr_path(class, instance, attr::sensor::DATA_TYPE)) {
             Ok(StandardValue::Usint(raw)) => {
                 let fmt = DataType::from_raw(raw)?;
                 self.formats[idx] = Some(fmt);
@@ -350,7 +358,7 @@ impl NumericState {
             Err(err) => return Err(err),
         }
         match device.write_standard(
-            attr_path(class, instance, 3),
+            attr_path(class, instance, attr::sensor::DATA_TYPE),
             StandardValue::Usint(fmt.to_raw()),
         ) {
             Ok(()) | Err(CipError::AttributeNotSupported | CipError::ResourceUnavailable) => {
@@ -435,7 +443,7 @@ impl NumericState {
                 continue;
             }
             let _ = device.write_standard(
-                attr_path(class, instance, 3),
+                attr_path(class, instance, attr::sensor::DATA_TYPE),
                 StandardValue::Usint(format.to_raw()),
             );
         }
@@ -478,7 +486,8 @@ impl NumericState {
                         self.formats[idx] = Some(DataType::Int);
                         continue;
                     }
-                    match device.read_standard(attr_path(class, instance, 3)) {
+                    match device.read_standard(attr_path(class, instance, attr::sensor::DATA_TYPE))
+                    {
                         Ok(StandardValue::Usint(raw)) => {
                             if let Ok(fmt) = DataType::from_raw(raw) {
                                 self.formats[idx] = Some(fmt);
@@ -504,7 +513,7 @@ impl NumericState {
                         continue;
                     }
                     let _ = device.write_standard(
-                        attr_path(class, instance, 3),
+                        attr_path(class, instance, attr::sensor::DATA_TYPE),
                         StandardValue::Usint(DataType::Int.to_raw()),
                     );
                 }
@@ -525,14 +534,29 @@ impl NumericState {
         let caps = device.capabilities();
         let path = request.path;
 
+        if path.class == class_id::SENSOR
+            && path.instance >= 1
+            && path.instance <= sensors
+            && matches!(
+                request.service,
+                s_service::SENSOR_ZERO_ADJUST | s_service::SENSOR_GAIN_ADJUST
+            )
+        {
+            let fmt = self.current(device, class_id::SENSOR, path.instance)?;
+            return dispatch_sensor_calibration(device, request, fmt);
+        }
+
         if path.instance != 0
-            && matches!(request.service, 0x0E | 0x10)
+            && matches!(
+                request.service,
+                service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
+            )
             && let Some(attr) = path.attribute
         {
             match (path.class, path.instance, attr) {
-                (0x30, 1, 12) => {
+                (class_id::SUPERVISOR, 1, attr::supervisor::EXCEPTION_STATUS) => {
                     return match request.service {
-                        0x0E => {
+                        service::GET_ATTRIBUTE_SINGLE => {
                             ensure_empty(request.data)?;
                             let status = match self.active_representation(device, sensors)? {
                                 DataType::Int => device.int_inputs().status,
@@ -540,37 +564,49 @@ impl NumericState {
                             };
                             write_slice(output, &[status])
                         }
-                        0x10 => Err(CipError::AttributeNotSettable),
+                        service::SET_ATTRIBUTE_SINGLE => Err(CipError::AttributeNotSettable),
                         _ => unreachable!(),
                     };
                 }
-                (0x31, inst, 3) if inst <= sensors => {
-                    return self.handle_data_type(device, request, output, 0x31, inst);
+                (class_id::SENSOR, inst, attr::sensor::DATA_TYPE) if inst <= sensors => {
+                    return self.handle_data_type(device, request, output, class_id::SENSOR, inst);
                 }
-                (0x31, inst, 6) if inst <= sensors => {
+                (class_id::SENSOR, inst, attr::sensor::VALUE) if inst <= sensors => {
                     return match request.service {
-                        0x0E => {
+                        service::GET_ATTRIBUTE_SINGLE => {
                             ensure_empty(request.data)?;
                             self.read_sensor_value(device, inst, output)
                         }
-                        0x10 => Err(CipError::AttributeNotSettable),
+                        service::SET_ATTRIBUTE_SINGLE => Err(CipError::AttributeNotSettable),
                         _ => unreachable!(),
                     };
                 }
-                (0x32, 1, 3) if caps.actuator => {
-                    return self.handle_data_type(device, request, output, 0x32, 1);
+                (class_id::ACTUATOR, 1, attr::actuator::DATA_TYPE) if caps.actuator => {
+                    return self.handle_data_type(device, request, output, class_id::ACTUATOR, 1);
                 }
-                (0x32, 1, 5) if caps.actuator => {
+                (class_id::ACTUATOR, 1, attr::actuator::OVERRIDE) if caps.actuator => {
                     return self.handle_actuator_override(device, request, output);
                 }
-                (0x32, 1, 6) if caps.actuator => {
+                (class_id::ACTUATOR, 1, attr::actuator::VALUE) if caps.actuator => {
                     return self.handle_actuator_value(device, request, output);
                 }
-                (0x33, 1, 3) => {
-                    return self.handle_data_type(device, request, output, 0x33, 1);
+                (class_id::CONTROLLER, 1, attr::controller::DATA_TYPE) => {
+                    return self.handle_data_type(device, request, output, class_id::CONTROLLER, 1);
                 }
-                (0x33, 1, 6) => {
+                (class_id::CONTROLLER, 1, attr::controller::SETPOINT) => {
                     return self.handle_controller_setpoint(device, request, output);
+                }
+                (class_id::CONTROLLER, 1, attr::controller::PROCESS_VARIABLE)
+                    if sensors >= EMFC_SENSOR_INSTANCES =>
+                {
+                    return match request.service {
+                        service::GET_ATTRIBUTE_SINGLE => {
+                            ensure_empty(request.data)?;
+                            self.read_controller_process_variable(device, output)
+                        }
+                        service::SET_ATTRIBUTE_SINGLE => Err(CipError::AttributeNotSettable),
+                        _ => unreachable!(),
+                    };
                 }
                 _ => {}
             }
@@ -588,17 +624,29 @@ impl NumericState {
         instance: u16,
     ) -> Result<usize, CipError> {
         match request.service {
-            0x0E => {
+            service::GET_ATTRIBUTE_SINGLE => {
                 ensure_empty(request.data)?;
                 let fmt = self.current(device, class, instance)?;
                 write_slice(output, &[fmt.to_raw()])
             }
-            0x10 => {
+            service::SET_ATTRIBUTE_SINGLE => {
                 let raw = decode_usint(request.data)?;
                 self.set_data_type(device, class, instance, raw)?;
                 Ok(0)
             }
             _ => Err(CipError::ServiceNotSupported),
+        }
+    }
+
+    fn read_controller_process_variable<D: SemiconductorDevice + ?Sized>(
+        &mut self,
+        device: &D,
+        output: &mut [u8],
+    ) -> Result<usize, CipError> {
+        let fmt = self.current(device, class_id::CONTROLLER, 1)?;
+        match fmt {
+            DataType::Int => write_slice(output, &device.int_inputs().flow.to_le_bytes()),
+            DataType::Real => RealField::encode_f32(device.real_inputs()?.flow, output),
         }
     }
 
@@ -608,24 +656,32 @@ impl NumericState {
         instance: u16,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        let fmt = self.current(device, 0x31, instance)?;
+        let fmt = self.current(device, class_id::SENSOR, instance)?;
         match fmt {
             DataType::Int => {
                 let inputs = device.int_inputs();
                 let value = match instance {
-                    1 => inputs.flow,
-                    2 => match inputs.upstream {
+                    sensor_instance::MASSFLOW => inputs.flow,
+                    sensor_instance::PRESSURE => match inputs.upstream {
                         Some(u) => u.pressure,
-                        None => match device.read_standard(attr_path(0x31, 2, 6)) {
+                        None => match device.read_standard(attr_path(
+                            class_id::SENSOR,
+                            sensor_instance::PRESSURE,
+                            attr::sensor::VALUE,
+                        )) {
                             Ok(StandardValue::Int(v)) => v,
                             Ok(_) => return Err(CipError::InvalidAttributeValue),
                             Err(CipError::AttributeNotSupported) => 0,
                             Err(err) => return Err(err),
                         },
                     },
-                    3 => match inputs.upstream {
+                    sensor_instance::TEMPERATURE => match inputs.upstream {
                         Some(u) => u.temperature,
-                        None => match device.read_standard(attr_path(0x31, 3, 6)) {
+                        None => match device.read_standard(attr_path(
+                            class_id::SENSOR,
+                            sensor_instance::TEMPERATURE,
+                            attr::sensor::VALUE,
+                        )) {
                             Ok(StandardValue::Int(v)) => v,
                             Ok(_) => return Err(CipError::InvalidAttributeValue),
                             Err(CipError::AttributeNotSupported) => 0,
@@ -639,19 +695,27 @@ impl NumericState {
             DataType::Real => {
                 let inputs = device.real_inputs()?;
                 let value = match instance {
-                    1 => inputs.flow,
-                    2 => match inputs.upstream {
+                    sensor_instance::MASSFLOW => inputs.flow,
+                    sensor_instance::PRESSURE => match inputs.upstream {
                         Some(u) => u.pressure,
-                        None => match device.read_standard(attr_path(0x31, 2, 6)) {
+                        None => match device.read_standard(attr_path(
+                            class_id::SENSOR,
+                            sensor_instance::PRESSURE,
+                            attr::sensor::VALUE,
+                        )) {
                             Ok(StandardValue::Real(v)) => v,
                             Ok(_) => return Err(CipError::InvalidAttributeValue),
                             Err(CipError::AttributeNotSupported) => 0.0,
                             Err(err) => return Err(err),
                         },
                     },
-                    3 => match inputs.upstream {
+                    sensor_instance::TEMPERATURE => match inputs.upstream {
                         Some(u) => u.temperature,
-                        None => match device.read_standard(attr_path(0x31, 3, 6)) {
+                        None => match device.read_standard(attr_path(
+                            class_id::SENSOR,
+                            sensor_instance::TEMPERATURE,
+                            attr::sensor::VALUE,
+                        )) {
                             Ok(StandardValue::Real(v)) => v,
                             Ok(_) => return Err(CipError::InvalidAttributeValue),
                             Err(CipError::AttributeNotSupported) => 0.0,
@@ -671,9 +735,9 @@ impl NumericState {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        let fmt = self.current(device, 0x32, 1)?;
+        let fmt = self.current(device, class_id::ACTUATOR, 1)?;
         match request.service {
-            0x0E => {
+            service::GET_ATTRIBUTE_SINGLE => {
                 ensure_empty(request.data)?;
                 let mode = match fmt {
                     DataType::Int => device.int_inputs().override_mode,
@@ -681,10 +745,10 @@ impl NumericState {
                 };
                 write_slice(output, &[mode as u8])
             }
-            0x10 => {
+            service::SET_ATTRIBUTE_SINGLE => {
                 let raw = decode_usint(request.data)?;
                 let mode = ValveOverride::from_raw(raw)?;
-                ensure_output_writable(device)?;
+                ensure_actuator_writable(device)?;
                 match fmt {
                     DataType::Int => device.apply_int_outputs(OutputUpdate {
                         setpoint: None,
@@ -709,9 +773,9 @@ impl NumericState {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        let fmt = self.current(device, 0x32, 1)?;
+        let fmt = self.current(device, class_id::ACTUATOR, 1)?;
         match request.service {
-            0x0E => {
+            service::GET_ATTRIBUTE_SINGLE => {
                 ensure_empty(request.data)?;
                 match fmt {
                     DataType::Int => {
@@ -724,10 +788,10 @@ impl NumericState {
                     }
                 }
             }
-            0x10 => match fmt {
+            service::SET_ATTRIBUTE_SINGLE => match fmt {
                 DataType::Int => {
                     let v = RealField::decode_i16(request.data)?;
-                    ensure_output_writable(device)?;
+                    ensure_actuator_writable(device)?;
                     device.apply_int_outputs(OutputUpdate {
                         setpoint: None,
                         override_mode: None,
@@ -737,7 +801,7 @@ impl NumericState {
                 }
                 DataType::Real => {
                     let v = RealField::decode_f32(request.data)?;
-                    ensure_output_writable(device)?;
+                    ensure_actuator_writable(device)?;
                     device.apply_real_outputs(RealOutputUpdate {
                         setpoint: None,
                         override_mode: None,
@@ -756,9 +820,9 @@ impl NumericState {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        let fmt = self.current(device, 0x33, 1)?;
+        let fmt = self.current(device, class_id::CONTROLLER, 1)?;
         match request.service {
-            0x0E => {
+            service::GET_ATTRIBUTE_SINGLE => {
                 ensure_empty(request.data)?;
                 match fmt {
                     DataType::Int => {
@@ -771,7 +835,7 @@ impl NumericState {
                     }
                 }
             }
-            0x10 => match fmt {
+            service::SET_ATTRIBUTE_SINGLE => match fmt {
                 DataType::Int => {
                     let sp = RealField::decode_i16(request.data)?;
                     ensure_output_writable(device)?;
@@ -799,11 +863,11 @@ impl NumericState {
 
     const fn slot_index(class: u16, instance: u16) -> Option<usize> {
         match (class, instance) {
-            (0x31, 1) => Some(0),
-            (0x31, 2) => Some(1),
-            (0x31, 3) => Some(2),
-            (0x32, 1) => Some(3),
-            (0x33, 1) => Some(4),
+            (class_id::SENSOR, sensor_instance::MASSFLOW) => Some(0),
+            (class_id::SENSOR, sensor_instance::PRESSURE) => Some(1),
+            (class_id::SENSOR, sensor_instance::TEMPERATURE) => Some(2),
+            (class_id::ACTUATOR, 1) => Some(3),
+            (class_id::CONTROLLER, 1) => Some(4),
             _ => None,
         }
     }
@@ -815,9 +879,9 @@ impl NumericState {
         sensors: u16,
     ) -> bool {
         match (class, instance) {
-            (0x31, inst) => inst >= 1 && inst <= sensors,
-            (0x32, 1) => caps.actuator,
-            (0x33, 1) => true,
+            (class_id::SENSOR, inst) => inst >= 1 && inst <= sensors,
+            (class_id::ACTUATOR, 1) => caps.actuator,
+            (class_id::CONTROLLER, 1) => true,
             _ => false,
         }
     }
@@ -826,7 +890,7 @@ impl NumericState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IntInputs;
+    use crate::{IntInputs, SensorCalibrationCommand, SensorCalibrationValue};
     use devicenet_core::ObjectPath;
 
     struct MockDevice {
@@ -837,6 +901,7 @@ mod tests {
         nv_supported: bool,
         nv_formats: [u8; 5],
         fail_nv_write: bool,
+        last_calibration: Option<SensorCalibrationCommand>,
     }
 
     impl MockDevice {
@@ -849,6 +914,7 @@ mod tests {
                 nv_supported,
                 nv_formats: [DataType::Int.to_raw(); 5],
                 fail_nv_write: false,
+                last_calibration: None,
             }
         }
 
@@ -896,6 +962,11 @@ mod tests {
 
         fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
             Ok(self.supervisor)
+        }
+
+        fn calibrate_sensor(&mut self, command: SensorCalibrationCommand) -> Result<(), CipError> {
+            self.last_calibration = Some(command);
+            Ok(())
         }
 
         fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
@@ -1147,5 +1218,294 @@ mod tests {
             .unwrap();
         assert_eq!(val_len, 2);
         assert_eq!(i16::from_le_bytes([out[0], out[1]]), 1234);
+    }
+
+    #[test]
+    fn sensor_zero_gain_adjust_and_controller_pv_respect_data_type_and_profile() {
+        let mut dev = MockDevice::new(false);
+        let mut num = NumericState::new();
+        let mut out = [0u8; 8];
+
+        // EMFC (sensors=3): 0x33/1/7 Process_Variable returns INT flow, SET -> 0x0E; MFC (sensors=1) -> 0x14.
+        let pv_len = num
+            .dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x33, 1, 7),
+                    data: &[],
+                },
+                &mut out,
+                3,
+            )
+            .unwrap();
+        assert_eq!(pv_len, 2);
+        assert_eq!(i16::from_le_bytes([out[0], out[1]]), 1234);
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x33, 1, 7),
+                    data: &[0, 0],
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSettable)
+        );
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x33, 1, 7),
+                    data: &[],
+                },
+                &mut out,
+                1,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+
+        // Sensor Zero_Adjust (0x4B) & Gain_Adjust (0x4C) in INT mode
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4B,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &[],
+                },
+                &mut out,
+                3,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            dev.last_calibration,
+            Some(SensorCalibrationCommand::ZeroAdjust {
+                instance: 1,
+                target: None,
+            })
+        );
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4B,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &[0; 5],
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::TooMuchData)
+        );
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4C,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &[],
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::NotEnoughData)
+        );
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4C,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &1000i16.to_le_bytes(),
+                },
+                &mut out,
+                3,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            dev.last_calibration,
+            Some(SensorCalibrationCommand::GainAdjust {
+                instance: 1,
+                target: SensorCalibrationValue::Int(1000),
+            })
+        );
+
+        // Switch 0x31/1 and 0x33/1 to REAL -> PV returns REAL flow, 0x4B/0x4C require 4B finite REAL.
+        num.set_data_type(&mut dev, 0x31, 1, DataType::Real.to_raw())
+            .unwrap();
+        num.set_data_type(&mut dev, 0x33, 1, DataType::Real.to_raw())
+            .unwrap();
+        let pv_len = num
+            .dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x33, 1, 7),
+                    data: &[],
+                },
+                &mut out,
+                3,
+            )
+            .unwrap();
+        assert_eq!(pv_len, 4);
+        assert_eq!(f32::from_le_bytes(out[..4].try_into().unwrap()), 12.5);
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4C,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &[0, 0],
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::NotEnoughData)
+        );
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4C,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &f32::NAN.to_le_bytes(),
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x4C,
+                    path: ObjectPath {
+                        class: 0x31,
+                        instance: 1,
+                        attribute: None,
+                    },
+                    data: &100.0f32.to_le_bytes(),
+                },
+                &mut out,
+                3,
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            dev.last_calibration,
+            Some(SensorCalibrationCommand::GainAdjust {
+                instance: 1,
+                target: SensorCalibrationValue::Real(100.0),
+            })
+        );
+    }
+
+    #[test]
+    fn actuator_override_and_value_return_object_state_conflict_outside_idle_executing() {
+        let mut dev = MockDevice::new(false);
+        let mut num = NumericState::new();
+        let mut out = [0u8; 8];
+
+        for state in [
+            SupervisorState::Abort,
+            SupervisorState::SelfTesting,
+            SupervisorState::SelfTestException,
+            SupervisorState::CriticalFault,
+        ] {
+            dev.supervisor = state;
+            // 0x32/1/5 (Override) and 0x32/1/6 (Value) return 0x0C ObjectStateConflict (CIP PCTS §4.35).
+            assert_eq!(
+                num.dispatch_s_series(
+                    &mut dev,
+                    Request {
+                        service: 0x10,
+                        path: attr_path(0x32, 1, 5),
+                        data: &[ValveOverride::Closed as u8],
+                    },
+                    &mut out,
+                    3,
+                ),
+                Err(CipError::ObjectStateConflict),
+                "0x32/1/5 in {state:?} must return 0x0C"
+            );
+            assert_eq!(
+                num.dispatch_s_series(
+                    &mut dev,
+                    Request {
+                        service: 0x10,
+                        path: attr_path(0x32, 1, 6),
+                        data: &100i16.to_le_bytes(),
+                    },
+                    &mut out,
+                    3,
+                ),
+                Err(CipError::ObjectStateConflict),
+                "0x32/1/6 INT in {state:?} must return 0x0C"
+            );
+        }
+
+        // REAL mode 0x32/1/6 in Abort also returns 0x0C.
+        dev.supervisor = SupervisorState::Idle;
+        num.set_data_type(&mut dev, 0x32, 1, DataType::Real.to_raw())
+            .unwrap();
+        dev.supervisor = SupervisorState::Abort;
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x32, 1, 6),
+                    data: &1.5f32.to_le_bytes(),
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::ObjectStateConflict)
+        );
+        // 0x33/1/6 Setpoint continues to return 0x10 DeviceStateConflict.
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x33, 1, 6),
+                    data: &100i16.to_le_bytes(),
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::DeviceStateConflict)
+        );
     }
 }

@@ -1,3 +1,6 @@
+use devicenet_core::protocol::{
+    attr as core_attr, class_id as core_class, identity_status, service,
+};
 use devicenet_core::{
     CipError, ObjectDictionary, ObjectPath, Request, ResetKind, RoutedDictionary,
 };
@@ -6,6 +9,7 @@ use crate::numeric::{
     AssemblyBinding, DataType, NumericState, assembly_binding, decode_real_output_assembly,
     encode_real_input_assembly,
 };
+use crate::protocol::{EMFC_SENSOR_INSTANCES, MFC_SENSOR_INSTANCES, assembly, attr, class_id};
 use crate::standard::{
     SupervisorState, ensure_empty, ensure_output_writable, notify_io_closed, notify_io_data,
     notify_io_opened, standard_declares, write_slice,
@@ -54,7 +58,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     pub const fn new(device: D) -> Self {
         const {
             assert!(
-                SENSORS == 1 || SENSORS == 3,
+                SENSORS == MFC_SENSOR_INSTANCES || SENSORS == EMFC_SENSOR_INSTANCES,
                 "FlowControllerProfile SENSORS must be 1 (MFC) or 3 (EMFC)"
             );
         }
@@ -109,6 +113,24 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         assembly_binding(input, output, self.device.capabilities(), SENSORS)
     }
 
+    /// Resolves the byte width of an I/O assembly endpoint (`producing == true` for input,
+    /// `false` for output) without requiring the opposite direction to match yet.
+    pub fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        producing: bool,
+    ) -> Result<usize, CipError> {
+        let caps = self.device.capabilities();
+        let layout = if producing {
+            resolve_input_layout(instance, caps, SENSORS)
+        } else {
+            resolve_output_layout(instance, caps)
+        };
+        layout
+            .map(AssemblyLayout::byte_len)
+            .ok_or(CipError::InvalidAttributeValue)
+    }
+
     /// Returns `(consumed_output_bytes, produced_input_bytes)` for an `(input, output)` pair.
     pub fn predefined_binding(
         &self,
@@ -141,11 +163,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     }
 
     /// Encodes a supported input assembly (`2`, `6`, `14`, `18`, `21`, `23`) into `output`.
-    pub fn read_input_assembly(
-        &self,
-        instance: u16,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
+    pub fn read_input_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
         let caps = self.device.capabilities();
         let Some(layout) = resolve_input_layout(instance, caps, SENSORS) else {
             if resolve_output_layout(instance, caps).is_some() {
@@ -193,27 +211,27 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
 
     fn assembly_stats(&self) -> (u16, u16) {
         let caps = self.device.capabilities();
-        let mut count = 2u16; // 2, 7
-        let mut max_id = 7u16;
+        let mut count = 2u16; // Input 2, Output 7
+        let mut max_id = assembly::OUTPUT_7;
 
         if caps.actuator {
-            count += 2; // 6, 8
-            max_id = 8;
+            count += 2; // Input 6, Output 8
+            max_id = assembly::OUTPUT_8;
         }
         if caps.real {
-            count += 2; // 14, 19
-            max_id = 19;
+            count += 2; // Input 14, Output 19
+            max_id = assembly::OUTPUT_19;
             if caps.actuator {
-                count += 2; // 18, 20
-                max_id = 20;
+                count += 2; // Input 18, Output 20
+                max_id = assembly::OUTPUT_20;
             }
         }
-        if SENSORS >= 3 {
-            count += 1; // 21
-            max_id = 21;
+        if SENSORS >= EMFC_SENSOR_INSTANCES {
+            count += 1; // Input 21
+            max_id = assembly::INPUT_21;
             if caps.real {
-                count += 1; // 23
-                max_id = 23;
+                count += 1; // Input 23
+                max_id = assembly::INPUT_23;
             }
         }
 
@@ -226,7 +244,11 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             .or_else(|| resolve_output_layout(instance, caps))
     }
 
-    fn read_output_image(&self, layout: AssemblyLayout, output: &mut [u8]) -> Result<usize, CipError> {
+    fn read_output_image(
+        &self,
+        layout: AssemblyLayout,
+        output: &mut [u8],
+    ) -> Result<usize, CipError> {
         let needed = layout.byte_len();
         if output.len() < needed {
             return Err(CipError::ReplyDataTooLarge);
@@ -264,7 +286,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         output: &mut [u8],
     ) -> Result<usize, CipError> {
         if request.path.instance == 0 {
-            if request.service != 0x0E {
+            if request.service != service::GET_ATTRIBUTE_SINGLE {
                 return Err(CipError::ServiceNotSupported);
             }
             ensure_empty(request.data)?;
@@ -274,9 +296,9 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
                 .ok_or(CipError::PathDestinationUnknown)?;
             let (max_inst, num_inst) = self.assembly_stats();
             let val = match attr {
-                1 => 2u16,
-                2 => max_inst,
-                3 => num_inst,
+                core_attr::CLASS_REVISION => attr::ASSEMBLY_CLASS_REVISION,
+                core_attr::CLASS_MAX_INSTANCE => max_inst,
+                core_attr::CLASS_NUM_INSTANCES => num_inst,
                 _ => return Err(CipError::AttributeNotSupported),
             };
             return write_slice(output, &val.to_le_bytes());
@@ -286,28 +308,38 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             return Err(CipError::ObjectDoesNotExist);
         };
 
+        // CIP Vol. 1 Ed. 3.37 §5A-5.4 / CIP PCTS §4.0: Input Assemblies only support GET (0x0E);
+        // Output Assemblies support GET (0x0E) and SET (0x10).
+        if request.service != service::GET_ATTRIBUTE_SINGLE
+            && !(layout.is_output() && request.service == service::SET_ATTRIBUTE_SINGLE)
+        {
+            return Err(CipError::ServiceNotSupported);
+        }
+
         let attr = request
             .path
             .attribute
             .ok_or(CipError::PathDestinationUnknown)?;
 
         match request.service {
-            0x0E => {
+            service::GET_ATTRIBUTE_SINGLE => {
                 ensure_empty(request.data)?;
                 match attr {
-                    3 => {
+                    core_attr::assembly::DATA => {
                         if layout.is_output() {
                             self.read_output_image(layout, output)
                         } else {
                             self.read_input_assembly(request.path.instance, output)
                         }
                     }
-                    4 => write_slice(output, &(layout.byte_len() as u16).to_le_bytes()),
+                    core_attr::assembly::SIZE => {
+                        write_slice(output, &(layout.byte_len() as u16).to_le_bytes())
+                    }
                     _ => Err(CipError::AttributeNotSupported),
                 }
             }
-            0x10 => match attr {
-                3 => {
+            service::SET_ATTRIBUTE_SINGLE => match attr {
+                core_attr::assembly::DATA => {
                     if layout.is_output() {
                         self.write_output_assembly(request.path.instance, request.data)?;
                         Ok(0)
@@ -315,7 +347,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
                         Err(CipError::AttributeNotSettable)
                     }
                 }
-                4 => Err(CipError::AttributeNotSettable),
+                core_attr::assembly::SIZE => Err(CipError::AttributeNotSettable),
                 _ => Err(CipError::AttributeNotSupported),
             },
             _ => Err(CipError::ServiceNotSupported),
@@ -326,6 +358,14 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
 impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     for FlowControllerProfile<D, SENSORS>
 {
+    fn supports_io_path_config(&self) -> bool {
+        true
+    }
+
+    fn resolve_io_assembly_size(&self, instance: u16, producing: bool) -> Result<usize, CipError> {
+        FlowControllerProfile::resolve_io_assembly_size(self, instance, producing)
+    }
+
     fn validate_io_assemblies(
         &self,
         input: Option<u16>,
@@ -353,8 +393,10 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
 
     fn identity_status(&self) -> u16 {
         match self.device.supervisor_state() {
-            Ok(SupervisorState::SelfTestException | SupervisorState::Abort) => 0x0400,
-            Ok(SupervisorState::CriticalFault) => 0x0800,
+            Ok(SupervisorState::SelfTestException | SupervisorState::Abort) => {
+                identity_status::MAJOR_RECOVERABLE_FAULT
+            }
+            Ok(SupervisorState::CriticalFault) => identity_status::MAJOR_UNRECOVERABLE_FAULT,
             _ => 0,
         }
     }
@@ -368,20 +410,20 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
         let mut classes = [0u16; 6];
         let mut len = 0usize;
 
-        classes[len] = 0x04;
+        classes[len] = core_class::ASSEMBLY;
         len += 1;
-        classes[len] = 0x30;
+        classes[len] = class_id::SUPERVISOR;
         len += 1;
-        classes[len] = 0x31;
+        classes[len] = class_id::SENSOR;
         len += 1;
         if caps.actuator {
-            classes[len] = 0x32;
+            classes[len] = class_id::ACTUATOR;
             len += 1;
         }
-        classes[len] = 0x33;
+        classes[len] = class_id::CONTROLLER;
         len += 1;
         if caps.gas_calibration {
-            classes[len] = 0x34;
+            classes[len] = class_id::GAS_CALIBRATION;
             len += 1;
         }
 
@@ -391,11 +433,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        path.class == 0x04 || standard_declares(path, service, self.device.capabilities(), SENSORS)
+        path.class == core_class::ASSEMBLY
+            || standard_declares(path, service, self.device.capabilities(), SENSORS)
     }
 
     fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
-        if request.path.class == 0x04 {
+        if request.path.class == core_class::ASSEMBLY {
             self.dispatch_assembly(request, output)
         } else {
             self.numeric
@@ -628,13 +671,26 @@ mod tests {
         .unwrap();
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 13);
 
-        // SET on Assembly Attr 4 Size -> AttributeNotSettable
+        // SET on Input Assembly (inst 23) -> ServiceNotSupported (0x08);
+        // SET on Output Assembly Attr 4 Size (inst 20) -> AttributeNotSettable (0x0E).
         assert_eq!(
             emfc.dispatch(
                 Request {
                     service: 0x10,
                     path: attr_path(0x04, 23, 4),
                     data: &[13, 0],
+                },
+                &mut out,
+            )
+            .unwrap_err(),
+            CipError::ServiceNotSupported
+        );
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x04, 20, 4),
+                    data: &[5, 0],
                 },
                 &mut out,
             )
@@ -686,9 +742,8 @@ mod tests {
 
     #[test]
     fn supervisor_state_blocks_output_writes_when_faulted_or_aborted() {
-        let mut mfc = FlowControllerProfile::<_, 1>::new(DummyController::new(
-            DeviceCapabilities::mfc(true),
-        ));
+        let mut mfc =
+            FlowControllerProfile::<_, 1>::new(DummyController::new(DeviceCapabilities::mfc(true)));
         let mut out = [0u8; 8];
 
         // Idle permits setpoint & output assembly writes
@@ -748,9 +803,8 @@ mod tests {
 
     #[test]
     fn emfc_atomic_upstream_assembly21_and_sensor2_sensor3() {
-        let mut emfc = FlowControllerProfile::<_, 3>::new(DummyController::new(
-            DeviceCapabilities::emfc(),
-        ));
+        let mut emfc =
+            FlowControllerProfile::<_, 3>::new(DummyController::new(DeviceCapabilities::emfc()));
         let mut out = [0u8; 16];
 
         let len = emfc

@@ -10,3 +10,6 @@ devicenet-device.workspace = true
 
 [dev-dependencies]
 devicenet-device = { workspace = true, features = ["group2-only", "poll"] }
+
+[lints]
+workspace = true

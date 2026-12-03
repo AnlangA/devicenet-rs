@@ -140,7 +140,13 @@ impl SemiconductorDevice for Plant {
 
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
         match (path.class, path.instance, path.attribute) {
-            (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::new(if self.caps.gas_calibration { "EMFC" } else { "MFC" })?)),
+            (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::new(
+                if self.caps.gas_calibration {
+                    "EMFC"
+                } else {
+                    "MFC"
+                },
+            )?)),
             (0x30, 1, Some(4)) => Ok(StandardValue::ShortString(ShortText::new("E54-0997")?)),
             (0x30, 1, Some(5)) => Ok(StandardValue::ShortString(ShortText::new("Maker")?)),
             (0x30, 1, Some(13 | 14)) => Ok(StandardValue::ExceptionDetail(ExceptionDetail::emfc(
@@ -151,10 +157,10 @@ impl SemiconductorDevice for Plant {
             (0x31, 1, Some(3)) => Ok(StandardValue::Usint(self.nv_data_type.to_raw())),
             (0x31, 1, Some(4)) => Ok(StandardValue::Uint(self.units)),
             (0x31, 1, Some(5)) => Ok(StandardValue::Bool(true)),
-            (0x31, 1..=3, Some(35)) => Ok(StandardValue::Usint(self.selected as u8)),
-            (0x34, 0, Some(0x4b)) => StandardValue::bytes(&[1, 0, 13, 0, 1, 0]),
-            (0x34, 1, Some(3)) => Ok(StandardValue::Usint(1)),
-            (0x34, 1, Some(4)) => Ok(StandardValue::Uint(13)),
+            (0x31, 1..=3, Some(35)) => Ok(StandardValue::Uint(self.selected)),
+            (0x34, 0, Some(0x4b)) => StandardValue::bytes(&[1, 0, 1, 0, 13, 0, 1, 0]),
+            (0x34, 1, Some(3)) => Ok(StandardValue::Uint(13)),
+            (0x34, 1, Some(4)) => Ok(StandardValue::Uint(1)),
             _ => Err(CipError::AttributeNotSupported),
         }
     }
@@ -177,7 +183,7 @@ impl SemiconductorDevice for Plant {
                 }
                 self.units = units;
             }
-            (0x31, 1..=3, Some(35), StandardValue::Usint(id)) => self.selected = u16::from(id),
+            (0x31, 1..=3, Some(35), StandardValue::Uint(id)) => self.selected = id,
             _ => return Err(CipError::AttributeNotSupported),
         }
         Ok(())
@@ -214,25 +220,25 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
     let sensors = ProfileKind::Mfc.sensors();
 
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4c, 0x30, 1, None, &[]), &mut [], sensors),
+        dispatch_standard(&mut plant, req(0x07, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::AlreadyInRequestedMode)
     );
 
     plant.refuse = true;
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4b, 0x30, 1, None, &[]), &mut [], sensors),
+        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::DeviceStateConflict)
     );
     assert_eq!(plant.state, Idle);
 
     plant.refuse = false;
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4b, 0x30, 1, None, &[]), &mut [], sensors),
+        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Ok(0)
     );
     assert_eq!(plant.state, Executing);
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4b, 0x30, 1, None, &[]), &mut [], sensors),
+        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::AlreadyInRequestedMode)
     );
 
@@ -243,7 +249,12 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
         Err(CipError::InvalidParameter)
     );
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4e, 0x30, 1, None, &[127]), &mut [], sensors),
+        dispatch_standard(
+            &mut plant,
+            req(0x4e, 0x30, 1, None, &[127]),
+            &mut [],
+            sensors
+        ),
         Err(CipError::InvalidParameter)
     );
     assert_eq!(
@@ -258,7 +269,12 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
     assert_eq!(plant.state, Abort);
 
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4e, 0x30, 1, None, &[128]), &mut [], sensors),
+        dispatch_standard(
+            &mut plant,
+            req(0x4e, 0x30, 1, None, &[128]),
+            &mut [],
+            sensors
+        ),
         Ok(0)
     );
     assert_eq!(plant.last_diag, Some(128));
@@ -270,7 +286,7 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
     );
     assert_eq!(plant.state, SelfTesting);
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4b, 0x30, 1, None, &[]), &mut [], sensors),
+        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::ObjectStateConflict)
     );
 
@@ -351,13 +367,26 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
         (0x33, 1, 1),
         (0x34, 1, 1),
     ] {
-        for (attr, expected) in [(1, rev), (2, max_inst), (3, max_inst), (99, 0)] {
-            let n =
-                dispatch_standard(&mut p, req(0x0e, class, 0, Some(attr), &[]), &mut out, sensors)
-                    .unwrap();
+        for (attr, expected) in [(1, rev), (2, max_inst), (3, max_inst)] {
+            let n = dispatch_standard(
+                &mut p,
+                req(0x0e, class, 0, Some(attr), &[]),
+                &mut out,
+                sensors,
+            )
+            .unwrap();
             assert_eq!(n, 2);
             assert_eq!(u16::from_le_bytes([out[0], out[1]]), expected);
         }
+        assert_eq!(
+            dispatch_standard(
+                &mut p,
+                req(0x0e, class, 0, Some(99), &[]),
+                &mut out,
+                sensors
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
     }
 
     // Units write and state/value validation
@@ -397,11 +426,11 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
     assert_eq!(p.units, 0x1400);
     p.refuse = false;
 
-    // Sensor attr 35 cross-validated against 0x34/1/3 (currently 1)
+    // Sensor attr 35 cross-validated against 0x34/1/4 (UINT 1)
     assert_eq!(
         dispatch_standard(
             &mut p,
-            req(0x10, 0x31, 2, Some(35), &[1]),
+            req(0x10, 0x31, 2, Some(35), &1u16.to_le_bytes()),
             &mut out,
             sensors
         ),
@@ -410,7 +439,7 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
     assert_eq!(
         dispatch_standard(
             &mut p,
-            req(0x10, 0x31, 1, Some(35), &[1]),
+            req(0x10, 0x31, 1, Some(35), &1u16.to_le_bytes()),
             &mut out,
             sensors
         ),
@@ -418,12 +447,12 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
     );
     assert_eq!(p.selected, 1);
 
-    // 0x34/0 service 0x4B GasList
+    // 0x34/0 service 0x4B Get_All_Instances
     assert_eq!(
         dispatch_standard(&mut p, req(0x4b, 0x34, 0, None, &[]), &mut out, sensors),
-        Ok(6)
+        Ok(8)
     );
-    assert_eq!(&out[..6], &[1, 0, 13, 0, 1, 0]);
+    assert_eq!(&out[..8], &[1, 0, 1, 0, 13, 0, 1, 0]);
 
     let mfc_caps = DeviceCapabilities::mfc(false);
     let emfc_caps = DeviceCapabilities::emfc();

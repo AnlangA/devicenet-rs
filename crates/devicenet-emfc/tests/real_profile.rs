@@ -3,7 +3,9 @@
 //! from the samples supplied by the integer backend.
 
 use core::cell::Cell;
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, ResetKind};
+use devicenet_core::{
+    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, ResetKind,
+};
 use devicenet_emfc::{
     DataType, Device, DeviceCapabilities, DeviceConfig, Emfc, EmfcDevice, IntInputs, IntUpstream,
     OutputUpdate, RealInputs, RealOutputUpdate, RealUpstream, SemiconductorDevice, StandardValue,

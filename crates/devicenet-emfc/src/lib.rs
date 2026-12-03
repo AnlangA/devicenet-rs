@@ -12,11 +12,31 @@
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 
+use cip_semiconductor_objects::protocol::assembly;
+pub use cip_semiconductor_objects::protocol::{
+    ActuatorAttr, ActuatorOverride, ActuatorSafeState, ActuatorStatusBit, CommonException0Bit,
+    CommonException1Bit, ControllerAttr, ControllerControlMode, ControllerSafeState,
+    ControllerStatusBit, EngineeringUnitGroup, ExceptionStatusBit, GasCalAttr, GasCalService,
+    GasCalSubclass, SemiClassId, SensorAttr, SensorSafeState, SensorService, SensorStatusBit,
+    SensorSubclass, SupervisorAttr, SupervisorDeviceStatus, SupervisorService,
+};
 pub use cip_semiconductor_objects::{
     ActuatorSnapshot, AssemblyBinding, AssemblySpec, DataType, DeviceCapabilities, EmfcSnapshot,
-    ExceptionDetail, FlowControllerProfile, FlowSnapshot, IntInputs, IntUpstream, OutputUpdate,
-    ProcessInputs, ProcessSample, RealInputs, RealOutputUpdate, RealUpstream, SemiconductorDevice,
-    ShortText, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
+    ExceptionDetail, FlowControllerProfile, FlowSnapshot, GasCalibrationSlot, IntInputs,
+    IntUpstream, OutputUpdate, ProcessInputs, ProcessSample, RealInputs, RealOutputUpdate,
+    RealUpstream, SemiconductorDevice, SensorCalibrationCommand, SensorCalibrationValue, ShortText,
+    StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
+    encode_gas_calibration_list, gas_calibration_list_value, read_gas_slot_attribute,
+    write_gas_slot_attribute,
+};
+use devicenet_core::protocol::can_id;
+pub use devicenet_core::protocol::{
+    AckHandlerAttr, AckHandlerService, AssemblyAttr, CipClassAttr, CipClassId, CipDataType,
+    CipGeneralStatus, CipInstanceId, CipService, ConnectionAttr, ConnectionInstanceType,
+    ConnectionState, ConnectionWatchdogAction, DeviceNetAdditionalStatus, DeviceNetAllocFlag,
+    DeviceNetAttr, DeviceNetBoi, DeviceNetService, IdentityAttr, IdentityExtStatus,
+    IdentityResetType, IdentityStatusBit, MessageRouterAttr, PredefinedConnectionInstance,
+    UcmmService,
 };
 pub use devicenet_core::{CipError, MacId, ResetKind};
 pub use devicenet_device::{
@@ -30,18 +50,193 @@ use devicenet_core::{
     TaggedNode,
 };
 
+/// CIP Device Type for Enhanced Mass Flow Controller (`0x27`, Vol. 1 Ed. 3.37 §6-39).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcDeviceType {
+    /// Enhanced Mass Flow Controller (`0x27` = `39`).
+    Emfc = 0x27,
+}
+
 /// CIP Device Type for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 Ed. 3.37 §6-39).
 pub const DEVICE_TYPE: u16 = 0x27;
 
 /// Number of S-Analog Sensor (`0x31`) instances required for EMFC (`3`, CIP Vol. 1 §6-39.4).
 pub const SENSOR_INSTANCES: u16 = 3;
 
+/// S-Analog Sensor (`0x31`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcSensorInstance {
+    Flow = 1,
+    Pressure = 2,
+    Temperature = 3,
+}
+
+/// S-Analog Actuator (`0x32`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcActuatorInstance {
+    Valve = 1,
+}
+
+/// S-Single-Stage Controller (`0x33`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcControllerInstance {
+    Flow = 1,
+}
+
+/// Standard EMFC Assembly (`0x04`) instance IDs (CIP Vol. 1 Ed. 3.37 §6-39.7 Table 6-39.6/6-39.7).
+///
+/// Note: Assembly `14` (`0x0E`) is `FP - Status and Flow` (`5B` REAL) and Assembly `21` (`0x15`)
+/// is `Status, Flow, Pressure and Temperature` (`7B` INT).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcAssembly {
+    InputFlow = 1,
+    InputStatusFlow = 2,
+    InputStatusFlowValve = 3,
+    InputStatusFlowSp = 4,
+    InputStatusFlowSpValve = 5,
+    InputExtended = 6,
+    OutputSetpoint = 7,
+    OutputOverrideSetpoint = 8,
+    InputStatus = 9,
+    InputRealFlow = 13,
+    InputRealStatusFlow = 14,
+    InputRealStatusFlowValve = 15,
+    InputRealStatusFlowSp = 16,
+    InputRealStatusFlowSpValve = 17,
+    InputRealExtended = 18,
+    OutputRealSetpoint = 19,
+    OutputRealOverrideSetpoint = 20,
+    InputFlowPressureTemp = 21,
+    InputFlowValvePressureTemp = 22,
+    InputRealFlowPressureTemp = 23,
+    InputRealFlowValvePressureTemp = 24,
+    InputExcAlarmWarning = 25,
+}
+
+impl EmfcAssembly {
+    /// Returns the fixed byte length of this EMFC Assembly (CIP Vol. 1 Table 6-39.7).
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::InputFlow => assembly_size::SIZE_INPUT_1,
+            Self::InputStatusFlow => assembly_size::SIZE_INPUT_2,
+            Self::InputStatusFlowValve => assembly_size::SIZE_INPUT_3,
+            Self::InputStatusFlowSp => assembly_size::SIZE_INPUT_4,
+            Self::InputStatusFlowSpValve => assembly_size::SIZE_INPUT_5,
+            Self::InputExtended => assembly_size::SIZE_INPUT_6,
+            Self::OutputSetpoint => assembly_size::SIZE_OUTPUT_7,
+            Self::OutputOverrideSetpoint => assembly_size::SIZE_OUTPUT_8,
+            Self::InputStatus => assembly_size::SIZE_INPUT_9,
+            Self::InputRealFlow => assembly_size::SIZE_INPUT_13,
+            Self::InputRealStatusFlow => assembly_size::SIZE_INPUT_14,
+            Self::InputRealStatusFlowValve => assembly_size::SIZE_INPUT_15,
+            Self::InputRealStatusFlowSp => assembly_size::SIZE_INPUT_16,
+            Self::InputRealStatusFlowSpValve => assembly_size::SIZE_INPUT_17,
+            Self::InputRealExtended => assembly_size::SIZE_INPUT_18,
+            Self::OutputRealSetpoint => assembly_size::SIZE_OUTPUT_19,
+            Self::OutputRealOverrideSetpoint => assembly_size::SIZE_OUTPUT_20,
+            Self::InputFlowPressureTemp => assembly_size::SIZE_INPUT_21,
+            Self::InputFlowValvePressureTemp => assembly_size::SIZE_INPUT_22,
+            Self::InputRealFlowPressureTemp => assembly_size::SIZE_INPUT_23,
+            Self::InputRealFlowValvePressureTemp => assembly_size::SIZE_INPUT_24,
+            Self::InputExcAlarmWarning => assembly_size::SIZE_INPUT_25,
+        }
+    }
+
+    /// Returns `true` if this assembly is a consuming output assembly.
+    #[must_use]
+    pub const fn is_output(self) -> bool {
+        matches!(
+            self,
+            Self::OutputSetpoint
+                | Self::OutputOverrideSetpoint
+                | Self::OutputRealSetpoint
+                | Self::OutputRealOverrideSetpoint
+        )
+    }
+
+    /// Returns `true` if this assembly uses `REAL` (`0xCA`) process values.
+    #[must_use]
+    pub const fn is_real(self) -> bool {
+        matches!(
+            self,
+            Self::InputRealFlow
+                | Self::InputRealStatusFlow
+                | Self::InputRealStatusFlowValve
+                | Self::InputRealStatusFlowSp
+                | Self::InputRealStatusFlowSpValve
+                | Self::InputRealExtended
+                | Self::OutputRealSetpoint
+                | Self::OutputRealOverrideSetpoint
+                | Self::InputRealFlowPressureTemp
+                | Self::InputRealFlowValvePressureTemp
+        )
+    }
+}
+
+/// Standard EMFC Assembly (`0x04`) fixed byte sizes (CIP Vol. 1 Ed. 3.37 §6-39.8 Table 6-39.7).
+pub mod assembly_size {
+    pub const SIZE_INPUT_1: usize = 2;
+    pub const SIZE_INPUT_2: usize = 3;
+    pub const SIZE_INPUT_3: usize = 5;
+    pub const SIZE_INPUT_4: usize = 5;
+    pub const SIZE_INPUT_5: usize = 7;
+    pub const SIZE_INPUT_6: usize = 8;
+    pub const SIZE_OUTPUT_7: usize = 2;
+    pub const SIZE_OUTPUT_8: usize = 3;
+    pub const SIZE_INPUT_9: usize = 1;
+    pub const SIZE_INPUT_13: usize = 4;
+    pub const SIZE_INPUT_14: usize = 5;
+    pub const SIZE_INPUT_15: usize = 9;
+    pub const SIZE_INPUT_16: usize = 9;
+    pub const SIZE_INPUT_17: usize = 13;
+    pub const SIZE_INPUT_18: usize = 14;
+    pub const SIZE_OUTPUT_19: usize = 4;
+    pub const SIZE_OUTPUT_20: usize = 5;
+    pub const SIZE_INPUT_21: usize = 7;
+    pub const SIZE_INPUT_22: usize = 9;
+    pub const SIZE_INPUT_23: usize = 13;
+    pub const SIZE_INPUT_24: usize = 17;
+    pub const SIZE_INPUT_25: usize = 17;
+}
+
+/// EMFC Device Exception Detail Byte 0 bitmasks (CIP Vol. 1 §6-39.9.1 Table 6-39.10).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcDeviceException0Bit {
+    FlowNotReadingValid = 0x01,
+    FlowLow = 0x02,
+    FlowHigh = 0x04,
+    FlowControl = 0x08,
+    ValveLow = 0x10,
+    ValveHigh = 0x20,
+}
+
+/// EMFC Device Exception Detail Byte 1 bitmasks (CIP Vol. 1 §6-39.9.1 Table 6-39.10).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmfcDeviceException1Bit {
+    PressureLow = 0x01,
+    PressureHigh = 0x02,
+    TempLow = 0x04,
+    TempHigh = 0x08,
+    PressureNotReadingValid = 0x10,
+    TempNotReadingValid = 0x20,
+}
+
 /// Default Poll mapping, CIP Volume 1 Ed. 3.37, Tables 6-39.6/7.
+///
+/// cbindgen:ignore
 pub const DEFAULT_POLL: PollConfig = PollConfig {
-    input_instance: 2,
-    output_instance: 7,
-    input_size: 3,
-    output_size: 2,
+    input_instance: assembly::INPUT_2,
+    output_instance: assembly::OUTPUT_7,
+    input_size: assembly::SIZE_INPUT_2 as u8,
+    output_size: assembly::SIZE_OUTPUT_7 as u8,
 };
 
 /// Constructs an EMFC [`Identity`] with `device_type` set to [`DEVICE_TYPE`] (`0x27`).
@@ -143,8 +338,7 @@ impl<A: SemiconductorDevice> Emfc<A> {
     /// mixed `INT`/`REAL` representations.
     pub fn poll_config(&self, input: u16, output: u16) -> Result<PollConfig, CipError> {
         let binding = self.profile.poll_binding(Some(input), Some(output))?;
-        let input_size =
-            u8::try_from(binding.input_len).map_err(|_| CipError::InvalidParameter)?;
+        let input_size = u8::try_from(binding.input_len).map_err(|_| CipError::InvalidParameter)?;
         let output_size =
             u8::try_from(binding.output_len).map_err(|_| CipError::InvalidParameter)?;
         Ok(PollConfig {
@@ -169,7 +363,9 @@ impl<A: SemiconductorDevice> Emfc<A> {
         let (output_len, input_len) = self.profile.predefined_binding(in_opt, out_opt)?;
         let input_size = u8::try_from(input_len).map_err(|_| CipError::InvalidParameter)?;
         let output_size = u8::try_from(output_len).map_err(|_| CipError::InvalidParameter)?;
-        if kind == PredefinedConnection::BitStrobe && (input_size > 8 || output_size > 1) {
+        if kind == PredefinedConnection::BitStrobe
+            && (usize::from(input_size) > can_id::MAX_DLC || output_size > 1)
+        {
             return Err(CipError::InvalidParameter);
         }
         if kind == PredefinedConnection::Explicit && (input != 0 || output != 0) {
@@ -200,6 +396,14 @@ impl<A: SemiconductorDevice> PollAssemblyMap for Emfc<A> {
 }
 
 impl<A: SemiconductorDevice> ObjectDictionary for Emfc<A> {
+    fn supports_io_path_config(&self) -> bool {
+        self.profile.supports_io_path_config()
+    }
+
+    fn resolve_io_assembly_size(&self, instance: u16, producing: bool) -> Result<usize, CipError> {
+        self.profile.resolve_io_assembly_size(instance, producing)
+    }
+
     fn validate_io_assemblies(
         &self,
         input: Option<u16>,
@@ -261,12 +465,7 @@ impl<A: SemiconductorDevice> RoutedDictionary for Emfc<A> {
 
 /// Static-capacity DeviceNet server wrapping an [`Emfc`] profile dictionary.
 #[repr(transparent)]
-pub struct EmfcDevice<
-    A,
-    S = NoStorage,
-    const EXP_CAP: usize = 64,
-    const IO_CAP: usize = 16,
-> {
+pub struct EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
     inner: Device<Emfc<A>, S, EXP_CAP, IO_CAP>,
 }
 
@@ -290,11 +489,7 @@ impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO
     }
 
     /// Initializes an [`EmfcDevice`] into caller-owned `MaybeUninit` storage.
-    pub fn init_in_place(
-        slot: &mut MaybeUninit<Self>,
-        config: DeviceConfig,
-        app: A,
-    ) -> &mut Self {
+    pub fn init_in_place(slot: &mut MaybeUninit<Self>, config: DeviceConfig, app: A) -> &mut Self {
         slot.write(Self::new(config, app))
     }
 
@@ -432,10 +627,10 @@ mod tests {
         nv_data_types: [u8; 5],
         nv_backed: bool,
         fail_nv: bool,
-        active_gas_sensor: u8,
+        active_gas_sensor: u16,
         gas_std_id: u16,
         gas_factor: f32,
-        sensor_35: [u8; 3],
+        sensor_35: [u16; 3],
         resets: [Option<ResetKind>; 4],
         reset_count: usize,
     }
@@ -561,15 +756,19 @@ mod tests {
             match (path.class, path.instance, path.attribute) {
                 (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::new("EMFC")?)),
                 (0x31, inst @ 1..=3, Some(35)) => {
-                    Ok(StandardValue::Usint(self.sensor_35[usize::from(inst - 1)]))
+                    Ok(StandardValue::Uint(self.sensor_35[usize::from(inst - 1)]))
                 }
                 (0x34, 0, Some(0x4B)) => {
-                    // GasList: 1 entry (std_id=13, factor=1.0 placeholder bytes)
-                    StandardValue::bytes(&[1, 0, 13, 0, 1, 0])
+                    let mut buf = [0u8; 8];
+                    buf[0..2].copy_from_slice(&1u16.to_le_bytes());
+                    buf[2..4].copy_from_slice(&1u16.to_le_bytes());
+                    buf[4..6].copy_from_slice(&self.gas_std_id.to_le_bytes());
+                    buf[6..8].copy_from_slice(&self.active_gas_sensor.to_le_bytes());
+                    StandardValue::bytes(&buf)
                 }
-                (0x34, 1, Some(3)) => Ok(StandardValue::Usint(self.active_gas_sensor)),
-                (0x34, 1, Some(4)) => Ok(StandardValue::Uint(self.gas_std_id)),
-                (0x34, 1, Some(5)) => Ok(StandardValue::Real(self.gas_factor)),
+                (0x34, 1, Some(3)) => Ok(StandardValue::Uint(self.gas_std_id)),
+                (0x34, 1, Some(4)) => Ok(StandardValue::Uint(self.active_gas_sensor)),
+                (0x34, 1, Some(7)) => Ok(StandardValue::Real(self.gas_factor)),
                 _ => Err(CipError::AttributeNotSupported),
             }
         }
@@ -595,19 +794,11 @@ mod tests {
                 return Ok(());
             }
             match (path.class, path.instance, path.attribute, value) {
-                (0x31, inst @ 1..=3, Some(35), StandardValue::Usint(v)) => {
+                (0x31, inst @ 1..=3, Some(35), StandardValue::Uint(v)) => {
                     self.sensor_35[usize::from(inst - 1)] = v;
                     Ok(())
                 }
-                (0x34, 1, Some(3), StandardValue::Usint(s)) => {
-                    self.active_gas_sensor = s;
-                    Ok(())
-                }
-                (0x34, 1, Some(4), StandardValue::Uint(id)) => {
-                    self.gas_std_id = id;
-                    Ok(())
-                }
-                (0x34, 1, Some(5), StandardValue::Real(f)) => {
+                (0x34, 1, Some(7), StandardValue::Real(f)) => {
                     self.gas_factor = f;
                     Ok(())
                 }
@@ -635,7 +826,13 @@ mod tests {
         }
     }
 
-    fn req(class: u16, instance: u16, attribute: Option<u16>, service: u8, data: &[u8]) -> Request<'_> {
+    fn req(
+        class: u16,
+        instance: u16,
+        attribute: Option<u16>,
+        service: u8,
+        data: &[u8],
+    ) -> Request<'_> {
         Request {
             service,
             path: ObjectPath {
@@ -670,7 +867,12 @@ mod tests {
         ] {
             let poll = emfc.poll_config(input, output).unwrap();
             assert_eq!(
-                (poll.input_instance, poll.output_instance, poll.input_size, poll.output_size),
+                (
+                    poll.input_instance,
+                    poll.output_instance,
+                    poll.input_size,
+                    poll.output_size
+                ),
                 (input, output, in_len, out_len)
             );
             let pre = emfc
@@ -750,7 +952,16 @@ mod tests {
         assert_eq!(emfc.dispatch(get(0x04, 6, 3), &mut out), Ok(8));
         assert_eq!(
             &out[..8],
-            &[0x01, 0xE8, 0x03, 0xD0, 0x07, 0x2C, 0x01, ValveOverride::Normal as u8]
+            &[
+                0x01,
+                0xE8,
+                0x03,
+                0xD0,
+                0x07,
+                0x2C,
+                0x01,
+                ValveOverride::Normal as u8
+            ]
         );
         // Input 21: [status, flow, pressure, temperature]
         assert_eq!(emfc.dispatch(get(0x04, 21, 3), &mut out), Ok(7));
@@ -771,7 +982,10 @@ mod tests {
         assert_eq!(&out[9..13], &(-18.5f32).to_le_bytes());
 
         // Output 7, 8, 19, 20
-        assert_eq!(emfc.dispatch(set(0x04, 7, 3, &1234i16.to_le_bytes()), &mut []), Ok(0));
+        assert_eq!(
+            emfc.dispatch(set(0x04, 7, 3, &1234i16.to_le_bytes()), &mut []),
+            Ok(0)
+        );
         assert_eq!(emfc.app().int_sp, 1234);
         assert_eq!(
             emfc.dispatch(
@@ -794,10 +1008,10 @@ mod tests {
         assert_eq!(emfc.app().override_mode, ValveOverride::Open);
         assert_eq!(emfc.app().real_sp, 7.25);
 
-        // Input assembly is not settable
+        // Input assembly does not support SET (0x10) -> ServiceNotSupported (0x08)
         assert_eq!(
             emfc.dispatch(set(0x04, 21, 3, &[0; 7]), &mut []),
-            Err(CipError::AttributeNotSettable)
+            Err(CipError::ServiceNotSupported)
         );
     }
 
@@ -814,23 +1028,28 @@ mod tests {
         assert_eq!(full.dispatch(get(0x04, 0, 3), &mut out), Ok(2));
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 10);
 
-        for (inst, expected_size) in [
-            (2u16, 3u16),
-            (6, 8),
-            (7, 2),
-            (8, 3),
-            (14, 5),
-            (18, 14),
-            (19, 4),
-            (20, 5),
-            (21, 7),
-            (23, 13),
+        for (inst, expected_size, is_output) in [
+            (2u16, 3u16, false),
+            (6, 8, false),
+            (7, 2, true),
+            (8, 3, true),
+            (14, 5, false),
+            (18, 14, false),
+            (19, 4, true),
+            (20, 5, true),
+            (21, 7, false),
+            (23, 13, false),
         ] {
             assert_eq!(full.dispatch(get(0x04, inst, 4), &mut out), Ok(2));
             assert_eq!(u16::from_le_bytes([out[0], out[1]]), expected_size);
+            let expected_err = if is_output {
+                CipError::AttributeNotSettable
+            } else {
+                CipError::ServiceNotSupported
+            };
             assert_eq!(
                 full.dispatch(set(0x04, inst, 4, &expected_size.to_le_bytes()), &mut []),
-                Err(CipError::AttributeNotSettable)
+                Err(expected_err)
             );
         }
 
@@ -887,38 +1106,51 @@ mod tests {
             Err(CipError::AttributeNotSupported)
         );
 
-        // Class 0x34 Gas Calibration: Class 0 attrs & service 0x4B GasList
+        // Class 0x34 Gas Calibration: Class 0 attrs & service 0x4B Get_All_Instances
         assert_eq!(emfc.dispatch(get(0x34, 0, 2), &mut out), Ok(2));
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 1);
         assert_eq!(
             emfc.dispatch(req(0x34, 0, None, 0x4B, &[]), &mut out),
-            Ok(6)
+            Ok(8)
         );
-        assert_eq!(&out[..6], &[1, 0, 13, 0, 1, 0]);
+        assert_eq!(&out[..8], &[1, 0, 1, 0, 13, 0, 1, 0]);
         assert_eq!(
             emfc.dispatch(req(0x34, 0, None, 0x4B, &[0]), &mut out),
             Err(CipError::TooMuchData)
         );
 
-        // Sensor Attr 35 cross-validation with 0x34/1/3 (currently sensor 1)
+        // Sensor Attr 35 cross-validation with 0x34/1/4 (currently sensor 1)
         assert_eq!(
-            emfc.dispatch(set(0x31, 2, 35, &[1]), &mut []),
+            emfc.dispatch(set(0x31, 2, 35, &1u16.to_le_bytes()), &mut []),
             Err(CipError::ObjectStateConflict)
         );
-        assert_eq!(emfc.dispatch(set(0x31, 1, 35, &[1]), &mut []), Ok(0));
-        assert_eq!(emfc.dispatch(set(0x34, 1, 3, &[2]), &mut []), Ok(0));
-        assert_eq!(emfc.dispatch(set(0x31, 2, 35, &[1]), &mut []), Ok(0));
-        // Invalid sensor ID (> 3) rejected
         assert_eq!(
-            emfc.dispatch(set(0x34, 1, 3, &[4]), &mut []),
-            Err(CipError::InvalidAttributeValue)
+            emfc.dispatch(set(0x31, 1, 35, &1u16.to_le_bytes()), &mut []),
+            Ok(0)
+        );
+        emfc.app_mut().active_gas_sensor = 2;
+        assert_eq!(
+            emfc.dispatch(set(0x31, 2, 35, &1u16.to_le_bytes()), &mut []),
+            Ok(0)
+        );
+        // RO attrs 3 and 4 rejected with AttributeNotSettable (0x0E)
+        assert_eq!(
+            emfc.dispatch(set(0x34, 1, 4, &2u16.to_le_bytes()), &mut []),
+            Err(CipError::AttributeNotSettable)
         );
 
         // class_ids includes 0x32 and 0x34 when enabled
         let mut classes = [0u16; 8];
         let count = emfc.class_ids(&mut classes);
         assert_eq!(&classes[..count], &[0x04, 0x30, 0x31, 0x32, 0x33, 0x34]);
-        assert!(emfc.declares(ObjectPath { class: 0x34, instance: 0, attribute: None }, 0x4B));
+        assert!(emfc.declares(
+            ObjectPath {
+                class: 0x34,
+                instance: 0,
+                attribute: None
+            },
+            0x4B
+        ));
     }
 
     #[test]
@@ -1018,13 +1250,15 @@ mod tests {
         assert_eq!(out[0], DataType::Real.to_raw());
 
         // Type 0 retains DataType
-        dev.dispatch(req(0x01, 1, None, 0x05, &[0]), &mut out).unwrap();
+        dev.dispatch(req(0x01, 1, None, 0x05, &[0]), &mut out)
+            .unwrap();
         assert_eq!(dev.app().resets[0], Some(ResetKind::PowerCycle));
         assert_eq!(dev.dispatch(get(0x31, 3, 3), &mut out), Ok(1));
         assert_eq!(out[0], DataType::Real.to_raw());
 
         // Type 1 restores INT default
-        dev.dispatch(req(0x01, 1, None, 0x05, &[1]), &mut out).unwrap();
+        dev.dispatch(req(0x01, 1, None, 0x05, &[1]), &mut out)
+            .unwrap();
         assert_eq!(dev.app().resets[1], Some(ResetKind::RestoreDefaults));
         assert_eq!(dev.dispatch(get(0x31, 3, 3), &mut out), Ok(1));
         assert_eq!(out[0], DataType::Int.to_raw());
@@ -1034,5 +1268,31 @@ mod tests {
             dev.dispatch(req(0x01, 1, None, 0x05, &[2]), &mut out),
             Err(CipError::InvalidParameter)
         );
+    }
+
+    #[test]
+    fn standard_emfc_enums_match_vol1_section_6_39() {
+        assert_eq!(EmfcDeviceType::Emfc as u16, DEVICE_TYPE);
+        assert_eq!(
+            SENSOR_INSTANCES,
+            cip_semiconductor_objects::protocol::EMFC_SENSOR_INSTANCES
+        );
+        assert_eq!(EmfcSensorInstance::Flow as u16, 1);
+        assert_eq!(EmfcSensorInstance::Pressure as u16, 2);
+        assert_eq!(EmfcSensorInstance::Temperature as u16, 3);
+        assert_eq!(EmfcActuatorInstance::Valve as u16, 1);
+        assert_eq!(EmfcControllerInstance::Flow as u16, 1);
+        assert_eq!(EmfcAssembly::InputRealStatusFlow as u16, 14);
+        assert_eq!(EmfcAssembly::InputRealStatusFlow.byte_len(), 5);
+        assert!(EmfcAssembly::InputRealStatusFlow.is_real());
+        assert_eq!(EmfcAssembly::InputFlowPressureTemp as u16, 21);
+        assert_eq!(EmfcAssembly::InputFlowPressureTemp.byte_len(), 7);
+        assert!(!EmfcAssembly::InputFlowPressureTemp.is_real());
+        assert_eq!(EmfcAssembly::InputRealFlowPressureTemp as u16, 23);
+        assert_eq!(EmfcAssembly::InputRealFlowPressureTemp.byte_len(), 13);
+        assert!(EmfcAssembly::InputRealFlowPressureTemp.is_real());
+        assert_eq!(EmfcAssembly::InputExcAlarmWarning.byte_len(), 17);
+        assert!(EmfcAssembly::OutputRealOverrideSetpoint.is_output());
+        assert!(!EmfcAssembly::InputFlowPressureTemp.is_output());
     }
 }

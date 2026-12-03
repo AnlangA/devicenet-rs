@@ -26,9 +26,9 @@ impl SemiconductorDevice for Hardware {
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
         match (path.class, path.instance, path.attribute) {
             (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::new("EMFC")?)),
-            (0x34, 0, Some(0x4b)) => StandardValue::bytes(&[1, 0, 13, 0, 1, 0]),
-            (0x34, 1, Some(3)) => Ok(StandardValue::Usint(1)),
-            (0x34, 1, Some(4)) => Ok(StandardValue::Uint(13)),
+            (0x34, 0, Some(0x4b)) => StandardValue::bytes(&[1, 0, 1, 0, 13, 0, 1, 0]),
+            (0x34, 1, Some(3)) => Ok(StandardValue::Uint(13)),
+            (0x34, 1, Some(4)) => Ok(StandardValue::Uint(1)),
             (0x31, 1..=3, Some(5)) => Ok(StandardValue::Bool(true)),
             _ => Err(CipError::AttributeNotSupported),
         }
@@ -54,7 +54,7 @@ fn enhanced_dictionary_routes_supervisor_flow_diagnostics_and_calibration() {
         (0x31, 1, Some(99), 14, &[1, 0][..]),
         (0x31, 2, Some(5), 14, &[1][..]),
         (0x31, 3, Some(5), 14, &[1][..]),
-        (0x34, 0, None, 0x4b, &[1, 0, 13, 0, 1, 0][..]),
+        (0x34, 0, None, 0x4b, &[1, 0, 1, 0, 13, 0, 1, 0][..]),
     ] {
         let request = Request {
             service,

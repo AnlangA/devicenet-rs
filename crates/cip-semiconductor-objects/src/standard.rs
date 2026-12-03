@@ -1,6 +1,39 @@
+use devicenet_core::protocol::{attr as core_attr, service};
 use devicenet_core::{CipError, ObjectPath, Request};
 
-use crate::{DeviceCapabilities, SemiconductorDevice, unsupported_instance};
+use crate::numeric::{DataType, RealField};
+use crate::protocol::{
+    EMFC_SENSOR_INSTANCES, MFC_SENSOR_INSTANCES, attr, class_id, limits, s_service,
+};
+use crate::{
+    DeviceCapabilities, SemiconductorDevice, SensorCalibrationCommand, SensorCalibrationValue,
+    unsupported_instance,
+};
+
+const CLASS_SUPERVISOR: u16 = class_id::SUPERVISOR;
+const CLASS_SENSOR: u16 = class_id::SENSOR;
+const CLASS_ACTUATOR: u16 = class_id::ACTUATOR;
+const CLASS_CONTROLLER: u16 = class_id::CONTROLLER;
+const CLASS_GAS_CALIBRATION: u16 = class_id::GAS_CALIBRATION;
+
+const SERVICE_GET_ATTRIBUTE_SINGLE: u8 = service::GET_ATTRIBUTE_SINGLE;
+const SERVICE_SET_ATTRIBUTE_SINGLE: u8 = service::SET_ATTRIBUTE_SINGLE;
+const SERVICE_GAS_LIST: u8 = s_service::GAS_CAL_GET_ALL_INSTANCES;
+
+const ATTR_CLASS_REVISION: u16 = core_attr::CLASS_REVISION;
+const ATTR_MAX_INSTANCE: u16 = core_attr::CLASS_MAX_INSTANCE;
+const ATTR_NUM_INSTANCES: u16 = core_attr::CLASS_NUM_INSTANCES;
+
+const SUPERVISOR_CLASS_REVISION: u16 = attr::SUPERVISOR_CLASS_REVISION;
+const DEFAULT_CLASS_REVISION: u16 = attr::DEFAULT_CLASS_REVISION;
+const SINGLE_INSTANCE_COUNT: u16 = 1;
+
+const ATTR_SUPERVISOR_DEVICE_STATUS: u16 = attr::supervisor::DEVICE_STATUS;
+const ATTR_SUPERVISOR_EXCEPTION_STATUS: u16 = attr::supervisor::EXCEPTION_STATUS;
+const ATTR_SUPERVISOR_EXCEPTION_DETAIL_ALARM: u16 = attr::supervisor::EXCEPTION_DETAIL_ALARM;
+const ATTR_SUPERVISOR_EXCEPTION_DETAIL_WARNING: u16 = attr::supervisor::EXCEPTION_DETAIL_WARNING;
+const ATTR_SUPERVISOR_ALARM_ENABLE: u16 = attr::supervisor::ALARM_ENABLE;
+const ATTR_SUPERVISOR_WARNING_ENABLE: u16 = attr::supervisor::WARNING_ENABLE;
 
 /// Device profile shortcut for MFC (`1` sensor) vs EMFC (`3` sensors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,8 +47,8 @@ impl ProfileKind {
     #[must_use]
     pub const fn sensors(self) -> u16 {
         match self {
-            Self::Mfc => 1,
-            Self::Emfc => 3,
+            Self::Mfc => MFC_SENSOR_INSTANCES,
+            Self::Emfc => EMFC_SENSOR_INSTANCES,
         }
     }
 }
@@ -28,6 +61,7 @@ pub struct ShortText {
 }
 
 impl ShortText {
+    /// cbindgen:ignore
     pub const MAX_LEN: usize = 64;
 
     /// Empty `ShortText`.
@@ -94,6 +128,15 @@ pub struct ExceptionDetail {
 }
 
 impl ExceptionDetail {
+    /// Reserved bits in `common` bytes for EMFC (`Vol. 1 Table 6-39.10`): `[0] & 0xA0`, `[1] & 0x82`.
+    ///
+    /// cbindgen:ignore
+    pub const COMMON_RESERVED_MASK: [u8; 2] = [0xA0, 0x82];
+    /// Reserved bits in `device` bytes for EMFC (`Vol. 1 Table 6-39.10`): `[0] & 0xC0`, `[1] & 0xC0`.
+    ///
+    /// cbindgen:ignore
+    pub const DEVICE_RESERVED_MASK: [u8; 2] = [0xC0, 0xC0];
+
     /// Builds an MFC exception detail record (`1` device exception byte).
     #[must_use]
     pub const fn mfc(common: [u8; 2], device: u8, manufacturer: u8) -> Self {
@@ -112,6 +155,31 @@ impl ExceptionDetail {
             device,
             manufacturer,
         }
+    }
+
+    /// Builds an EMFC exception detail record with reserved bits cleared.
+    #[must_use]
+    pub const fn emfc_masked(common: [u8; 2], device: [u8; 2], manufacturer: u8) -> Self {
+        Self {
+            common: [
+                common[0] & !Self::COMMON_RESERVED_MASK[0],
+                common[1] & !Self::COMMON_RESERVED_MASK[1],
+            ],
+            device: [
+                device[0] & !Self::DEVICE_RESERVED_MASK[0],
+                device[1] & !Self::DEVICE_RESERVED_MASK[1],
+            ],
+            manufacturer,
+        }
+    }
+
+    /// Returns `true` when all EMFC reserved exception bits in `common` and `device` are zero.
+    #[must_use]
+    pub const fn is_valid_emfc_bits(&self) -> bool {
+        (self.common[0] & Self::COMMON_RESERVED_MASK[0]) == 0
+            && (self.common[1] & Self::COMMON_RESERVED_MASK[1]) == 0
+            && (self.device[0] & Self::DEVICE_RESERVED_MASK[0]) == 0
+            && (self.device[1] & Self::DEVICE_RESERVED_MASK[1]) == 0
     }
 
     /// Encodes the exception detail structure for `sensors` (`1` -> 7 bytes, `>= 3` -> 8 bytes).
@@ -150,16 +218,24 @@ pub enum StandardValue {
     Real(f32),
     ShortString(ShortText),
     ExceptionDetail(ExceptionDetail),
-    Bytes { len: u8, data: [u8; 32] },
+    Bytes {
+        len: u8,
+        data: [u8; Self::MAX_BYTES],
+    },
 }
 
 impl StandardValue {
-    /// Constructs a raw `Bytes` payload (up to 32 bytes).
+    /// Maximum byte payload capacity carried by [`StandardValue::Bytes`].
+    ///
+    /// cbindgen:ignore
+    pub const MAX_BYTES: usize = 64;
+
+    /// Constructs a raw `Bytes` payload (up to `64` bytes).
     pub fn bytes(slice: &[u8]) -> Result<Self, CipError> {
-        if slice.len() > 32 {
+        if slice.len() > Self::MAX_BYTES {
             return Err(CipError::TooMuchData);
         }
-        let mut data = [0u8; 32];
+        let mut data = [0u8; Self::MAX_BYTES];
         data[..slice.len()].copy_from_slice(slice);
         Ok(Self::Bytes {
             len: slice.len() as u8,
@@ -181,6 +257,220 @@ impl StandardValue {
             Self::ExceptionDetail(detail) => detail.encode(sensors, output),
             Self::Bytes { len, ref data } => write_slice(output, &data[..len as usize]),
         }
+    }
+}
+
+/// Zero-heap S-Gas Calibration (`0x34`) instance record for multi-instance devices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GasCalibrationSlot {
+    pub instance: u16,
+    pub gas_standard_number: u16,
+    pub valid_sensor_instance: u16,
+    pub gas_symbol: ShortText,
+    pub full_scale_amount: Option<f32>,
+    pub full_scale_units: u16,
+    pub additional_scaler: Option<f32>,
+    pub calibration_date: Option<u16>,
+    pub calibration_gas_number: Option<u16>,
+    pub gas_correction_factor: Option<f32>,
+    pub calibration_pressure: Option<f32>,
+    pub calibration_temperature: Option<f32>,
+}
+
+impl GasCalibrationSlot {
+    /// Creates a baseline calibration slot with mandatory attributes `3` and `4`.
+    #[must_use]
+    pub const fn new(instance: u16, gas_standard_number: u16, valid_sensor_instance: u16) -> Self {
+        Self {
+            instance,
+            gas_standard_number,
+            valid_sensor_instance,
+            gas_symbol: ShortText::empty(),
+            full_scale_amount: None,
+            full_scale_units: limits::GAS_FULL_SCALE_DEFAULT_UNITS,
+            additional_scaler: None,
+            calibration_date: None,
+            calibration_gas_number: None,
+            gas_correction_factor: None,
+            calibration_pressure: None,
+            calibration_temperature: None,
+        }
+    }
+
+    /// Attaches a gas symbol (`Attr 5`).
+    #[must_use]
+    pub const fn with_symbol(mut self, gas_symbol: ShortText) -> Self {
+        self.gas_symbol = gas_symbol;
+        self
+    }
+}
+
+/// Encodes `0x34/0/0x4B` (`Get_All_Instances`) as `[count: u16 LE] + N * [inst: u16, gas_std: u16, valid_sensor: u16]`.
+pub fn encode_gas_calibration_list(
+    slots: &[GasCalibrationSlot],
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    let count = u16::try_from(slots.len()).map_err(|_| CipError::TooMuchData)?;
+    let total = 2usize
+        .checked_add(slots.len().saturating_mul(limits::GAS_LIST_ENTRY_BYTES))
+        .ok_or(CipError::ReplyDataTooLarge)?;
+    if output.len() < total {
+        return Err(CipError::ReplyDataTooLarge);
+    }
+    output[..2].copy_from_slice(&count.to_le_bytes());
+    let mut offset = 2;
+    for slot in slots {
+        output[offset..offset + 2].copy_from_slice(&slot.instance.to_le_bytes());
+        output[offset + 2..offset + 4].copy_from_slice(&slot.gas_standard_number.to_le_bytes());
+        output[offset + 4..offset + 6].copy_from_slice(&slot.valid_sensor_instance.to_le_bytes());
+        offset += limits::GAS_LIST_ENTRY_BYTES;
+    }
+    Ok(total)
+}
+
+/// Encodes `slots` into a bounded [`StandardValue::Bytes`] for `read_standard((0x34, 0, Some(0x4B)))`.
+pub fn gas_calibration_list_value(slots: &[GasCalibrationSlot]) -> Result<StandardValue, CipError> {
+    let mut buf = [0u8; StandardValue::MAX_BYTES];
+    let len = encode_gas_calibration_list(slots, &mut buf).map_err(|err| match err {
+        CipError::ReplyDataTooLarge => CipError::TooMuchData,
+        other => other,
+    })?;
+    StandardValue::bytes(&buf[..len])
+}
+
+/// Reads an S-Gas Calibration (`0x34`) instance attribute from a slice of [`GasCalibrationSlot`].
+pub fn read_gas_slot_attribute(
+    slots: &[GasCalibrationSlot],
+    path: ObjectPath,
+) -> Result<StandardValue, CipError> {
+    let slot = slots
+        .iter()
+        .find(|slot| slot.instance == path.instance)
+        .ok_or(CipError::ObjectDoesNotExist)?;
+    match path.attribute {
+        Some(attr::gas_calibration::GAS_STD_NUMBER) => {
+            Ok(StandardValue::Uint(slot.gas_standard_number))
+        }
+        Some(attr::gas_calibration::VALID_SENSOR_INSTANCE) => {
+            Ok(StandardValue::Uint(slot.valid_sensor_instance))
+        }
+        Some(attr::gas_calibration::GAS_SYMBOL) => Ok(StandardValue::ShortString(slot.gas_symbol)),
+        Some(attr::gas_calibration::FULL_SCALE) => {
+            let amount = slot
+                .full_scale_amount
+                .ok_or(CipError::AttributeNotSupported)?;
+            let mut buf = [0u8; limits::GAS_FULL_SCALE_BYTES];
+            buf[0..4].copy_from_slice(&amount.to_le_bytes());
+            buf[4..6].copy_from_slice(&slot.full_scale_units.to_le_bytes());
+            StandardValue::bytes(&buf)
+        }
+        Some(attr::gas_calibration::ADDITIONAL_SCALER) => slot
+            .additional_scaler
+            .map(StandardValue::Real)
+            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::CALIBRATION_DATE) => slot
+            .calibration_date
+            .map(StandardValue::Uint)
+            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::CALIBRATION_GAS_NUMBER) => slot
+            .calibration_gas_number
+            .map(StandardValue::Uint)
+            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::GAS_CORRECTION_FACTOR) => slot
+            .gas_correction_factor
+            .map(StandardValue::Real)
+            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::CALIBRATION_PRESSURE) => slot
+            .calibration_pressure
+            .map(StandardValue::Real)
+            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::CALIBRATION_TEMPERATURE) => slot
+            .calibration_temperature
+            .map(StandardValue::Real)
+            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::SUBCLASS) => Ok(StandardValue::Uint(1)),
+        _ => Err(CipError::AttributeNotSupported),
+    }
+}
+
+/// Writes a settable S-Gas Calibration (`0x34`) instance attribute into `slots`.
+pub fn write_gas_slot_attribute(
+    slots: &mut [GasCalibrationSlot],
+    path: ObjectPath,
+    value: StandardValue,
+) -> Result<(), CipError> {
+    let slot = slots
+        .iter_mut()
+        .find(|slot| slot.instance == path.instance)
+        .ok_or(CipError::ObjectDoesNotExist)?;
+    match (path.attribute, value) {
+        (
+            Some(
+                attr::gas_calibration::GAS_STD_NUMBER
+                | attr::gas_calibration::VALID_SENSOR_INSTANCE
+                | attr::gas_calibration::SUBCLASS,
+            ),
+            _,
+        ) => Err(CipError::AttributeNotSettable),
+        (
+            Some(
+                attr @ (attr::gas_calibration::CALIBRATION_DATE
+                | attr::gas_calibration::CALIBRATION_GAS_NUMBER
+                | attr::gas_calibration::GAS_CORRECTION_FACTOR
+                | attr::gas_calibration::CALIBRATION_PRESSURE
+                | attr::gas_calibration::CALIBRATION_TEMPERATURE),
+            ),
+            _,
+        ) => {
+            let present = match attr {
+                attr::gas_calibration::CALIBRATION_DATE => slot.calibration_date.is_some(),
+                attr::gas_calibration::CALIBRATION_GAS_NUMBER => {
+                    slot.calibration_gas_number.is_some()
+                }
+                attr::gas_calibration::GAS_CORRECTION_FACTOR => {
+                    slot.gas_correction_factor.is_some()
+                }
+                attr::gas_calibration::CALIBRATION_PRESSURE => slot.calibration_pressure.is_some(),
+                attr::gas_calibration::CALIBRATION_TEMPERATURE => {
+                    slot.calibration_temperature.is_some()
+                }
+                _ => false,
+            };
+            if present {
+                Err(CipError::AttributeNotSettable)
+            } else {
+                Err(CipError::AttributeNotSupported)
+            }
+        }
+        (Some(attr::gas_calibration::GAS_SYMBOL), StandardValue::ShortString(text)) => {
+            slot.gas_symbol = text;
+            Ok(())
+        }
+        (Some(attr::gas_calibration::FULL_SCALE), StandardValue::Bytes { len: 6, data }) => {
+            let amount = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            if !amount.is_finite() {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            slot.full_scale_amount = Some(amount);
+            slot.full_scale_units = u16::from_le_bytes([data[4], data[5]]);
+            Ok(())
+        }
+        (Some(attr::gas_calibration::ADDITIONAL_SCALER), StandardValue::Real(scaler)) => {
+            if !scaler.is_finite() {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            slot.additional_scaler = Some(scaler);
+            Ok(())
+        }
+        (
+            Some(
+                attr::gas_calibration::GAS_SYMBOL
+                | attr::gas_calibration::FULL_SCALE
+                | attr::gas_calibration::ADDITIONAL_SCALER,
+            ),
+            _,
+        ) => Err(CipError::InvalidAttributeValue),
+        _ => Err(CipError::AttributeNotSupported),
     }
 }
 
@@ -263,12 +553,24 @@ pub const fn standard_declares(
 ) -> bool {
     let _ = service;
     match path.class {
-        0x30 => path.instance <= 1,
-        0x31 => path.instance <= sensors,
-        0x32 => capabilities.actuator && path.instance <= 1,
-        0x33 => path.instance <= 1,
-        0x34 => capabilities.gas_calibration && path.instance <= 1,
+        CLASS_SUPERVISOR => path.instance <= 1,
+        CLASS_SENSOR => path.instance <= sensors,
+        CLASS_ACTUATOR => capabilities.actuator && path.instance <= 1,
+        CLASS_CONTROLLER => path.instance <= 1,
+        CLASS_GAS_CALIBRATION => capabilities.gas_calibration,
         _ => false,
+    }
+}
+
+fn check_supervisor_output_writable<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    conflict: CipError,
+) -> Result<(), CipError> {
+    match device.supervisor_state() {
+        Ok(state) if state.allows_output_write() => Ok(()),
+        Ok(_) => Err(conflict),
+        Err(CipError::ResourceUnavailable) => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -278,12 +580,17 @@ pub const fn standard_declares(
 /// [`CipError::DeviceStateConflict`] (`0x10`). Allows `Idle`, `Executing`, or devices
 /// that return [`CipError::ResourceUnavailable`] (not tracking supervisor state).
 pub fn ensure_output_writable<D: SemiconductorDevice + ?Sized>(device: &D) -> Result<(), CipError> {
-    match device.supervisor_state() {
-        Ok(state) if state.allows_output_write() => Ok(()),
-        Ok(_) => Err(CipError::DeviceStateConflict),
-        Err(CipError::ResourceUnavailable) => Ok(()),
-        Err(err) => Err(err),
-    }
+    check_supervisor_output_writable(device, CipError::DeviceStateConflict)
+}
+
+/// Checks Supervisor state before permitting S-Analog Actuator (`0x32/1/5..=6`) writes.
+///
+/// Rejects `SelfTesting`, `SelfTestException`, `Abort`, and `CriticalFault` with
+/// [`CipError::ObjectStateConflict`] (`0x0C`) per CIP Vol. 1 §5A-37 & CIP PCTS §4.35.
+pub(crate) fn ensure_actuator_writable<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+) -> Result<(), CipError> {
+    check_supervisor_output_writable(device, CipError::ObjectStateConflict)
 }
 
 /// Dispatches Class `0` attributes (`1`, `2`, `3`, `99`) and S-Gas Calibration Class
@@ -308,20 +615,20 @@ pub fn dispatch_standard<D: SemiconductorDevice + ?Sized>(
     }
 
     match request.path.class {
-        0x30 => dispatch_supervisor(device, request, output, capabilities, sensors),
-        0x31 => dispatch_sensor(device, request, output, capabilities, sensors),
-        0x32 => dispatch_actuator(device, request, output),
-        0x33 => dispatch_controller(device, request, output, sensors),
-        0x34 => dispatch_gas_calibration(device, request, output, sensors),
+        CLASS_SUPERVISOR => dispatch_supervisor(device, request, output, capabilities, sensors),
+        CLASS_SENSOR => dispatch_sensor(device, request, output, capabilities, sensors),
+        CLASS_ACTUATOR => dispatch_actuator(device, request, output),
+        CLASS_CONTROLLER => dispatch_controller(device, request, output, sensors),
+        CLASS_GAS_CALIBRATION => dispatch_gas_calibration(device, request, output, sensors),
         _ => Err(CipError::ObjectDoesNotExist),
     }
 }
 
 const fn class_supported(class: u16, capabilities: DeviceCapabilities) -> bool {
     match class {
-        0x30 | 0x31 | 0x33 => true,
-        0x32 => capabilities.actuator,
-        0x34 => capabilities.gas_calibration,
+        CLASS_SUPERVISOR | CLASS_SENSOR | CLASS_CONTROLLER => true,
+        CLASS_ACTUATOR => capabilities.actuator,
+        CLASS_GAS_CALIBRATION => capabilities.gas_calibration,
         _ => false,
     }
 }
@@ -340,11 +647,15 @@ fn dispatch_class0<D: SemiconductorDevice + ?Sized>(
     output: &mut [u8],
     sensors: u16,
 ) -> Result<usize, CipError> {
-    if request.path.class == 0x34 && request.service == 0x4B {
+    if request.path.class == CLASS_GAS_CALIBRATION && request.service == SERVICE_GAS_LIST {
         if !request.data.is_empty() {
             return Err(CipError::TooMuchData);
         }
-        return match device.read_standard(attr_path(0x34, 0, 0x4B)) {
+        return match device.read_standard(attr_path(
+            CLASS_GAS_CALIBRATION,
+            0,
+            u16::from(SERVICE_GAS_LIST),
+        )) {
             Ok(value) => value.encode(sensors, output),
             Err(CipError::AttributeNotSupported) => write_slice(output, &0u16.to_le_bytes()),
             Err(err) => Err(err),
@@ -352,7 +663,7 @@ fn dispatch_class0<D: SemiconductorDevice + ?Sized>(
     }
 
     match request.service {
-        0x0E => {
+        SERVICE_GET_ATTRIBUTE_SINGLE => {
             if !request.data.is_empty() {
                 return Err(CipError::TooMuchData);
             }
@@ -361,17 +672,106 @@ fn dispatch_class0<D: SemiconductorDevice + ?Sized>(
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             let value = match (request.path.class, attr) {
-                (0x30, 1) => StandardValue::Uint(2),
-                (0x31..=0x34, 1) => StandardValue::Uint(1),
-                (0x31, 2 | 3) => StandardValue::Uint(sensors),
-                (0x30 | 0x32 | 0x33 | 0x34, 2 | 3) => StandardValue::Uint(1),
-                (0x30..=0x34, 99) => StandardValue::Uint(0),
-                _ => device.read_standard(request.path)?,
+                (CLASS_SUPERVISOR, ATTR_CLASS_REVISION) => {
+                    StandardValue::Uint(SUPERVISOR_CLASS_REVISION)
+                }
+                (CLASS_SENSOR..=CLASS_GAS_CALIBRATION, ATTR_CLASS_REVISION) => {
+                    StandardValue::Uint(DEFAULT_CLASS_REVISION)
+                }
+                (CLASS_SENSOR, ATTR_MAX_INSTANCE | ATTR_NUM_INSTANCES) => {
+                    StandardValue::Uint(sensors)
+                }
+                (CLASS_GAS_CALIBRATION, ATTR_MAX_INSTANCE | ATTR_NUM_INSTANCES) => {
+                    match device.read_standard(request.path) {
+                        Ok(val) => val,
+                        Err(CipError::AttributeNotSupported | CipError::ObjectDoesNotExist) => {
+                            let stats = gas_list_stats(device);
+                            match (attr, stats) {
+                                (ATTR_MAX_INSTANCE, Some((max_inst, _))) => {
+                                    StandardValue::Uint(max_inst)
+                                }
+                                (ATTR_NUM_INSTANCES, Some((_, count))) => {
+                                    StandardValue::Uint(count)
+                                }
+                                _ => StandardValue::Uint(SINGLE_INSTANCE_COUNT),
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                (
+                    CLASS_SUPERVISOR | CLASS_ACTUATOR | CLASS_CONTROLLER,
+                    ATTR_MAX_INSTANCE | ATTR_NUM_INSTANCES,
+                ) => StandardValue::Uint(SINGLE_INSTANCE_COUNT),
+                // Class Attribute 99 (Subclass) is optional and must not be fabricated unless
+                // explicitly backed by `device.read_standard` (CIP Vol. 1 §5A-35..39 / CIP PCTS §4.33..4.37).
+                // `0x34/0/0x4B` is reserved inside `read_standard` for service `0x4B` (`Gas_List`);
+                // Class Attribute `75` (`0x4B`) is undefined per CIP Vol. 1 §5A-39 & CIP PCTS §4.37.
+                (CLASS_GAS_CALIBRATION, a) if a == u16::from(SERVICE_GAS_LIST) => {
+                    return Err(CipError::AttributeNotSupported);
+                }
+                _ => match device.read_standard(request.path) {
+                    Ok(val) => val,
+                    Err(CipError::ObjectDoesNotExist) => {
+                        return Err(CipError::AttributeNotSupported);
+                    }
+                    Err(err) => return Err(err),
+                },
             };
             value.encode(sensors, output)
         }
         // CIP PCTS §4.0.1 / §4.33..4.37: Class 0 SET and other services return ServiceNotSupported.
         _ => Err(CipError::ServiceNotSupported),
+    }
+}
+
+fn validate_supervisor_transition<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    command: SupervisorCommand,
+) -> Result<(), CipError> {
+    let state = match device.supervisor_state() {
+        Ok(s) => s,
+        Err(CipError::ResourceUnavailable) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match command {
+        SupervisorCommand::Start => match state {
+            SupervisorState::Executing => Err(CipError::AlreadyInRequestedMode),
+            SupervisorState::SelfTesting
+            | SupervisorState::SelfTestException
+            | SupervisorState::Abort
+            | SupervisorState::CriticalFault => Err(CipError::ObjectStateConflict),
+            SupervisorState::Idle => Ok(()),
+        },
+        SupervisorCommand::Stop => match state {
+            SupervisorState::Idle => Err(CipError::AlreadyInRequestedMode),
+            SupervisorState::SelfTesting
+            | SupervisorState::SelfTestException
+            | SupervisorState::Abort
+            | SupervisorState::CriticalFault => Err(CipError::ObjectStateConflict),
+            SupervisorState::Executing => Ok(()),
+        },
+        SupervisorCommand::Abort => match state {
+            SupervisorState::Abort => Err(CipError::AlreadyInRequestedMode),
+            SupervisorState::SelfTestException | SupervisorState::CriticalFault => {
+                Err(CipError::ObjectStateConflict)
+            }
+            SupervisorState::SelfTesting | SupervisorState::Idle | SupervisorState::Executing => {
+                Ok(())
+            }
+        },
+        SupervisorCommand::Recover => match state {
+            SupervisorState::Idle | SupervisorState::Executing | SupervisorState::CriticalFault => {
+                Err(CipError::ObjectStateConflict)
+            }
+            SupervisorState::Abort
+            | SupervisorState::SelfTesting
+            | SupervisorState::SelfTestException => Ok(()),
+        },
+        SupervisorCommand::Reset | SupervisorCommand::PerformDiagnostics(_) => match state {
+            SupervisorState::CriticalFault => Err(CipError::ObjectStateConflict),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -387,29 +787,41 @@ fn dispatch_supervisor<D: SemiconductorDevice + ?Sized>(
     }
 
     match request.service {
-        0x05 => {
-            if request.data.len() > 1 {
-                return Err(CipError::TooMuchData);
+        s_service::SUPERVISOR_RESET => {
+            match request.data {
+                [] | [0] => {}
+                [_] => return Err(CipError::InvalidParameter),
+                _ => return Err(CipError::TooMuchData),
             }
+            validate_supervisor_transition(device, SupervisorCommand::Reset)?;
             device.supervisor_command(SupervisorCommand::Reset)?;
             Ok(0)
         }
-        0x4B => {
+        s_service::SUPERVISOR_START => {
             ensure_empty(request.data)?;
+            validate_supervisor_transition(device, SupervisorCommand::Start)?;
             device.supervisor_command(SupervisorCommand::Start)?;
             Ok(0)
         }
-        0x4C => {
+        s_service::SUPERVISOR_STOP => {
             ensure_empty(request.data)?;
+            validate_supervisor_transition(device, SupervisorCommand::Stop)?;
             device.supervisor_command(SupervisorCommand::Stop)?;
             Ok(0)
         }
-        0x4D => {
+        s_service::SUPERVISOR_ABORT => {
             ensure_empty(request.data)?;
+            validate_supervisor_transition(device, SupervisorCommand::Abort)?;
             device.supervisor_command(SupervisorCommand::Abort)?;
             Ok(0)
         }
-        0x4E => {
+        s_service::SUPERVISOR_RECOVER => {
+            ensure_empty(request.data)?;
+            validate_supervisor_transition(device, SupervisorCommand::Recover)?;
+            device.supervisor_command(SupervisorCommand::Recover)?;
+            Ok(0)
+        }
+        s_service::SUPERVISOR_PERFORM_DIAGNOSTICS => {
             if request.data.is_empty() {
                 return Err(CipError::NotEnoughData);
             }
@@ -418,25 +830,22 @@ fn dispatch_supervisor<D: SemiconductorDevice + ?Sized>(
             }
             let id = request.data[0];
             // CIP Vol. 1 §5A-35.4.5 / CIP PCTS §4.33: IDs 1..=127 are invalid.
-            if (1..128).contains(&id) {
+            if (limits::DIAG_INVALID_ID_START..limits::DIAG_INVALID_ID_END_EXCL).contains(&id) {
                 return Err(CipError::InvalidParameter);
             }
-            device.supervisor_command(SupervisorCommand::PerformDiagnostics(id))?;
+            let cmd = SupervisorCommand::PerformDiagnostics(id);
+            validate_supervisor_transition(device, cmd)?;
+            device.supervisor_command(cmd)?;
             Ok(0)
         }
-        0x4F => {
-            ensure_empty(request.data)?;
-            device.supervisor_command(SupervisorCommand::Recover)?;
-            Ok(0)
-        }
-        0x0E => {
+        SERVICE_GET_ATTRIBUTE_SINGLE => {
             ensure_empty(request.data)?;
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                11 => {
+                ATTR_SUPERVISOR_DEVICE_STATUS => {
                     let state = match device.supervisor_state() {
                         Ok(s) => s as u8,
                         Err(CipError::ResourceUnavailable) => {
@@ -451,7 +860,8 @@ fn dispatch_supervisor<D: SemiconductorDevice + ?Sized>(
                     };
                     write_slice(output, &[state])
                 }
-                13 | 14 => {
+                ATTR_SUPERVISOR_EXCEPTION_DETAIL_ALARM
+                | ATTR_SUPERVISOR_EXCEPTION_DETAIL_WARNING => {
                     if !capabilities.extended_exception {
                         return Err(CipError::AttributeNotSupported);
                     }
@@ -466,14 +876,24 @@ fn dispatch_supervisor<D: SemiconductorDevice + ?Sized>(
                 _ => device.read_standard(request.path)?.encode(sensors, output),
             }
         }
-        0x10 => {
+        SERVICE_SET_ATTRIBUTE_SINGLE => {
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                3..=7 | 9..=14 => Err(CipError::AttributeNotSettable),
-                15 | 16 => {
+                ATTR_SUPERVISOR_DEVICE_STATUS | ATTR_SUPERVISOR_EXCEPTION_STATUS => {
+                    Err(CipError::AttributeNotSettable)
+                }
+                ATTR_SUPERVISOR_EXCEPTION_DETAIL_ALARM
+                | ATTR_SUPERVISOR_EXCEPTION_DETAIL_WARNING => {
+                    if capabilities.extended_exception {
+                        Err(CipError::AttributeNotSettable)
+                    } else {
+                        Err(CipError::AttributeNotSupported)
+                    }
+                }
+                ATTR_SUPERVISOR_ALARM_ENABLE | ATTR_SUPERVISOR_WARNING_ENABLE => {
                     let val = decode_bool(request.data)?;
                     device.write_standard(request.path, StandardValue::Bool(val))?;
                     Ok(0)
@@ -482,11 +902,174 @@ fn dispatch_supervisor<D: SemiconductorDevice + ?Sized>(
                     let val = StandardValue::bytes(request.data)?;
                     match device.write_standard(request.path, val) {
                         Ok(()) => Ok(0),
-                        Err(CipError::AttributeNotSupported) => Err(CipError::AttributeNotSettable),
+                        Err(CipError::AttributeNotSupported) => {
+                            if device.read_standard(request.path).is_ok() {
+                                Err(CipError::AttributeNotSettable)
+                            } else {
+                                Err(CipError::AttributeNotSupported)
+                            }
+                        }
                         Err(err) => Err(err),
                     }
                 }
             }
+        }
+        _ => Err(CipError::ServiceNotSupported),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SensorCalMismatchError {
+    Conflict,
+    InvalidValue,
+}
+
+impl SensorCalMismatchError {
+    const fn into_cip(self) -> CipError {
+        match self {
+            Self::Conflict => CipError::ObjectStateConflict,
+            Self::InvalidValue => CipError::InvalidAttributeValue,
+        }
+    }
+}
+
+fn parse_gas_list_record(bytes: &[u8], cal_id: u16) -> Option<Option<u16>> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    if bytes.len() != 2 + count.saturating_mul(limits::GAS_LIST_ENTRY_BYTES) {
+        return None;
+    }
+    let (chunks, remainder) = bytes[2..].as_chunks::<{ limits::GAS_LIST_ENTRY_BYTES }>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for chunk in chunks {
+        let inst = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let sensor = u16::from_le_bytes([chunk[4], chunk[5]]);
+        if inst == cal_id {
+            return Some(Some(sensor));
+        }
+    }
+    Some(None)
+}
+
+fn gas_list_stats<D: SemiconductorDevice + ?Sized>(device: &D) -> Option<(u16, u16)> {
+    let Ok(StandardValue::Bytes { len, data }) = device.read_standard(attr_path(
+        CLASS_GAS_CALIBRATION,
+        0,
+        u16::from(SERVICE_GAS_LIST),
+    )) else {
+        return None;
+    };
+    let bytes = &data[..usize::from(len)];
+    if bytes.len() < 2 {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if bytes.len() != 2 + usize::from(count).saturating_mul(limits::GAS_LIST_ENTRY_BYTES) {
+        return None;
+    }
+    let (chunks, remainder) = bytes[2..].as_chunks::<{ limits::GAS_LIST_ENTRY_BYTES }>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut max_inst = 0u16;
+    for chunk in chunks {
+        let inst = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if inst > max_inst {
+            max_inst = inst;
+        }
+    }
+    Some((max_inst, count))
+}
+
+fn validate_gas_cal_instance<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    sensor_inst: u16,
+    cal_id: u16,
+    mismatch: SensorCalMismatchError,
+) -> Result<(), CipError> {
+    if cal_id == 0 {
+        return Ok(());
+    }
+    match device.read_standard(attr_path(
+        CLASS_GAS_CALIBRATION,
+        cal_id,
+        attr::gas_calibration::VALID_SENSOR_INSTANCE,
+    )) {
+        Ok(StandardValue::Uint(s)) => {
+            if s == sensor_inst {
+                Ok(())
+            } else {
+                Err(mismatch.into_cip())
+            }
+        }
+        Ok(StandardValue::Usint(s)) => {
+            if u16::from(s) == sensor_inst {
+                Ok(())
+            } else {
+                Err(mismatch.into_cip())
+            }
+        }
+        Ok(_) => Err(CipError::InvalidAttributeValue),
+        Err(CipError::ObjectDoesNotExist) => Err(CipError::InvalidAttributeValue),
+        Err(CipError::AttributeNotSupported) => {
+            if let Ok(StandardValue::Bytes { len, data }) = device.read_standard(attr_path(
+                CLASS_GAS_CALIBRATION,
+                0,
+                u16::from(SERVICE_GAS_LIST),
+            )) && let Some(found) = parse_gas_list_record(&data[..usize::from(len)], cal_id)
+            {
+                return match found {
+                    Some(s) if s == sensor_inst => Ok(()),
+                    Some(_) => Err(mismatch.into_cip()),
+                    None => Err(CipError::InvalidAttributeValue),
+                };
+            }
+            if cal_id == 1 {
+                Ok(())
+            } else {
+                Err(CipError::InvalidAttributeValue)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn dispatch_sensor_calibration<D: SemiconductorDevice + ?Sized>(
+    device: &mut D,
+    request: Request<'_>,
+    fmt: DataType,
+) -> Result<usize, CipError> {
+    let instance = request.path.instance;
+    match request.service {
+        s_service::SENSOR_ZERO_ADJUST => {
+            let target = if request.data.is_empty() {
+                None
+            } else {
+                Some(match fmt {
+                    DataType::Int => {
+                        SensorCalibrationValue::Int(RealField::decode_i16(request.data)?)
+                    }
+                    DataType::Real => {
+                        SensorCalibrationValue::Real(RealField::decode_f32(request.data)?)
+                    }
+                })
+            };
+            device.calibrate_sensor(SensorCalibrationCommand::ZeroAdjust { instance, target })?;
+            Ok(0)
+        }
+        s_service::SENSOR_GAIN_ADJUST => {
+            let target = match fmt {
+                DataType::Int => SensorCalibrationValue::Int(RealField::decode_i16(request.data)?),
+                DataType::Real => {
+                    SensorCalibrationValue::Real(RealField::decode_f32(request.data)?)
+                }
+            };
+            device.calibrate_sensor(SensorCalibrationCommand::GainAdjust { instance, target })?;
+            Ok(0)
         }
         _ => Err(CipError::ServiceNotSupported),
     }
@@ -503,25 +1086,51 @@ fn dispatch_sensor<D: SemiconductorDevice + ?Sized>(
         return Err(unsupported_instance(request.path.instance));
     }
 
+    if matches!(
+        request.service,
+        s_service::SENSOR_ZERO_ADJUST | s_service::SENSOR_GAIN_ADJUST
+    ) {
+        let fmt = if capabilities.real
+            && let Ok(StandardValue::Usint(raw)) = device.read_standard(attr_path(
+                CLASS_SENSOR,
+                request.path.instance,
+                attr::sensor::DATA_TYPE,
+            )) {
+            DataType::from_raw(raw)?
+        } else {
+            DataType::Int
+        };
+        return dispatch_sensor_calibration(device, request, fmt);
+    }
+
     match request.service {
-        0x0E => {
+        SERVICE_GET_ATTRIBUTE_SINGLE => {
             ensure_empty(request.data)?;
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                35 => {
+                attr::sensor::ACTIVE_GAS_CAL_INSTANCE => {
                     if !capabilities.gas_calibration {
                         return Err(CipError::AttributeNotSupported);
                     }
-                    match device.read_standard(request.path) {
-                        Ok(val) => val.encode(sensors, output),
-                        Err(CipError::AttributeNotSupported) => write_slice(output, &[0]),
-                        Err(err) => Err(err),
-                    }
+                    let id = match device.read_standard(request.path) {
+                        Ok(StandardValue::Uint(id)) => id,
+                        Ok(StandardValue::Usint(id)) => u16::from(id),
+                        Ok(_) => return Err(CipError::InvalidAttributeValue),
+                        Err(CipError::AttributeNotSupported) => 0,
+                        Err(err) => return Err(err),
+                    };
+                    validate_gas_cal_instance(
+                        device,
+                        request.path.instance,
+                        id,
+                        SensorCalMismatchError::InvalidValue,
+                    )?;
+                    write_slice(output, &id.to_le_bytes())
                 }
-                99 => {
+                attr::sensor::SUBCLASS => {
                     if request.path.instance == 1 {
                         write_slice(output, &1u16.to_le_bytes())
                     } else {
@@ -531,42 +1140,47 @@ fn dispatch_sensor<D: SemiconductorDevice + ?Sized>(
                 _ => device.read_standard(request.path)?.encode(sensors, output),
             }
         }
-        0x10 => {
+        SERVICE_SET_ATTRIBUTE_SINGLE => {
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                35 => {
+                attr::sensor::ACTIVE_GAS_CAL_INSTANCE => {
                     if !capabilities.gas_calibration {
                         return Err(CipError::AttributeNotSupported);
                     }
-                    let id = decode_usint(request.data)?;
-                    if id > 1 {
-                        return Err(CipError::InvalidAttributeValue);
-                    }
-                    if id == 1 {
-                        let gas_sensor =
-                            match device.read_standard(attr_path(0x34, 1, 3)) {
-                                Ok(StandardValue::Usint(s)) => s,
-                                Ok(_) => return Err(CipError::InvalidAttributeValue),
-                                Err(CipError::AttributeNotSupported) => 1,
-                                Err(err) => return Err(err),
-                            };
-                        if u16::from(gas_sensor) != request.path.instance {
-                            return Err(CipError::ObjectStateConflict);
-                        }
-                    }
-                    match device.write_standard(request.path, StandardValue::Usint(id)) {
+                    let id = decode_uint(request.data)?;
+                    validate_gas_cal_instance(
+                        device,
+                        request.path.instance,
+                        id,
+                        SensorCalMismatchError::Conflict,
+                    )?;
+                    match device.write_standard(request.path, StandardValue::Uint(id)) {
                         Ok(()) | Err(CipError::AttributeNotSupported) => Ok(0),
                         Err(err) => Err(err),
                     }
                 }
-                99 => Err(CipError::AttributeNotSettable),
-                4 => {
+                attr::sensor::SUBCLASS => {
+                    if request.path.instance == 1 {
+                        Err(CipError::AttributeNotSettable)
+                    } else {
+                        Err(CipError::AttributeNotSupported)
+                    }
+                }
+                attr::sensor::DATA_UNITS => {
                     let units = decode_uint(request.data)?;
                     device.write_standard(request.path, StandardValue::Uint(units))?;
                     Ok(0)
+                }
+                attr::sensor::STATUS => Err(CipError::AttributeNotSettable),
+                attr::sensor::READING_VALID => {
+                    if device.read_standard(request.path).is_ok() {
+                        Err(CipError::AttributeNotSettable)
+                    } else {
+                        Err(CipError::AttributeNotSupported)
+                    }
                 }
                 _ => {
                     let val = StandardValue::bytes(request.data)?;
@@ -588,27 +1202,43 @@ fn dispatch_actuator<D: SemiconductorDevice + ?Sized>(
         return Err(unsupported_instance(request.path.instance));
     }
     match request.service {
-        0x0E => {
+        SERVICE_GET_ATTRIBUTE_SINGLE => {
             ensure_empty(request.data)?;
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
-            if attr == 99 {
+            if attr == attr::SUBCLASS {
                 return Err(CipError::AttributeNotSupported);
             }
             device.read_standard(request.path)?.encode(1, output)
         }
-        0x10 => {
+        SERVICE_SET_ATTRIBUTE_SINGLE => {
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                99 => Err(CipError::AttributeNotSettable),
-                4 => {
+                attr::actuator::STATUS => Err(CipError::AttributeNotSettable),
+                attr::SUBCLASS => Err(CipError::AttributeNotSupported),
+                attr::actuator::DATA_UNITS => {
                     let units = decode_uint(request.data)?;
                     device.write_standard(request.path, StandardValue::Uint(units))?;
+                    Ok(0)
+                }
+                attr::actuator::ALARM_ENABLE | attr::actuator::WARNING_ENABLE => {
+                    let _ = device.read_standard(request.path)?;
+                    let val = decode_bool(request.data)?;
+                    device.write_standard(request.path, StandardValue::Bool(val))?;
+                    Ok(0)
+                }
+                attr::actuator::SAFE_STATE => {
+                    let _ = device.read_standard(request.path)?;
+                    let mode = decode_usint(request.data)?;
+                    if mode > limits::ACTUATOR_MAX_SAFE_ACTION {
+                        return Err(CipError::InvalidAttributeValue);
+                    }
+                    device.write_standard(request.path, StandardValue::Usint(mode))?;
                     Ok(0)
                 }
                 _ => {
@@ -632,30 +1262,47 @@ fn dispatch_controller<D: SemiconductorDevice + ?Sized>(
         return Err(unsupported_instance(request.path.instance));
     }
     match request.service {
-        0x0E => {
+        SERVICE_GET_ATTRIBUTE_SINGLE => {
             ensure_empty(request.data)?;
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
-            if attr == 99 {
+            if matches!(
+                attr,
+                attr::controller::CV_DATA_TYPE
+                    | attr::controller::CONTROL_VARIABLE
+                    | attr::SUBCLASS
+            ) {
                 return Err(CipError::AttributeNotSupported);
             }
             device.read_standard(request.path)?.encode(sensors, output)
         }
-        0x10 => {
+        SERVICE_SET_ATTRIBUTE_SINGLE => {
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                99 => Err(CipError::AttributeNotSettable),
-                4 => {
+                attr::controller::CV_DATA_TYPE
+                | attr::controller::CONTROL_VARIABLE
+                | attr::SUBCLASS => Err(CipError::AttributeNotSupported),
+                attr::controller::STATUS => Err(CipError::AttributeNotSettable),
+                attr::controller::PROCESS_VARIABLE => {
+                    if sensors >= EMFC_SENSOR_INSTANCES
+                        || device.read_standard(request.path).is_ok()
+                    {
+                        Err(CipError::AttributeNotSettable)
+                    } else {
+                        Err(CipError::AttributeNotSupported)
+                    }
+                }
+                attr::controller::DATA_UNITS => {
                     let units = decode_uint(request.data)?;
                     device.write_standard(request.path, StandardValue::Uint(units))?;
                     Ok(0)
                 }
-                5 => {
+                attr::controller::CONTROL_MODE => {
                     let mode = decode_usint(request.data)?;
                     device.write_standard(request.path, StandardValue::Usint(mode))?;
                     Ok(0)
@@ -671,71 +1318,131 @@ fn dispatch_controller<D: SemiconductorDevice + ?Sized>(
     }
 }
 
+fn gas_calibration_instance_exists<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    instance: u16,
+) -> Result<(), CipError> {
+    if let Ok(StandardValue::Bytes { len, data }) = device.read_standard(attr_path(
+        CLASS_GAS_CALIBRATION,
+        0,
+        u16::from(SERVICE_GAS_LIST),
+    )) && let Some(found) = parse_gas_list_record(&data[..usize::from(len)], instance)
+    {
+        return if found.is_some() {
+            Ok(())
+        } else {
+            Err(CipError::ObjectDoesNotExist)
+        };
+    }
+    if instance == 1 {
+        return Ok(());
+    }
+    match device.read_standard(attr_path(
+        CLASS_GAS_CALIBRATION,
+        instance,
+        attr::gas_calibration::GAS_STD_NUMBER,
+    )) {
+        Ok(_) => Ok(()),
+        Err(CipError::AttributeNotSupported | CipError::ObjectDoesNotExist) => {
+            Err(CipError::ObjectDoesNotExist)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn decode_short_string(data: &[u8]) -> Result<ShortText, CipError> {
+    let (&str_len, rest) = data.split_first().ok_or(CipError::NotEnoughData)?;
+    let expected = usize::from(str_len);
+    if expected > ShortText::MAX_LEN {
+        return Err(CipError::InvalidAttributeValue);
+    }
+    if rest.len() < expected {
+        return Err(CipError::NotEnoughData);
+    }
+    if rest.len() > expected {
+        return Err(CipError::TooMuchData);
+    }
+    let text = core::str::from_utf8(rest).map_err(|_| CipError::InvalidAttributeValue)?;
+    ShortText::new(text)
+}
+
 fn dispatch_gas_calibration<D: SemiconductorDevice + ?Sized>(
     device: &mut D,
     request: Request<'_>,
     output: &mut [u8],
     sensors: u16,
 ) -> Result<usize, CipError> {
-    if request.path.instance != 1 {
-        return Err(unsupported_instance(request.path.instance));
-    }
+    gas_calibration_instance_exists(device, request.path.instance)?;
     match request.service {
-        0x0E => {
+        SERVICE_GET_ATTRIBUTE_SINGLE => {
             ensure_empty(request.data)?;
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                3 => match device.read_standard(request.path) {
+                attr::gas_calibration::GAS_STD_NUMBER
+                | attr::gas_calibration::VALID_SENSOR_INSTANCE => {
+                    match device.read_standard(request.path) {
+                        Ok(val) => val.encode(sensors, output),
+                        Err(CipError::AttributeNotSupported) => {
+                            write_slice(output, &0u16.to_le_bytes())
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                attr::gas_calibration::SUBCLASS => match device.read_standard(request.path) {
                     Ok(val) => val.encode(sensors, output),
-                    Err(CipError::AttributeNotSupported) => write_slice(output, &[1]),
+                    Err(CipError::AttributeNotSupported) => {
+                        write_slice(output, &1u16.to_le_bytes())
+                    }
                     Err(err) => Err(err),
                 },
-                99 => Err(CipError::AttributeNotSupported),
                 _ => device.read_standard(request.path)?.encode(sensors, output),
             }
         }
-        0x10 => {
+        SERVICE_SET_ATTRIBUTE_SINGLE => {
             let attr = request
                 .path
                 .attribute
                 .ok_or(CipError::PathDestinationUnknown)?;
             match attr {
-                3 => {
-                    let sensor = decode_usint(request.data)?;
-                    if sensor == 0 || u16::from(sensor) > sensors {
-                        return Err(CipError::InvalidAttributeValue);
+                attr::gas_calibration::GAS_STD_NUMBER
+                | attr::gas_calibration::VALID_SENSOR_INSTANCE
+                | attr::gas_calibration::SUBCLASS => Err(CipError::AttributeNotSettable),
+                attr::gas_calibration::CALIBRATION_DATE
+                | attr::gas_calibration::CALIBRATION_GAS_NUMBER
+                | attr::gas_calibration::GAS_CORRECTION_FACTOR
+                | attr::gas_calibration::CALIBRATION_PRESSURE
+                | attr::gas_calibration::CALIBRATION_TEMPERATURE => {
+                    if device.read_standard(request.path).is_ok() {
+                        Err(CipError::AttributeNotSettable)
+                    } else {
+                        Err(CipError::AttributeNotSupported)
                     }
-                    device.write_standard(request.path, StandardValue::Usint(sensor))?;
+                }
+                attr::gas_calibration::GAS_SYMBOL => {
+                    let text = decode_short_string(request.data)?;
+                    device.write_standard(request.path, StandardValue::ShortString(text))?;
                     Ok(0)
                 }
-                4 => {
-                    let std_id = decode_uint(request.data)?;
-                    device.write_standard(request.path, StandardValue::Uint(std_id))?;
-                    Ok(0)
-                }
-                5 => {
-                    if request.data.len() < 4 {
+                attr::gas_calibration::FULL_SCALE => {
+                    if request.data.len() < limits::GAS_FULL_SCALE_BYTES {
                         return Err(CipError::NotEnoughData);
                     }
-                    if request.data.len() > 4 {
+                    if request.data.len() > limits::GAS_FULL_SCALE_BYTES {
                         return Err(CipError::TooMuchData);
                     }
-                    let val = f32::from_le_bytes([
-                        request.data[0],
-                        request.data[1],
-                        request.data[2],
-                        request.data[3],
-                    ]);
-                    if !val.is_finite() {
-                        return Err(CipError::InvalidAttributeValue);
-                    }
-                    device.write_standard(request.path, StandardValue::Real(val))?;
+                    let _ = RealField::decode_f32(&request.data[..4])?;
+                    let val = StandardValue::bytes(request.data)?;
+                    device.write_standard(request.path, val)?;
                     Ok(0)
                 }
-                99 => Err(CipError::AttributeNotSettable),
+                attr::gas_calibration::ADDITIONAL_SCALER => {
+                    let scaler = RealField::decode_f32(request.data)?;
+                    device.write_standard(request.path, StandardValue::Real(scaler))?;
+                    Ok(0)
+                }
                 _ => {
                     let val = StandardValue::bytes(request.data)?;
                     device.write_standard(request.path, val)?;
@@ -801,8 +1508,8 @@ mod tests {
         caps: DeviceCapabilities,
         state: SupervisorState,
         last_diag: Option<u8>,
-        gas_sensor: u8,
-        gas_cal_inst: u8,
+        slots: [GasCalibrationSlot; 5],
+        gas_cal_inst: u16,
     }
 
     impl Default for TestDevice {
@@ -811,7 +1518,13 @@ mod tests {
                 caps: DeviceCapabilities::emfc(),
                 state: SupervisorState::Idle,
                 last_diag: None,
-                gas_sensor: 1,
+                slots: [
+                    GasCalibrationSlot::new(1, 13, 1).with_symbol(ShortText::new("N2").unwrap()),
+                    GasCalibrationSlot::new(2, 4, 2).with_symbol(ShortText::new("Ar").unwrap()),
+                    GasCalibrationSlot::new(3, 14, 1).with_symbol(ShortText::new("O2").unwrap()),
+                    GasCalibrationSlot::new(4, 21, 1).with_symbol(ShortText::new("CF4").unwrap()),
+                    GasCalibrationSlot::new(5, 28, 1).with_symbol(ShortText::new("SF6").unwrap()),
+                ],
                 gas_cal_inst: 0,
             }
         }
@@ -843,12 +1556,9 @@ mod tests {
 
         fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
             match (path.class, path.instance, path.attribute) {
-                (0x34, 0, Some(0x4B)) => {
-                    // Two gas codes: 0x0001 and 0x0007
-                    StandardValue::bytes(&[2, 0, 1, 0, 7, 0])
-                }
-                (0x34, 1, Some(3)) => Ok(StandardValue::Usint(self.gas_sensor)),
-                (0x31, 1..=3, Some(35)) => Ok(StandardValue::Usint(self.gas_cal_inst)),
+                (0x34, 0, Some(0x4B)) => gas_calibration_list_value(&self.slots),
+                (0x34, 1..=5, _) => read_gas_slot_attribute(&self.slots, path),
+                (0x31, 1..=3, Some(35)) => Ok(StandardValue::Uint(self.gas_cal_inst)),
                 (0x30, 1, Some(13)) => Ok(StandardValue::ExceptionDetail(ExceptionDetail::emfc(
                     [0x01, 0x02],
                     [0x03, 0x04],
@@ -864,11 +1574,8 @@ mod tests {
             value: StandardValue,
         ) -> Result<(), CipError> {
             match (path.class, path.instance, path.attribute, value) {
-                (0x34, 1, Some(3), StandardValue::Usint(s)) => {
-                    self.gas_sensor = s;
-                    Ok(())
-                }
-                (0x31, 1..=3, Some(35), StandardValue::Usint(id)) => {
+                (0x34, 1..=5, _, val) => write_gas_slot_attribute(&mut self.slots, path, val),
+                (0x31, 1..=3, Some(35), StandardValue::Uint(id)) => {
                     self.gas_cal_inst = id;
                     Ok(())
                 }
@@ -878,14 +1585,20 @@ mod tests {
     }
 
     fn inst_path(class: u16, instance: u16) -> ObjectPath {
-    ObjectPath {
-        class,
-        instance,
-        attribute: None,
+        ObjectPath {
+            class,
+            instance,
+            attribute: None,
+        }
     }
-}
 
-fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16) -> Result<[u8; 32], (CipError, usize)> {
+    fn get_attr(
+        dev: &mut TestDevice,
+        class: u16,
+        inst: u16,
+        attr: u16,
+        sensors: u16,
+    ) -> Result<[u8; 32], (CipError, usize)> {
         let mut out = [0u8; 32];
         let req = Request {
             service: 0x0E,
@@ -914,11 +1627,11 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
             (0x31, 1, 3, 3),
             (0x32, 1, 1, 1),
             (0x33, 1, 1, 1),
-            (0x34, 1, 1, 1),
+            (0x34, 1, 5, 5),
         ];
         for (class, rev, max_inst, num_inst) in expected {
             let mut out = [0u8; 8];
-            for (attr, want) in [(1, rev), (2, max_inst), (3, num_inst), (99, 0)] {
+            for (attr, want) in [(1, rev), (2, max_inst), (3, num_inst)] {
                 let len = dispatch_standard(
                     &mut dev,
                     Request {
@@ -933,6 +1646,19 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
                 assert_eq!(len, 2);
                 assert_eq!(u16::from_le_bytes([out[0], out[1]]), want);
             }
+            // Class Attribute 99 (Subclass) returns 0x14 unless explicitly implemented by device.
+            let sub0_err = dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x0E,
+                    path: attr_path(class, 0, 99),
+                    data: &[],
+                },
+                &mut out,
+                3,
+            )
+            .unwrap_err();
+            assert_eq!(sub0_err, CipError::AttributeNotSupported);
             // SET on Class 0 returns ServiceNotSupported (0x08) per CIP PCTS §4.0.1.
             let set_err = dispatch_standard(
                 &mut dev,
@@ -995,8 +1721,8 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
     #[test]
     fn gas_calibration_list_and_sensor_attr35_cross_validation() {
         let mut dev = TestDevice::default();
-        let mut out = [0u8; 32];
-        // Class service 0x4B Gas_List on 0x34/0
+        let mut out = [0u8; 64];
+        // Class service 0x4B Get_All_Instances on 0x34/0 returns 2 + 5*6 = 32 bytes.
         let len = dispatch_standard(
             &mut dev,
             Request {
@@ -1008,44 +1734,51 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
             3,
         )
         .unwrap();
-        assert_eq!(&out[..len], &[2, 0, 1, 0, 7, 0]);
+        assert_eq!(len, 32);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 5);
+        assert_eq!(&out[2..8], &[1, 0, 13, 0, 1, 0]);
+        assert_eq!(&out[8..14], &[2, 0, 4, 0, 2, 0]);
 
-        // 0x34/1/3 rejects sensor 0 or > sensors
+        // Attr 3 (Gas_Standard_Number) & Attr 4 (Valid_Sensor_Instance) are UINT RO; Attr 99 = 1.
+        assert_eq!(
+            get_attr(&mut dev, 0x34, 2, 3, 3).unwrap()[..2],
+            4u16.to_le_bytes()
+        );
+        assert_eq!(
+            get_attr(&mut dev, 0x34, 2, 4, 3).unwrap()[..2],
+            2u16.to_le_bytes()
+        );
+        assert_eq!(
+            get_attr(&mut dev, 0x34, 2, 99, 3).unwrap()[..2],
+            1u16.to_le_bytes()
+        );
         assert_eq!(
             dispatch_standard(
                 &mut dev,
                 Request {
                     service: 0x10,
-                    path: attr_path(0x34, 1, 3),
-                    data: &[4],
+                    path: attr_path(0x34, 1, 4),
+                    data: &2u16.to_le_bytes(),
                 },
                 &mut out,
                 3,
             )
             .unwrap_err(),
-            CipError::InvalidAttributeValue
+            CipError::AttributeNotSettable
         );
-        // Works for sensor 2 when sensors == 3
-        dispatch_standard(
-            &mut dev,
-            Request {
-                service: 0x10,
-                path: attr_path(0x34, 1, 3),
-                data: &[2],
-            },
-            &mut out,
-            3,
-        )
-        .unwrap();
+        assert_eq!(
+            get_attr(&mut dev, 0x34, 99, 3, 3).unwrap_err().0,
+            CipError::ObjectDoesNotExist
+        );
 
-        // Sensor 1 attr 35 cannot select cal instance 1 while 0x34/1/3 == 2
+        // Sensor 1 attr 35 cannot select cal instance 2 while 0x34/2/4 == 2
         assert_eq!(
             dispatch_standard(
                 &mut dev,
                 Request {
                     service: 0x10,
                     path: attr_path(0x31, 1, 35),
-                    data: &[1],
+                    data: &2u16.to_le_bytes(),
                 },
                 &mut out,
                 3,
@@ -1053,31 +1786,37 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
             .unwrap_err(),
             CipError::ObjectStateConflict
         );
-        // Sensor 2 attr 35 CAN select cal instance 1 while 0x34/1/3 == 2
+        // Sensor 2 attr 35 CAN select cal instance 2 while 0x34/2/4 == 2
         dispatch_standard(
             &mut dev,
             Request {
                 service: 0x10,
                 path: attr_path(0x31, 2, 35),
-                data: &[1],
+                data: &2u16.to_le_bytes(),
             },
             &mut out,
             3,
         )
         .unwrap();
-        // Invalid calibration instance ID (> 1) rejected
+        // Absent calibration instance ID (99) rejected with InvalidAttributeValue (0x09)
         assert_eq!(
             dispatch_standard(
                 &mut dev,
                 Request {
                     service: 0x10,
                     path: attr_path(0x31, 2, 35),
-                    data: &[2],
+                    data: &99u16.to_le_bytes(),
                 },
                 &mut out,
                 3,
             )
             .unwrap_err(),
+            CipError::InvalidAttributeValue
+        );
+        // Corrupted NV cal ID (999) rejected on GET too
+        dev.gas_cal_inst = 999;
+        assert_eq!(
+            get_attr(&mut dev, 0x31, 1, 35, 3).unwrap_err().0,
             CipError::InvalidAttributeValue
         );
     }
@@ -1098,6 +1837,10 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
         )
         .unwrap();
         assert_eq!(&out[..len], &[2, 1, 2, 2, 3, 4, 1, 5]);
+        assert!(!ExceptionDetail::emfc([0x01, 0x02], [0x03, 0x04], 0x05).is_valid_emfc_bits());
+        assert!(
+            ExceptionDetail::emfc_masked([0xFF, 0xFF], [0xFF, 0xFF], 0x05).is_valid_emfc_bits()
+        );
 
         dev.caps.extended_exception = false;
         assert_eq!(
@@ -1113,6 +1856,312 @@ fn get_attr(dev: &mut TestDevice, class: u16, inst: u16, attr: u16, sensors: u16
             )
             .unwrap_err(),
             CipError::AttributeNotSupported
+        );
+    }
+
+    #[test]
+    fn s_series_opcodes_ro_guards_and_unsupported_attrs() {
+        let mut dev = TestDevice::default();
+        let mut out = [0u8; 64];
+
+        // 0x30 opcodes: 0x4D/0x4F -> ServiceNotSupported (0x08), Attr 8 -> RO (0x0E), Attr 99 -> 0x14
+        for svc in [0x4Du8, 0x4F] {
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: svc,
+                        path: inst_path(0x30, 1),
+                        data: &[]
+                    },
+                    &mut out,
+                    3
+                ),
+                Err(CipError::ServiceNotSupported)
+            );
+        }
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x30, 1, 13),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSettable)
+        );
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x30, 1, 8),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+        // CIP Vol. 1 §5A-39 / CIP PCTS §4.37: Class 0 attr 75 (0x4B) must return 0x14
+        // rather than colliding with service 0x4B (`Gas_List`).
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x34, 0, 0x4B),
+                    data: &[],
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x30, 1, 99),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+
+        // 0x31 Attr 99 SET on inst 2..=3 -> AttributeNotSupported (0x14); inst 1 -> RO (0x0E)
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x31, 1, 99),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSettable)
+        );
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x31, 2, 99),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+
+        // 0x32 Attr 7 RO -> 0x0E, Attr 99 -> 0x14
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x32, 1, 7),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSettable)
+        );
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x32, 1, 99),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+
+        // 0x33 Attr 8/9/99 -> 0x14 (GET & SET), Attr 10 RO -> 0x0E
+        for attr in [8u16, 9, 99] {
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: 0x0E,
+                        path: attr_path(0x33, 1, attr),
+                        data: &[]
+                    },
+                    &mut out,
+                    3,
+                ),
+                Err(CipError::AttributeNotSupported)
+            );
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: 0x10,
+                        path: attr_path(0x33, 1, attr),
+                        data: &[0]
+                    },
+                    &mut out,
+                    3,
+                ),
+                Err(CipError::AttributeNotSupported)
+            );
+        }
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x33, 1, 10),
+                    data: &[0]
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::AttributeNotSettable)
+        );
+
+        // 0x34 supports >= 6 slots (> 32B Bytes capacity up to 64B)
+        let six_slots = [
+            GasCalibrationSlot::new(1, 13, 1),
+            GasCalibrationSlot::new(2, 4, 1),
+            GasCalibrationSlot::new(3, 14, 1),
+            GasCalibrationSlot::new(4, 21, 1),
+            GasCalibrationSlot::new(5, 28, 1),
+            GasCalibrationSlot::new(6, 30, 1),
+        ];
+        let val = gas_calibration_list_value(&six_slots).unwrap();
+        let written = val.encode(3, &mut out).unwrap();
+        assert_eq!(written, 2 + 6 * 6);
+    }
+
+    #[test]
+    fn supervisor_recover_and_reset_payload_follow_vol1_table_5a_35_12() {
+        let mut dev = TestDevice::default();
+        let mut out = [0u8; 16];
+
+        // Recover (0x4C) per CIP Vol. 1 Table 5A-35.12 & CIP PCTS §4.33 Step 6.7:
+        // Ok in Abort | SelfTesting | SelfTestException; 0x0C in Idle | Executing | CriticalFault.
+        for valid_state in [
+            SupervisorState::Abort,
+            SupervisorState::SelfTesting,
+            SupervisorState::SelfTestException,
+        ] {
+            dev.state = valid_state;
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: 0x4C,
+                        path: inst_path(0x30, 1),
+                        data: &[],
+                    },
+                    &mut out,
+                    3,
+                ),
+                Ok(0),
+                "0x30 Recover must succeed in {valid_state:?}"
+            );
+        }
+        for conflict_state in [
+            SupervisorState::Idle,
+            SupervisorState::Executing,
+            SupervisorState::CriticalFault,
+        ] {
+            dev.state = conflict_state;
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: 0x4C,
+                        path: inst_path(0x30, 1),
+                        data: &[],
+                    },
+                    &mut out,
+                    3,
+                ),
+                Err(CipError::ObjectStateConflict),
+                "0x30 Recover must return 0x0C in {conflict_state:?}"
+            );
+        }
+
+        // Reset (0x05): accepts [] and [0]; rejects [1]/[2] with 0x20 and >1B with 0x15.
+        dev.state = SupervisorState::Idle;
+        for valid_data in [&[][..], &[0][..]] {
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: 0x05,
+                        path: inst_path(0x30, 1),
+                        data: valid_data,
+                    },
+                    &mut out,
+                    3,
+                ),
+                Ok(0)
+            );
+        }
+        for invalid_param in [&[1u8][..], &[2u8][..]] {
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    Request {
+                        service: 0x05,
+                        path: inst_path(0x30, 1),
+                        data: invalid_param,
+                    },
+                    &mut out,
+                    3,
+                ),
+                Err(CipError::InvalidParameter)
+            );
+        }
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                Request {
+                    service: 0x05,
+                    path: inst_path(0x30, 1),
+                    data: &[0, 0],
+                },
+                &mut out,
+                3,
+            ),
+            Err(CipError::TooMuchData)
+        );
+    }
+
+    #[test]
+    fn write_gas_slot_attribute_distinguishes_absent_optional_ro_from_present_ro() {
+        let mut slots = [GasCalibrationSlot::new(1, 13, 1)];
+        slots[0].calibration_date = Some(2026);
+        for absent_attr in [9u16, 10, 95, 96] {
+            assert_eq!(
+                write_gas_slot_attribute(
+                    &mut slots,
+                    attr_path(0x34, 1, absent_attr),
+                    StandardValue::Uint(1),
+                ),
+                Err(CipError::AttributeNotSupported)
+            );
+        }
+        assert_eq!(
+            write_gas_slot_attribute(&mut slots, attr_path(0x34, 1, 8), StandardValue::Uint(2027),),
+            Err(CipError::AttributeNotSettable)
         );
     }
 }

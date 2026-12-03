@@ -5,7 +5,10 @@ use devicenet_core::{CipError, ObjectPath, ResetKind};
 
 pub mod numeric;
 pub mod profile;
+pub mod protocol;
 pub mod standard;
+
+use protocol::{EMFC_SENSOR_INSTANCES, assembly};
 
 pub use numeric::{
     AssemblyBinding, DataType, NumericState, RealField, RealInputs, RealOutputUpdate, RealUpstream,
@@ -13,8 +16,9 @@ pub use numeric::{
 };
 pub use profile::{AssemblySpec, FlowControllerProfile};
 pub use standard::{
-    ExceptionDetail, ProfileKind, ShortText, StandardValue, SupervisorCommand, SupervisorEvent,
-    SupervisorState,
+    ExceptionDetail, GasCalibrationSlot, ProfileKind, ShortText, StandardValue, SupervisorCommand,
+    SupervisorEvent, SupervisorState, encode_gas_calibration_list, gas_calibration_list_value,
+    read_gas_slot_attribute, write_gas_slot_attribute,
 };
 
 /// Feature flags exposed by a DeviceNet Semiconductor MFC/EMFC device.
@@ -236,11 +240,33 @@ pub struct OutputUpdate {
     pub valve: Option<i16>,
 }
 
-/// Clean profile-facing device abstraction implemented by MFC and EMFC products.
+/// Scalar calibration reference passed to [`SensorCalibrationCommand`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SensorCalibrationValue {
+    Int(i16),
+    Real(f32),
+}
+
+/// Explicit calibration service targeting S-Analog Sensor (`0x31`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SensorCalibrationCommand {
+    /// `Zero_Adjust` (`0x4B`): optional target matching the sensor's `Data_Type`.
+    ZeroAdjust {
+        instance: u16,
+        target: Option<SensorCalibrationValue>,
+    },
+    /// `Gain_Adjust` (`0x4C`): required target matching the sensor's `Data_Type`.
+    GainAdjust {
+        instance: u16,
+        target: SensorCalibrationValue,
+    },
+}
+
+/// Profile-facing device abstraction implemented by MFC and EMFC products.
 ///
-/// Replaces the legacy multi-version process traits. Profile routing, Assembly (`0x04`)
-/// packing/unpacking, `Data_Type` caching/persistence, Class `0` attributes, and
-/// INT/REAL mutual exclusion are implemented once in [`FlowControllerProfile`].
+/// Profile routing, Assembly (`0x04`) packing/unpacking, `Data_Type` caching/persistence,
+/// Class `0` attributes, and INT/REAL mutual exclusion are implemented once in
+/// [`FlowControllerProfile`].
 pub trait SemiconductorDevice {
     /// Static capability flags for this device instance.
     fn capabilities(&self) -> DeviceCapabilities;
@@ -295,6 +321,11 @@ pub trait SemiconductorDevice {
         Err(CipError::ServiceNotSupported)
     }
 
+    /// Executes an S-Analog Sensor (`0x31`) `Zero_Adjust` (`0x4B`) or `Gain_Adjust` (`0x4C`) service.
+    fn calibrate_sensor(&mut self, _command: SensorCalibrationCommand) -> Result<(), CipError> {
+        Ok(())
+    }
+
     /// Resets application state in response to Identity Reset (`Type 0` or `Type 1`).
     fn reset_application(&mut self, _kind: ResetKind) {}
 }
@@ -319,16 +350,16 @@ impl AssemblyLayout {
     #[must_use]
     pub const fn instance(self) -> u16 {
         match self {
-            Self::Input2 => 2,
-            Self::Input6 => 6,
-            Self::Input14 => 14,
-            Self::Input18 => 18,
-            Self::Input21 => 21,
-            Self::Input23 => 23,
-            Self::Output7 => 7,
-            Self::Output8 => 8,
-            Self::Output19 => 19,
-            Self::Output20 => 20,
+            Self::Input2 => assembly::INPUT_2,
+            Self::Input6 => assembly::INPUT_6,
+            Self::Input14 => assembly::INPUT_14,
+            Self::Input18 => assembly::INPUT_18,
+            Self::Input21 => assembly::INPUT_21,
+            Self::Input23 => assembly::INPUT_23,
+            Self::Output7 => assembly::OUTPUT_7,
+            Self::Output8 => assembly::OUTPUT_8,
+            Self::Output19 => assembly::OUTPUT_19,
+            Self::Output20 => assembly::OUTPUT_20,
         }
     }
 
@@ -336,14 +367,16 @@ impl AssemblyLayout {
     #[must_use]
     pub const fn byte_len(self) -> usize {
         match self {
-            Self::Output7 => 2,
-            Self::Input2 | Self::Output8 => 3,
-            Self::Output19 => 4,
-            Self::Input14 | Self::Output20 => 5,
-            Self::Input21 => 7,
-            Self::Input6 => 8,
-            Self::Input23 => 13,
-            Self::Input18 => 14,
+            Self::Output7 => assembly::SIZE_OUTPUT_7,
+            Self::Input2 => assembly::SIZE_INPUT_2,
+            Self::Output8 => assembly::SIZE_OUTPUT_8,
+            Self::Output19 => assembly::SIZE_OUTPUT_19,
+            Self::Input14 => assembly::SIZE_INPUT_14,
+            Self::Output20 => assembly::SIZE_OUTPUT_20,
+            Self::Input21 => assembly::SIZE_INPUT_21,
+            Self::Input6 => assembly::SIZE_INPUT_6,
+            Self::Input23 => assembly::SIZE_INPUT_23,
+            Self::Input18 => assembly::SIZE_INPUT_18,
         }
     }
 
@@ -398,12 +431,16 @@ pub const fn resolve_input_layout(
     sensors: u16,
 ) -> Option<AssemblyLayout> {
     match instance {
-        2 => Some(AssemblyLayout::Input2),
-        6 if capabilities.actuator => Some(AssemblyLayout::Input6),
-        14 if capabilities.real => Some(AssemblyLayout::Input14),
-        18 if capabilities.real && capabilities.actuator => Some(AssemblyLayout::Input18),
-        21 if sensors >= 3 => Some(AssemblyLayout::Input21),
-        23 if sensors >= 3 && capabilities.real => Some(AssemblyLayout::Input23),
+        assembly::INPUT_2 => Some(AssemblyLayout::Input2),
+        assembly::INPUT_6 if capabilities.actuator => Some(AssemblyLayout::Input6),
+        assembly::INPUT_14 if capabilities.real => Some(AssemblyLayout::Input14),
+        assembly::INPUT_18 if capabilities.real && capabilities.actuator => {
+            Some(AssemblyLayout::Input18)
+        }
+        assembly::INPUT_21 if sensors >= EMFC_SENSOR_INSTANCES => Some(AssemblyLayout::Input21),
+        assembly::INPUT_23 if sensors >= EMFC_SENSOR_INSTANCES && capabilities.real => {
+            Some(AssemblyLayout::Input23)
+        }
         _ => None,
     }
 }
@@ -415,10 +452,12 @@ pub const fn resolve_output_layout(
     capabilities: DeviceCapabilities,
 ) -> Option<AssemblyLayout> {
     match instance {
-        7 => Some(AssemblyLayout::Output7),
-        8 if capabilities.actuator => Some(AssemblyLayout::Output8),
-        19 if capabilities.real => Some(AssemblyLayout::Output19),
-        20 if capabilities.real && capabilities.actuator => Some(AssemblyLayout::Output20),
+        assembly::OUTPUT_7 => Some(AssemblyLayout::Output7),
+        assembly::OUTPUT_8 if capabilities.actuator => Some(AssemblyLayout::Output8),
+        assembly::OUTPUT_19 if capabilities.real => Some(AssemblyLayout::Output19),
+        assembly::OUTPUT_20 if capabilities.real && capabilities.actuator => {
+            Some(AssemblyLayout::Output20)
+        }
         _ => None,
     }
 }

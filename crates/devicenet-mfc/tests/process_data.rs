@@ -4,7 +4,7 @@ use devicenet_core::{
     RoutedDictionary,
 };
 use devicenet_mfc::{
-    Device, DeviceConfig, DeviceCapabilities, IntInputs, Mfc, OutputUpdate, PollAssemblyMap,
+    Device, DeviceCapabilities, DeviceConfig, IntInputs, Mfc, OutputUpdate, PollAssemblyMap,
     SemiconductorDevice,
 };
 
@@ -116,10 +116,7 @@ fn invalid_requests_do_not_call_the_application_or_partially_write_responses() {
             request(14, 0x31, 0, 90, &[]),
             CipError::AttributeNotSupported,
         ),
-        (
-            request(14, 0x4321, 1, 6, &[]),
-            CipError::ObjectDoesNotExist,
-        ),
+        (request(14, 0x4321, 1, 6, &[]), CipError::ObjectDoesNotExist),
         (
             request(0x60, 0x31, 1, 6, &[]),
             CipError::ServiceNotSupported,
@@ -138,15 +135,30 @@ fn invalid_requests_do_not_call_the_application_or_partially_write_responses() {
 
     // Assembly Class 0 (Revision=2, Max=7, Count=2 for basic MFC) & Attr 4 Size
     let mut size_buf = [0u8; 2];
-    assert_eq!(mfc.dispatch(request(14, 4, 0, 1, &[]), &mut size_buf), Ok(2));
+    assert_eq!(
+        mfc.dispatch(request(14, 4, 0, 1, &[]), &mut size_buf),
+        Ok(2)
+    );
     assert_eq!(u16::from_le_bytes(size_buf), 2);
-    assert_eq!(mfc.dispatch(request(14, 4, 0, 2, &[]), &mut size_buf), Ok(2));
+    assert_eq!(
+        mfc.dispatch(request(14, 4, 0, 2, &[]), &mut size_buf),
+        Ok(2)
+    );
     assert_eq!(u16::from_le_bytes(size_buf), 7);
-    assert_eq!(mfc.dispatch(request(14, 4, 0, 3, &[]), &mut size_buf), Ok(2));
+    assert_eq!(
+        mfc.dispatch(request(14, 4, 0, 3, &[]), &mut size_buf),
+        Ok(2)
+    );
     assert_eq!(u16::from_le_bytes(size_buf), 2);
-    assert_eq!(mfc.dispatch(request(14, 4, 2, 4, &[]), &mut size_buf), Ok(2));
+    assert_eq!(
+        mfc.dispatch(request(14, 4, 2, 4, &[]), &mut size_buf),
+        Ok(2)
+    );
     assert_eq!(u16::from_le_bytes(size_buf), 3);
-    assert_eq!(mfc.dispatch(request(14, 4, 7, 4, &[]), &mut size_buf), Ok(2));
+    assert_eq!(
+        mfc.dispatch(request(14, 4, 7, 4, &[]), &mut size_buf),
+        Ok(2)
+    );
     assert_eq!(u16::from_le_bytes(size_buf), 2);
 }
 
