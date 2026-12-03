@@ -1,0 +1,1049 @@
+{
+  "schema_version": "1.0",
+  "generated_date": "2026-12-02",
+  "binary": {
+    "path": "C:\\ODVA\\CT31.4_DeviceNetConform\\DNetCT.exe",
+    "sha256": "5446C9AC3858661613ED9E8C2B19AD74E9596F160ACF942D97274269111BFDFA",
+    "machine": "0x014c",
+    "timestamp": "0x68fb7778",
+    "image_base": "0x00400000",
+    "sections": {
+      ".text": { "va": "0x00401000", "rva": "0x00001000", "virtual_size": "0x0038862c" },
+      ".rdata": { "va": "0x0078a000", "rva": "0x0038a000", "virtual_size": "0x000da070" },
+      ".data": { "va": "0x00865000", "rva": "0x00465000", "virtual_size": "0x000201c8" }
+    },
+    "helpers": {
+      "build_group1_id": { "rva": "0x075f00", "va": "0x00475f00" },
+      "build_group2_id": { "rva": "0x075f20", "va": "0x00475f20" },
+      "build_group3_id": { "rva": "0x075f40", "va": "0x00475f40" },
+      "g2_allocate": { "rva": "0x075420", "va": "0x00475420" },
+      "g2_release": { "rva": "0x075810", "va": "0x00475810" },
+      "dupmac_request": { "rva": "0x0755d0", "va": "0x004755d0" },
+      "dupmac_response": { "rva": "0x075640", "va": "0x00475640" },
+      "ocs_builders": ["0x0756d0", "0x075710", "0x075770"],
+      "send_idle_io": { "rva": "0x075b00", "va": "0x00475b00" },
+      "send_run_io": { "rva": "0x075b80", "va": "0x00475b80" },
+      "send_explicit": { "rva": "0x075cf0", "va": "0x00475cf0" },
+      "common_obj_run": { "rva": "0x096670", "va": "0x00496670" },
+      "common_obj_unused_services": { "rva": "0x099d50", "va": "0x00499d50" },
+      "open_em_cxn_ucmm_fallback": { "rva": "0x094fc0", "va": "0x00494fc0" },
+      "cli_cfg_parser": { "rva": "0x03b0a0", "va": "0x0043b0a0" }
+    }
+  },
+  "specs": {
+    "local_vol1": "CIP Networks Library Vol 1 Ed. 3.37 (D:\\协议文件\\devicenet\\Vol1_3.37.pdf)",
+    "ct_vol1": "CIP Networks Library Vol 1 Ed. 3.38 (declared by DNetCT.exe logs)",
+    "vol3": "CIP Networks Library Vol 3 Ed. 1.16 (D:\\协议文件\\devicenet\\Vol3_1.16.pdf)",
+    "devicenet_pcts": "DeviceNet_PCTS.pdf PUB00167 Rev CT-31.4",
+    "cip_pcts": "CIP_PCTS.pdf PUB00166R27",
+    "protocol_test_procedure": "DeviceNet Protocol Test Procedure.pdf PUB00019 v2.7",
+    "user_manual": "CIP Conformance Test Software User Manual.pdf PUB00182R8",
+    "release_notes": "DeviceNetReleaseNotes.pdf (CT30..CT31.4)",
+    "ed337_vs_ed338_deltas": [
+      "CT31.4 (Oct 2025): DUT shall drop explicit service requests > 0x7F with no reply (0x7FF); waived until April 2026 per DNetCT.exe VA 0x007af060.",
+      "CT31.3 (Oct 2024): Removed test restricting Type 0 Reset on Identity Object instance > 1 from resetting the whole device (CIP Vol 1 change since Ed. 3.30)."
+    ]
+  },
+  "classes": [
+    {
+      "name": "CDupMacTest",
+      "category": "adaptation",
+      "vtable_rva": "0x39cc00",
+      "vtable_va": "0x0079cc00",
+      "slots": { "1": "0x056d10", "3": "0x0586f0", "15": "0x094d60" },
+      "landmarks": [
+        { "rva": "0x0582d0", "mnemonic": "push", "comment": "CDupMacTest network power cycle prompt" },
+        { "rva": "0x057de4", "mnemonic": "push", "string_rva": "0x39cd60", "string_prefix": "6.1) Send Dup Mac response" }
+      ]
+    },
+    {
+      "name": "CXprtLyrTest",
+      "category": "transport",
+      "vtable_rva": "0x3c3734",
+      "vtable_va": "0x007c3734",
+      "slots": { "1": "0x0ff8f0", "3": "0x101800", "15": "0x101010" },
+      "landmarks": [
+        { "rva": "0x101441", "mnemonic": "call", "comment": "Send bad frag ACK count=3 status=0" },
+        { "rva": "0x101960", "mnemonic": "push", "comment": "Frag ACK frame builder (count|0xC0, len=3)" }
+      ]
+    },
+    {
+      "name": "CG2SrvrTest",
+      "category": "adaptation",
+      "vtable_rva": "0x39f634",
+      "vtable_va": "0x0079f634",
+      "slots": { "1": "0x0618c0", "3": "0x061a20", "15": "0x061a10" },
+      "landmarks": [
+        { "rva": "0x061bf5", "mnemonic": "push", "string_rva": "0x39f8c8", "string_prefix": "3) MS EM and Poll connection Test" },
+        { "rva": "0x061c70", "mnemonic": "push", "comment": "CG2SrvrTest Test 3 concurrency entry" }
+      ]
+    },
+    {
+      "name": "CUCMMTest",
+      "category": "adaptation",
+      "vtable_rva": "0x3c313c",
+      "vtable_va": "0x007c313c",
+      "slots": { "1": "0x0fd520", "3": "0x0fe610", "15": "0x0fe5f0" },
+      "landmarks": [
+        { "rva": "0x0fe7c2", "mnemonic": "push", "string_rva": "0x3c31d0", "string_prefix": "When a request with Group Select Ping (0xF)" }
+      ]
+    },
+    {
+      "name": "CProfileTest",
+      "category": "profile",
+      "vtable_rva": "0x3b57c4",
+      "vtable_va": "0x007b57c4",
+      "slots": { "1": "0x0ae910", "3": "0x0aedb0", "15": "0x094d60" },
+      "landmarks": [
+        { "rva": "0x0aece7", "mnemonic": "push", "string_rva": "0x3b597c", "string_prefix": "Found class Id %d" },
+        { "rva": "0x0af128", "mnemonic": "push", "string_rva": "0x3b590c", "string_prefix": "\tClass %u in STC not in Device" }
+      ]
+    },
+    {
+      "name": "CIdObjTest",
+      "category": "base_object",
+      "vtable_rva": "0x39fa34",
+      "vtable_va": "0x0079fa34",
+      "slots": { "1": "0x062de0", "3": "0x096670", "5": "0x0639e0", "7": "0x064080", "15": "0x065070", "18": "0x065d90", "19": "0x064560", "20": "0x062e20", "21": "0x0644f0" },
+      "landmarks": [
+        { "rva": "0x063370", "mnemonic": "push", "comment": "Identity Reset 3s EM stop check" },
+        { "rva": "0x0633a1", "mnemonic": "push", "string_rva": "0x3a07d8", "string_prefix": "Check DUT stop accepting EM within 3 seconds" }
+      ]
+    },
+    {
+      "name": "CMRObjTest",
+      "category": "base_object",
+      "vtable_rva": "0x3acc20",
+      "vtable_va": "0x007acc20",
+      "slots": { "1": "0x0746b0", "3": "0x096670", "15": "0x074dd0", "18": "0x074e40", "19": "0x074dc0" },
+      "landmarks": [
+        { "rva": "0x074e20", "mnemonic": "push", "string_rva": "0x3acda8", "string_prefix": "Manual test procedure required to validate the Multiple_Service_Packet" }
+      ]
+    },
+    {
+      "name": "CDNObjTest",
+      "category": "base_object",
+      "vtable_rva": "0x39a104",
+      "vtable_va": "0x0079a104",
+      "slots": { "1": "0x04b480", "3": "0x096670", "15": "0x0501f0", "18": "0x052500", "19": "0x04f760", "20": "0x04bc70" },
+      "landmarks": [
+        { "rva": "0x04d590", "mnemonic": "push", "comment": "CDNObjTest 5.4 Group 2 Unconnected Port sweep" },
+        { "rva": "0x0502dd", "mnemonic": "push", "string_rva": "0x39aea8", "string_prefix": "STC Error: DeviceNet Object MAC ID Switch Changed" },
+        { "rva": "0x051f35", "mnemonic": "push", "string_rva": "0x39b988", "string_prefix": "The DUT should be in Communication Faulted State" }
+      ]
+    },
+    {
+      "name": "CAsmObjTest",
+      "category": "base_object",
+      "vtable_rva": "0x392428",
+      "vtable_va": "0x00792428",
+      "slots": { "1": "0x01a530", "3": "0x01eac0", "7": "0x01c840", "15": "0x01e2f0", "19": "0x01d2d0", "20": "0x01a980", "21": "0x01c930" },
+      "landmarks": [
+        { "rva": "0x01bdaf", "mnemonic": "mov", "comment": "CAsmObjTest DevProfile=0x27 (39, EMFC) case 18 assembly size & I/O table (0x01bdaf..0x01bee0)" },
+        { "rva": "0x01be41", "mnemonic": "cmp", "comment": "CAsmObjTest DevProfile=0x27 Output ('b') check [ebp+ebx-0x2c]==0 allowing Output 7, 8, 19, 20" },
+        { "rva": "0x01dfc2", "mnemonic": "mov", "comment": "CAsmObjTest DevProfile=0x27 switch 0x01df1a case 14 (0x01dfc2..0x01e02b) required EMFC assemblies (2,14,21,23 always; 6,7,8,18,19,20 in INT mode [esi+0x39c]==0)" },
+        { "rva": "0x01f033", "mnemonic": "cmp", "comment": "CAsmObjTest DevProfile=0x1A (MFC) gate before Poll 0x05/2/14 & 0x05/2/16 path assertions (0x01f05c..0x01f1c1)" },
+        { "rva": "0x01f065", "mnemonic": "push", "comment": "Poll Produced_connection_path (0x05/2/14) Input Assembly 2/6 check (DevProfile=0x1A MFC only via 0x01f033; CIP recommended default)" },
+        { "rva": "0x01f13d", "mnemonic": "movzx", "comment": "Poll Consumed_connection_path (0x05/2/16) read before push 0x10 (DevProfile=0x1A MFC only via 0x01f033)" },
+        { "rva": "0x01f146", "mnemonic": "push", "comment": "Poll Consumed_connection_path (0x05/2/16) Output Assembly 7 vs 8/19/20 check (DevProfile=0x1A MFC only via 0x01f033; CIP recommended default)" },
+        { "rva": "0x01bd20", "mnemonic": "push", "string_rva": "0x392be8", "string_prefix": "Attribute %d size of %d != expected size %d" }
+      ]
+    },
+    {
+      "name": "CCxnObjTest",
+      "category": "base_object",
+      "vtable_rva": "0x399c50",
+      "vtable_va": "0x00799c50",
+      "slots": { "1": "0x045500", "3": "0x048a70", "15": "0x048480", "19": "0x046660", "21": "0x045d20" },
+      "landmarks": [
+        { "rva": "0x046576", "mnemonic": "cmp", "comment": "Check STC Apply_Attributes supported [edi+0x200]" }
+      ]
+    },
+    {
+      "name": "CAckObjTest",
+      "category": "base_object",
+      "vtable_rva": "0x3900d4",
+      "vtable_va": "0x007900d4",
+      "slots": { "1": "0x007d30", "3": "0x009e80", "15": "0x009b30", "19": "0x009060", "20": "0x008970", "21": "0x008e90" },
+      "landmarks": [
+        { "rva": "0x007e2a", "mnemonic": "push", "string_rva": "0x390198", "string_prefix": "The default value loaded into the Acknowledge Timer attribute" }
+      ]
+    },
+    {
+      "name": "CSDSObjTest",
+      "category": "semiconductor_object",
+      "vtable_rva": "0x3b8638",
+      "vtable_va": "0x007b8638",
+      "slots": { "1": "0x0c3a80", "3": "0x0c67a0", "15": "0x0c58b0", "19": "0x0c4e90", "20": "0x0c3c50" },
+      "landmarks": [
+        { "rva": "0x0c3c50", "mnemonic": "push", "comment": "CSDSObjTest vtable[20] dispatching 0x0c6e30 services, 0x0c5020 exception detail, 0x0c43c0 INT/REAL switch" },
+        { "rva": "0x0c4e90", "mnemonic": "push", "comment": "CSDSObjTest vtable[19] Attrs 15/16=0xFE and 0x4E Perform_Diagnostics TestID 1..127" },
+        { "rva": "0x0c6623", "mnemonic": "push", "string_rva": "0x3b8cf0", "string_prefix": "EMFC" },
+        { "rva": "0x0c6ff9", "mnemonic": "push", "string_rva": "0x3b8984", "string_prefix": "Enhanced MFC Device Alarm Exception Detail" }
+      ]
+    },
+    {
+      "name": "CSASObjTest",
+      "category": "semiconductor_object",
+      "vtable_rva": "0x3b8044",
+      "vtable_va": "0x007b8044",
+      "slots": { "1": "0x0bfa40", "3": "0x0c1a90", "15": "0x0c1930", "19": "0x0c0000", "20": "0x0bfdd0" },
+      "landmarks": [
+        { "rva": "0x0c1897", "mnemonic": "mov", "comment": "Attr 35 Calibration_Object_Instance UINT type 6" },
+        { "rva": "0x0bfb50", "mnemonic": "push", "comment": "CSASObjTest EMFC Data Units validation" },
+        { "rva": "0x0c29a0", "mnemonic": "push", "comment": "CSASObjTest Zero_Adjust / Gain_Adjust functional test" }
+      ]
+    },
+    {
+      "name": "CSAAObjTest",
+      "category": "semiconductor_object",
+      "vtable_rva": "0x3b74b4",
+      "vtable_va": "0x007b74b4",
+      "slots": { "1": "0x0b9580", "3": "0x0ba0b0", "15": "0x0b99f0", "19": "0x0b98a0", "20": "0x0b95c0", "21": "0x0b9870" },
+      "landmarks": [
+        { "rva": "0x0b9654", "mnemonic": "push", "string_rva": "0x3b7540", "string_prefix": "Device not in either the Executing or Idle state" }
+      ]
+    },
+    {
+      "name": "CSSCObjTest",
+      "category": "semiconductor_object",
+      "vtable_rva": "0x3ba2e8",
+      "vtable_va": "0x007ba2e8",
+      "slots": { "1": "0x0d4e60", "3": "0x0d6910", "15": "0x0d6790", "19": "0x0d51b0", "20": "0x0d4ea0", "21": "0x0d5170" },
+      "landmarks": [
+        { "rva": "0x0d57a8", "mnemonic": "push", "string_rva": "0x3ba3d8", "string_prefix": "STC Error: %s is not accessable over the network in EMFC devices" },
+        { "rva": "0x0d51b0", "mnemonic": "push", "comment": "CSSCObjTest vtable[19] InvalidValueTest (Attrs 11,12,17,3,4 and conditional Attr 96)" },
+        { "rva": "0x0d4ea0", "mnemonic": "push", "comment": "CSSCObjTest vtable[20] StateConflictTest (Attr 3 and Attr 8 via word [ebp-8]=0x0803)" }
+      ]
+    },
+    {
+      "name": "CSGCObjTest",
+      "category": "semiconductor_object",
+      "vtable_rva": "0x3ba04c",
+      "vtable_va": "0x007ba04c",
+      "slots": { "1": "0x0d3930", "3": "0x0d4020", "15": "0x0d3be0", "19": "0x0d3bd0", "20": "0x0d3970" },
+      "landmarks": [
+        { "rva": "0x0d3970", "mnemonic": "push", "comment": "CSGCObjTest 0x4B Get_All_Instances 6-byte record parser" },
+        { "rva": "0x0e715d", "mnemonic": "push", "string_rva": "0x3ba490", "string_prefix": "Get_All_Instances", "comment": "STC 0x34 Get_All_Instances service label" },
+        { "rva": "0x0e7192", "mnemonic": "mov", "comment": "Start of 0x34 STC attr-name assignments" }
+      ]
+    },
+    {
+      "name": "CStcData",
+      "category": "config_cli",
+      "vtable_rva": "0x3babec",
+      "vtable_va": "0x007babec",
+      "slots": { "1": "0x0dc610" },
+      "landmarks": [
+        { "rva": "0x0e43e0", "mnemonic": "push", "comment": "CStcData relation validator entry (range 0x0e43e0..0x0e44d7, ret at 0x0e44d7)" },
+        { "rva": "0x0e4453", "mnemonic": "push", "string_rva": "0x3bd1d8", "string_prefix": "Invalid Attribute implementation\nAttr 27 and Attr 30" }
+      ]
+    },
+    {
+      "name": "CRunTestsCfg",
+      "category": "config_cli",
+      "vtable_rva": "0x3b6a84",
+      "vtable_va": "0x007b6a84",
+      "slots": { "1": "0x0b6320" },
+      "landmarks": [
+        { "rva": "0x0b7c6a", "mnemonic": "cmp", "comment": "MacID == 63 Conformance Mode guard" },
+        { "rva": "0x0b7c77", "mnemonic": "push", "string_rva": "0x3b7380", "string_prefix": "Current MacID=63, the test must be run at least once" },
+        { "rva": "0x03b6a9", "mnemonic": "push", "string_rva": "0x397e88", "string_prefix": "STC FILE" }
+      ]
+    }
+  ],
+  "test_cases": [
+    {
+      "id": "DUPMAC-01",
+      "name": "Duplicate MAC Check Startup & 2x 1000ms Req",
+      "class": "CDupMacTest",
+      "rva": "0x0586f0",
+      "va": "0x004586f0",
+      "trigger_condition": "Power-up, Reset, or MAC change; DUT enters Waiting for Dup MAC Check state.",
+      "stc_prerequisites": "All DeviceNet DUTs; MAC ID != 63 in Conformance Mode.",
+      "can_frames": {
+        "request": "DUT -> Host: 0x400|(dut_mac<<3)|7 [0x00, vid_lo, vid_hi, sn0..sn3] x2",
+        "response": "No collision response during 2 x 1000ms windows -> DUT transitions Online",
+        "timing_ms": "1000ms between request 1 and request 2; 1000ms after request 2"
+      },
+      "expected_status": "Online after 2x 1000ms",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-3.1", "Vol 3 Fig. 2-3.1", "DeviceNet_PCTS §2.0.1", "GT-1000-D.log L69-75"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-05"]
+    },
+    {
+      "id": "DUPMAC-02",
+      "name": "Silence in Waiting & Fault States (UCMM & G2 MsgID 6)",
+      "class": "CDupMacTest",
+      "rva": "0x0586f0",
+      "va": "0x004586f0",
+      "trigger_condition": "Tests 2, 3, 6, 9, 10, 11: DUT in Waiting or Communication Faulted state.",
+      "stc_prerequisites": "Standard DeviceNet test; Dup MAC collision forces Fault.",
+      "can_frames": {
+        "request": "Host -> DUT: 0x780|src [dut_mac, 0x4B, ...] and 0x400|(dut_mac<<3)|6 [src, 0x4B, 0x03, 0x01, 0x01, src]; DupMAC collision [0x80|src, ...]",
+        "response": "0x7FF (no explicit or allocate reply; 11000ms silence check 0x2AF8 after fault)",
+        "timing_ms": "11000ms silence verification window"
+      },
+      "expected_status": "0x7FF (no reply)",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-3.2", "DeviceNet_PCTS §2.0.1 pp.8-11"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-05", "GAP-11"]
+    },
+    {
+      "id": "DUPMAC-03",
+      "name": "Test 5 Duplicate MAC Defense & Non-Own MAC Silence",
+      "class": "CDupMacTest",
+      "rva": "0x0579c3",
+      "va": "0x004579c3",
+      "trigger_condition": "DUT is Online/Connected and receives DupMAC Req (bit7=0) on own MAC vs other MACs.",
+      "stc_prerequisites": "Identity Attr 1 (VID) and Attr 6 (Serial) match DupMAC payload.",
+      "can_frames": {
+        "request": "Host -> DUT: 0x400|(dut_mac<<3)|7 [src_mac&0x7F, vid_lo, vid_hi, sn0..sn3]",
+        "response": "DUT -> Host: 0x400|(dut_mac<<3)|7 [0x80|dut_mac, vid_lo, vid_hi, sn0..sn3]; silent on other MACs",
+        "timing_ms": "Immediate defense response while Online/Connected"
+      },
+      "expected_status": "Valid bit7=1 defense frame with exact Attr 1 & Attr 6",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-3.1", "DeviceNet_PCTS §2.0.1"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-05"]
+    },
+    {
+      "id": "DUPMAC-04",
+      "name": "Test 6.1 Network Power Cycle Re-Entry",
+      "class": "CDupMacTest",
+      "rva": "0x057de4",
+      "va": "0x00457de4",
+      "trigger_condition": "Test 6.1: User cycles network V+ power only; host sends DupMAC Req during Waiting state.",
+      "stc_prerequisites": "Conformance Mode network V+ power cycle (Protocol Test Proc §6.3.3).",
+      "can_frames": {
+        "request": "Host -> DUT: 0x400|(dut_mac<<3)|7 [0x80|src, ...] during DUT Waiting state",
+        "response": "DUT enters Communication Faulted state and remains silent (0x7FF) to probes",
+        "timing_ms": "Within 2 x 1000ms DupMAC check window"
+      },
+      "expected_status": "Communication Fault on collision during Waiting",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-3.1", "DeviceNet_PCTS §2.0.1 (CT-29)", "Protocol Test Proc §6.3.3 pp.19-20"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-05"]
+    },
+    {
+      "id": "DUPMAC-05",
+      "name": "Test 7 Bus-Off Recovery / Retry & OCS Tests 12..17",
+      "class": "CDupMacTest",
+      "rva": "0x056d50",
+      "va": "0x00456d50",
+      "trigger_condition": "Test 7 retries DupMAC until CAN ACK; Tests 12..17 probe 0x7EC/0x7ED if OCS enabled.",
+      "stc_prerequisites": "OCS tests gated by STC Net Behavi OCS flag (Group 2 Only EMFC typically omits OCS unless software-settable MAC).",
+      "can_frames": {
+        "request": "0x7EC / 0x7ED Group 4 OCS frames (when enabled); DupMAC without ACK",
+        "response": "Retry DupMAC on missing ACK; OCS response only if supported",
+        "timing_ms": "1000ms interval"
+      },
+      "expected_status": "Retry on no ACK; OCS match STC",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-3, §3-16", "DeviceNet_PCTS §2.0.1"],
+      "observation_type": "direct_observation_with_inference",
+      "gap_ids": ["GAP-05"]
+    },
+    {
+      "id": "XPRT-01",
+      "name": "CT31.4 >0x7F Explicit Service Silent Drop",
+      "class": "CXprtLyrTest",
+      "rva": "0x099e98",
+      "va": "0x00499e98",
+      "trigger_condition": "CCommonObjTest::UnusedServices sends service codes 0x80..0xFF to Class 1 Inst 1 (and MsgID 6 / UCMM).",
+      "stc_prerequisites": "Mandatory in CT31.4-DN (waived until April 2026 per VA 0x007af060).",
+      "can_frames": {
+        "request": "Host -> DUT: 0x400|(dut_mac<<3)|4 [src, 0x80..0xFF, 0x01, 0x01]",
+        "response": "0x7FF (no CAN reply)",
+        "timing_ms": "Wait_For_Explicit timeout (typically 1000ms)"
+      },
+      "expected_status": "0x7FF (no reply); 0x64..0x7F must return 0x08",
+      "spec_clauses": ["Vol 1 Ed. 3.38 (CT31.4 Release Notes p.1)", "CIP_PCTS Rev 27 p.6", "DNetCT VA 0x007af060"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-01"]
+    },
+    {
+      "id": "XPRT-02",
+      "name": "Fragmented Explicit Production & Bad ACK Retransmit",
+      "class": "CXprtLyrTest",
+      "rva": "0x1012e0",
+      "va": "0x005012e0",
+      "trigger_condition": "Tests 1..14: Read long attribute (e.g., 0x01/1/7 Product Name > 7 bytes). Host sends wrong ACK count [81 C3 00] then [81 C0 00].",
+      "stc_prerequisites": "STC Frag Impl Explicit Frag = Yes, Ack Timeout = 1000ms.",
+      "can_frames": {
+        "request": "Host -> DUT: MsgID 4 [01 0E 01 01 07]; then ACK [81 C3 00] -> wait 1010ms -> [81 C0 00]",
+        "response": "DUT -> Host: MsgID 3 [81 00 8E ...]; retransmit frag 0 after [81 C3 00]/1000ms; frag 1 [81 41 ...]",
+        "timing_ms": "1000ms ACK timeout (tester waits 1010ms)"
+      },
+      "expected_status": "Retransmit frag 0 on bad ACK count or timeout; abort on ACK status != 0",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-9.3, Table 2-9.5", "DeviceNet_PCTS §2.0.2 pp.13-20", "GT-2000-D.log L62-99"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-04"]
+    },
+    {
+      "id": "XPRT-03",
+      "name": "Fragmented Explicit Consumption & Overflow / Sequence Errors",
+      "class": "CXprtLyrTest",
+      "rva": "0x0ffed0",
+      "va": "0x004ffed0",
+      "trigger_condition": "Tests 15..28.2: Host sends malformed fragments (middle/final as 1st, count!=0 on 1st, dup middle/final, interrupting unfrag, >buffer overflow).",
+      "stc_prerequisites": "STC Frag Impl Explicit Frag = Yes, buffer size declared (e.g., 64B).",
+      "can_frames": {
+        "request": "Host -> DUT: MsgID 4 [81 40/80/01 ...]; valid multi-frag > EXP_CAP",
+        "response": "0x7FF on invalid 1st/seq/interrupting frame; ACK [80|src, C0|cnt, 00] on valid/dup; [80|src, C0|cnt, 01] (TooMuchData) on overflow",
+        "timing_ms": "Immediate ACK per fragment"
+      },
+      "expected_status": "ACK status 0x00 valid/dup; 0x01 TooMuchData on overflow; 0x7FF invalid",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-9.3, Table 2-9.6", "DeviceNet_PCTS §2.0.2", "ReleaseNotes CT31.2 p.1"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-04"]
+    },
+    {
+      "id": "XPRT-04",
+      "name": "Fragmented I/O Production & Consumption",
+      "class": "CXprtLyrTest",
+      "rva": "0x100d60",
+      "va": "0x00500d60",
+      "trigger_condition": "Tests 31..39: Poll/I/O > 8 bytes (e.g., EMFC Assembly 18 = 14B, Assembly 23 = 13B); single/multi-frag, 0x3F count, 0-len Idle, Too Much I/O.",
+      "stc_prerequisites": "STC Frag Impl I/O Frag = Yes, IO_CAP >= 16.",
+      "can_frames": {
+        "request": "Host -> DUT: Poll MsgID 5 (0B Idle, valid Run, or >Consumed_size Too Much I/O)",
+        "response": "DUT -> Host: 0x3C0|mac [00..7B], [41..], [82..]; 0x7FF on Too Much I/O",
+        "timing_ms": "Within Poll EPR"
+      },
+      "expected_status": "Snapshot coherent multi-frag I/O; 0x7FF on Too Much I/O",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-9.2", "DeviceNet_PCTS §2.0.2 pp.18-20"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-03", "GAP-04"]
+    },
+    {
+      "id": "G2SRVR-01",
+      "name": "Group 2 Server Ignore/Respond I/O & Concurrent EM+Poll",
+      "class": "CG2SrvrTest",
+      "rva": "0x061c70",
+      "va": "0x00461c70",
+      "trigger_condition": "Test 1 (unconfigured ignore I/O), Test 2 (10x Run/Run/Idle), CT31.3 Test 3 (separate & combined Explicit+Poll alloc, EPR=100ms, 10x Run Poll + Explicit GAS(0x01/1/1 & 2) + sleep 2*EPR).",
+      "stc_prerequisites": "STC MsgGrp Imp = Group 2 Only Server; Poll supported.",
+      "can_frames": {
+        "request": "0x400|(mac<<3)|6 Allocate [01 4B 03 01 03|01 src]; 0x400|(mac<<3)|5 Poll; 0x400|(mac<<3)|4 GAS(0x01/1/1,2)",
+        "response": "0x3C0|mac Poll Resp + 0x400|(mac<<3)|3 Explicit Resp without drops or corruption; 0x7FF on Poll release after Explicit parent close",
+        "timing_ms": "EPR=100ms, sleep 200ms (2*EPR)"
+      },
+      "expected_status": "Zero interference between Explicit and Poll; clean parent-child teardown",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §3-5, §3-11, §3-14, §3-15", "DeviceNet_PCTS §2.0.5 pp.23-24", "ReleaseNotes CT31.3 p.1"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-04"]
+    },
+    {
+      "id": "UCMM-01",
+      "name": "Group 3 UCMM Probe & Group 2 Only Fallback",
+      "class": "CUCMMTest",
+      "rva": "0x094fc0",
+      "va": "0x00494fc0",
+      "trigger_condition": "Start of test session and CUCMMTest: Host sends Group 3 MsgID 6 UCMM Open probe 2x @ 1000ms.",
+      "stc_prerequisites": "STC Net Behavi = Group 2 Only Server.",
+      "can_frames": {
+        "request": "Host -> DUT: 0x780|src_mac [dut_mac, 0x4B, format, 0x30] x2 @ 1000ms",
+        "response": "Group 2 Only DUT: 0x7FF (silent ignore); CT logs 'No UCMM, Trying Predefined M/S Connection Set' and allocates via Group 2 MsgID 6",
+        "timing_ms": "2 x 1000ms UCMM probe timeout"
+      },
+      "expected_status": "0x7FF on 0x780..0x7BF for Group 2 Only DUT",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §2-7.2, Table 2-7.4, §3-3", "DeviceNet_PCTS §2.0.6 pp.25-27", "GT-1000-D.log L37-45"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-05"]
+    },
+    {
+      "id": "PROF-01",
+      "name": "EMFC (0x27) Profile Discovery & Prohibited Classes",
+      "class": "CProfileTest",
+      "rva": "0x0aedb0",
+      "va": "0x004aedb0",
+      "trigger_condition": "Profile Verification enabled (500K2 run): scans class IDs 0..0xFF (or 0xFFFF) via GAS(class, 1, 0/1) + up to 50 random attrs.",
+      "stc_prerequisites": "STC DevProfile = 39 (Enhanced Mass Flow Controller); dpo.dat line 42.",
+      "can_frames": {
+        "request": "Host -> DUT: GAS(class_id, 1, 0), GAS(class_id, 1, 1), random attrs 0..0xFF",
+        "response": "0x8E or CIP error != {0x00,0x05,0x16,0xFF} marks class present; 0x06 Connection Manager & 0x2E Selection & {0x12,0x1F,0x22,0x38,0x41} MUST return 0x05/0x16",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Discovered classes exactly match STC & dpo.dat Profile 039 (mandatory 0x01,0x02,0x04,0x30..0x34 + 0x03,0x05)",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §6-39", "dpo.dat line 42", "DeviceNet Vol 3 §6-2"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-09", "GAP-10"]
+    },
+    {
+      "id": "ID-01",
+      "name": "Identity Object Attrs 1..7, GAA, Find_Next & Unused Services",
+      "class": "CIdObjTest",
+      "rva": "0x064080",
+      "va": "0x00464080",
+      "trigger_condition": "Class 0 Attrs 1..7 & Inst 1 Attrs 1..7 (VID, DeviceType=0x27, ProdCode, MajRev 1..127, MinRev, Status, Serial!=0 && !=0xFFFFFFFF, ProdName), GAA, Find_Next.",
+      "stc_prerequisites": "STC [<01>] IAG 1..7 & IAL matching firmware Identity.",
+      "can_frames": {
+        "request": "GAS(0x01, 0/1, 1..7); GAA(0x01, 1); Find_Next(0x01, 0)",
+        "response": "DeviceType=0x0027 (EMFC); VID=0x0715; exact GAA layout; no reserved extended status bits",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Exact match to STC IAL and Vol 1 §5A-2",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-2.2..2.4", "CIP_PCTS §4.0.1 p.30, §4.1 pp.31-38"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-10"]
+    },
+    {
+      "id": "ID-02",
+      "name": "Identity Reset (0/1/2) & 3s EM Stop After 0x85 TX Confirm",
+      "class": "CIdObjTest",
+      "rva": "0x063370",
+      "va": "0x00463370",
+      "trigger_condition": "Reset service 0x05 with param 0 (PowerCycle), 1 (FactoryDefaults), 2 (invalid if unsupported). Polls GAS(0x01/1/1) every 5ms after 0x85 reply.",
+      "stc_prerequisites": "500K1 Developer Mode Type 1 Reset + Conformance Mode Type 0 Reset.",
+      "can_frames": {
+        "request": "Host -> DUT: MsgID 4 [src, 0x05, 0x01, 0x01, 0x00|0x01|0x02]; then 5ms poll GAS(0x01/1/1)",
+        "response": "DUT sends [src, 0x85] on wire FIRST, stops responding to EM within < 3300ms (0xCE4), then sends DupMAC; param 2 -> 0x20 (or 0x15 if >1B)",
+        "timing_ms": "< 3300ms (0xCE4 ticks) from 0x85 TX to EM silence + DupMAC"
+      },
+      "expected_status": "0x85 sent before reset; Type 1 restores NV defaults; EM stops < 3.3s",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-2.4", "Vol 3 §5-3", "CIP_PCTS §4.1", "Protocol Test Proc Table 8.1"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-05"]
+    },
+    {
+      "id": "MR-01",
+      "name": "Message Router Object_List & Exact GAA Length",
+      "class": "CMRObjTest",
+      "rva": "0x0746b0",
+      "va": "0x004746b0",
+      "trigger_condition": "Reads 0x02 Class 0, Inst 1 Attr 1 (Object_List) and Attr 2 (Number_Available), plus Get_Attributes_All.",
+      "stc_prerequisites": "STC [<02>]; Object_List must match implemented classes.",
+      "can_frames": {
+        "request": "GAS(0x02, 1, 1); GAS(0x02, 1, 2); GAA(0x02, 0/1)",
+        "response": "[count: u16, class_ids: u16*count]; exact GAA byte count with no extra/missing bytes",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Success; exact match to implemented classes",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-3", "CIP_PCTS §4.2 pp.39-47"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-10"]
+    },
+    {
+      "id": "DN-01",
+      "name": "DeviceNet 0x03 Invalid Attrs (5.1..5.3) & Group 2 Unconnected Port (5.4)",
+      "class": "CDNObjTest",
+      "rva": "0x04d590",
+      "va": "0x0044d590",
+      "trigger_condition": "5.1 Set MAC=0x6F; 5.2 Set Baud=5; 5.3 Set BOI=2; 5.4 Sweep svc 0x00..0xFF on MsgID 6 (Class 3 Inst 1).",
+      "stc_prerequisites": "STC [<03>] & MsgGrp Imp = Group 2 Only Server.",
+      "can_frames": {
+        "request": "Host -> DUT: MsgID 6 [src, 0x00..0xFF, 0x03, 0x01]; SAS(0x03/1/1, 0x6F), SAS(0x03/1/2, 5), SAS(0x03/1/3, 2)",
+        "response": "5.1..5.3 -> 0x09 (or 0x0E if RO); 5.4 Group 2 Only -> 0x94 0x02 0x03 (Resource_Unavailable) for non-0x4B/0x4C <=0x7F, 0x7FF for >0x7F",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Strict MsgID 6 filtering and error codes",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §3-5.2, §5-4", "DeviceNet_PCTS §3.0 pp.28-44"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-01", "GAP-02"]
+    },
+    {
+      "id": "DN-02",
+      "name": "DeviceNet 0x03 Alloc/Release Errors & Timeout Ownership (6.4..6.21)",
+      "class": "CDNObjTest",
+      "rva": "0x04c119",
+      "va": "0x0044c119",
+      "trigger_condition": "6.5 Alloc choice=0; 6.9/6.10 unsupported choice; re-alloc same/alt master; 6.18 Poll after COS; 6.21 10s EM ownership release.",
+      "stc_prerequisites": "STC [<03>] & MsgGrp Imp.",
+      "can_frames": {
+        "request": "MsgID 6 [src, 0x4B, 0x03, 0x01, choice, alloc_mac]; wait 10s after Explicit timeout (6.21)",
+        "response": "choice=0 -> 94 09 02; unsupported -> 94 02 02; re-alloc -> 94 0B 02; alt MAC -> 94 0C 01; 6.21 releases ownership after timeout",
+        "timing_ms": "10s (10,000ms) timeout ownership release check in 6.21"
+      },
+      "expected_status": "Exact Group 2 Extended Status codes and ownership lifecycle",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §3-5.2, §3-14, §5-4", "DeviceNet_PCTS §3.0"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-02", "GAP-04"]
+    },
+    {
+      "id": "DN-03",
+      "name": "DeviceNet 0x03 Attrs 6..9 Hardware Switch Test (7.1) & NS LED (7.2)",
+      "class": "CDNObjTest",
+      "rva": "0x051770",
+      "va": "0x00451770",
+      "trigger_condition": "Developer Mode 500K3 Switch Test: tests addresses 0, 21, 42, 63, and >63; checks Attrs 6..9; 7.2 tests NS LED across 6 state transitions.",
+      "stc_prerequisites": "0x0502dd..0x05035e: Attrs 6..9 REQUIRED if switches can differ from online MAC/Baud; PC MAC != {0,21,42,63}.",
+      "can_frames": {
+        "request": "GAS(0x03, 1, 6/7/8/9) after switch moves to 0, 21, 42, 63 and >63",
+        "response": "Attr 6/7 changed flags, Attr 8/9 switch values; switch >63 without SW-settable MAC -> Communication Fault (solid red NS LED)",
+        "timing_ms": "5s switch settle window per Protocol Test Proc §6.3.4"
+      },
+      "expected_status": "Accurate Attrs 6..9 and Communication Fault on >63 invalid switch",
+      "spec_clauses": ["Vol 3 Ed. 1.16 §5-4.2, Ch. 9 Table 9-2.2", "DeviceNet_PCTS §3.0", "Protocol Test Proc §6.3.4", "GT-1000-D.log L48-132, L364-1291"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-02"]
+    },
+    {
+      "id": "ASM-01",
+      "name": "Assembly 0x04 Class 0, Attr 3/4 Size Sync, Profile Map & Poll Default Paths",
+      "class": "CAsmObjTest",
+      "rva": "0x01eac0",
+      "va": "0x0041eac0",
+      "trigger_condition": "Verifies Class 0 Attrs 1..3, every STC-listed Assembly Attr 3 length == Attr 4 Size (0x01eb32..0x01ef7f), EMFC (DevProfile=0x27) sizing & I/O table via switch 0x01b8bf case 18 (0x01bdaf..0x01bee0, 0x01be41 allowing Output 7,8,19,20) and switch 0x01df1a case 14 (0x01dfc2..0x01e02b), RO input Assemblies; Poll 0x05/2/14 (0x01f065) & 0x05/2/16 (0x01f13d/0x01f146) are gated at 0x01f033 on DevProfile=0x1A (MFC) only.",
+      "stc_prerequisites": "STC [<04a>] Input & [<04b>] Output lists; DevProfile = 39 (0x27, EMFC) requires 2,14,21,23 always and 6,7,8,18,19,20 in INT mode ([esi+0x39c]==0); note 0x01c284 belongs to DevProfile=0x20 (case 13), not EMFC.",
+      "can_frames": {
+        "request": "GAS(0x04, 0, 1..3); GAS(0x04, inst, 3 & 4); SAS(0x04, input_inst, 3, ...); GAS(0x05, 2, 14); GAS(0x05, 2, 16)",
+        "response": "Exact EMFC byte sizes {2:3, 6:8, 7:2, 8:3, 14:5, 18:14, 19:4, 20:5, 21:7, 23:13} (0x01be41 allows Output 7,8,19,20); Input SET -> 0x0E; Poll Input 2/6 & Output 7 remain recommended CIP Poll defaults (0x01f05c..0x01f1c1 executes for DevProfile=0x1A MFC only)",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Zero size mismatch; INT/REAL conflict -> 0x0C",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-5, §6-39.7..8", "CIP_PCTS §4.3 pp.48-55", "DNetCT RVAs 0x01bdaf, 0x01be41, 0x01dfc2, 0x01f033, 0x01f065, 0x01f146"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-03", "GAP-10"]
+    },
+    {
+      "id": "CXN-01",
+      "name": "Connection 0x05 States, EPR Rounding, PIT<=EPR, WTA & Reset/Apply Gate",
+      "class": "CCxnObjTest",
+      "rva": "0x048a70",
+      "va": "0x00448a70",
+      "trigger_condition": "Phase 1 (EM Cxn), Phase 2 (I/O Cxn 2.1..2.27: non-existent 0x16, Configuring->Established on EPR, EPR round-up, 4*EPR WDT, WTA Attr 12, PIT<=EPR across Configuring/Established and SET(Attr 9)), Phase 3 (Class).",
+      "stc_prerequisites": "STC [<05a>]/[<05b>]; Reset(0x05) & Apply(0x0D) in CSP/ISP must match device implementation (0x046576).",
+      "can_frames": {
+        "request": "GAS/SAS(0x05, 1..5, attrs 1..17); Reset(0x05); Apply(0x0D)",
+        "response": "Unallocated inst -> 0x16; EPR rounded UP; WTA 0/1/2 (I/O) & 1/3 (EM) guarded in Configuring; PIT<=EPR enforced in Configuring & Established; Apply/Reset -> 0x08 if omitted from STC",
+        "timing_ms": "4*EPR WDT; 10s (10,000ms) EM pre-consumption timer"
+      },
+      "expected_status": "Exact Connection state machine & STC alignment",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §3-4", "Vol 3 Ed. 1.16 §3-5..3-13", "CIP_PCTS §4.4 pp.56-73"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-03"]
+    },
+    {
+      "id": "ACK-01",
+      "name": "Acknowledge Handler 0x2B Timer (16ms), Retry Limit & Invalid ACK",
+      "class": "CAckObjTest",
+      "rva": "0x009e80",
+      "va": "0x00409e80",
+      "trigger_condition": "Optional: executed only when COS/Cyclic Acknowledged (0x10/0x20) is declared in STC.",
+      "stc_prerequisites": "STC [<43>] / COS Ack.",
+      "can_frames": {
+        "request": "GAS/SAS(0x2B, 1, 1..7); COS Ack 0x400|(mac<<3)|2 with invalid length Consumed+1 then valid length",
+        "response": "Default Ack_Timer=16ms (rounded up); invalid ACK ignored -> retry after Ack_Timer; RO attrs 3,6,7 -> 0x0E",
+        "timing_ms": "16ms default Ack_Timer; PIT <= EPR"
+      },
+      "expected_status": "Exact retry and Ack_Timer behavior if COS Ack enabled",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5-31", "CIP_PCTS §4.29 pp.232-240", "ReleaseNotes CT31.3 p.1"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-04"]
+    },
+    {
+      "id": "SDS-01",
+      "name": "0x30 Supervisor Device Type ('EMFC'/'EMFM') & Semiconductor Rev ('E54-0997')",
+      "class": "CSDSObjTest",
+      "rva": "0x0c6623",
+      "va": "0x004c6623",
+      "trigger_condition": "Checks 0x30/1/3 (Device Type) == 'EMFC' or 'EMFM' (5B length-prefixed) and 0x30/1/4 == 'E54-0997'; checks string Attrs 3..10 lengths & printable ASCII.",
+      "stc_prerequisites": "STC DevProfile = 39; [<48a>] Attrs 3..10.",
+      "can_frames": {
+        "request": "GAS(0x30, 1, 3..10)",
+        "response": "Attr 3 = [0x04, 'E','M','F','C']; Attr 4 = [0x08, 'E','5','4','-','0','9','9','7']; Attr 8 HW Rev RO (0x0E on SET)",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Success; Attr 3..14 RO (including Attr 8)",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-35.3, §6-39.9.1", "CIP_PCTS §4.33 pp.257-269"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-06", "GAP-10"]
+    },
+    {
+      "id": "SDS-02",
+      "name": "0x30 Supervisor Services (0x05,0x06,0x07,0x4B,0x4C,0x4E) & Exception Detail",
+      "class": "CSDSObjTest",
+      "rva": "0x0c3c50",
+      "va": "0x004c3c50",
+      "trigger_condition": "vtable[20] (0x0c3c50) dispatches 0x0c6e30 (Reset 0x05, Start 0x06, Stop 0x07, Abort 0x4B, Recover 0x4C), 0x0c5020 Exception Detail (0x0c6fd0/0x0c70d0), and 0x0c43c0 INT/REAL switch; vtable[19] (0x0c4e90) sets Attrs 15/16=0xFE and runs Perform_Diagnostics (0x4E, TestID 1..127 -> 0x20/0x03).",
+      "stc_prerequisites": "STC [<48a>] IS bits for 0x05,0x06,0x07,0x4B,0x4C,0x4E.",
+      "can_frames": {
+        "request": "Services 0x05/0x06/0x07/0x4B/0x4C (0B), 0x4E [1..0x7F] -> 0x30/1; GAS(0x30/1/12,13,14)",
+        "response": "0x4E(1..127)->0x20; Attr 13/14 EMFC Common=2B ([0]&0xA0==0, [1]&0x82==0), Device=2B, Mfg<=1B; SelfTesting polls 0x30/1/11 up to 5x2000ms (0x0c3fc0)",
+        "timing_ms": "Up to 5 x 2000ms SelfTesting poll"
+      },
+      "expected_status": "Standard CIP Vol 1 §5A-35.4 opcodes & EMFC exception detail",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-35.4, §6-39 Table 6-39.10", "CIP_PCTS §4.33", "DNetCT RVAs 0x0c3c50, 0x0c4e90, 0x0c6e30, 0x0c5020, 0x0c43c0"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-06", "GAP-10"]
+    },
+    {
+      "id": "SAS-01",
+      "name": "0x31 Sensor Multi-Instance (1..3), Subclass 01, Units & Attr 35",
+      "class": "CSASObjTest",
+      "rva": "0x0c1930",
+      "va": "0x004c1930",
+      "trigger_condition": "Probes 0x31 Insts 1 (Flow, Attr 99=1), 2 (Pressure, no Attr 99), 3 (Temp, no Attr 99); checks EMFC unit codes (0x0bfb50) & Attr 35 UINT type 6.",
+      "stc_prerequisites": "STC [<49b>] Inst 1 (Attr 99=1) & [<49a>] Insts 2,3 (Attr 99=0).",
+      "can_frames": {
+        "request": "GAS(0x31, 1..3, 3,4,6,35,99); SAS(0x31, inst, 3/4/35, invalid)",
+        "response": "Inst 1 units {0x1001,0x1400}, Inst 2 {0x1001,0x1300}, Inst 3 {0x1001,0x1200..0x1207}; Attr 35 UINT (2B); invalid Attr 3/4 -> 0x09",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Exact multi-instance layout, Subclass 01 on Flow only, UINT Attr 35",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-36, §6-39.9.2..3", "CIP_PCTS §4.34 pp.270-281", "ReleaseNotes CT31 p.2"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-07"]
+    },
+    {
+      "id": "SAS-02",
+      "name": "0x31 Sensor Zero_Adjust (0x4B) & Gain_Adjust (0x4C)",
+      "class": "CSASObjTest",
+      "rva": "0x0c29a0",
+      "va": "0x004c29a0",
+      "trigger_condition": "vtable[19] sends 0x4B/0x4C with 5B (-> 0x15 Too_Much_Data); 0x0c29a0 sends 0x4B with 0B, then 0x4B & 0x4C with 0-value matching Data_Type (2B INT / 4B REAL).",
+      "stc_prerequisites": "STC [<49b>]/[<49a>] IS for 0x4B, 0x4C.",
+      "can_frames": {
+        "request": "0x4B [] or [0x00,0x00] / [0,0,0,0]; 0x4C [0x00,0x00] / [0,0,0,0]; 0x4B/0x4C [5 bytes]",
+        "response": "Explicit 0xCB / 0xCC success reply on valid call; 0x15 Too_Much_Data on 5B",
+        "timing_ms": "Explicit response required (must not silently drop)"
+      },
+      "expected_status": "Explicit reply sent; 0x15 on 5B",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-36.4", "CIP_PCTS §4.34"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-07"]
+    },
+    {
+      "id": "SAA-01",
+      "name": "0x32 Actuator Invalid Values & State Conflict (0x0C)",
+      "class": "CSAAObjTest",
+      "rva": "0x0b98a0",
+      "va": "0x004b98a0",
+      "trigger_condition": "Sets invalid Attrs 4, 8, 9, 21 -> 0x09; sets Attrs 5, 6 in conflicting Supervisor state -> allows 0x0C (Object_State_Conflict).",
+      "stc_prerequisites": "STC [<50a>] Inst 1; Data_Type 0xC3/0xCA.",
+      "can_frames": {
+        "request": "SAS(0x32, 1, 8/9=0xFE); SAS(0x32, 1, 21=4..50); SAS(0x32, 1, 5/6) in Executing/Fault",
+        "response": "0x09 on invalid attr values; 0x0C when state conflicts",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Matches GT-2000-D-0X27.log zero-error run",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-37, §6-39.9.4", "CIP_PCTS §4.35 pp.282-288", "GT-2000-D-0X27.log"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-08"]
+    },
+    {
+      "id": "SSC-01",
+      "name": "0x33 Controller Attr 8/9 Prohibition, Attr 7 PV & State Conflict",
+      "class": "CSSCObjTest",
+      "rva": "0x0d56c9",
+      "va": "0x004d56c9",
+      "trigger_condition": "STC check at 0x0d57a8 (0x3ba3d8): Attrs 8 & 9 forbidden on network in EMFC; vtable[19] (0x0d51b0) tests invalid writes on Attrs 11,12,17,3,4 and (when [esi+0x3f0]==1) Attr 96 (not Attr 95); vtable[20] (0x0d4ea0) sets word [ebp-8]=0x0803 and tests 0x0C on BOTH Attr 3 and Attr 8 when 0x30/1/11 == 4 (Executing).",
+      "stc_prerequisites": "STC [<51a>] IAG/IAS indices 7 (Attr 8) and 8 (Attr 9) MUST be blank.",
+      "can_frames": {
+        "request": "GAS(0x33, 1, 7,8,9); SAS(0x33, 1, 3, 0xC3) (and Attr 8 if enabled) while 0x30/1/11 == 4 (Executing)",
+        "response": "Attr 7 returns PV (INT/REAL); Attr 8/9 return 0x14 (Attribute_Not_Supported); Attr 3 (& Attr 8 if enabled) SET in Executing -> 0x0C",
+        "timing_ms": "Standard explicit timing"
+      },
+      "expected_status": "Attr 8/9 unsupported; Attr 7 PV supported; state conflict 0x0C enforced",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-38, §6-39.9.5 Table 6-39.14", "CIP_PCTS §4.36 pp.289-298", "DNetCT RVA 0x3ba3d8, 0x0d51b0, 0x0d4ea0"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-08"]
+    },
+    {
+      "id": "SGC-01",
+      "name": "0x34 Gas Calibration 0x4B Get_All_Instances (6B Records) & Multi-Instance",
+      "class": "CSGCObjTest",
+      "rva": "0x0d3970",
+      "va": "0x004d3970",
+      "trigger_condition": "Sends 0x4B to (0x34, 0) with 0B; iterates count x 6B records and cross-checks GAS(0x34, inst, 3) & GAS(0x34, inst, 4) & GAS(0x31, sensor, 6).",
+      "stc_prerequisites": "STC [<52b>] CS index 1 (0x4B, 0x0e715d), instances 1..N (e.g., 1..5 for h06); attr-name assignments at 0x0e7192.",
+      "can_frames": {
+        "request": "Host -> DUT: [src, 0x4B, 0x34, 0x00]",
+        "response": "[src, 0xCB, count_lo, count_hi, N x (inst:u16, gas_std:u16, sensor_inst:u16)] (e.g. 2 + 6*5 = 32B for 5 instances)",
+        "timing_ms": "Fragmented explicit if > 7B response"
+      },
+      "expected_status": "Exact 2 + 6*N LE format; Attr 3=GasStd (RO UINT), Attr 4=ValidSensor (RO UINT), Attr 5=SHORT_STRING, Attrs 6..10,95,96,99",
+      "spec_clauses": ["Vol 1 Ed. 3.37 §5A-39", "CIP_PCTS §4.37 pp.299-307", "DNetCT RVAs 0x0d3970, 0x0e715d, 0x0e7192"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-09"]
+    },
+    {
+      "id": "STC-01",
+      "name": "CStcData Schema, Profile 039, Attr 27/30 & Switch/Connection Gates",
+      "class": "CStcData",
+      "rva": "0x0e43e0",
+      "va": "0x004e43e0",
+      "trigger_condition": "Loading/validating .stc file before test execution (relation validator 0x0e43e0..0x0e44d7; pipe check 0x0e44e0..0x0e4517).",
+      "stc_prerequisites": "StcRev Data |1.26|CT31.4-DN|...; matching dpo.dat and VID.dat.",
+      "can_frames": {
+        "request": "Host GUI/CLI validation prior to bus traffic",
+        "response": "Rejects Attr 27+30 together (0x0e444d/0x0e4453), rejects '|' (0x0e450a), requires 0x03 Attrs 6..9 if switches can differ (0x0502dd), enforces 0x33 Attr 8/9 off (0x3ba3d8)",
+        "timing_ms": "Offline pre-flight"
+      },
+      "expected_status": "Clean STC validation with 0 errors",
+      "spec_clauses": ["User Manual pp.51-54", "Protocol Test Proc §5 pp.8-11", "DNetCT RVAs 0x0e43e0, 0x0e4453, 0x0502dd, 0x046576"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-12"]
+    },
+    {
+      "id": "CFG-01",
+      "name": "CRunTestsCfg MacID!=63 Rule, CLI .cfg Keys & 5-Run Matrix",
+      "class": "CRunTestsCfg",
+      "rva": "0x0b7c6a",
+      "va": "0x004b7c6a",
+      "trigger_condition": "Running DNetCT GUI or CLI (`DNetCT <Configure File>`).",
+      "stc_prerequisites": "MacID != 63 for 125K/250K/500K2 Conformance Mode runs; Table 8.1 5-run coverage.",
+      "can_frames": {
+        "request": "CLI .cfg keys parsed at 0x03b0a0..0x03b55f & 0x03b570..0x03be9c (key loop 0x03b6a9..0x03bd77: STC FILE, HOST IP, POWER OFF/ON COMMAND, RUN TYPE1/2 RESET, TEST OBJECT CODE, TEST PROFILE, etc.)",
+        "response": "Warns/fails conformance if MacID==63 (0x0b7c77); iterates 68-entry object table 0x86db20..0x86dd40",
+        "timing_ms": "Per-run baud matrix"
+      },
+      "expected_status": "Zero errors across 500K1, 125K, 250K, 500K2, 500K3",
+      "spec_clauses": ["Protocol Test Proc Table 8.1 p.21", "User Manual pp.99-108", "DNetCT RVAs 0x0b7c6a, 0x03b0c4"],
+      "observation_type": "direct_observation",
+      "gap_ids": ["GAP-12"]
+    }
+  ],
+  "stc_eds_cfg_rules": {
+    "dpo_profile_039": "039|Enhanced Mass Flow Controller|001|002|-03|004|-05|-06|-15|-16|-43|048|049|050|051|052|-55|-241|-242|-243|-244|-245|-246|",
+    "cli_cfg_keys": [
+      "TEST STANDARD", "TEST SAFETY", "RUN AUDIT", "SAFETY FORMAT", "SAFETY TEST", "SAFETY CONFIG",
+      "STC FILE", "HOST IP", "POWER OFF COMMAND", "POWER ON COMMAND",
+      "WAIT TIME SECONDS BETWEEN OFF AND ON", "RUN TYPE1/2 RESET", "TEST OBJECT CODE",
+      "TEST PROFILE", "TEST ENCAPSULATION", "POWER CONTROL TEST"
+    ],
+    "five_run_matrix": [
+      { "run_id": "500K1", "baud_kbps": 500, "mode": "Developer Mode", "scope": "Identity Object + Type 1 Reset", "mac_rule": "DUT configured per Table 3.1" },
+      { "run_id": "125K", "baud_kbps": 125, "mode": "Conformance Mode", "scope": "Full Standard Tests", "mac_rule": "MacID != 63" },
+      { "run_id": "250K", "baud_kbps": 250, "mode": "Conformance Mode", "scope": "Full Standard Tests", "mac_rule": "MacID != 63" },
+      { "run_id": "500K2", "baud_kbps": 500, "mode": "Conformance Mode", "scope": "Full Standard Tests + Profile Verification", "mac_rule": "MacID != 63" },
+      { "run_id": "500K3", "baud_kbps": 500, "mode": "Developer Mode", "scope": "DeviceNet Object Switch Test (0,21,42,63,>63)", "mac_rule": "PC MAC not in {0,21,42,63}" }
+    ]
+  },
+  "gap_matrix": [
+    {
+      "id": "GAP-01",
+      "area": ">0x7F Explicit Service Drop",
+      "requirement": "CT31.4 CCommonObjTest::UnusedServices (0x099e98): drop svc > 0x7F with no reply (0x7FF).",
+      "devicenet_rs_locations": [
+        "crates/devicenet-device/src/lib.rs:1123",
+        "crates/devicenet-device/src/lib.rs:1166",
+        "crates/devicenet-device/src/lib.rs:1268-1274",
+        "crates/devicenet-device/src/lib.rs:1620"
+      ],
+      "devicenet_rs_status": "PASS (implemented; needs CT31.4 catalog regression)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:783-844",
+        "APP/ucp_devicenet.c:859-880"
+      ],
+      "firmware_status": "FAIL (replies 0x94 08/16 on svc > 0x7F)",
+      "severity": "P0",
+      "target_milestone": "M3, M4",
+      "action_required": "Add CT31.4 regression in devicenet-rs (M3); replace ucp_devicenet.c with devicenet-ffi in h06 (M4)."
+    },
+    {
+      "id": "GAP-02",
+      "area": "0x03 DeviceNet Attrs 6..=9, MsgID 6 & Switch >63 Fault",
+      "requirement": "CDNObjTest 0x0502dd..0x05035e requires Attrs 6..=9 if switches can differ; 0x051f35 requires fault on switch >63; 5.4 expects 94 02 03 on invalid MsgID 6.",
+      "devicenet_rs_locations": [
+        "crates/devicenet-device/src/lib.rs:785-809",
+        "crates/devicenet-device/src/lib.rs:1117-1133"
+      ],
+      "devicenet_rs_status": "PARTIAL (MsgID 6 compliant; Attrs 6..=9 missing unless custom dictionary override, not exposed in FFI)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:2149-2169",
+        "APP/ucp_devicenet.c:2404-2423",
+        "BSP/drv_address.c:137-146"
+      ],
+      "firmware_status": "FAIL (drv_address.c clamps >0x3F to 0; ucp_devicenet.c MsgID 6 skips header/class/inst checks)",
+      "severity": "P1",
+      "target_milestone": "M3, M4",
+      "action_required": "Expose DeviceNet switch attrs 6..=9 & invalid switch fault hook in devicenet-device/devicenet-ffi (M3); update drv_address.c & port in h06 (M4)."
+    },
+    {
+      "id": "GAP-03",
+      "area": "0x04 Assembly & 0x05 Connection Edge Cases",
+      "requirement": "CCxnObjTest (0x048a70, 0x046576): WTA Attr 12 guarded in Configuring; EPR rounded UP; PIT<=EPR enforced in Configuring & Established/SET(Attr 9); Reset(0x05)/Apply(0x0D) match STC; EMFC 0x27 sizing/IO (0x01bdaf..0x01bee0, 0x01be41, 0x01dfc2..0x01e02b); recommended Poll defaults Input 2/6 & Output 7 (0x01f05c..0x01f1c1 gated by 0x01f033 on DevProfile=0x1A MFC only).",
+      "devicenet_rs_locations": [
+        "crates/devicenet-device/src/predefined.rs:1224-1238",
+        "crates/devicenet-device/src/predefined.rs:1465-1476",
+        "crates/devicenet-device/src/predefined.rs:1482-1486",
+        "crates/devicenet-device/src/predefined.rs:1489-1499",
+        "crates/cip-semiconductor-objects/src/profile.rs:266-323"
+      ],
+      "devicenet_rs_status": "PARTIAL (Assembly clean; predefined.rs:1482 allows WTA SET outside Configuring; :1465-1476 & :1489-1499 enforce PIT<=EPR only on SET(Attr 17) in Established, not in Configuring or when SET(Attr 9) lowers EPR below PIT; Reset/Apply return 0x08)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:230-231",
+        "APP/ucp_devicenet.c:591-602",
+        "APP/ucp_devicenet.c:896",
+        "APP/ucp_devicenet.c:1105"
+      ],
+      "firmware_status": "FAIL (Assembly service_num=0, dup attr 0x01, EPR floor(), Poll unconditionally sets Established)",
+      "severity": "P1",
+      "target_milestone": "M3, M4, M5",
+      "action_required": "Guard WTA/EPR/PIT state transitions in predefined.rs (M3); replace ucp_devicenet.c (M4); disable Connection Reset/Apply in .stc (M5)."
+    },
+    {
+      "id": "GAP-04",
+      "area": "Group 2 Only Explicit+Poll Concurrency & 0x2B Ack Handler",
+      "requirement": "CG2SrvrTest Test 3 (0x061c70): concurrent Explicit+Poll; CAckObjTest (0x009e80): 16ms default Ack_Timer & retry limit.",
+      "devicenet_rs_locations": [
+        "crates/devicenet-device/src/lib.rs:1027-1037",
+        "crates/devicenet-device/src/lib.rs:1126-1133",
+        "crates/devicenet-ffi/src/device.rs:32-33"
+      ],
+      "devicenet_rs_status": "PASS (independent ports + ReceiveBusy backpressure + 0x2B implemented)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:783-844",
+        "APP/ucp_devicenet.c:938-964",
+        "APP/ucp_devicenet.c:2379-2428"
+      ],
+      "firmware_status": "FAIL (shared global RX buffer across MsgID 4/6, blocking TX loop, no 0x2B)",
+      "severity": "P1",
+      "target_milestone": "M4",
+      "action_required": "Replace ucp_devicenet.c with devicenet-ffi and preserve RX frame on DN_BUSY in devicenet_port."
+    },
+    {
+      "id": "GAP-05",
+      "area": "Dup MAC Power Cycle, BOI/Bus-Off, CAN Filters & Reset TX Confirm",
+      "requirement": "CDupMacTest (0x057de4), CDNObjTest 5.3/6.3, CIdObjTest 0x063370 (<3.3s after 0x85 TX), Group 1/2/3/4 CAN reception.",
+      "devicenet_rs_locations": [
+        "crates/devicenet-core/src/network.rs:97-176",
+        "crates/devicenet-device/src/lib.rs:767-784",
+        "crates/devicenet-device/src/lib.rs:888-900",
+        "crates/devicenet-device/src/lib.rs:955-964"
+      ],
+      "devicenet_rs_status": "PASS (Dup MAC, BOI, Bus-Off counter, TX-confirmed Reset implemented)",
+      "firmware_locations": [
+        "BSP/drv_can.c:332-399",
+        "BSP/drv_can.c:534-631",
+        "MainBoard_DNET/Core/Src/can.c:41-93",
+        "APP/ucp_devicenet.c:575-578",
+        "APP/ucp_devicenet.c:2259",
+        "APP/ucp_devicenet.c:2431-2440"
+      ],
+      "firmware_status": "PARTIAL (M2 added drv_can_config_devicenet_filters, tagged TX IRQs, BusOff SCE in drv_can.c; legacy ucp_devicenet.c still uses mask 0x01F8, lacks 0x01 Reset, breaks bit7 DupMAC)",
+      "severity": "P0",
+      "target_milestone": "M4",
+      "action_required": "Wire M4 devicenet_port to drv_can_config_devicenet_filters, drv_can_transmit_tagged, drv_can_poll_tx_complete, and drv_can_poll_busoff_event."
+    },
+    {
+      "id": "GAP-06",
+      "area": "0x30 Supervisor Opcodes, Attr 8 RO & Exception Detail",
+      "requirement": "CSDSObjTest: 0x05 Reset, 0x06 Start, 0x07 Stop, 0x4B Abort, 0x4C Recover, 0x4E Perform_Diagnostics; Attr 8 RO; EMFC Exception Detail 2B+2B+1B.",
+      "devicenet_rs_locations": [
+        "crates/cip-semiconductor-objects/src/standard.rs:397-431",
+        "crates/cip-semiconductor-objects/src/standard.rs:475"
+      ],
+      "devicenet_rs_status": "FAIL (P0: opcodes shifted 0x4B->Start, 0x4C->Stop, 0x4D->Abort, 0x4F->Recover; Attr 8 missing from RO guard)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:606-613",
+        "APP/application.c:857-880",
+        "APP/application.c:994-1097"
+      ],
+      "firmware_status": "FAIL (lacks 0x4B Abort, 0x4C Recover, 0x4E Perform_Diagnostics; Exception detail sizes unverified)",
+      "severity": "P0",
+      "target_milestone": "M3, M4",
+      "action_required": "Fix 0x30 opcodes (0x06/0x07/0x4B/0x4C) & Attr 8 RO in standard.rs (M3); wire h06 FSM callbacks (M4)."
+    },
+    {
+      "id": "GAP-07",
+      "area": "0x31 Sensor Zero_Adjust/Gain_Adjust, Attr 35, Units & Subclass 01",
+      "requirement": "CSASObjTest (0x0c1897, 0x0bfb50, 0x0c29a0): Attr 35 UINT (0..max_gas_inst) cross-checked with 0x34/<id>/4; 0x4B/0x4C + 0x15 on 5B; per-instance units; unsupported Attr 99 returns 0x14.",
+      "devicenet_rs_locations": [
+        "crates/cip-semiconductor-objects/src/standard.rs:540-564",
+        "crates/cip-semiconductor-objects/src/standard.rs:565"
+      ],
+      "devicenet_rs_status": "FAIL (P0: Attr 35 USINT <= 1 & checks 0x34/1/3; 0x4B/0x4C missing; standard.rs:565 returns 0x0E instead of 0x14 on SET(Attr 99) for unsupported insts 2..3)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:1999",
+        "APP/sensor.c:416-482",
+        "APP/sensor.c:823-920"
+      ],
+      "firmware_status": "FAIL (Zero_Adjust returns true with no CAN reply; no Gain_Adjust; P/T Subclass/DataType issues)",
+      "severity": "P0",
+      "target_milestone": "M3, M4",
+      "action_required": "Implement UINT Attr 35 + 0x4B/0x4C and Attr 99 unsupported 0x14 in standard.rs & FFI callbacks (M3); wire sensor.c AZP/units in h06 (M4)."
+    },
+    {
+      "id": "GAP-08",
+      "area": "0x32 Actuator & 0x33 Controller Attr 7, Attr 8/9 & State Conflict",
+      "requirement": "CSSCObjTest (0x3ba3d8, 0x0d4ea0) & CSAAObjTest (0x0b95c0): 0x33 Attr 7 PV supported; Attr 8/9 forbidden (0x14); 0x0C Object_State_Conflict on 0x33 Attr 3 (& Attr 8 if enabled) & 0x32 in wrong Supervisor state; unsupported Attr 99 returns 0x14.",
+      "devicenet_rs_locations": [
+        "crates/cip-semiconductor-objects/src/numeric.rs:518-580",
+        "crates/cip-semiconductor-objects/src/standard.rs:608",
+        "crates/cip-semiconductor-objects/src/standard.rs:625-672",
+        "crates/cip-semiconductor-objects/src/standard.rs:652"
+      ],
+      "devicenet_rs_status": "PARTIAL (missing 0x33 Attr 7 PV, explicit Attr 8/9 rejection, Attr 3 Executing conflict, and standard.rs:608/652 return 0x0E instead of 0x14 on SET(Attr 99))",
+      "firmware_locations": [
+        "APP/control.c:570-632"
+      ],
+      "firmware_status": "FAIL (TODO comments in actuator/controller mode setters; no 0x0C state enforcement)",
+      "severity": "P1",
+      "target_milestone": "M3, M4",
+      "action_required": "Add 0x33 Attr 7 & Attr 8/9 rejection + state conflict + Attr 99 0x14 in numeric.rs/standard.rs (M3); enforce Supervisor state in control.c/devicenet_port (M4)."
+    },
+    {
+      "id": "GAP-09",
+      "area": "0x34 Gas Calibration 0x4B Gas_List, Multi-Instance & Buffer Sizing",
+      "requirement": "CSGCObjTest (0x0d3970, 0x0e715d, 0x0e7192): multi-instance 1..N, Attr 3 RO UINT GasStd, Attr 4 RO UINT ValidSensor, Attr 5 SHORT_STRING, Attrs 6..10,95,96,99=1; 0x4B [count:u16]+N*6B; Bytes >= 64B.",
+      "devicenet_rs_locations": [
+        "crates/cip-semiconductor-objects/src/standard.rs:153",
+        "crates/cip-semiconductor-objects/src/standard.rs:674-748",
+        "crates/cip-semiconductor-objects/src/standard.rs:696",
+        "crates/cip-semiconductor-objects/src/standard.rs:738",
+        "crates/cip-semiconductor-objects/src/standard.rs:846-870",
+        "crates/devicenet-emfc/src/lib.rs:891-922",
+        "crates/devicenet-ffi/include/devicenet_profiles.h:81-91"
+      ],
+      "devicenet_rs_status": "FAIL (P0: inst!=1 rejected, Attr 3/4 swapped, Attr 5 REAL, standard.rs:696/738 return 0x14/0x0E on Attr 99 instead of Subclass 01 (1), 0x4B 2B fixtures, Bytes capped at 32B)",
+      "firmware_locations": [
+        "APP/ucp_devicenet.c:2002-2030"
+      ],
+      "firmware_status": "FAIL (0x81 reply opcode, 1B count, 0-based IDs, extra trailing byte)",
+      "severity": "P0",
+      "target_milestone": "M3, M4",
+      "action_required": "Expand Bytes to 64B, fix 0x34 multi-instance/attrs/0x4B 6B records in standard.rs & devicenet-emfc (M3); wire 5 h06 gas slots (M4)."
+    },
+    {
+      "id": "GAP-10",
+      "area": "h06 Device Type Identity (0x001A -> 0x0027 EMFC)",
+      "requirement": "CProfileTest & CSDSObjTest (0x0c6623): Identity Device Type 0x0027, Supervisor Device Type 'EMFC', EMFC assemblies.",
+      "devicenet_rs_locations": [
+        "crates/devicenet-emfc/src/lib.rs:805-835"
+      ],
+      "devicenet_rs_status": "PASS (0x0027 & all EMFC assemblies supported)",
+      "firmware_locations": [
+        "APP/parameter.c:87",
+        "APP/parameter.c:92"
+      ],
+      "firmware_status": "FAIL (hardcodes 0x001A and 'MFC')",
+      "severity": "P0",
+      "target_milestone": "M4",
+      "action_required": "Update h06 parameter_device_info to 0x0027 / 'EMFC' and bind dn_emfc_init in devicenet_port."
+    },
+    {
+      "id": "GAP-11",
+      "area": "scripts/test-ffi.ps1 Stale Filenames & Header Compatibility",
+      "requirement": "Working Windows C ABI & Cortex-M compilation verification script; C99/C11/ArmClang header compatibility.",
+      "devicenet_rs_locations": [
+        "scripts/test-ffi.ps1:18-28",
+        "scripts/test-ffi.ps1:64",
+        "crates/devicenet-ffi/include/devicenet.h:8-12"
+      ],
+      "devicenet_rs_status": "FAIL (test-ffi.ps1 references deleted profile_v2.c, profile_v3.c, profile_v1_guard.c; devicenet.h uses C11 _Alignas)",
+      "firmware_locations": [
+        "MainBoard_DNET/MDK-ARM/BD_H06_MainBoard_DNET.uvprojx"
+      ],
+      "firmware_status": "PARTIAL (M2 migrating Keil project to AC6 C11)",
+      "severity": "P1",
+      "target_milestone": "M2, M3",
+      "action_required": "Update scripts/test-ffi.ps1 to profile_int.c, profile_isolation.c, profile_real.c, session_fragments.c, cortex_m4_firmware.c (M3); align Keil AC6 C11 flags (M2)."
+    },
+    {
+      "id": "GAP-12",
+      "area": ".stc, .eds & CLI .cfg Synchronization",
+      "requirement": "Recreated h06_emfc.stc & h06_emfc.eds synchronized with firmware (DevProfile 39, EXP_CAP=64, IO_CAP=16, 0x33 Attr 8/9 blank, 0x05 Reset/Apply off, Attr 6..9 aligned with MAC Set/CRate Set).",
+      "devicenet_rs_locations": [],
+      "devicenet_rs_status": "N/A (external testware configs)",
+      "firmware_locations": [
+        "MainBoard_DNET/MDK-ARM/BD_H06_MainBoard_DNET.uvprojx"
+      ],
+      "firmware_status": "FAIL (legacy GT-2000-D-0X27.stc uses 16B frag buf, 0x001A-era IDs, no recreated h06_emfc.eds/.stc yet)",
+      "severity": "P1",
+      "target_milestone": "M5",
+      "action_required": "Create clean MainBoard_DNET/DeviceNet/h06_emfc.eds & h06_emfc.stc and validate in DNetCT.exe across 5-run matrix."
+    }
+  ]
+}

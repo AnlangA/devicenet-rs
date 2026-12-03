@@ -1,7 +1,6 @@
 # `devicenet-rs` Production Redesign & Architecture Specification
 
 > **Protocol Baselines:** CIP Vol. 1 Ed. 3.37 (with CT31.4-DN Vol. 1 Ed. 3.38 deltas tracked), DeviceNet Vol. 3 Ed. 1.16, CIP PCTS PUB00166R27, DeviceNet PCTS PUB00167 Rev. CT-31.  
-> **C11 ABI Version:** `DN_ABI_VERSION = 2`  
 > **Safety & Runtime Guarantees:** `#![no_std]`, zero heap allocation, compile-time static capacities, `#![forbid(unsafe_code)]` across all 6 Rust library crates, `#![deny(unsafe_op_in_unsafe_fn)]` in `devicenet-ffi`.
 
 ---
@@ -16,7 +15,7 @@
    - All 6 Rust library crates enforce `#![forbid(unsafe_code)]`.
    - `cip-semiconductor-objects` replaces the bloated 15-method `ProcessData` trait with `SemiconductorDevice` and `FlowControllerProfile<D, SENSORS>`, eliminating ~80% code duplication between `devicenet-mfc` and `devicenet-emfc`.
    - `devicenet-device` unifies `Device`, `PredefinedSet<IO_CAP>`, and per-port `ExplicitFragmentEngine<EXP_CAP>` instances, removing the external `FragmentedDevice` and `PredefinedWorkspace` wrappers.
-   - `devicenet-ffi` (`DN_ABI_VERSION = 2`) replaces the 4 split C storage buffers, unsafe intrusive `NonNull` linked list (`FfiWorkspaces`), and v1/v2/v3 profile proliferation with a single `dn_device_storage_t`, value-copied callback tables, and 3 consolidated headers.
+   - `devicenet-ffi` replaces the 4 split C storage buffers, unsafe intrusive `NonNull` linked list (`FfiWorkspaces`), and multi-variant profile tables with a single `dn_device_storage_t`, value-copied callback tables, and 3 consolidated headers.
 4. **Production Conformance & Data Consistency:**
    - Complete mandatory CIP/DeviceNet base objects (`0x01`, `0x02`, `0x03`, `0x04`, `0x05`, `0x2B`) and S-series class attributes (`0x30..=0x34`).
    - Dual independent explicit fragmentation ports (`Instance 1` Predefined + `Instance 6` UCMM Dynamic) with zero cross-port starvation.
@@ -32,7 +31,7 @@
 
 | `plan.md` Requirement | Pre-Redesign State | Redesign Resolution |
 | --- | --- | --- |
-| **§1 C Data R/W Contract (`read_inputs` / `apply_outputs`, snapshot anti-tearing, atomic validation, instance isolation)** | Proliferated v1/v2/v3 traits (`ProcessData`) and C callback tables (`dn_mfc_callbacks[_v2/_v3]_t`). `Device` required 4 separate C storage buffers bound via an `unsafe` raw-pointer linked list (`FfiWorkspaces`). | Unified `SemiconductorDevice` trait in Rust and single canonical `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t` in `devicenet_profiles.h`, copied by value alongside `void *ctx` into a single `dn_device_storage_t`. Zero global mutable state. |
+| **§1 C Data R/W Contract (`read_inputs` / `apply_outputs`, snapshot anti-tearing, atomic validation, instance isolation)** | Multiple redundant `ProcessData` traits and split C callback tables. `Device` required 4 separate C storage buffers bound via an `unsafe` raw-pointer linked list (`FfiWorkspaces`). | Unified `SemiconductorDevice` trait in Rust and single canonical `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t` in `devicenet_profiles.h`, copied by value alongside `void *ctx` into a single `dn_device_storage_t`. Zero global mutable state. |
 | **§2 Crate Boundaries (`core` -> `device` / `semiconductor` / `host` -> `mfc` / `emfc` -> `ffi`)** | `devicenet-mfc` and `devicenet-emfc` duplicated ~80% of Assembly and S-series routing. `devicenet-core` lacked symmetric explicit path encoding and padded EPATH encoding, causing duplication in `device` and `host`. | Acyclic DAG enforced. `MessageBodyFormat` + `encode_padded_epath` moved to `devicenet-core::message_group`. Shared `FlowControllerProfile<D, SENSORS>` extracted into `cip-semiconductor-objects`. |
 | **§3 Communication & Runtime Model (`no_std`, static capacities, Group 2 Only, UCMM, 5 I/O modes, fragmentation)** | `Device` lacked built-in explicit fragmentation (`FragmentedDevice` wrapper) and could not combine UCMM + Predefined without external `PredefinedWorkspace`. `MAX_POLL_DATA = 16` and `COS_SAMPLE_MS = 1` were hardcoded. `Group2Client` / `UcmmClient` were single-frame only (`<= 8` bytes). | `Device<D, S, EXP_CAP, IO_CAP>` embeds `PredefinedSet<IO_CAP>` and dual `ExplicitFragmentEngine<EXP_CAP>` ports natively; `cos_sample_period_ms` is configurable (`0` disables periodic polling); `Group2Client<EXP_CAP, IO_CAP>` and `UcmmClient<EXP_CAP>` include `ExplicitExchange<EXP_CAP>` and `IoFragmenter`/`IoReassembly`. |
 | **§4 Implementation & Acceptance (Cortex-M static ELF link, zero-heap audit, Rust & C regression)** | `thumbv6m-none-eabi` build scripts existed, but no Cortex-M4 (`thumbv7em-none-eabihf`) hard-float verification harness or RAM/Flash budget baseline existed for the redesigned stack. | Added direct `cargo`, `clang`, `ld.lld`, `llvm-nm`, and `llvm-size` verification targeting `thumbv7em-none-eabihf` with `fpv4-sp-d16` hard-float `f32` callbacks and a combined MFC + EMFC + Scanner firmware link check. |
@@ -110,7 +109,7 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 ### 4.2 Unified `PredefinedSet<IO_CAP>`, Instance 2 Sharing & Run/Idle Semantics
 
 - **`PredefinedSet<IO_CAP>`** owns `explicit: Endpoint`, `instance2: IoSlot<IO_CAP>`, optional `strobe`, `multicast`, and `producer` (`CosCyclic<IO_CAP>`). Because `UcmmTransport` embeds `PredefinedSet<IO_CAP>` alongside `UcmmResponder`, UCMM-capable devices natively support Predefined Explicit + all 5 I/O modes without external workspace wiring.
-- **Single Source of Truth for Instance `2`:** `IoSlot<IO_CAP>` tracks `owner: Option<Instance2Owner>` (`Poll` vs `EventCompanion { ack_suppressed }`), eliminating the legacy `ConnectionSet.poll` vs `AdditionalConnections.endpoints[0]` split.
+- **Single Source of Truth for Instance `2`:** `IoSlot<IO_CAP>` tracks `owner: Option<Instance2Owner>` (`Poll` vs `EventCompanion { ack_suppressed }`), eliminating the previous `ConnectionSet.poll` vs `AdditionalConnections.endpoints[0]` split.
 - **Symmetric Allocation Choice Rules:** If `COS`/`Cyclic` requires companion Instance `2` (`output_size > 0` or non-empty ACK consumer), it conflicts with `Poll` (`0x02`) in **both** allocation orders (`Poll` first or `COS`/`Cyclic` first, returning `(0x02, 0x04)`). Conversely, input-only/ACK-suppressed/empty-ACK `COS`/`Cyclic` is compatible with `Poll` in both orders.
 - **Poll Run/Idle Semantics (Vol. 3 §3-11.2):** In `PollIo::receive`, a 0-byte Poll command frame is always treated as an **Idle** command (`self.event = Some(!data.is_empty())` -> `false`, Extended Device Status `7`), even when `output_size == 0`, while still feeding the Poll watchdog and sampling the input Assembly.
 - **Configurable COS Sampling:** `DeviceConfig::cos_sample_period_ms` (default `1` ms) can be set to `0` (or updated via `Device::set_cos_sample_period_ms`) so MCU applications wake only on `Device::notify_cos_dirty()` or EPR heartbeat.
@@ -149,16 +148,16 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 
 ---
 
-## 5. Rust & C11 FFI Interface Changes (`DN_ABI_VERSION = 2`)
+## 5. Rust & C11 FFI Interface Changes
 
-> **Implementation Status:** `devicenet-ffi` (`DN_ABI_VERSION = 2`) implements the redesigned C11 ABI below and passes all Windows x64 C11 and Cortex-M4F static-link/zero-heap checks.
+> **Implementation Status:** `devicenet-ffi` implements the redesigned C11 ABI below and passes all Windows x64 C11 and Cortex-M4F static-link/zero-heap checks.
 
-| Aspect | Legacy C ABI (`DN_ABI_VERSION = 1`) | Redesigned C ABI (`DN_ABI_VERSION = 2`) |
+| Aspect | Prior C ABI | Redesigned C ABI |
 | --- | --- | --- |
-| **Header Layout** | 6 headers (`devicenet.h`, `devicenet_device_ext.h`, `devicenet_fragmented.h`, `devicenet_profiles_v3.h`, `devicenet_host.h`, `devicenet_scanner.h`) | 3 consolidated headers: `devicenet.h` (core + unified Device API), `devicenet_profiles.h` (`DN_ENABLE_MFC` / `DN_ENABLE_EMFC` typed structs & callbacks), `devicenet_host.h` (`dn_host_*`, `dn_group2_*`, `dn_ucmm_*`, `dn_scanner_*`). |
+| **Header Layout** | 6 headers (`devicenet.h`, `devicenet_device_ext.h`, `devicenet_fragmented.h`, `devicenet_profiles_*.h`, `devicenet_host.h`, `devicenet_scanner.h`) | 3 consolidated headers: `devicenet.h` (core + unified Device API), `devicenet_profiles.h` (`DN_ENABLE_MFC` / `DN_ENABLE_EMFC` typed structs & callbacks), `devicenet_host.h` (`dn_host_*`, `dn_group2_*`, `dn_ucmm_*`, `dn_scanner_*`). |
 | **Device Storage** | Up to **4 separate buffers** (`dn_device_storage_t` 256B + `dn_product_storage_t` + `dn_explicit_storage_t` + `dn_predefined_storage_t`) linked via an **`unsafe` intrusive raw-pointer list** (`FfiWorkspaces`). | **Single buffer** `dn_device_storage_t` (`DN_DEVICE_STORAGE_BYTES = 1536u`, `DN_ALIGNAS(8)`) holding `Device` (`EXP_CAP = 64`, `IO_CAP = 16`), callbacks, NV store, and product info inline. Zero raw pointer lists. |
-| **Profile Callbacks** | 3 parallel ABIs (`v1`, `v2`, `v3`) duplicated for MFC and EMFC. | Single canonical `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t` with `void *ctx`, required INT callbacks, optional nullable REAL / standard / supervisor / reset (`reset_type`) pointers, and explicit `supports_actuator` / `supports_gas_calibration` flags, **copied by value** at init (`callbacks_bytes == sizeof(*callbacks)`). |
-| **Initialization & Binding** | Strict multi-step workspace binding order; stack temporaries during init. | In-place `MaybeUninit` initialization (`dn_device_init`, `dn_mfc_init`, `dn_emfc_init`, `dn_group2_init`, `dn_ucmm_init*`, `dn_scanner_init`) with zero >1 KiB stack copies. `dn_device_bind_storage` (once before `Online`) and `dn_device_set_product_info` (before `Online`, usable on both generic and profile devices). |
+| **Profile Callbacks** | Parallel versioned ABIs duplicated for MFC and EMFC. | Single canonical `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t` with `void *ctx`, required INT callbacks, optional nullable REAL / standard / supervisor / reset (`reset_type`) pointers, and explicit `supports_actuator` / `supports_gas_calibration` flags, **copied by value** at init (`callbacks_bytes == sizeof(*callbacks)`). |
+| **Initialization & Binding** | Strict multi-step workspace binding order; stack temporaries during init. | In-place `MaybeUninit` initialization (`dn_device_init`, `dn_mfc_init`, `dn_emfc_init`, `dn_group2_init`, `dn_ucmm_init`, `dn_scanner_init`) with zero >1 KiB stack copies (`switches` embedded in `dn_device_config_t`). `dn_device_bind_storage` (once before `Online`) and `dn_device_set_product_info` (before `Online`, usable on both generic and profile devices). |
 | **Session Explicit & Poll** | `dn_group2_explicit` / `dn_ucmm_explicit` / `dn_group2_poll` capped at `<= 8` bytes; `dn_group2_result_t` held a single `dn_can_frame_t`. | Built-in fragmentation up to `DN_SESSION_EXPLICIT_CAP = 64u` and `DN_SESSION_IO_CAP = 16u` (`DN_GROUP2_STORAGE_BYTES = 512u`, `DN_UCMM_STORAGE_BYTES = 512u`). Buffer-based `dn_group2_take_result` / `dn_ucmm_take_result` returning `DN_TOO_SMALL` without consuming on undersized buffer. |
 | **Scanner Storage** | `DN_SCANNER_STORAGE_BYTES = 17408u`. | `DN_SCANNER_STORAGE_BYTES = 10240u` (`N=4, C=8, EXP_CAP=128, IO_CAP=32, T=2, ACK_CAP=16`). |
 | **Error Codes** | Mixed ranges across headers. | Collision-free `dn_status_t`: Core `0..-15`, Host Ping `-16..-31`, Client/Session/Scanner `-32..-47`, positive CIP status `0x01..=0xFF`, app callback codes `DN_APP_OK=0`, `DN_APP_UNAVAILABLE=1`, `DN_APP_INVALID_VALUE=2`, `DN_APP_CIP_STATUS(code)`. |

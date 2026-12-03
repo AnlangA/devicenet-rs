@@ -13,7 +13,7 @@
 | `cip-semiconductor-objects` | `#![no_std]` 半导体流控标准对象层：`SemiconductorDevice` 契约、`DeviceCapabilities`、共享 `FlowControllerProfile<D, SENSORS>`（Assembly `0x04` 含 Class `0` 与 `Size` 属性，以及 `0x30..=0x34` S 系列对象）、`NumericState`（默认 `INT` 含可选 NV `Data_Type` 持久化与一致性 `Exception_Status`）。 |
 | `devicenet-mfc` / `devicenet-emfc` | 基于 `FlowControllerProfile` 的零重复薄封装。`Mfc` / `MfcDevice`（`0x1A`，`SENSORS = 1`，Assembly `{2, 6, 7, 8, 14, 18, 19, 20}`）与 `Emfc` / `EmfcDevice`（`0x27`，`SENSORS = 3`，另含上游压力/温度 Assembly `{21, 23}` 及 S-Gas Calibration `0x34`）。两者默认 Poll 映射均为输入 `2`、输出 `7`。 |
 | `devicenet-host` | `HostPing`（Node Ping）、`Group2Admission`（双 UCMM Open 检查与低地址控制器竞争检测）、内置显式与 Poll I/O 分片的 `Group2Client<EXP_CAP, IO_CAP>` 与 `UcmmClient<EXP_CAP>`、`Group2Proxy<T, EXP_CAP>`，以及轻量化多节点 `Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>`（支持 `init_in_place`、`TaggedNode` 与 `0x0B/0x02` 释放后立即重分配）。 |
-| `devicenet-ffi` | `DN_ABI_VERSION = 2` 的统一 C11 接口：3 个精简头文件、单块静态 `dn_device_storage_t`（无不安全侵入式链表）、按值拷贝的 `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t` 与 `dn_nv_callbacks_t`、内置分片的会话接口及紧凑 `dn_scanner_*` 主站接口。 |
+| `devicenet-ffi` | 统一 C11 接口：3 个精简头文件、单块静态 `dn_device_storage_t`（无不安全侵入式链表）、按值拷贝的 `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t` 与 `dn_nv_callbacks_t`、内置分片的会话接口及紧凑 `dn_scanner_*` 主站接口。 |
 
 协议实现以 CIP Vol. 1 Ed. 3.37、DeviceNet Vol. 3 Ed. 1.16 为基线，并追踪 CT31.4-DN（Vol. 1 Ed. 3.38）实测证据与版差记录。详见[设备对象矩阵](crates/cip-semiconductor-objects/README.md)与[规范与测试索引](AGENTS.md)。
 
@@ -25,7 +25,7 @@
 - **主站与代理：** 多节点调度使用 `Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>`（显式容量与 I/O 容量解耦，推荐 `init_in_place` 初始化）；单连接轻量场景可直接使用内置分片支持的 `Group2Client`、`UcmmClient` 或 `HostPing`。[多节点混合测试](crates/devicenet-host/tests/scanner_mixed.rs) · [主站显式分片测试](crates/devicenet-host/tests/scanner_explicit.rs)
 - **驱动契约：** 单调毫秒驱动 `on_time` 与 `next_deadline`；`on_frame` 返回 `Err(ReceiveBusy)` 时保留原帧并在 TX 推进后按序重试；发送端推荐使用 `TaggedNode::pending_transmission` / `complete_transmission` 防止复位或 bus-off 后的旧 TX 令牌误确认。
 
-## 接入 C11 (`DN_ABI_VERSION = 2`)
+## 接入 C11
 
 - 公共核心类型、统一从机生命周期与持久化接口位于 [devicenet.h](crates/devicenet-ffi/include/devicenet.h)。启用 MFC 或 EMFC 时在包含前定义 `DN_ENABLE_MFC` / `DN_ENABLE_EMFC`（自动引入 [devicenet_profiles.h](crates/devicenet-ffi/include/devicenet_profiles.h)），仅使用单一规范类型化结构与 `dn_mfc_callbacks_t` / `dn_emfc_callbacks_t`（含实例隔离 `void *ctx`，按值拷贝存储）。
 - 仅使用单一静态缓冲区 `dn_device_storage_t`（`DN_STORAGE_INIT` 初始化，1536 字节），在 `Online` 前可选调用 `dn_device_bind_storage` 与 `dn_device_set_product_info`。
