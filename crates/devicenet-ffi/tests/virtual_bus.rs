@@ -1,8 +1,8 @@
 #![cfg(all(feature = "host", feature = "group2-only", feature = "ucmm"))]
 
-use devicenet_core::{MacId, Node, StaticDictionary};
+use devicenet_core::{MacId, Node, StaticDictionary, TxOutcome};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity};
-use devicenet_host::{HostPing, ScanState};
+use devicenet_host::{HostPing, LinkState, ScanState};
 
 fn device(mac: MacId, mode: DeviceMode) -> Device<StaticDictionary> {
     let mut device = Device::new(
@@ -23,7 +23,7 @@ fn device(mac: MacId, mode: DeviceMode) -> Device<StaticDictionary> {
     for now in [0, 1_000] {
         device.on_time(now);
         assert!(device.pending_tx().is_some());
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
     }
     device.on_time(2_000);
     assert!(device.pending_tx().is_none());
@@ -43,12 +43,12 @@ fn scanner_observes_both_device_modes_on_the_same_bus() {
     host.add(group2_mac).unwrap();
     host.add(ucmm_mac).unwrap();
     host.on_time(2_000);
-    host.set_link_online(true);
+    host.set_link_state(LinkState::Online);
 
     for _ in 0..2 {
         let frame = *host.pending_tx().unwrap();
         assert_eq!(frame.data()[0] & 0x3f, group2_mac.get());
-        host.tx_result(true);
+        host.tx_result(TxOutcome::Sent);
         group2.on_frame(&frame).unwrap();
         ucmm.on_frame(&frame).unwrap();
         assert!(group2.pending_tx().is_none() && ucmm.pending_tx().is_none());
@@ -57,12 +57,12 @@ fn scanner_observes_both_device_modes_on_the_same_bus() {
     assert_eq!(host.status(group2_mac), Some(ScanState::NoResponse));
 
     let request = *host.pending_tx().unwrap();
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     group2.on_frame(&request).unwrap();
     ucmm.on_frame(&request).unwrap();
     assert!(group2.pending_tx().is_none());
     let response = *ucmm.pending_tx().unwrap();
-    ucmm.tx_result(true);
+    ucmm.tx_result(TxOutcome::Sent);
     host.on_frame(&response).unwrap();
     assert_eq!(host.status(ucmm_mac), Some(ScanState::UcmmResponded));
     assert!(host.pending_tx().is_none());

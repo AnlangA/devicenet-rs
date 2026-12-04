@@ -1,5 +1,6 @@
-use devicenet_core::{CipError, MacId, Node, ObjectDictionary, ObjectPath, Request};
+use devicenet_core::{CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
+use devicenet_host::LinkState;
 use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner, ScannerError};
 
 #[derive(Default)]
@@ -44,12 +45,12 @@ fn scanner_reassembles_long_responses_and_fragmented_requests_over_both_transpor
         );
         let mut scanner = Scanner::<1, 0, 512, 1>::new(MacId::new(1).unwrap());
         for t in [1000, 2000] {
-            device.tx_result(true);
+            device.tx_result(TxOutcome::Sent);
             device.on_time(t);
         }
         scanner.add(remote, PeerConfig::default()).unwrap();
         scanner.on_time(2000);
-        scanner.set_link_online(true);
+        scanner.set_link_state(LinkState::Online);
         let mut now = 2000;
         for _ in 0..80 {
             pump(&mut scanner, &mut device);
@@ -90,13 +91,13 @@ fn pump(left: &mut impl Node, right: &mut impl Node) -> usize {
     for _ in 0..1024 {
         let mut progress = false;
         if let Some(f) = left.pending_tx().copied() {
-            left.tx_result(true);
+            left.tx_result(TxOutcome::Sent);
             right.on_frame(&f).unwrap();
             progress = true;
             count += 1;
         }
         if let Some(f) = right.pending_tx().copied() {
-            right.tx_result(true);
+            right.tx_result(TxOutcome::Sent);
             left.on_frame(&f).unwrap();
             progress = true;
             count += 1;

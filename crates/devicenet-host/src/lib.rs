@@ -8,7 +8,8 @@
 //! predefined explicit + Poll connections. Each transaction uses [`Node`]
 //! and a single driver-owned transmit mailbox.
 
-use devicenet_core::{CanFrame, MacId, Node, ReceiveBusy};
+use core::fmt;
+use devicenet_core::{CanFrame, MacId, Node, ReceiveBusy, TxOutcome};
 
 mod admission;
 mod explicit;
@@ -24,7 +25,7 @@ mod ucmm_client;
 pub use admission::{AdmissionError, Group2Admission};
 pub use devicenet_core::MessageBodyFormat;
 pub use group2::{Group2Client, Group2State};
-pub use transaction::{ClientError, ClientError as Group2Error, ClientResponse};
+pub use transaction::{ClientError, ClientResponse};
 pub use ucmm_client::{UcmmClient, UcmmState};
 
 const UCMM_REQUEST: u16 = devicenet_core::protocol::can_id::UCMM_REQUEST_BASE;
@@ -32,21 +33,57 @@ const UCMM_RESPONSE: u16 = devicenet_core::protocol::can_id::UCMM_RESPONSE_BASE;
 // Scanner policy: wait one second after transmission and retry once.
 const RESPONSE_WAIT_MS: u64 = 1_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Admission state of the underlying CAN/DeviceNet link.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LinkState {
+    /// Local MAC ID has been admitted to the DeviceNet bus.
+    Online,
+    /// Link is offline or bus-off; driver TX mailboxes must be withdrawn.
+    Offline,
+}
+
+/// Errors returned when modifying the [`HostPing`] scan list.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ScanError {
+    /// Target MAC ID matches the scanner's own local MAC ID.
     LocalAddress,
+    /// Target MAC ID is already present in the scan list.
     Duplicate,
+    /// Scan list has reached its fixed capacity `N`.
     Full,
+    /// Target MAC ID is not present in the scan list.
     Unknown,
+    /// Target MAC ID currently has an active probe in flight.
     ProbeInProgress,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalAddress => f.write_str("target matches local MAC ID"),
+            Self::Duplicate => f.write_str("duplicate scan entry"),
+            Self::Full => f.write_str("scan list full"),
+            Self::Unknown => f.write_str("unknown scan entry"),
+            Self::ProbeInProgress => f.write_str("probe already in progress"),
+        }
+    }
+}
+
+impl core::error::Error for ScanError {}
+
+/// Probe state of one entry in [`HostPing`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ScanState {
+    /// Waiting in the queue for the transmit mailbox.
     Queued,
+    /// Ping frame staged for transmission.
     Sending,
+    /// Awaiting a UCMM Node Ping error response.
     Waiting,
+    /// Target replied with the expected Node Ping UCMM error response.
     UcmmResponded,
+    /// Both ping attempts timed out without a UCMM response.
     NoResponse,
 }
 
@@ -81,7 +118,24 @@ pub struct HostPing<const N: usize> {
     xid_by_mac: u64,
 }
 
+impl<const N: usize> fmt::Debug for HostPing<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_mac = self
+            .active
+            .as_ref()
+            .and_then(|probe| self.slots[probe.slot].map(|entry| entry.mac));
+        f.debug_struct("HostPing")
+            .field("local", &self.local)
+            .field("online", &self.online)
+            .field("now_ms", &self.now_ms)
+            .field("active_target", &active_mac)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<const N: usize> HostPing<N> {
+    /// Create an offline Node Ping scanner bound to `local`.
+    #[must_use]
     pub const fn new(local: MacId) -> Self {
         Self {
             local,
@@ -93,10 +147,12 @@ impl<const N: usize> HostPing<N> {
         }
     }
 
-    /// Set true only after the local network-access state machine admits this
-    /// MAC ID (DeviceNet Vol. 3 Ed. 1.16 §2-3). On bus-off, first withdraw
-    /// driver-owned TX work, then set false. A new admission reprobes the list.
-    pub fn set_link_online(&mut self, online: bool) {
+    /// Transition link admission state. Set [`LinkState::Online`] only after
+    /// the local network-access state machine admits this MAC ID (DeviceNet
+    /// Vol. 3 Ed. 1.16 §2-3). On bus-off, first withdraw driver-owned TX work,
+    /// then set [`LinkState::Offline`]. A new admission reprobes the list.
+    pub fn set_link_state(&mut self, state: LinkState) {
+        let online = state == LinkState::Online;
         if self.online == online {
             return;
         }
@@ -111,6 +167,13 @@ impl<const N: usize> HostPing<N> {
         }
     }
 
+    /// Add `mac` to the scan list and schedule a probe if the link is online.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanError::LocalAddress`] if `mac` equals the local address,
+    /// [`ScanError::Duplicate`] if already listed, or [`ScanError::Full`] if
+    /// all `N` slots are occupied.
     pub fn add(&mut self, mac: MacId) -> Result<(), ScanError> {
         if mac == self.local {
             return Err(ScanError::LocalAddress);
@@ -131,6 +194,12 @@ impl<const N: usize> HostPing<N> {
         Ok(())
     }
 
+    /// Remove an idle entry from the scan list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanError::Unknown`] if `mac` is not in the scan list, or
+    /// [`ScanError::ProbeInProgress`] if `mac` is currently being probed.
     pub fn remove(&mut self, mac: MacId) -> Result<(), ScanError> {
         let slot = self.idle_slot(mac)?;
         self.slots[slot] = None;
@@ -138,6 +207,11 @@ impl<const N: usize> HostPing<N> {
     }
 
     /// Queue another ping without disturbing a probe for a different node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScanError::Unknown`] if `mac` is not in the scan list, or
+    /// [`ScanError::ProbeInProgress`] if `mac` is currently being probed.
     pub fn rescan(&mut self, mac: MacId) -> Result<(), ScanError> {
         let slot = self.idle_slot(mac)?;
         self.slots[slot] = Some(Entry {
@@ -148,12 +222,15 @@ impl<const N: usize> HostPing<N> {
         Ok(())
     }
 
+    /// Return the current probe state for `mac`, if present in the scan list.
+    #[must_use]
     pub fn status(&self, mac: MacId) -> Option<ScanState> {
         self.nodes()
             .find(|(id, _)| *id == mac)
             .map(|(_, state)| state)
     }
 
+    /// Iterate over all configured scan targets and their current probe states.
     pub fn nodes(&self) -> impl Iterator<Item = (MacId, ScanState)> + '_ {
         self.slots
             .iter()
@@ -292,7 +369,7 @@ impl<const N: usize> Node for HostPing<N> {
 
     /// Feed current monotonic time before reporting actual bus transmission.
     /// The response timer runs from that confirmation (Vol. 3 §2-10.1).
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         let Some(probe) = &mut self.active else {
             return;
         };
@@ -305,7 +382,7 @@ impl<const N: usize> Node for HostPing<N> {
             }
             self.active = None;
             self.schedule();
-        } else if sent {
+        } else if outcome == TxOutcome::Sent {
             probe.phase = Phase::AwaitResponse {
                 deadline: self.now_ms.saturating_add(RESPONSE_WAIT_MS),
             };
@@ -319,18 +396,57 @@ impl<const N: usize> Node for HostPing<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::error::Error;
+    use core::fmt::Write;
+
+    struct FixedString {
+        buf: [u8; 128],
+        len: usize,
+    }
+
+    impl FixedString {
+        const fn new() -> Self {
+            Self {
+                buf: [0; 128],
+                len: 0,
+            }
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).unwrap()
+        }
+    }
+
+    impl Write for FixedString {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            let end = self.len + bytes.len();
+            if end > self.buf.len() {
+                return Err(fmt::Error);
+            }
+            self.buf[self.len..end].copy_from_slice(bytes);
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    fn render(value: impl fmt::Display) -> FixedString {
+        let mut out = FixedString::new();
+        write!(&mut out, "{value}").unwrap();
+        out
+    }
 
     #[test]
     fn host_ping_probes_and_marks_responders_and_timeouts() {
         let mut ping = HostPing::<2>::new(MacId::new(1).unwrap());
         ping.add(MacId::new(4).unwrap()).unwrap();
         ping.add(MacId::new(5).unwrap()).unwrap();
-        ping.set_link_online(true);
+        ping.set_link_state(LinkState::Online);
 
         let frame = *ping.pending_tx().unwrap();
         assert_eq!(frame.id(), 0x781);
         assert_eq!(frame.data(), &[4, 0x4b, 0, 0xf0]);
-        ping.tx_result(true);
+        ping.tx_result(TxOutcome::Sent);
         ping.on_frame(&CanFrame::new(0x744, &[1, 0x94, 0x20, 0x01]).unwrap())
             .unwrap();
         assert_eq!(
@@ -339,13 +455,75 @@ mod tests {
         );
 
         assert_eq!(ping.pending_tx().unwrap().data(), &[5, 0x4b, 0, 0xf0]);
-        ping.tx_result(true);
+        ping.tx_result(TxOutcome::Sent);
         ping.on_time(1_000);
-        ping.tx_result(true);
+        ping.tx_result(TxOutcome::Sent);
         ping.on_time(2_000);
         assert_eq!(
             ping.status(MacId::new(5).unwrap()),
             Some(ScanState::NoResponse)
         );
+    }
+
+    #[test]
+    fn all_host_error_types_implement_display_error_and_source() {
+        const fn assert_error<T: Error + Send + Sync + 'static>() {}
+        assert_error::<ScanError>();
+        assert_error::<AdmissionError>();
+        assert_error::<ClientError>();
+        assert_error::<io::IoError>();
+        assert_error::<scanner::ScannerError>();
+
+        assert_eq!(render(ScanError::Full).as_str(), "scan list full");
+        assert!(ScanError::Full.source().is_none());
+
+        let adm = AdmissionError::OpenRejected {
+            general: 0x02,
+            additional: 0x01,
+        };
+        assert_eq!(
+            render(adm).as_str(),
+            "UCMM open rejected (general 0x02, additional 0x01)"
+        );
+        assert!(adm.source().is_none());
+
+        let cli = ClientError::Remote {
+            general: 0x0b,
+            additional: 0x02,
+        };
+        assert_eq!(
+            render(cli).as_str(),
+            "remote error (general 0x0b, additional 0x02)"
+        );
+        assert!(cli.source().is_none());
+
+        assert_eq!(
+            render(io::IoError::InvalidSize).as_str(),
+            "invalid I/O payload size"
+        );
+        assert!(io::IoError::InvalidSize.source().is_none());
+
+        let proto = scanner::ScannerError::Protocol(ClientError::Timeout);
+        assert_eq!(
+            render(proto).as_str(),
+            "protocol error: transaction timed out"
+        );
+        let proto_src = proto
+            .source()
+            .expect("ScannerError::Protocol exposes source");
+        assert_eq!(render(proto_src).as_str(), "transaction timed out");
+
+        let io_err = scanner::ScannerError::Io(io::IoError::Conflict);
+        assert_eq!(
+            render(io_err).as_str(),
+            "I/O error: conflicting I/O channel configuration"
+        );
+        let io_src = io_err.source().expect("ScannerError::Io exposes source");
+        assert_eq!(
+            render(io_src).as_str(),
+            "conflicting I/O channel configuration"
+        );
+
+        assert!(scanner::ScannerError::Busy.source().is_none());
     }
 }

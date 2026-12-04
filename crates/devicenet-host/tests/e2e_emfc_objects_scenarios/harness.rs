@@ -10,14 +10,14 @@ use cip_semiconductor_objects::{
     SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
 };
 use devicenet_core::{
-    BaudRate, CanFrame, CipError, MacId, Node, ObjectPath, ReceiveBusy, ResetKind, TaggedNode,
+    BaudRate, CanFrame, CipError, MacId, Node, ObjectPath, ReceiveBusy, ResetKind, TxOutcome,
 };
 use devicenet_device::{
     DeviceConfig, DeviceMode, Identity, NetworkState, NonvolatileStore, SwitchConfig,
 };
 use devicenet_emfc::EmfcDevice;
 use devicenet_host::scanner::Scanner;
-use devicenet_host::{ClientResponse, Group2Admission, Group2Client, Group2Error, Group2State};
+use devicenet_host::{ClientError, ClientResponse, Group2Admission, Group2Client, Group2State};
 
 pub const VENDOR_ID: u16 = 0x0715;
 pub const DEVICE_TYPE_EMFC: u16 = 0x0027;
@@ -134,6 +134,10 @@ pub struct GasSlot {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test plant fixture stores independent mock flags"
+)]
 pub struct EmfcPlantInner {
     pub capabilities: DeviceCapabilities,
     pub product_name: &'static str,
@@ -175,7 +179,7 @@ pub struct EmfcPlantInner {
 impl Default for EmfcPlantInner {
     fn default() -> Self {
         Self {
-            capabilities: DeviceCapabilities::emfc().with_real(true),
+            capabilities: DeviceCapabilities::emfc().with_real(),
             product_name: PRODUCT_NAME,
             supervisor_state: SupervisorState::Idle,
             flow_int: 0,
@@ -384,7 +388,7 @@ impl SemiconductorDevice for EmfcPlant {
 
     fn real_inputs(&self) -> Result<RealInputs, CipError> {
         let s = self.inner.borrow();
-        if !s.capabilities.real {
+        if !s.capabilities.supports_real() {
             return Err(CipError::AttributeNotSupported);
         }
         Ok(RealInputs {
@@ -402,7 +406,7 @@ impl SemiconductorDevice for EmfcPlant {
 
     fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
         let mut s = self.inner.borrow_mut();
-        if !s.capabilities.real {
+        if !s.capabilities.supports_real() {
             return Err(CipError::AttributeNotSupported);
         }
         if let Some(sp) = update.setpoint {
@@ -645,6 +649,7 @@ impl SemiconductorDevice for EmfcPlant {
                 s.last_diag_id = Some(test_id);
                 Ok(())
             }
+            _ => Err(CipError::ServiceNotSupported),
         }
     }
 
@@ -697,8 +702,8 @@ impl Node for RawCanPeer {
         self.tx_queue.front()
     }
 
-    fn tx_result(&mut self, sent: bool) {
-        if sent {
+    fn tx_result(&mut self, outcome: TxOutcome) {
+        if outcome == TxOutcome::Sent {
             self.tx_queue.pop_front();
         }
     }
@@ -750,8 +755,9 @@ impl CanBus {
         if let Some(sw) = switches {
             config = config.with_switches(sw);
         }
-        let dut =
-            EmfcDevice::with_default_poll(config, plant).expect("default EMFC Poll (2/7) is valid");
+        let mut dut = devicenet_emfc::new_device(config, plant);
+        dut.configure_poll(devicenet_emfc::DEFAULT_POLL)
+            .expect("default EMFC Poll (2/7) is valid");
         Self {
             dut,
             client: None,
@@ -775,11 +781,10 @@ impl CanBus {
 
     fn node_present(&self, idx: usize) -> bool {
         match idx {
-            0 => true,
+            0 | 4 => true,
             1 => self.client.is_some(),
             2 => self.scanner.is_some(),
             3 => self.admission.is_some(),
-            4 => true,
             _ => false,
         }
     }
@@ -865,7 +870,7 @@ impl CanBus {
                         .dut
                         .pending_transmission()
                         .expect("DUT pending transmission");
-                    assert!(self.dut.complete_transmission(token, false));
+                    assert!(self.dut.complete_transmission(token, TxOutcome::Retry));
                     continue;
                 }
                 if is_reset_reply && self.reset_reply_arb_losses > 0 {
@@ -874,7 +879,7 @@ impl CanBus {
                         .dut
                         .pending_transmission()
                         .expect("DUT pending transmission");
-                    assert!(self.dut.complete_transmission(token, false));
+                    assert!(self.dut.complete_transmission(token, TxOutcome::Retry));
                     assert_eq!(
                         self.dut.state(),
                         NetworkState::Online,
@@ -886,13 +891,13 @@ impl CanBus {
                     .dut
                     .pending_transmission()
                     .expect("DUT pending transmission");
-                assert!(self.dut.complete_transmission(token, true));
+                assert!(self.dut.complete_transmission(token, TxOutcome::Sent));
             } else {
                 match source {
-                    1 => self.client.as_mut().unwrap().tx_result(true),
-                    2 => self.scanner.as_mut().unwrap().tx_result(true),
-                    3 => self.admission.as_mut().unwrap().tx_result(true),
-                    4 => self.raw.tx_result(true),
+                    1 => self.client.as_mut().unwrap().tx_result(TxOutcome::Sent),
+                    2 => self.scanner.as_mut().unwrap().tx_result(TxOutcome::Sent),
+                    3 => self.admission.as_mut().unwrap().tx_result(TxOutcome::Sent),
+                    4 => self.raw.tx_result(TxOutcome::Sent),
                     _ => unreachable!(),
                 }
             }
@@ -1011,7 +1016,7 @@ impl CanBus {
             Ok(None) => panic!(
                 "explicit timeout/no response for svc=0x{service:02x} {class:#x}/{instance}/{attribute:?}"
             ),
-            Err(Group2Error::Remote {
+            Err(ClientError::Remote {
                 general,
                 additional,
             }) => Err((general, additional)),

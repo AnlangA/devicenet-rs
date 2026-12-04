@@ -13,7 +13,7 @@ use cip_semiconductor_objects::{
     SupervisorState, ValveOverride,
 };
 use devicenet_core::{
-    BaudRate, CipError, IoReassembly, Node, ObjectPath, Request, ResetKind, TaggedNode,
+    BaudRate, CipError, IoReassembly, Node, ObjectPath, Request, ResetKind, TxOutcome,
 };
 use devicenet_device::{
     DeviceConfig, DeviceMode, NetworkState, PredefinedConnection, SwitchConfig,
@@ -436,7 +436,9 @@ mod harness {
         SupervisorState, ValveOverride, gas_calibration_list_value, read_gas_slot_attribute,
         write_gas_slot_attribute,
     };
-    use devicenet_core::{BaudRate, CanFrame, CipError, MacId, Node, ObjectPath, ResetKind};
+    use devicenet_core::{
+        BaudRate, CanFrame, CipError, MacId, Node, ObjectPath, ResetKind, TxOutcome,
+    };
     use devicenet_device::{DeviceConfig, DeviceMode, Identity, NetworkState, NonvolatileStore};
     use devicenet_emfc::EmfcDevice;
     use devicenet_host::Group2Client;
@@ -638,7 +640,7 @@ mod harness {
                 GasCalibrationSlot::new(5, 28, 1).with_symbol(ShortText::new("SF6").expect("SF6"));
 
             Self {
-                capabilities: DeviceCapabilities::emfc().with_real(true),
+                capabilities: DeviceCapabilities::emfc().with_real(),
                 product_name: PRODUCT_NAME,
                 supervisor_state: SupervisorState::Idle,
                 self_test_polls_remaining: 0,
@@ -801,7 +803,7 @@ mod harness {
 
         fn real_inputs(&self) -> Result<RealInputs, CipError> {
             let s = self.inner.borrow();
-            if !s.capabilities.real {
+            if !s.capabilities.supports_real() {
                 return Err(CipError::AttributeNotSupported);
             }
             Ok(RealInputs {
@@ -819,7 +821,7 @@ mod harness {
 
         fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
             let mut s = self.inner.borrow_mut();
-            if !s.capabilities.real {
+            if !s.capabilities.supports_real() {
                 return Err(CipError::AttributeNotSupported);
             }
             if let Some(sp) = update.setpoint {
@@ -864,8 +866,10 @@ mod harness {
                 }
                 (0x30, 1, Some(13)) => Ok(StandardValue::ExceptionDetail(s.alarm_detail)),
                 (0x30, 1, Some(14)) => Ok(StandardValue::ExceptionDetail(s.warning_detail)),
-                (0x30, 1, Some(15)) => Ok(StandardValue::Bool(s.alarm_enable)),
-                (0x30, 1, Some(16)) => Ok(StandardValue::Bool(s.warning_enable)),
+                (0x30, 1, Some(15)) | (0x32, 1, Some(8)) => Ok(StandardValue::Bool(s.alarm_enable)),
+                (0x30, 1, Some(16)) | (0x32, 1, Some(9)) => {
+                    Ok(StandardValue::Bool(s.warning_enable))
+                }
 
                 (0x31, inst @ 1..=3, Some(3)) => {
                     let val = s
@@ -911,8 +915,6 @@ mod harness {
                 (0x32, 1, Some(7)) => Ok(StandardValue::Usint(u8::from(
                     s.override_mode == ValveOverride::Safe,
                 ))),
-                (0x32, 1, Some(8)) => Ok(StandardValue::Bool(s.alarm_enable)),
-                (0x32, 1, Some(9)) => Ok(StandardValue::Bool(s.warning_enable)),
                 (0x32, 1, Some(21)) => Ok(StandardValue::Usint(match s.override_mode {
                     ValveOverride::Normal => 0,
                     ValveOverride::Closed => 1,
@@ -939,9 +941,8 @@ mod harness {
                 (0x33, 1, Some(10)) => Ok(StandardValue::Usint(u8::from(
                     s.supervisor_state == SupervisorState::Executing,
                 ))),
-                (0x33, 1, Some(11)) => Ok(StandardValue::Usint(0)),
+                (0x33, 1, Some(11 | 17)) => Ok(StandardValue::Usint(0)),
                 (0x33, 1, Some(12)) => Ok(StandardValue::Usint(1)),
-                (0x33, 1, Some(17)) => Ok(StandardValue::Usint(0)),
 
                 (0x34, 0, Some(0x4b)) => gas_calibration_list_value(&s.gas_slots),
                 (0x34, 1..=5, _) => read_gas_slot_attribute(&s.gas_slots, path),
@@ -956,11 +957,13 @@ mod harness {
         ) -> Result<(), CipError> {
             let mut s = self.inner.borrow_mut();
             match (path.class, path.instance, path.attribute, value) {
-                (0x30, 1, Some(15), StandardValue::Bool(v)) => {
+                (0x30, 1, Some(15), StandardValue::Bool(v))
+                | (0x32, 1, Some(8), StandardValue::Bool(v)) => {
                     s.alarm_enable = v;
                     Ok(())
                 }
-                (0x30, 1, Some(16), StandardValue::Bool(v)) => {
+                (0x30, 1, Some(16), StandardValue::Bool(v))
+                | (0x32, 1, Some(9), StandardValue::Bool(v)) => {
                     s.warning_enable = v;
                     Ok(())
                 }
@@ -987,14 +990,6 @@ mod harness {
                     s.actuator_units = unit;
                     Ok(())
                 }
-                (0x32, 1, Some(8), StandardValue::Bool(v)) => {
-                    s.alarm_enable = v;
-                    Ok(())
-                }
-                (0x32, 1, Some(9), StandardValue::Bool(v)) => {
-                    s.warning_enable = v;
-                    Ok(())
-                }
                 (0x32, 1, Some(21), StandardValue::Usint(mode)) => {
                     s.override_mode = ValveOverride::from_raw(mode)?;
                     Ok(())
@@ -1014,11 +1009,12 @@ mod harness {
                     Ok(())
                 }
                 (0x33, 1, Some(8 | 9), _) if s.expose_forbidden_controller_attrs => Ok(()),
-                (0x33, 1, Some(11 | 12 | 17), StandardValue::Bytes { len, data }) => {
-                    if len == 0 {
+                (0x33, 1, Some(11 | 12 | 17), StandardValue::Bytes(bytes)) => {
+                    let data = bytes.as_slice();
+                    if data.is_empty() {
                         return Err(CipError::NotEnoughData);
                     }
-                    if len > 1 {
+                    if data.len() > 1 {
                         return Err(CipError::TooMuchData);
                     }
                     if data[0] > 3 {
@@ -1101,6 +1097,7 @@ mod harness {
                     s.last_diag_id = Some(id);
                     Ok(())
                 }
+                _ => Err(CipError::ServiceNotSupported),
             }
         }
 
@@ -1140,7 +1137,7 @@ mod harness {
                 DeviceConfig::new(mac(mac_id), default_emfc_identity())
                     .with_mode(DeviceMode::Group2Only)
                     .with_baud_rate(BaudRate::Baud500k),
-                DeviceCapabilities::emfc().with_real(true),
+                DeviceCapabilities::emfc().with_real(),
                 CatalogNvStore::new(),
             )
         }
@@ -1152,11 +1149,9 @@ mod harness {
         ) -> Self {
             let plant_wrapper = CatalogEmfcPlant::new(caps);
             let plant = Rc::clone(&plant_wrapper.inner);
-            let mut dut =
-                EmfcDevice::<CatalogEmfcPlant, CatalogNvStore, 64, 16>::with_default_poll(
-                    config,
-                    plant_wrapper,
-                )
+            let mut dut: EmfcDevice<CatalogEmfcPlant, CatalogNvStore, 64, 16> =
+                devicenet_emfc::new_device(config, plant_wrapper);
+            dut.configure_poll(devicenet_emfc::DEFAULT_POLL)
                 .expect("valid default poll config");
             if dut.state() != NetworkState::CommunicationFault {
                 dut.bind_storage(nv.clone()).expect("bind storage");
@@ -1177,7 +1172,7 @@ mod harness {
         pub fn pop_tx(&mut self) -> Option<CanFrame> {
             let frame = *self.dut.pending_tx()?;
             self.tx_wire.push((self.now_ms, frame));
-            self.dut.tx_result(true);
+            self.dut.tx_result(TxOutcome::Sent);
             Some(frame)
         }
 
@@ -1273,18 +1268,18 @@ mod harness {
                         return frames;
                     }
                     (Some(df), Some(pf)) if df.id() <= pf.id() => {
-                        self.dut.tx_result(true);
+                        self.dut.tx_result(TxOutcome::Sent);
                         self.tx_wire.push((self.now_ms, df));
                         frames.push((true, df));
                         peer_rx.push_back(df);
                     }
                     (_, Some(pf)) => {
-                        peer.tx_result(true);
+                        peer.tx_result(TxOutcome::Sent);
                         frames.push((false, pf));
                         dut_rx.push_back(pf);
                     }
                     (Some(df), None) => {
-                        self.dut.tx_result(true);
+                        self.dut.tx_result(TxOutcome::Sent);
                         self.tx_wire.push((self.now_ms, df));
                         frames.push((true, df));
                         peer_rx.push_back(df);
@@ -1336,7 +1331,7 @@ mod harness {
                         return Ok((resp.service, payload.to_vec()));
                     }
                     Ok(None) => {}
-                    Err(devicenet_host::Group2Error::Remote {
+                    Err(devicenet_host::ClientError::Remote {
                         general,
                         additional,
                     }) => return Err((general, additional)),
@@ -1664,14 +1659,14 @@ fn ct31_4_dupmac_05_tx_retry_on_no_ack_boi_recovery_and_ocs_silence() {
     let (tok1, frame1) = bus.dut.pending_transmission().expect("DupMAC token");
     assert_eq!(frame1.id(), g2_id(DUT_MAC, 7));
 
-    // Missing CAN ACK: complete_transmission(tok, false) keeps frame queued & deadline None
-    assert!(bus.dut.complete_transmission(tok1, false));
+    // Missing CAN ACK: complete_transmission(tok, TxOutcome::Retry) keeps frame queued & deadline None
+    assert!(bus.dut.complete_transmission(tok1, TxOutcome::Retry));
     assert_eq!(bus.dut.next_deadline(), None);
     let (tok2, frame2) = bus.dut.pending_transmission().expect("still queued");
     assert_eq!(tok2, tok1);
     assert_eq!(frame2.id(), g2_id(DUT_MAC, 7));
 
-    assert!(bus.dut.complete_transmission(tok2, true));
+    assert!(bus.dut.complete_transmission(tok2, TxOutcome::Sent));
     assert_eq!(bus.dut.next_deadline(), Some(1_000));
     bus.advance(1_000);
     bus.advance(1_000);
@@ -1902,7 +1897,7 @@ fn ct31_4_xprt_03_fragmented_explicit_consumption_errors_and_overflow() {
     assert_eq!(fin_replies[1].data(), &[MASTER_MAC, 0x90]);
     assert_eq!(
         bus.plant.borrow().gas_slots[0].gas_symbol.as_str(),
-        Some("N2-Gas-01")
+        "N2-Gas-01"
     );
 
     // Mutate gas_symbol locally, then resend duplicate final 0x82: must re-ACK without overwriting
@@ -1912,7 +1907,7 @@ fn ct31_4_xprt_03_fragmented_explicit_consumption_errors_and_overflow() {
     assert_eq!(dup_fin[0].data(), &[0x80 | MASTER_MAC, 0xc2, 0x00]);
     assert_eq!(
         bus.plant.borrow().gas_slots[0].gas_symbol.as_str(),
-        Some("SENTINEL")
+        "SENTINEL"
     );
 
     // 2) 2-fragment 0x4C Gain_Adjust (0x31/1, INT 100): duplicate final 0x81 leaves calibration_calls unchanged
@@ -2367,7 +2362,7 @@ fn ct31_4_id_02_reset_0_1_2_tx_confirm_and_immediate_em_stop() {
     assert!(bus.plant.borrow().resets.is_empty());
 
     // Complete 0x85 TX -> immediate transition to Checking + EM stop (<3300ms) + DupMAC emitted
-    assert!(bus.dut.complete_transmission(tok, true));
+    assert!(bus.dut.complete_transmission(tok, TxOutcome::Sent));
     assert_eq!(bus.dut.state(), NetworkState::Checking);
     assert_eq!(bus.plant.borrow().resets, vec![ResetKind::PowerCycle]);
     let dup = bus.pop_tx().expect("DupMAC Req after reset");
@@ -2503,7 +2498,7 @@ fn ct31_4_dn_01_invalid_attrs_and_msgid6_port_sweep() {
         .with_switches(SwitchConfig::software(64, 3));
     let mut sw_bus = CatalogBus::with_config(
         sw_cfg,
-        DeviceCapabilities::emfc().with_real(true),
+        DeviceCapabilities::emfc().with_real(),
         CatalogNvStore::new(),
     );
     sw_bus.bring_online();
@@ -2630,7 +2625,7 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
             .with_switches(SwitchConfig::hardware(sw_mac, 2));
         let mut bus = CatalogBus::with_config(
             cfg,
-            DeviceCapabilities::emfc().with_real(true),
+            DeviceCapabilities::emfc().with_real(),
             CatalogNvStore::new(),
         );
         bus.bring_online();
@@ -2649,7 +2644,7 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
             .with_switches(SwitchConfig::hardware(bad_mac, bad_baud));
         let mut bus = CatalogBus::with_config(
             cfg,
-            DeviceCapabilities::emfc().with_real(true),
+            DeviceCapabilities::emfc().with_real(),
             CatalogNvStore::new(),
         );
         assert_eq!(bus.dut.state(), NetworkState::CommunicationFault);
@@ -2679,7 +2674,7 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
         DeviceConfig::new(mac(2), default_emfc_identity())
             .with_mode(DeviceMode::Group2Only)
             .with_switches(SwitchConfig::hardware(2, 2)),
-        DeviceCapabilities::emfc().with_real(true),
+        DeviceCapabilities::emfc().with_real(),
         CatalogNvStore::new(),
     );
     hw_bus.bring_online();
@@ -2705,7 +2700,7 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
         DeviceConfig::new(mac(2), default_emfc_identity())
             .with_mode(DeviceMode::Group2Only)
             .with_switches(SwitchConfig::software(99, 3)),
-        DeviceCapabilities::emfc().with_real(true),
+        DeviceCapabilities::emfc().with_real(),
         CatalogNvStore::new(),
     );
     sw_bus.bring_online();
@@ -2730,7 +2725,7 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
         2,
         "must not switch MAC before 0x90 TX"
     );
-    assert!(sw_bus.dut.complete_transmission(tok, true));
+    assert!(sw_bus.dut.complete_transmission(tok, TxOutcome::Sent));
     assert_eq!(sw_bus.dut.mac().get(), 11);
 }
 
@@ -3979,7 +3974,7 @@ fn ct31_4_cfg_01_five_run_matrix_mac63_and_cli_cfg_keys() {
             .with_baud_rate(baud_enum);
         let mut bus = CatalogBus::with_config(
             cfg,
-            DeviceCapabilities::emfc().with_real(true),
+            DeviceCapabilities::emfc().with_real(),
             CatalogNvStore::new(),
         );
         bus.bring_online();
@@ -3998,7 +3993,7 @@ fn ct31_4_cfg_01_five_run_matrix_mac63_and_cli_cfg_keys() {
             .with_switches(SwitchConfig::hardware(sw_mac, 2));
         let mut bus = CatalogBus::with_config(
             cfg,
-            DeviceCapabilities::emfc().with_real(true),
+            DeviceCapabilities::emfc().with_real(),
             CatalogNvStore::new(),
         );
         bus.bring_online();
@@ -4010,7 +4005,7 @@ fn ct31_4_cfg_01_five_run_matrix_mac63_and_cli_cfg_keys() {
         .with_switches(SwitchConfig::hardware(64, 2));
     let fault_bus = CatalogBus::with_config(
         fault_cfg,
-        DeviceCapabilities::emfc().with_real(true),
+        DeviceCapabilities::emfc().with_real(),
         CatalogNvStore::new(),
     );
     assert_eq!(fault_bus.dut.state(), NetworkState::CommunicationFault);

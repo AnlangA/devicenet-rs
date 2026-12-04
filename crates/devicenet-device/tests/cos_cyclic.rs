@@ -1,6 +1,6 @@
 #![cfg(all(feature = "group2-only", any(feature = "cos", feature = "cyclic")))]
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
 use devicenet_device::{
     Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig, PredefinedConnection,
 };
@@ -50,9 +50,9 @@ fn ack_payloads_route_in_both_directions_and_commit_only_on_complete_reassembly(
     .unwrap();
     // Configured forwarding paths survive a port reset. No connection survives it.
     node.reset();
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(3000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(4000);
     explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x21, 1], &[1, 0xcb, 0]);
     explicit(&mut node, 0x44c, &[1, 0x0e, 5, 4, 8], &[1, 0x8e, 12, 0]);
@@ -256,9 +256,9 @@ fn cos_sample_period_zero_wakes_only_on_notify_or_heartbeat() {
     .with_mode(DeviceMode::Group2Only)
     .with_cos_sample_period_ms(0);
     let mut node = Endpoint::new(config, Process::default());
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(1000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(2000);
     node.configure_predefined(
         PredefinedConnection::ChangeOfState,
@@ -305,9 +305,9 @@ fn setup(kind: PredefinedConnection, size: u8, output_size: u8) -> Endpoint {
     )
     .with_mode(DeviceMode::Group2Only);
     let mut device = Endpoint::new(config, Process::default());
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
     device
         .configure_predefined(
@@ -330,7 +330,7 @@ fn send(device: &mut Endpoint, id: u16, data: &[u8]) {
 }
 fn deliver(device: &mut Endpoint, id: u16, data: &[u8]) {
     assert_eq!(device.pending_tx(), Some(&frame(id, data)));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
 }
 fn explicit(device: &mut Endpoint, id: u16, req: &[u8], response: &[u8]) {
     send(device, id, req);

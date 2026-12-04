@@ -580,8 +580,14 @@ fn tier2_f07_duplicate_io_frag_ignored_and_zero_len_poll_idle() {
     h2.set_poll_epr(MASTER_MAC, 100);
 
     let mut frag = IoFragmenter::new();
-    let f0 = frag.next_frame(g2_id(DUT_MAC, 5), &[0x42; 12]).unwrap();
-    let f1 = frag.next_frame(g2_id(DUT_MAC, 5), &[0x42; 12]).unwrap();
+    let f0 = frag
+        .next_frame(g2_id(DUT_MAC, 5), &[0x42; 12])
+        .unwrap()
+        .unwrap();
+    let f1 = frag
+        .next_frame(g2_id(DUT_MAC, 5), &[0x42; 12])
+        .unwrap()
+        .unwrap();
     h2.dut.on_frame(&f0).unwrap();
     h2.dut.on_frame(&f1).unwrap();
     assert_eq!(h2.drain_tx().len(), 2);

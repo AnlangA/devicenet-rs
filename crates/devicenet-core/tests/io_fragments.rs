@@ -1,5 +1,5 @@
 // Volume 3 Ed. 1.16 §2-9.2, figures 2-9.4 and 2-9.6 and tables 2-9.2/3.
-use devicenet_core::{CanFrame, IoFragmenter, IoReassembly};
+use devicenet_core::{CanFrame, FrameError, IoFragmenter, IoReassembly};
 
 fn frame(bytes: &[u8]) -> CanFrame {
     CanFrame::new(0x20a, bytes).unwrap()
@@ -11,23 +11,30 @@ fn fifteen_bytes_and_the_single_fragment_marker() {
     let mut tx = IoFragmenter::new();
     let mut rx = IoReassembly::default();
     let mut image = [0; 15];
-    let first = tx.next_frame(0x20a, &data).unwrap();
+    let first = tx.next_frame(0x20a, &data).unwrap().unwrap();
     assert_eq!(first, frame(&[0, 1, 2, 3, 4, 5, 6, 7]));
     assert!(rx.receive(&first, &mut image).is_none());
-    let middle = tx.next_frame(0x20a, &data).unwrap();
+    let middle = tx.next_frame(0x20a, &data).unwrap().unwrap();
     assert_eq!(middle, frame(&[0x41, 8, 9, 10, 11, 12, 13, 14]));
     assert!(rx.receive(&middle, &mut image).is_none());
-    let last = tx.next_frame(0x20a, &data).unwrap();
+    let last = tx.next_frame(0x20a, &data).unwrap().unwrap();
     assert_eq!(last, frame(&[0x82, 15]));
     assert_eq!(rx.receive(&last, &mut image), Some(&data[..]));
-    assert!(tx.next_frame(0x20a, &data).is_none());
+    assert_eq!(tx.next_frame(0x20a, &data), Ok(None));
     assert!(rx.receive(&last, &mut image).is_none());
 
     for small in [&[][..], &[8, 9, 10], &[0u8; 7]] {
-        let packet = IoFragmenter::new().next_frame(0x20a, small).unwrap();
+        let packet = IoFragmenter::new()
+            .next_frame(0x20a, small)
+            .unwrap()
+            .unwrap();
         assert_eq!(packet.data()[0], 0x3f);
         assert_eq!(rx.receive(&packet, &mut image), Some(small));
     }
+    assert_eq!(
+        IoFragmenter::new().next_frame(0x800, &data),
+        Err(FrameError::IdentifierOutOfRange)
+    );
 }
 
 #[test]
@@ -55,7 +62,7 @@ fn the_six_bit_fragment_count_wraps_without_restarting_the_message() {
     let mut tx = IoFragmenter::new();
     let mut rx = IoReassembly::default();
     let mut count = 0;
-    while let Some(fragment) = tx.next_frame(0x100, &original) {
+    while let Some(fragment) = tx.next_frame(0x100, &original).unwrap() {
         assert_eq!(fragment.data()[0] & 0x3f, count & 0x3f);
         if let Some(reassembled) = rx.receive(&fragment, &mut saved) {
             assert_eq!(reassembled, original);

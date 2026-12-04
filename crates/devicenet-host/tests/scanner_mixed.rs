@@ -1,9 +1,11 @@
 //! DeviceNet Vol. 3 Ed. 1.16 §§2-3, 2-7, 3-5, 3-11 and 3-15.
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request};
+use devicenet_core::{
+    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome,
+};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NetworkState, PollConfig};
 use devicenet_host::io::{IoChannelConfig, IoKind, IoMode};
 use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner};
-use devicenet_host::{UcmmClient, UcmmState};
+use devicenet_host::{LinkState, UcmmClient, UcmmState};
 use std::collections::VecDeque;
 
 fn mac(v: u8) -> MacId {
@@ -126,7 +128,7 @@ impl Bus {
                 );
                 return;
             };
-            self.node(source).unwrap().tx_result(true);
+            self.node(source).unwrap().tx_result(TxOutcome::Sent);
             self.wire.push((source, frame));
             for i in 0..5 {
                 if i != source && self.node(i).is_some() {
@@ -187,7 +189,7 @@ impl Bus {
                 ack_retries: 0,
             })
             .unwrap();
-        self.scanner.set_link_online(true);
+        self.scanner.set_link_state(LinkState::Online);
         self.pump()
     }
 }
@@ -392,7 +394,7 @@ fn send_from_scanner(scanner: &mut impl Node) -> CanFrame {
     let sent = *scanner
         .pending_tx()
         .expect("scanner has an outgoing request");
-    scanner.tx_result(true);
+    scanner.tx_result(TxOutcome::Sent);
     sent
 }
 
@@ -402,7 +404,7 @@ fn unusable_open_is_closed_before_the_scanner_retries() {
     // the created connection instance even when its format cannot be used.
     let mut scanner = Scanner::<1, 0, 32, 1>::new(mac(SCANNER));
     scanner.add(mac(UCMM), PeerConfig::default()).unwrap();
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     let open = send_from_scanner(&mut scanner);
     let header = (open.data()[0] & 0x40) | SCANNER;
     scanner
@@ -436,7 +438,7 @@ fn rejected_opens_do_not_exhaust_ids_for_a_new_peer() {
         heartbeat_ms: 500,
     };
     scanner.add(mac(UCMM), retry).unwrap();
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     for i in 0..5 {
         scanner.on_time(100 * i);
         let open = send_from_scanner(&mut scanner);
@@ -463,7 +465,7 @@ fn competing_controller_with_lower_mac_prevents_group2_allocation() {
     // Allocate when another controller with a lower address is in contention.
     let mut scanner = Scanner::<1, 0, 32, 1>::new(mac(SCANNER));
     scanner.add(mac(GROUP2), PeerConfig::default()).unwrap();
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     send_from_scanner(&mut scanner);
     scanner
         .on_frame(&CanFrame::new(0x781, &[GROUP2, 0x4b, 2, 0x30]).unwrap())
@@ -519,7 +521,7 @@ fn group2_already_allocated_0b_02_releases_and_immediately_reallocates_without_r
             },
         )
         .unwrap();
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     // Two UCMM Open timeouts qualify Group 2 Only
     send_from_scanner(&mut scanner);
     scanner.on_time(1_000);

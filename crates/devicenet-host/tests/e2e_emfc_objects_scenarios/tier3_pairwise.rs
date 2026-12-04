@@ -64,7 +64,7 @@ fn tier3_f09_f08_supervisor_abort_recover_actuator_override_asm6() {
 #[test]
 fn tier3_f08_f09_real_assembly_lock_datatype_sync() {
     // Pairwise: REAL Assembly 18/20 lock <-> 0x31/0x32/0x33 Data_Type sync & conflict.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.connect_poll(18, 20, 100);
 
     for (cls, inst) in [(0x31, 1), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)] {
@@ -93,7 +93,7 @@ fn tier3_f08_f09_real_assembly_lock_datatype_sync() {
 #[test]
 fn tier3_f11_f05_reset_type1_tx_confirm_dupmac_nv_restore() {
     // Pairwise: 0x01 Reset Type 1 -> 0x85 TX confirm -> DupMAC -> NV factory restore.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bind_store().unwrap();
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
@@ -143,7 +143,7 @@ fn tier3_f11_f05_switch_change_reset_dupmac_new_mac() {
 #[test]
 fn tier3_f07_f09_concurrent_poll_and_explicit_objects() {
     // Pairwise: Concurrent Poll I/O + Explicit 0x30/0x31/0x34 non-interference.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.connect_poll(6, 8, 200);
 
     for step in 1i16..=5 {
@@ -168,7 +168,7 @@ fn tier3_f07_f09_concurrent_poll_and_explicit_objects() {
 #[test]
 fn tier3_f06_f09_fragmented_explicit_gas_cal_and_details() {
     // Pairwise: Multi-fragment Explicit 0x34/0/0x4B (32B) + 0x30/1/13..=14 (8B) + 0x02/1/1 (>=22B).
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     {
         let mut p = bus.plant_state.borrow_mut();
         p.inject_warning(0x04);

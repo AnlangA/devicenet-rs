@@ -6,7 +6,7 @@
 
 /// CIP Semiconductor S-Series Object Class IDs (CIP Vol. 1 Ed. 3.37 §5A-35..§5A-39).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SemiClassId {
     /// S-Device Supervisor (`0x30`, CIP Vol. 1 §5A-35).
     Supervisor = 0x30,
@@ -29,7 +29,7 @@ pub const SEMI_DEFAULT_CLASS_REVISION: u16 = 1;
 
 /// S-Device Supervisor (`0x30`) explicit service codes (CIP Vol. 1 §5A-35.4 Table 5A-35.7 & §5A-35.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SupervisorService {
     Reset = 0x05,
     Start = 0x06,
@@ -48,7 +48,7 @@ pub const SEMI_DIAG_TEST_MFG_MAX: u8 = 255;
 
 /// S-Device Supervisor (`0x30`) standard instance attribute IDs (CIP Vol. 1 §5A-35.2 Table 5A-35.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SupervisorAttr {
     NumAttributes = 1,
     AttributeList = 2,
@@ -80,7 +80,7 @@ pub enum SupervisorAttr {
 
 /// S-Device Supervisor (`0x30/1/11`) `Device_Status` enumeration (CIP Vol. 1 §5A-35.3.6 Table 5A-35.3).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SupervisorDeviceStatus {
     Undefined = 0,
     SelfTesting = 1,
@@ -93,7 +93,7 @@ pub enum SupervisorDeviceStatus {
 
 /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` bitmasks (CIP Vol. 1 §5A-35.3.7 Table 5A-35.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ExceptionStatusBit {
     AlarmCommon = 0x01,
     AlarmDevice = 0x02,
@@ -106,7 +106,7 @@ pub enum ExceptionStatusBit {
 
 /// S-Device Supervisor Common Exception Detail Byte 0 bitmasks (CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CommonException0Bit {
     Diagnostic = 0x01,
     Microprocessor = 0x02,
@@ -118,7 +118,7 @@ pub enum CommonException0Bit {
 
 /// S-Device Supervisor Common Exception Detail Byte 1 bitmasks (CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CommonException1Bit {
     PsOvercurrent = 0x01,
     PsOutputVoltage = 0x04,
@@ -130,7 +130,7 @@ pub enum CommonException1Bit {
 
 /// S-Analog Sensor (`0x31`) object-specific service codes (CIP Vol. 1 §5A-36.5 Table 5A-36.7).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorService {
     ZeroAdjust = 0x4B,
     GainAdjust = 0x4C,
@@ -138,7 +138,7 @@ pub enum SensorService {
 
 /// S-Analog Sensor (`0x31`) standard instance attribute IDs (CIP Vol. 1 §5A-36.2 Table 5A-36.2 & §5A-36.8.1).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorAttr {
     NumAttributes = 1,
     AttributeList = 2,
@@ -184,7 +184,7 @@ pub enum SensorAttr {
 
 /// S-Analog Sensor (`0x31/<inst>/7`) Status bitmasks (CIP Vol. 1 §5A-36.3.4 Table 5A-36.3).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorStatusBit {
     HighAlarm = 0x01,
     LowAlarm = 0x02,
@@ -194,7 +194,7 @@ pub enum SensorStatusBit {
 
 /// S-Analog Sensor (`0x31/<inst>/25`) Safe State values (CIP Vol. 1 §5A-36.3.6 Table 5A-36.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorSafeState {
     Zero = 0,
     FullScale = 1,
@@ -205,7 +205,7 @@ pub enum SensorSafeState {
 
 /// S-Analog Sensor (`0x31/<inst>/99`) Subclass values (CIP Vol. 1 §5A-36.2 Table 5A-36.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorSubclass {
     None = 0,
     FlowDiagnostics = 1,
@@ -213,7 +213,7 @@ pub enum SensorSubclass {
 
 /// S-Analog Actuator (`0x32`) standard instance attribute IDs (CIP Vol. 1 §5A-37.2 Table 5A-37.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActuatorAttr {
     NumAttributes = 1,
     AttributeList = 2,
@@ -242,7 +242,7 @@ pub enum ActuatorAttr {
 
 /// S-Analog Actuator (`0x32/<inst>/7`) Status bitmasks (CIP Vol. 1 §5A-37.2.2.3 Table 5A-37.3).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActuatorStatusBit {
     HighAlarm = 0x01,
     LowAlarm = 0x02,
@@ -252,7 +252,7 @@ pub enum ActuatorStatusBit {
 
 /// S-Analog Actuator (`0x32/<inst>/5`) Override values (CIP Vol. 1 §5A-37.2.2.6 Table 5A-37.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActuatorOverride {
     Normal = 0,
     Zero = 1,
@@ -263,7 +263,7 @@ pub enum ActuatorOverride {
 
 /// S-Analog Actuator (`0x32/<inst>/21`) Safe State values (CIP Vol. 1 §5A-37.2.2.7 Table 5A-37.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActuatorSafeState {
     Zero = 0,
     Maximum = 1,
@@ -273,7 +273,7 @@ pub enum ActuatorSafeState {
 
 /// S-Single-Stage Controller (`0x33`) standard instance attribute IDs (CIP Vol. 1 §5A-38.2 Table 5A-38.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ControllerAttr {
     NumAttributes = 1,
     AttributeList = 2,
@@ -299,7 +299,7 @@ pub enum ControllerAttr {
 
 /// S-Single-Stage Controller (`0x33/<inst>/10`) Status bitmasks (CIP Vol. 1 §5A-38.3.4 Table 5A-38.3).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ControllerStatusBit {
     AlarmException = 0x01,
     WarningException = 0x02,
@@ -307,7 +307,7 @@ pub enum ControllerStatusBit {
 
 /// S-Single-Stage Controller (`0x33/<inst>/5`) Control Mode values (CIP Vol. 1 §5A-38.3.5 Table 5A-38.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ControllerControlMode {
     Normal = 0,
     Zero = 1,
@@ -318,7 +318,7 @@ pub enum ControllerControlMode {
 
 /// S-Single-Stage Controller (`0x33/<inst>/17`) Safe State values (CIP Vol. 1 §5A-38.3.6 Table 5A-38.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ControllerSafeState {
     Zero = 0,
     FullScale = 1,
@@ -328,14 +328,14 @@ pub enum ControllerSafeState {
 
 /// S-Gas Calibration (`0x34`) class-level service codes (CIP Vol. 1 §5A-39.5 Table 5A-39.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GasCalService {
     GetAllInstances = 0x4B,
 }
 
 /// S-Gas Calibration (`0x34`) standard instance attribute IDs (CIP Vol. 1 §5A-39.2 Table 5A-39.2 & §5A-39.7.1).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GasCalAttr {
     NumAttributes = 1,
     AttributeList = 2,
@@ -354,7 +354,7 @@ pub enum GasCalAttr {
 
 /// S-Gas Calibration (`0x34/<inst>/99`) Subclass values (CIP Vol. 1 §5A-39.2 Table 5A-39.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GasCalSubclass {
     None = 0,
     StdTp = 1,
@@ -367,7 +367,7 @@ pub const SEMI_GAS_CAL_LIST_ENTRY_BYTES: usize = 6;
 
 /// Standard CIP Engineering Unit high-byte (MSB) groups used by S-series objects (CIP Vol. 1 Appendix D §D-1.2).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EngineeringUnitGroup {
     General = 0x10,
     Time = 0x11,
@@ -521,16 +521,36 @@ pub mod assembly {
     pub const OUTPUT_19: u16 = 19;
     pub const OUTPUT_20: u16 = 20;
 
+    pub const SIZE_INPUT_1: usize = 2;
     pub const SIZE_INPUT_2: usize = 3;
+    pub const SIZE_INPUT_3: usize = 5;
+    pub const SIZE_INPUT_4: usize = 5;
+    pub const SIZE_INPUT_5: usize = 7;
     pub const SIZE_INPUT_6: usize = 8;
-    pub const SIZE_INPUT_14: usize = 5;
-    pub const SIZE_INPUT_18: usize = 14;
-    pub const SIZE_INPUT_21: usize = 7;
-    pub const SIZE_INPUT_23: usize = 13;
     pub const SIZE_OUTPUT_7: usize = 2;
     pub const SIZE_OUTPUT_8: usize = 3;
+    pub const SIZE_INPUT_9: usize = 1;
+    pub const SIZE_INPUT_10: usize = 8;
+    pub const SIZE_INPUT_11: usize = 8;
+    pub const SIZE_INPUT_12: usize = 15;
+    pub const SIZE_INPUT_13: usize = 4;
+    pub const SIZE_INPUT_14: usize = 5;
+    pub const SIZE_INPUT_15: usize = 9;
+    pub const SIZE_INPUT_16: usize = 9;
+    pub const SIZE_INPUT_17: usize = 13;
+    pub const SIZE_INPUT_18: usize = 14;
     pub const SIZE_OUTPUT_19: usize = 4;
     pub const SIZE_OUTPUT_20: usize = 5;
+    pub const SIZE_INPUT_21: usize = 7;
+    pub const SIZE_INPUT_22: usize = 9;
+    pub const SIZE_INPUT_23: usize = 13;
+    pub const SIZE_INPUT_24: usize = 17;
+    pub const SIZE_INPUT_25: usize = 17;
+
+    /// Byte width of default Poll input Assembly `2` as `u8`.
+    pub const SIZE_INPUT_2_U8: u8 = 3;
+    /// Byte width of default Poll output Assembly `7` as `u8`.
+    pub const SIZE_OUTPUT_7_U8: u8 = 2;
 }
 
 /// Miscellaneous S-series protocol limits and defaults.
@@ -541,6 +561,8 @@ pub mod limits {
 
     pub const DATA_TYPE_INT: u8 = 0xC3;
     pub const DATA_TYPE_REAL: u8 = 0xCA;
+    /// Default `Full_Scale` engineering units: CIP Vol. 1 Appendix D §D-1.2 Flow group (`0x14`),
+    /// code `0x1401` (sccm, standard cm³/min).
     pub const GAS_FULL_SCALE_DEFAULT_UNITS: u16 = 0x1401;
     pub const GAS_FULL_SCALE_BYTES: usize = super::SEMI_GAS_CAL_FULL_SCALE_BYTES;
     pub const GAS_LIST_ENTRY_BYTES: usize = super::SEMI_GAS_CAL_LIST_ENTRY_BYTES;

@@ -1,7 +1,9 @@
 //! DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4 and §§2-7.2, 2-7.3, 2-9.3, 3-5.1.
 #![cfg(feature = "ucmm")]
 
-use devicenet_core::{CanFrame, CipClass, CipError, MacId, Node, Request, StaticDictionary};
+use devicenet_core::{
+    CanFrame, CipClass, CipError, MacId, Node, Request, StaticDictionary, TxOutcome,
+};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
 
 #[derive(Default)]
@@ -73,9 +75,9 @@ fn server() -> Server {
         DeviceConfig::new(MacId::new(5).unwrap(), identity()).with_mode(DeviceMode::Ucmm),
         dictionary,
     );
-    server.tx_result(true);
+    server.tx_result(TxOutcome::Sent);
     server.on_time(1000);
-    server.tx_result(true);
+    server.tx_result(TxOutcome::Sent);
     server.on_time(2000);
     server
 }
@@ -120,7 +122,7 @@ fn receive(node: &mut impl Node, id: u16, bytes: &[u8]) {
 
 fn expect(node: &mut impl Node, id: u16, bytes: &[u8]) {
     assert_eq!(node.pending_tx(), Some(&CanFrame::new(id, bytes).unwrap()));
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
 }
 
 fn open(node: &mut impl Node, route: Route, requested: u8, selected: u8) {

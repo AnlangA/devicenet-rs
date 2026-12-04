@@ -17,7 +17,7 @@ struct Application {
 
 impl SemiconductorDevice for Application {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::mfc(false)
+        DeviceCapabilities::mfc()
     }
 
     fn int_inputs(&self) -> IntInputs {
@@ -224,7 +224,7 @@ fn extended_profile_selects_poll_layout_without_sampling_process_data() {
         SensorExtension { calls: 0 },
     );
     assert_eq!(profile.poll_config(2, 7), Ok(devicenet_mfc::DEFAULT_POLL));
-    let cfg = DeviceConfig::new(
+    let cfg = DeviceConfig::group2_only(
         MacId::new(2).unwrap(),
         Identity {
             vendor_id: 1,

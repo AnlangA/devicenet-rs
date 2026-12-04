@@ -4,7 +4,7 @@ use crate::{CipError, MacId, Request};
 const FORMAT_NIBBLE_MASK: u8 = 0x0F;
 
 /// Short explicit message body format (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum MessageBodyFormat {
     #[default]
@@ -16,6 +16,7 @@ pub enum MessageBodyFormat {
 
 impl MessageBodyFormat {
     /// Decode the low nibble, ignoring the reserved high nibble (Vol. 3 §3-5.1.4).
+    #[must_use]
     pub const fn decode_nibble(byte: u8) -> Option<Self> {
         match byte & FORMAT_NIBBLE_MASK {
             0 => Some(Self::EightEight),
@@ -26,11 +27,20 @@ impl MessageBodyFormat {
         }
     }
 
+    /// Returns the 2-bit wire format selector (`0..=3`).
+    #[must_use]
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
 
     /// Encode the service byte, short explicit path, and service arguments into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidParameter`] for reply service codes or missing
+    /// attributes on Get/Set Single, [`CipError::PathSegmentError`] if a class,
+    /// instance, or attribute exceeds this format's field width, or
+    /// [`CipError::ReplyDataTooLarge`] if `out` is too small.
     pub fn encode_request(&self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
         if req.service & service::REPLY_BIT != 0
             || (matches!(
@@ -71,6 +81,7 @@ impl MessageBodyFormat {
     }
 
     /// Decode `(class, instance, rest)` from a short explicit request body after its service byte.
+    #[must_use]
     pub fn decode_path<'a>(&self, body: &'a [u8]) -> Option<(u16, u16, &'a [u8])> {
         decode_explicit_path(self.as_u8(), body)
     }
@@ -78,6 +89,10 @@ impl MessageBodyFormat {
 
 /// Encode a padded CIP logical EPATH (`Class`, `Instance`, optional `Attribute`)
 /// per CIP Vol. 1 Ed. 3.37 Appendix C §C-1.4.2.
+///
+/// # Errors
+///
+/// Returns [`CipError::ReplyDataTooLarge`] if `out` cannot hold the encoded path.
 pub fn encode_padded_epath(
     class: u16,
     instance: u16,
@@ -115,6 +130,7 @@ pub fn encode_padded_epath(
 
 /// Decodes class and instance IDs from a short explicit request after its service byte.
 /// The format is the negotiated low nibble (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
+#[must_use]
 pub fn decode_explicit_path(format: u8, body: &[u8]) -> Option<(u16, u16, &[u8])> {
     match (format, body) {
         (0, &[class, instance, ref rest @ ..]) => Some((class.into(), instance.into(), rest)),
@@ -147,7 +163,7 @@ pub fn decode_explicit_path(format: u8, body: &[u8]) -> Option<(u16, u16, &[u8])
 }
 
 /// UCMM Open group selector (DeviceNet Vol. 3, tables 2-7.5 through 2-7.7).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum ExplicitGroup {
     One = 0,
@@ -156,6 +172,8 @@ pub enum ExplicitGroup {
 }
 
 impl ExplicitGroup {
+    /// Decodes the 4-bit group selector nibble from a UCMM Open request.
+    #[must_use]
     pub const fn from_select(select: u8) -> Option<Self> {
         match select {
             0 => Some(Self::One),
@@ -165,6 +183,8 @@ impl ExplicitGroup {
         }
     }
 
+    /// Returns the maximum valid source message ID for this message group.
+    #[must_use]
     pub const fn max_id(self) -> u8 {
         match self {
             Self::One => can_id::GROUP1_MAX_MSG_ID,
@@ -174,6 +194,7 @@ impl ExplicitGroup {
     }
 
     /// Group 2 always uses the server MAC; the other groups use the producer MAC.
+    #[must_use]
     pub const fn identifier(self, producer: MacId, server: MacId, id: u8) -> Option<u16> {
         if id > self.max_id() {
             return None;
@@ -191,6 +212,8 @@ impl ExplicitGroup {
         })
     }
 
+    /// Returns the MAC ID expected in the explicit request header byte for this group.
+    #[must_use]
     pub const fn request_mac(self, client: MacId, server: MacId) -> MacId {
         match self {
             Self::Two => client,
@@ -283,7 +306,7 @@ mod tests {
             assert_eq!(dec_class, class);
             assert_eq!(dec_instance, instance);
             if let Some(attr) = attribute {
-                assert_eq!(rest[0] as u16, attr);
+                assert_eq!(u16::from(rest[0]), attr);
                 assert_eq!(&rest[1..], payload);
             } else {
                 assert_eq!(rest, payload);

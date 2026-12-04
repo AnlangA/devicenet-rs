@@ -25,5 +25,17 @@ devicenet-mfc = { workspace = true, optional = true }
 devicenet-emfc = { workspace = true, optional = true }
 devicenet-host = { workspace = true, optional = true }
 
+[[test]]
+name = "capabilities"
+required-features = ["device"]
+
+[[test]]
+name = "header_enums"
+required-features = ["mfc", "emfc"]
+
+[[test]]
+name = "virtual_bus"
+required-features = ["host", "group2-only", "ucmm"]
+
 [lints]
 workspace = true

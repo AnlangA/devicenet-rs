@@ -1,7 +1,9 @@
 #![cfg(feature = "ucmm")]
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig};
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
+#[cfg(feature = "poll")]
+use devicenet_device::PollConfig;
+use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
 
 const N: usize = 34;
 type Endpoint = Device<Application, NoStorage, N, 16>;
@@ -82,7 +84,7 @@ fn frame(id: u16, bytes: &[u8]) -> CanFrame {
 
 fn expect_tx(node: &mut Endpoint, id: u16, bytes: &[u8]) {
     assert_eq!(node.pending_tx(), Some(&frame(id, bytes)));
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
 }
 
 fn exchange(node: &mut Endpoint, route: Route, bytes: &[u8], response: &[u8]) {
@@ -110,9 +112,9 @@ fn connected_on(dynamic: Route, selector: u8, negotiated_ids: u8) -> Endpoint {
         .with_mode(DeviceMode::Ucmm),
         Application::default(),
     );
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(1000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(2000);
     node.on_frame(&frame(0x781, &[5, 0x4b, 0, selector]))
         .unwrap();
@@ -285,9 +287,9 @@ fn ucmm_device_natively_runs_predefined_poll_alongside_ucmm_explicit() {
         output_size: 0,
     })
     .unwrap();
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(1000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(2000);
     node.on_frame(&frame(0x781, &[5, 0x4b, 0, 0x34])).unwrap();
     expect_tx(&mut node, 0x745, &[1, 0xcb, 0, 0, DYNAMIC.instance, 0]);

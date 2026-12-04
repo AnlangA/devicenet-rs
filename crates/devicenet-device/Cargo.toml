@@ -2,6 +2,7 @@
 name = "devicenet-device"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [features]
 default = ["group2-only", "poll"]

@@ -2,12 +2,14 @@
 //! Use these helpers for a connection direction whose negotiated size exceeds eight.
 //! The caller provides storage and a connection-specific CAN identifier.
 
-use crate::CanFrame;
 use crate::protocol::{can_id, fragment};
+use crate::{CanFrame, FrameError};
+
+const IO_FRAG_CHUNK_U16: u16 = 7;
 
 /// Reassembly state for one connection. The receive buffer must be the same
 /// buffer (limited to consumed_connection_size) throughout a transfer.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct IoReassembly {
     used: u16,
     next: Option<u8>,
@@ -15,6 +17,7 @@ pub struct IoReassembly {
 
 impl IoReassembly {
     /// Inactive reassembly state suitable for statically allocated workspaces.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             used: 0,
@@ -22,6 +25,7 @@ impl IoReassembly {
         }
     }
 
+    /// Discards any partially reassembled I/O image.
     pub fn reset(&mut self) {
         *self = Self::new();
     }
@@ -45,7 +49,10 @@ impl IoReassembly {
             return None;
         }
         let start = usize::from(self.used);
-        let end = start + payload.len();
+        let Some(end) = start.checked_add(payload.len()) else {
+            self.reset();
+            return None;
+        };
         let Some(destination) = buffer.get_mut(start..end) else {
             self.reset();
             return None;
@@ -67,6 +74,7 @@ impl IoReassembly {
 
 /// Cursor over one frozen production. The caller retains each returned CAN
 /// frame until confirmed on the bus and supplies the same snapshot for all frames.
+#[derive(Debug)]
 pub struct IoFragmenter {
     offset: u16,
     done: bool,
@@ -79,6 +87,8 @@ impl Default for IoFragmenter {
 }
 
 impl IoFragmenter {
+    /// Creates a new fragmentation cursor positioned at byte offset `0`.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             offset: 0,
@@ -88,15 +98,31 @@ impl IoFragmenter {
 
     /// Produces up to seven data bytes per frame (table 2-9.2). The single-
     /// fragment marker is used even for an empty production on this connection.
-    pub fn next_frame(&mut self, id: u16, snapshot: &[u8]) -> Option<CanFrame> {
-        if self.done || snapshot.len() > usize::from(u16::MAX) {
-            return None;
+    ///
+    /// Returns `Ok(None)` once all fragments of the snapshot have been emitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::IdentifierOutOfRange`] if `id > 0x7FF`, or
+    /// [`FrameError::DataTooLong`] if `snapshot.len() > u16::MAX`.
+    pub fn next_frame(&mut self, id: u16, snapshot: &[u8]) -> Result<Option<CanFrame>, FrameError> {
+        if self.done {
+            return Ok(None);
+        }
+        if id > can_id::MAX_CAN_ID {
+            return Err(FrameError::IdentifierOutOfRange);
+        }
+        if snapshot.len() > usize::from(u16::MAX) {
+            return Err(FrameError::DataTooLong);
         }
         let start = usize::from(self.offset);
-        let remaining = snapshot.get(start..)?;
+        let Some(remaining) = snapshot.get(start..) else {
+            return Ok(None);
+        };
         let n = remaining.len().min(fragment::IO_FRAG_CHUNK);
+        let n_u16 = u16::try_from(n).map_err(|_| FrameError::DataTooLong)?;
         let last = n == remaining.len();
-        let count = ((start / fragment::IO_FRAG_CHUNK) & usize::from(fragment::COUNT_MASK)) as u8;
+        let count = (self.offset / IO_FRAG_CHUNK_U16).to_le_bytes()[0] & fragment::COUNT_MASK;
         let header = match (start == 0, last) {
             (true, true) => fragment::IO_SINGLE_HEADER,
             (true, false) => fragment::KIND_FIRST_BITS,
@@ -106,9 +132,9 @@ impl IoFragmenter {
         let mut bytes = [0; can_id::MAX_DLC];
         bytes[0] = header;
         bytes[1..=n].copy_from_slice(&remaining[..n]);
-        let frame = CanFrame::new(id, &bytes[..=n]).ok()?;
-        self.offset += n as u16;
+        let frame = CanFrame::new(id, &bytes[..=n])?;
+        self.offset = self.offset.saturating_add(n_u16);
         self.done = last;
-        Some(frame)
+        Ok(Some(frame))
     }
 }

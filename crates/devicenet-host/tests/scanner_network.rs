@@ -1,4 +1,5 @@
-use devicenet_core::{CanFrame, MacId, NetworkState, Node};
+use devicenet_core::{CanFrame, MacId, NetworkState, Node, TxOutcome};
+use devicenet_host::LinkState;
 use devicenet_host::scanner::{PeerConfig, Scanner};
 
 #[test]
@@ -9,15 +10,15 @@ fn admission_has_priority_and_withdraws_stale_mailboxes_on_fault() {
         .add(MacId::new(2).unwrap(), PeerConfig::default())
         .unwrap();
     scanner.start_network(0x1234, 0x01020304);
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     assert_eq!(scanner.network_state(), Some(NetworkState::Checking));
     for now in [1000, 2000] {
         let (ticket, frame) = scanner.pending_transmission().unwrap();
         assert_eq!(frame.id(), 0x40f);
         assert_eq!(frame.data(), [0, 0x34, 0x12, 4, 3, 2, 1]);
-        assert!(scanner.complete_transmission(ticket, false));
+        assert!(scanner.complete_transmission(ticket, TxOutcome::Retry));
         assert_eq!(scanner.next_deadline(), None);
-        assert!(scanner.complete_transmission(ticket, true));
+        assert!(scanner.complete_transmission(ticket, TxOutcome::Sent));
         assert_eq!(scanner.next_deadline(), Some(now));
         scanner.on_time(now);
     }
@@ -30,7 +31,7 @@ fn admission_has_priority_and_withdraws_stale_mailboxes_on_fault() {
     let duplicate = CanFrame::new(0x40f, &[0, 0, 0, 2, 0, 0, 0]).unwrap();
     scanner.on_frame(&duplicate).unwrap();
     assert_eq!(scanner.pending_tx(), Some(&first.1));
-    assert!(scanner.complete_transmission(first.0, true));
+    assert!(scanner.complete_transmission(first.0, TxOutcome::Sent));
     let (ticket, answer) = scanner.pending_transmission().unwrap();
     assert_eq!(answer.data(), [0x80, 0x34, 0x12, 4, 3, 2, 1]);
     scanner
@@ -42,7 +43,7 @@ fn admission_has_priority_and_withdraws_stale_mailboxes_on_fault() {
     );
     assert!(scanner.pending_tx().is_none());
     scanner.reset_network();
-    assert!(!scanner.complete_transmission(ticket, true));
+    assert!(!scanner.complete_transmission(ticket, TxOutcome::Sent));
     assert_eq!(scanner.pending_tx().unwrap().data()[0], 0);
     scanner.bus_off();
     assert_eq!(
@@ -58,16 +59,16 @@ fn identity_reset_rechecks_the_local_mac_only_after_its_response_wins_arbitratio
     let mut scanner = Scanner::<0, 0, 16, 0>::new(local);
     scanner.start_network(0x2001, 10);
     for time in [1000, 2000] {
-        scanner.tx_result(true);
+        scanner.tx_result(TxOutcome::Sent);
         scanner.on_time(time);
     }
     let mut tool =
         devicenet_host::UcmmClient::<64>::open(MacId::new(9).unwrap(), local, 2).unwrap();
     let open = *tool.pending_tx().unwrap();
-    tool.tx_result(true);
+    tool.tx_result(TxOutcome::Sent);
     scanner.on_frame(&open).unwrap();
     let opened = *scanner.pending_tx().unwrap();
-    scanner.tx_result(true);
+    scanner.tx_result(TxOutcome::Sent);
     tool.on_frame(&opened).unwrap();
     let mut buf = [0u8; 64];
     tool.take_result(&mut buf).unwrap().unwrap();
@@ -83,20 +84,20 @@ fn identity_reset_rechecks_the_local_mac_only_after_its_response_wins_arbitratio
     })
     .unwrap();
     let request = *tool.pending_tx().unwrap();
-    tool.tx_result(true);
+    tool.tx_result(TxOutcome::Sent);
     scanner.on_frame(&request).unwrap();
     let (ticket, reply) = scanner
         .pending_transmission()
         .map(|(t, f)| (t, *f))
         .unwrap();
     assert_eq!(reply.data()[1], 0x85);
-    assert!(scanner.complete_transmission(ticket, false));
+    assert!(scanner.complete_transmission(ticket, TxOutcome::Retry));
     assert_eq!(scanner.pending_tx(), Some(&reply));
     assert_eq!(scanner.network_state(), Some(NetworkState::Online));
-    assert!(scanner.complete_transmission(ticket, true));
+    assert!(scanner.complete_transmission(ticket, TxOutcome::Sent));
     tool.on_frame(&reply).unwrap();
     assert_eq!(tool.take_result(&mut buf).unwrap().unwrap().service, 0x85);
     assert_eq!(scanner.network_state(), Some(NetworkState::Checking));
-    assert!(!scanner.complete_transmission(ticket, true));
+    assert!(!scanner.complete_transmission(ticket, TxOutcome::Sent));
     assert_eq!(scanner.pending_tx().unwrap().id(), 0x41f);
 }

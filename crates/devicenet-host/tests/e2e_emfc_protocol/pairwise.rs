@@ -8,7 +8,7 @@
 use devicenet_core::{IoReassembly, Node, ResetKind};
 use devicenet_device::NetworkState;
 use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner};
-use devicenet_host::{Group2Admission, Group2Client};
+use devicenet_host::{Group2Admission, Group2Client, LinkState};
 
 use crate::harness::{
     CLASS_TEST_BLOB, DUT_MAC, DutHarness, MASTER_MAC, SERIAL_NUMBER, VENDOR_ID, dup_mac_frame,
@@ -94,7 +94,7 @@ fn tier3_f04_f06_ucmm_probe_fallback_to_g2o_frag_explicit() {
     scanner
         .add(mac(DUT_MAC), PeerConfig::default())
         .expect("add peer");
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     let frames = h.run_with_peer_for(&mut scanner, 2_200);
     assert!(
         frames

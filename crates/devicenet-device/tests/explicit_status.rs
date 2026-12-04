@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use devicenet_core::{
     CanFrame, CipClass, CipError, DeclaredDictionary, ExplicitError, ExtendedDictionary, MacId,
-    Node, ObjectDictionary, ObjectPath, Request, StaticDictionary,
+    Node, ObjectDictionary, ObjectPath, Request, StaticDictionary, TxOutcome,
 };
 use devicenet_device::{Device, DeviceConfig, Identity, NoStorage};
 
@@ -42,7 +42,7 @@ fn device<const EXP_CAP: usize>(
         matches!(path.class, 0x01 | 0x64)
     });
     Device::new(
-        DeviceConfig::new(
+        DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
             Identity {
                 vendor_id: 1,
@@ -66,13 +66,13 @@ fn sent(node: &mut impl Node, data: &[u8]) {
         node.pending_tx(),
         Some(&CanFrame::new(0x413, data).unwrap())
     );
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
 }
 
 fn allocate(node: &mut impl Node) {
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(1_000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(2_000);
     receive(node, 0x416, &[1, 0x4b, 3, 1, 1, 1]);
     sent(node, &[1, 0xcb, 0]);

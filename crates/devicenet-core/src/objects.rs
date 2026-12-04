@@ -1,8 +1,7 @@
 //! CIP object access and the Identity class (Vol. 1 Ed. 3.37 §5A-2).
 
-pub use crate::ResetKind;
 use crate::protocol::{attr, identity_status, service};
-use crate::{CipError, Request};
+use crate::{CipError, Request, ResetKind};
 
 /// CIP Reset service code.
 pub const RESET: u8 = service::RESET;
@@ -15,17 +14,27 @@ const IDENTITY_GAA_FIXED_BYTES: usize = 15;
 const MAX_PRODUCT_NAME_LEN: usize = identity_status::MAX_PRODUCT_NAME_LEN;
 
 /// Manufacturing identity, shared by the Identity object and Duplicate MAC ID checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Identity {
+    /// ODVA-assigned Vendor ID.
     pub vendor_id: u16,
+    /// CIP Device Type code.
     pub device_type: u16,
+    /// Vendor-assigned Product Code.
     pub product_code: u16,
+    /// Major revision byte.
     pub major_revision: u8,
+    /// Minor revision byte.
     pub minor_revision: u8,
+    /// Device serial number.
     pub serial_number: u32,
 }
 
 /// Copies service data into a bounded reply and returns the number of bytes written.
+///
+/// # Errors
+///
+/// Returns [`CipError::ReplyDataTooLarge`] if `output` is shorter than `value`.
 pub fn write_value(output: &mut [u8], value: &[u8]) -> Result<usize, CipError> {
     let dest = output
         .get_mut(..value.len())
@@ -35,6 +44,12 @@ pub fn write_value(output: &mut [u8], value: &[u8]) -> Result<usize, CipError> {
 }
 
 /// Checks the service and request length for a read-only single attribute.
+///
+/// # Errors
+///
+/// Returns [`CipError::TooMuchData`] if a `Get_Attribute_Single` carries data,
+/// [`CipError::AttributeNotSettable`] for `Set_Attribute_Single`, or
+/// [`CipError::ServiceNotSupported`] for any other service.
 pub fn read_only(request: Request<'_>) -> Result<(), CipError> {
     match request.service {
         GET if request.data.is_empty() => Ok(()),
@@ -44,9 +59,24 @@ pub fn read_only(request: Request<'_>) -> Result<(), CipError> {
     }
 }
 
+enum IdentityField {
+    VendorId,
+    DeviceType,
+    ProductCode,
+    Revision,
+    Status,
+    SerialNumber,
+    ProductName,
+}
+
 impl Identity {
     /// Parse a CIP Identity Reset (`0x05`) service request payload
     /// (CIP Vol. 1 Ed. 3.37 §5A-2.4.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidParameter`] for unsupported 1-byte reset types
+    /// or [`CipError::TooMuchData`] when more than one byte is supplied.
     pub const fn parse_reset(data: &[u8]) -> Result<ResetKind, CipError> {
         match data {
             [] | [0] => Ok(ResetKind::PowerCycle),
@@ -60,6 +90,11 @@ impl Identity {
     /// The node supplies its current status word and product name (up to 32 bytes).
     /// Rejects Reset (`0x05`) with `ServiceNotSupported` because this helper has
     /// no reset side-effect channel; use [`Identity::dispatch_product`] when Reset is supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] for Reset (`0x05`) or unsupported
+    /// services, or any CIP error produced by [`Identity::dispatch_product`].
     pub fn dispatch(
         &self,
         request: Request<'_>,
@@ -67,6 +102,9 @@ impl Identity {
         status: u16,
         name: &str,
     ) -> Result<usize, CipError> {
+        if request.path.instance == 1 && request.service == RESET {
+            return Err(CipError::ServiceNotSupported);
+        }
         let (len, reset) = self.dispatch_product(request, output, || status, || name)?;
         if reset.is_some() {
             return Err(CipError::ServiceNotSupported);
@@ -78,6 +116,11 @@ impl Identity {
     /// Supports Instance 0 attributes `1..=3`, Instance 1 `Get_Attributes_All` (`0x01`),
     /// `Get_Attribute_Single` (`0x0E`, attributes `1..=7`), and `Reset` (`0x05`)
     /// returning `Some(ResetKind)` for the caller to execute after replying.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] when the instance, service, attribute, payload,
+    /// product name length, or output buffer capacity is invalid.
     pub fn dispatch_product<'a>(
         &self,
         request: Request<'_>,
@@ -112,7 +155,7 @@ impl Identity {
             let n = name_length(name)?;
             // Volume 1 §5A-2.4.2, table 5A-2.17. Validate the output before writing.
             let dest = output
-                .get_mut(..IDENTITY_GAA_FIXED_BYTES + n)
+                .get_mut(..IDENTITY_GAA_FIXED_BYTES + usize::from(n))
                 .ok_or(CipError::ReplyDataTooLarge)?;
             dest[..2].copy_from_slice(&self.vendor_id.to_le_bytes());
             dest[2..4].copy_from_slice(&self.device_type.to_le_bytes());
@@ -121,7 +164,7 @@ impl Identity {
             dest[7] = self.minor_revision;
             dest[8..10].copy_from_slice(&status().to_le_bytes());
             dest[10..14].copy_from_slice(&self.serial_number.to_le_bytes());
-            dest[14] = n as u8;
+            dest[14] = n;
             dest[IDENTITY_GAA_FIXED_BYTES..].copy_from_slice(name.as_bytes());
             return Ok((dest.len(), None));
         }
@@ -132,47 +175,53 @@ impl Identity {
         if request.service != GET {
             return Err(CipError::ServiceNotSupported);
         }
-        let Some(attr) = request.path.attribute.filter(|attr| {
-            (attr::identity::VENDOR_ID..=attr::identity::PRODUCT_NAME).contains(attr)
-        }) else {
-            return Err(CipError::AttributeNotSupported);
+        let field = match request.path.attribute {
+            Some(attr::identity::VENDOR_ID) => IdentityField::VendorId,
+            Some(attr::identity::DEVICE_TYPE) => IdentityField::DeviceType,
+            Some(attr::identity::PRODUCT_CODE) => IdentityField::ProductCode,
+            Some(attr::identity::REVISION) => IdentityField::Revision,
+            Some(attr::identity::STATUS) => IdentityField::Status,
+            Some(attr::identity::SERIAL_NUMBER) => IdentityField::SerialNumber,
+            Some(attr::identity::PRODUCT_NAME) => IdentityField::ProductName,
+            _ => return Err(CipError::AttributeNotSupported),
         };
         read_only(request)?;
-        let len = match attr {
-            attr::identity::VENDOR_ID => write_value(output, &self.vendor_id.to_le_bytes()),
-            attr::identity::DEVICE_TYPE => write_value(output, &self.device_type.to_le_bytes()),
-            attr::identity::PRODUCT_CODE => write_value(output, &self.product_code.to_le_bytes()),
-            attr::identity::REVISION => {
+        let len = match field {
+            IdentityField::VendorId => write_value(output, &self.vendor_id.to_le_bytes()),
+            IdentityField::DeviceType => write_value(output, &self.device_type.to_le_bytes()),
+            IdentityField::ProductCode => write_value(output, &self.product_code.to_le_bytes()),
+            IdentityField::Revision => {
                 write_value(output, &[self.major_revision, self.minor_revision])
             }
-            attr::identity::STATUS => {
+            IdentityField::Status => {
                 let dest = output.get_mut(..2).ok_or(CipError::ReplyDataTooLarge)?;
                 dest.copy_from_slice(&status().to_le_bytes());
                 Ok(2)
             }
-            attr::identity::SERIAL_NUMBER => write_value(output, &self.serial_number.to_le_bytes()),
-            attr::identity::PRODUCT_NAME => {
+            IdentityField::SerialNumber => write_value(output, &self.serial_number.to_le_bytes()),
+            IdentityField::ProductName => {
                 if output.is_empty() {
                     return Err(CipError::ReplyDataTooLarge);
                 }
                 let name = name();
                 let n = name_length(name)?;
-                let dest = output.get_mut(..1 + n).ok_or(CipError::ReplyDataTooLarge)?;
-                dest[0] = n as u8;
+                let dest = output
+                    .get_mut(..1 + usize::from(n))
+                    .ok_or(CipError::ReplyDataTooLarge)?;
+                dest[0] = n;
                 dest[1..].copy_from_slice(name.as_bytes());
                 Ok(dest.len())
             }
-            _ => unreachable!("filtered to 1..=7"),
         }?;
         Ok((len, None))
     }
 }
 
-fn name_length(name: &str) -> Result<usize, CipError> {
+fn name_length(name: &str) -> Result<u8, CipError> {
     if name.len() > MAX_PRODUCT_NAME_LEN {
         Err(CipError::InvalidAttributeValue)
     } else {
-        Ok(name.len())
+        u8::try_from(name.len()).map_err(|_| CipError::InvalidAttributeValue)
     }
 }
 
@@ -303,6 +352,15 @@ mod tests {
         );
         assert_eq!(
             identity.dispatch(reset_req(&[0]), &mut out, 0, "DN"),
+            Err(CipError::ServiceNotSupported)
+        );
+        // Identity::dispatch must reject Reset with ServiceNotSupported even for invalid payloads.
+        assert_eq!(
+            identity.dispatch(reset_req(&[2]), &mut out, 0, "DN"),
+            Err(CipError::ServiceNotSupported)
+        );
+        assert_eq!(
+            identity.dispatch(reset_req(&[0, 0]), &mut out, 0, "DN"),
             Err(CipError::ServiceNotSupported)
         );
     }

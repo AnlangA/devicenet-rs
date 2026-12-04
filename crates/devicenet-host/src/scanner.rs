@@ -3,11 +3,12 @@ use crate::admission::{close_request, is_competing_open, open_request, parse_ope
 use crate::io::{IoChannelConfig, IoError, IoKind, IoScanner, IoStatus};
 use crate::transaction::{Transaction, decode_format, encode_request_frame, matches_explicit};
 use crate::{
-    ClientError, ExplicitExchange, ExplicitRoute, Group2Proxy, Group2State, MessageBodyFormat,
-    UCMM_RESPONSE, UcmmState,
+    ClientError, ExplicitExchange, ExplicitRoute, Group2Proxy, Group2State, LinkState,
+    MessageBodyFormat, UCMM_RESPONSE, UcmmState,
 };
+use core::fmt;
 use devicenet_core::{
-    CanFrame, ExplicitGroup, MacId, Node, ObjectPath, ReceiveBusy, Request, TaggedNode,
+    CanFrame, ExplicitGroup, MacId, Node, ObjectPath, ReceiveBusy, Request, TaggedNode, TxOutcome,
     protocol::{
         additional_status, attr, can_id, class_id, connection,
         fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_XID_BIT},
@@ -25,8 +26,21 @@ const DYNAMIC_SOURCE_ID_COUNT: u8 = 12;
 const DEFAULT_RETRY_MS: u32 = 1000;
 /// Default explicit connection EPR and idle health-check interval (ms).
 const DEFAULT_HEARTBEAT_MS: u16 = 1000;
+const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
+const DEVICENET_CLASS_U8: u8 = {
+    assert!(
+        class_id::DEVICENET <= u8::MAX as u16,
+        "DeviceNet class ID fits u8"
+    );
+    class_id::DEVICENET as u8
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn group2_id(remote: MacId, msg: u16) -> u16 {
+    can_id::GROUP2_BASE | (u16::from(remote.get()) << can_id::MAC_SHIFT) | msg
+}
+
+/// Per-peer timing policy for [`Scanner`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct PeerConfig {
     /// Delay before probing a failed node again.
     pub retry_ms: u32,
@@ -43,29 +57,75 @@ impl Default for PeerConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Discovery and connection lifecycle state of a peer managed by [`Scanner`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum PeerStatus {
+    /// Peer has not yet begun discovery (or link is offline).
     Offline,
+    /// Probing the peer with UCMM Open to determine UCMM vs. Group 2 Only support.
     Discovering,
+    /// Allocating the peer's predefined master/slave connection set.
     Allocating,
+    /// Writing initial Connection Object EPR, inhibit, and multicast attributes.
     Configuring,
+    /// Peer is online via Group 2 Only predefined connections and proxy.
     OnlineGroup2,
+    /// Peer is online via a dynamic UCMM explicit connection.
     OnlineUcmm,
+    /// Peer faulted and is releasing resources or waiting for its retry timer.
     Recovering,
+    /// Peer removal was requested; releasing and closing connections before reclaiming its slot.
     Removing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Errors returned by [`Scanner`] management, I/O, and explicit operations.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ScannerError {
+    /// Peer or I/O channel table has reached its fixed capacity.
     Full,
+    /// Peer MAC ID or conflicting I/O channel is already registered.
     Duplicate,
+    /// Referenced peer or I/O channel is not registered.
     Unknown,
+    /// Supplied address, timing parameter, or request violates scanner constraints.
     Invalid,
+    /// Peer or scanner is busy with an active transaction or live state.
     Busy,
+    /// Target peer is not currently online.
     Offline,
+    /// Caller's output buffer is smaller than the pending explicit response payload.
     TooSmall,
+    /// Underlying explicit protocol or transport error.
     Protocol(ClientError),
+    /// Underlying predefined I/O scheduler error.
     Io(IoError),
+}
+
+impl fmt::Display for ScannerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("scanner table full"),
+            Self::Duplicate => f.write_str("duplicate scanner entry"),
+            Self::Unknown => f.write_str("unknown scanner entry"),
+            Self::Invalid => f.write_str("invalid scanner argument"),
+            Self::Busy => f.write_str("scanner busy"),
+            Self::Offline => f.write_str("peer offline"),
+            Self::TooSmall => f.write_str("output buffer too small"),
+            Self::Protocol(err) => write!(f, "protocol error: {err}"),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for ScannerError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Protocol(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl From<ClientError> for ScannerError {
@@ -121,18 +181,13 @@ impl Group2Control {
         let data = [
             local.get(),
             service::ALLOCATE_MASTER_SLAVE,
-            class_id::DEVICENET as u8,
+            DEVICENET_CLASS_U8,
             1,
             allocation,
             local.get(),
         ];
-        let frame = CanFrame::new(
-            can_id::GROUP2_BASE
-                | (u16::from(remote.get()) << can_id::MAC_SHIFT)
-                | can_id::GROUP2_MSG_ALLOC,
-            &data,
-        )
-        .map_err(|_| ClientError::TooLarge)?;
+        let frame = CanFrame::new(group2_id(remote, can_id::GROUP2_MSG_ALLOC), &data)
+            .map_err(|_| ClientError::TooLarge)?;
         Ok(Self {
             local,
             remote,
@@ -158,9 +213,7 @@ impl Group2Control {
         }
         let frame = encode_request_frame(
             self.format,
-            can_id::GROUP2_BASE
-                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
-                | can_id::GROUP2_MSG_EXPLICIT_REQ,
+            group2_id(self.remote, can_id::GROUP2_MSG_EXPLICIT_REQ),
             self.local.get() | self.next_xid,
             request,
         )?;
@@ -182,18 +235,13 @@ impl Group2Control {
         let data = [
             self.local.get() | self.next_xid,
             service::RELEASE_MASTER_SLAVE,
-            class_id::DEVICENET as u8,
+            DEVICENET_CLASS_U8,
             1,
             self.allocation,
         ];
         self.next_xid ^= EXPLICIT_XID_BIT;
-        let frame = CanFrame::new(
-            can_id::GROUP2_BASE
-                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
-                | can_id::GROUP2_MSG_ALLOC,
-            &data,
-        )
-        .map_err(|_| ClientError::TooLarge)?;
+        let frame = CanFrame::new(group2_id(self.remote, can_id::GROUP2_MSG_ALLOC), &data)
+            .map_err(|_| ClientError::TooLarge)?;
         self.tx = Some(Transaction::new(ControlOp::Release, frame));
         Ok(())
     }
@@ -211,12 +259,8 @@ impl Group2Control {
         let header = self.local.get() | self.next_xid;
         self.next_xid ^= EXPLICIT_XID_BIT;
         Ok(ExplicitRoute {
-            request_id: can_id::GROUP2_BASE
-                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
-                | can_id::GROUP2_MSG_EXPLICIT_REQ,
-            response_id: can_id::GROUP2_BASE
-                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
-                | can_id::GROUP2_MSG_EXPLICIT_RSP,
+            request_id: group2_id(self.remote, can_id::GROUP2_MSG_EXPLICIT_REQ),
+            response_id: group2_id(self.remote, can_id::GROUP2_MSG_EXPLICIT_RSP),
             request_header: header,
             response_header: header,
             format: self.format,
@@ -288,9 +332,7 @@ impl Node for Group2Control {
         };
         if matches_explicit(
             frame,
-            can_id::GROUP2_BASE
-                | (u16::from(self.remote.get()) << can_id::MAC_SHIFT)
-                | can_id::GROUP2_MSG_EXPLICIT_RSP,
+            group2_id(self.remote, can_id::GROUP2_MSG_EXPLICIT_RSP),
             tx.frame.data()[0],
             tx.operation.response_service(),
         ) && let Some(reply) = tx.receive(*frame)
@@ -320,11 +362,11 @@ impl Node for Group2Control {
         self.tx.as_ref()?.pending_tx()
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         let Some(tx) = &mut self.tx else {
             return;
         };
-        if let Some(reply) = tx.tx_result(self.now_ms, sent) {
+        if let Some(reply) = tx.tx_result(self.now_ms, outcome) {
             self.finish(reply);
         }
     }
@@ -548,9 +590,9 @@ impl Node for UcmmControl {
         self.tx.as_ref()?.pending_tx()
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         if let Some(tx) = &mut self.tx
-            && let Some(reply) = tx.tx_result(self.now_ms, sent)
+            && let Some(reply) = tx.tx_result(self.now_ms, outcome)
         {
             self.finish(reply);
         }
@@ -665,6 +707,31 @@ enum Control {
     Reconcile,
 }
 
+#[derive(Clone, Copy)]
+struct PeerFlags(u8);
+
+impl PeerFlags {
+    const USED_SOURCE: u8 = 1 << 0;
+    const OBSERVED_UCMM: u8 = 1 << 1;
+    const CONTESTED: u8 = 1 << 2;
+    const WANT_REMOVE: u8 = 1 << 3;
+    const APP_ACTIVE: u8 = 1 << 4;
+
+    const EMPTY: Self = Self(0);
+
+    const fn get(self, mask: u8) -> bool {
+        self.0 & mask != 0
+    }
+
+    fn set(&mut self, mask: u8, value: bool) {
+        if value {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+}
+
 struct Peer<const EXP_CAP: usize, const T: usize> {
     mac: MacId,
     config: PeerConfig,
@@ -672,21 +739,17 @@ struct Peer<const EXP_CAP: usize, const T: usize> {
     control: Control,
     channel: Option<PeerChannel<EXP_CAP, T>>,
     source: Option<u8>,
-    used_source: bool,
-    observed_ucmm: bool,
-    contested: bool,
-    want_remove: bool,
+    flags: PeerFlags,
     owned: u8,
     step: usize,
     due: u64,
-    app_active: bool,
     fault: Option<ClientError>,
     pending_error: Option<ClientError>,
 }
 
 impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
     const EMPTY: Self = Self {
-        mac: MacId::new(0).expect("MAC ID 0 is valid"),
+        mac: ZERO_MAC,
         config: PeerConfig {
             retry_ms: 0,
             heartbeat_ms: 0,
@@ -695,14 +758,10 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         control: Control::Idle,
         channel: None,
         source: None,
-        used_source: false,
-        observed_ucmm: false,
-        contested: false,
-        want_remove: false,
+        flags: PeerFlags::EMPTY,
         owned: 0,
         step: 0,
         due: 0,
-        app_active: false,
         fault: None,
         pending_error: None,
     };
@@ -711,9 +770,10 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
     /// constructing an EXP_CAP-byte exchange and T proxy workspaces on a runtime stack.
     fn insert(slot: &mut Option<Self>, mac: MacId, config: PeerConfig) {
         *slot = const { Some(Self::EMPTY) };
-        let peer = slot.as_mut().expect("inserted peer");
-        peer.mac = mac;
-        peer.config = config;
+        if let Some(peer) = slot.as_mut() {
+            peer.mac = mac;
+            peer.config = config;
+        }
     }
 
     fn online(&self) -> bool {
@@ -780,15 +840,55 @@ impl<
     const IO_CAP: usize,
     const T: usize,
     const ACK_CAP: usize,
+> fmt::Debug for Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let peer_count = self.peers.iter().flatten().count();
+        let channel_count = self.channels.iter().flatten().count();
+        f.debug_struct("Scanner")
+            .field("local", &self.local)
+            .field("now", &self.now)
+            .field("online", &self.online)
+            .field("network_state", &self.network_state())
+            .field("peer_count", &peer_count)
+            .field("channel_count", &channel_count)
+            .field("tx_pending", &self.wire.is_some())
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<
+    const N: usize,
+    const C: usize,
+    const EXP_CAP: usize,
+    const IO_CAP: usize,
+    const T: usize,
+    const ACK_CAP: usize,
 > Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>
 {
-    pub const EMPTY: Self = Self::new(MacId::new(0).expect("MAC ID 0 is valid"));
+    /// Constant offline template at MAC ID 0 used for zero-stack in-place initialization.
+    pub const EMPTY: Self = Self::new(ZERO_MAC);
 
+    /// Create an offline scanner bound to `local`.
+    ///
+    /// Enforces `7 <= EXP_CAP <= u16::MAX`, `IO_CAP <= u16::MAX`, and
+    /// `ACK_CAP <= u16::MAX` at compile time.
+    #[must_use]
     pub const fn new(local: MacId) -> Self {
         const {
-            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
-            assert!(IO_CAP <= u16::MAX as usize);
-            assert!(ACK_CAP <= u16::MAX as usize);
+            assert!(
+                EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
+                "Scanner explicit capacity EXP_CAP must be in 7..=65535"
+            );
+            assert!(
+                IO_CAP <= u16::MAX as usize,
+                "Scanner I/O capacity IO_CAP must be <= 65535"
+            );
+            assert!(
+                ACK_CAP <= u16::MAX as usize,
+                "Scanner ACK capacity ACK_CAP must be <= 65535"
+            );
         }
         Self {
             local,
@@ -816,6 +916,11 @@ impl<
     }
 
     /// Set the address of a fresh, unconfigured scanner held in static storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Busy`] if the scanner is online, running network
+    /// admission, holding a pending frame, or already has peers or channels configured.
     pub fn set_offline_address(&mut self, local: MacId) -> Result<(), ScannerError> {
         if self.online
             || self.network.is_some()
@@ -839,6 +944,13 @@ impl<
             .ok_or(ScannerError::Unknown)
     }
 
+    /// Add a remote peer to the scanner's fixed-capacity scan list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Invalid`] if `remote == local` or timers are zero,
+    /// [`ScannerError::Duplicate`] if already registered, or [`ScannerError::Full`]
+    /// if all `N` peer slots are occupied.
     pub fn add(&mut self, remote: MacId, config: PeerConfig) -> Result<(), ScannerError> {
         if remote == self.local || config.retry_ms == 0 || config.heartbeat_ms == 0 {
             return Err(ScannerError::Invalid);
@@ -857,6 +969,14 @@ impl<
     }
 
     /// Register a channel before the peer's predefined connection set is allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Unknown`] if `cfg.remote` is not registered,
+    /// [`ScannerError::Busy`] if the peer is already allocating or online,
+    /// [`ScannerError::Invalid`] if timing/size limits fail validation,
+    /// [`ScannerError::Duplicate`] if `cfg` conflicts with an existing channel,
+    /// or [`ScannerError::Full`] if all `C` channel slots are occupied.
     pub fn configure_io(&mut self, cfg: IoChannelConfig) -> Result<(), ScannerError> {
         let i = self.index(cfg.remote)?;
         let Some(peer) = self.peers[i].as_ref() else {
@@ -889,22 +1009,27 @@ impl<
         Ok(())
     }
 
+    /// Return the current lifecycle status for `remote`, if registered.
+    #[must_use]
     pub fn status(&self, remote: MacId) -> Option<PeerStatus> {
         let p = self.peers[self.index(remote).ok()?].as_ref()?;
-        Some(if p.want_remove {
+        Some(if p.flags.get(PeerFlags::WANT_REMOVE) {
             PeerStatus::Removing
         } else {
             p.status
         })
     }
 
+    /// Return the most recent [`ClientError`] observed for `remote`, if any.
+    #[must_use]
     pub fn last_error(&self, remote: MacId) -> Option<ClientError> {
         self.peers[self.index(remote).ok()?].as_ref()?.fault
     }
 
-    pub fn set_link_online(&mut self, online: bool) {
+    /// Manually notify link admission state when not using [`Self::start_network`].
+    pub fn set_link_state(&mut self, state: LinkState) {
         if self.network.is_none() {
-            self.transition_link(online)
+            self.transition_link(state == LinkState::Online);
         }
     }
 
@@ -921,12 +1046,21 @@ impl<
         self.select_wire();
     }
 
+    /// Return the built-in network-access state machine state, if started.
+    #[must_use]
     pub fn network_state(&self) -> Option<devicenet_core::NetworkState> {
-        self.network.as_ref().map(|n| n.state())
+        self.network
+            .as_ref()
+            .map(devicenet_core::NetworkAccess::state)
     }
 
     /// Addressed to the scanner's own MAC. The local server copies its product
     /// name. A managed link's Identity agrees with its duplicate MAC check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Invalid`] if `name` exceeds 32 bytes or if
+    /// `vendor_id`/`serial_number` conflicts with an active managed network.
     pub fn configure_local(
         &mut self,
         identity: crate::local::LocalIdentity,
@@ -944,6 +1078,7 @@ impl<
             .map_err(|_| ScannerError::Invalid)
     }
 
+    /// Notify CAN bus-off, withdrawing pending transmissions and taking the link offline.
     pub fn bus_off(&mut self) {
         if let Some(n) = &mut self.network {
             n.bus_off();
@@ -953,6 +1088,7 @@ impl<
         self.transition_link(false);
     }
 
+    /// Reset the managed network-access state machine after a bus-off or Identity Reset.
     pub fn reset_network(&mut self) {
         self.bus_off();
         if let Some(n) = &mut self.network {
@@ -961,15 +1097,18 @@ impl<
         self.select_wire();
     }
 
+    /// Return the currently pinned transmit frame paired with its generation token.
+    #[must_use]
     pub fn pending_transmission(&self) -> Option<(u32, &CanFrame)> {
         self.wire.as_ref().map(|(_, f)| (self.generation, f))
     }
 
-    pub fn complete_transmission(&mut self, ticket: u32, sent: bool) -> bool {
+    /// Report transmission completion for `ticket`; returns `false` if `ticket` is stale.
+    pub fn complete_transmission(&mut self, ticket: u32, outcome: TxOutcome) -> bool {
         if self.wire.is_none() || ticket != self.generation {
             return false;
         }
-        self.tx_result(sent);
+        self.tx_result(outcome);
         true
     }
 
@@ -993,6 +1132,12 @@ impl<
     }
 
     /// Asynchronously release ownership and close the remote endpoint, then remove this entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Unknown`] if `remote` is not registered, or
+    /// [`ScannerError::Io`] (`IoError::Conflict`) if other peers still consume
+    /// a multicast poll command anchored at `remote`.
     pub fn remove(&mut self, remote: MacId) -> Result<(), ScannerError> {
         let i = self.index(remote)?;
         // A multicast group using this peer's CAN address still needs an
@@ -1000,22 +1145,23 @@ impl<
         if self.channels.iter().flatten().any(|cfg| {
             cfg.remote != remote
                 && cfg.mode.multicast_consumed_id()
-                    == Some(
-                        can_id::GROUP2_BASE
-                            | can_id::GROUP2_MSG_MULTICAST_CMD
-                            | (u16::from(remote.get()) << can_id::MAC_SHIFT),
-                    )
+                    == Some(group2_id(remote, can_id::GROUP2_MSG_MULTICAST_CMD))
         }) {
             return Err(ScannerError::Io(IoError::Conflict));
         }
         let Some(p) = self.peers[i].as_mut() else {
             return Err(ScannerError::Unknown);
         };
-        p.want_remove = true;
+        p.flags.set(PeerFlags::WANT_REMOVE, true);
         self.progress();
         Ok(())
     }
 
+    /// Stage the next output payload for an established `(remote, kind)` I/O channel.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`IoError`] wrapped in [`ScannerError::Io`].
     pub fn write_output(
         &mut self,
         remote: MacId,
@@ -1027,12 +1173,20 @@ impl<
         Ok(())
     }
 
+    /// Return the latest received input payload for `(remote, kind)`, if available.
+    #[must_use]
     pub fn input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         self.io.input(remote, kind)
     }
 
     /// Non-default COS/Cyclic application data carried by acknowledged I/O.
     /// Set negotiated sizes before peer allocation. ACK_CAP = 0 selects empty ACKs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Unknown`] if the peer or channel is unregistered,
+    /// [`ScannerError::Busy`] if the peer is already allocating or online, or
+    /// [`ScannerError::Invalid`] if the channel is unacknowledged or sizes exceed capacity.
     pub fn configure_ack_sizes(
         &mut self,
         remote: MacId,
@@ -1073,6 +1227,11 @@ impl<
         Ok(())
     }
 
+    /// Stage the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`IoError`] wrapped in [`ScannerError::Io`].
     pub fn write_ack(
         &mut self,
         remote: MacId,
@@ -1084,23 +1243,39 @@ impl<
         Ok(())
     }
 
+    /// Return the latest received ACK payload for `(remote, kind)`, if available.
+    #[must_use]
     pub fn ack_input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         self.io.ack_input(remote, kind)
     }
 
+    /// Return the I/O scheduler status for `(remote, kind)`, if attached.
+    #[must_use]
     pub fn io_status(&self, remote: MacId, kind: IoKind) -> Option<IoStatus> {
         self.io.status(remote, kind)
     }
 
+    /// Submit an application explicit request to an online peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Unknown`] if `remote` is unregistered,
+    /// [`ScannerError::Offline`] if not online or being removed,
+    /// [`ScannerError::Busy`] if another transaction or unconsumed result is pending,
+    /// [`ScannerError::Invalid`] for disallowed connection management services, or
+    /// [`ScannerError::Protocol`] if encoding or reserving the route fails.
     pub fn explicit(&mut self, remote: MacId, request: Request<'_>) -> Result<(), ScannerError> {
         let i = self.index(remote)?;
         let Some(p) = self.peers[i].as_mut() else {
             return Err(ScannerError::Unknown);
         };
-        if !p.online() || p.want_remove {
+        if !p.online() || p.flags.get(PeerFlags::WANT_REMOVE) {
             return Err(ScannerError::Offline);
         }
-        if p.control != Control::Idle || p.app_active || p.has_pending_response() {
+        if p.control != Control::Idle
+            || p.flags.get(PeerFlags::APP_ACTIVE)
+            || p.has_pending_response()
+        {
             return Err(ScannerError::Busy);
         }
         // Ownership is controlled by the scanner; application access cannot invalidate it.
@@ -1129,11 +1304,13 @@ impl<
         if let Some(PeerChannel::Ucmm { exchange, .. }) = p.channel.as_mut() {
             exchange.on_time(now);
         }
-        p.app_active = true;
+        p.flags.set(PeerFlags::APP_ACTIVE, true);
         self.select_wire();
         Ok(())
     }
 
+    /// Return the byte length of a pending explicit response for `remote` without consuming it.
+    #[must_use]
     pub fn peek_response_len(&self, remote: MacId) -> Option<usize> {
         let i = self.index(remote).ok()?;
         let p = self.peers[i].as_ref()?;
@@ -1143,6 +1320,13 @@ impl<
             .and_then(ExplicitExchange::peek_len)
     }
 
+    /// Copy the completed explicit response payload for `remote` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Unknown`] if `remote` is unregistered,
+    /// [`ScannerError::TooSmall`] without consuming the response if `out` is too
+    /// small, or [`ScannerError::Protocol`] if the explicit request failed.
     pub fn take_response(
         &mut self,
         remote: MacId,
@@ -1176,7 +1360,7 @@ impl<
         let Some(p) = self.peers[i].as_mut() else {
             return;
         };
-        if p.app_active
+        if p.flags.get(PeerFlags::APP_ACTIVE)
             && !p
                 .channel
                 .as_ref()
@@ -1195,17 +1379,17 @@ impl<
         if let Some(PeerChannel::Group2 { proxy, .. }) = &mut p.channel {
             *proxy = None;
         }
-        p.app_active = false;
+        p.flags.set(PeerFlags::APP_ACTIVE, false);
         p.control = Control::Idle;
         p.status = PeerStatus::Recovering;
         p.due = self.now.saturating_add(u64::from(p.config.retry_ms));
         self.io.suspend_remote(p.mac);
-        if self.online && first_failure && !p.want_remove {
+        if self.online && first_failure && !p.flags.get(PeerFlags::WANT_REMOVE) {
             // An accepted Open may reveal unsupported parameters. Release the
             // actual remote instance, including after later configuration fails.
             match p.channel.as_mut() {
                 Some(PeerChannel::Ucmm { link, .. }) if link.instance.is_some() => {
-                    p.used_source = true;
+                    p.flags.set(PeerFlags::USED_SOURCE, true);
                     if p.owned != 0
                         && link
                             .explicit(Request {
@@ -1233,14 +1417,14 @@ impl<
             }
         }
         if let Some(id) = p.source.take()
-            && p.used_source
+            && p.flags.get(PeerFlags::USED_SOURCE)
         {
             self.reusable_at[usize::from(id)] = self.now.saturating_add(
                 u64::from(p.config.heartbeat_ms).max(u64::from(connection::DEFAULT_EPR_MS))
                     * connection::WATCHDOG_MULTIPLIER,
             );
         }
-        p.used_source = false;
+        p.flags.set(PeerFlags::USED_SOURCE, false);
         p.channel = None;
         p.owned = 0;
     }
@@ -1283,10 +1467,10 @@ impl<
         };
         node.on_time(self.now);
         p.source = source;
-        p.used_source = false;
-        p.observed_ucmm = false;
+        p.flags.set(PeerFlags::USED_SOURCE, false);
+        p.flags.set(PeerFlags::OBSERVED_UCMM, false);
         p.channel = Some(PeerChannel::ucmm(node));
-        p.contested = false;
+        p.flags.set(PeerFlags::CONTESTED, false);
         p.status = PeerStatus::Discovering;
         p.control = Control::Open { retry: false };
     }
@@ -1318,7 +1502,7 @@ impl<
                         return Some((
                             connection::INSTANCE_COS_CYCLIC,
                             attr::connection::PRODUCED_INHIBIT_TIME,
-                            ch.inhibit_ms as u16,
+                            u16::try_from(ch.inhibit_ms).ok()?,
                         ));
                     }
                     step -= 1;
@@ -1327,7 +1511,7 @@ impl<
                     return Some((
                         u16::from(instance),
                         attr::connection::EXPECTED_PACKET_RATE,
-                        ch.interval_ms as u16,
+                        u16::try_from(ch.interval_ms).ok()?,
                     ));
                 }
                 step -= 1;
@@ -1337,9 +1521,7 @@ impl<
     }
 
     fn configured(&mut self, i: usize) -> Result<(), ClientError> {
-        let p = self.peers[i]
-            .as_mut()
-            .expect("peer slot validated by service_peer");
+        let p = self.peers[i].as_mut().ok_or(ClientError::NotConnected)?;
         for (cfg, sizes) in self
             .channels
             .iter()
@@ -1375,16 +1557,102 @@ impl<
         Ok(())
     }
 
+    fn handle_open_result(
+        &mut self,
+        i: usize,
+        retry: bool,
+        bits: u8,
+        result: Result<CanFrame, ClientError>,
+    ) -> Result<(), ClientError> {
+        let p = self.peers[i].as_mut().ok_or(ClientError::NotConnected)?;
+        if result == Err(ClientError::Timeout) {
+            if !retry {
+                let mut n = Self::originator(self.local, p.mac, p.source)?;
+                n.on_time(self.now);
+                p.channel = Some(PeerChannel::ucmm(n));
+                p.control = Control::Open { retry: true };
+                return Ok(());
+            }
+            if p.flags.get(PeerFlags::OBSERVED_UCMM) {
+                return Err(ClientError::Timeout);
+            }
+            if p.flags.get(PeerFlags::CONTESTED) {
+                return Err(ClientError::Busy);
+            }
+            // Only two unanswered UCMM Opens permit access to this unconnected port (§3-15.1).
+            p.source = None;
+            let mut ch = PeerChannel::group2(self.local, p.mac, connection::ALLOC_EXPLICIT | bits)?;
+            ch.control_node_mut().on_time(self.now);
+            p.channel = Some(ch);
+            p.control = Control::Allocate { reconciled: false };
+            p.status = PeerStatus::Allocating;
+            return Ok(());
+        }
+        result?;
+        p.flags.set(PeerFlags::USED_SOURCE, true);
+        if bits != 0 {
+            p.channel
+                .as_mut()
+                .ok_or(ClientError::NotConnected)?
+                .explicit(Request {
+                    service: service::ALLOCATE_MASTER_SLAVE,
+                    path: path(class_id::DEVICENET, 1, None),
+                    data: &[bits, self.local.get()],
+                })?;
+            p.control = Control::Allocate { reconciled: false };
+            p.status = PeerStatus::Allocating;
+        } else {
+            p.status = PeerStatus::Configuring;
+            p.step = 0;
+        }
+        Ok(())
+    }
+
+    fn handle_reconcile_result(&mut self, i: usize, bits: u8) -> Result<(), ClientError> {
+        let p = self.peers[i].as_mut().ok_or(ClientError::NotConnected)?;
+        p.owned = 0;
+        if p.flags.get(PeerFlags::WANT_REMOVE) {
+            if let Some(PeerChannel::Ucmm { link, .. }) = p.channel.as_mut() {
+                link.close()?;
+                p.control = Control::Close;
+                return Ok(());
+            }
+            return Err(ClientError::NotConnected);
+        }
+        match p.channel.as_mut() {
+            Some(PeerChannel::Group2 { .. }) => {
+                let mut ch =
+                    PeerChannel::group2(self.local, p.mac, connection::ALLOC_EXPLICIT | bits)?;
+                ch.control_node_mut().on_time(self.now);
+                p.channel = Some(ch);
+                p.control = Control::Allocate { reconciled: true };
+                p.status = PeerStatus::Allocating;
+            }
+            Some(PeerChannel::Ucmm { link, .. }) if bits != 0 => {
+                link.explicit(Request {
+                    service: service::ALLOCATE_MASTER_SLAVE,
+                    path: path(class_id::DEVICENET, 1, None),
+                    data: &[bits, self.local.get()],
+                })?;
+                p.control = Control::Allocate { reconciled: true };
+                p.status = PeerStatus::Allocating;
+            }
+            Some(PeerChannel::Ucmm { link, .. }) => {
+                link.close()?;
+                p.control = Control::Close;
+            }
+            None => return Err(ClientError::NotConnected),
+        }
+        Ok(())
+    }
+
     fn control_result(
         &mut self,
         i: usize,
         op: Control,
         result: Result<CanFrame, ClientError>,
     ) -> Result<(), ClientError> {
-        let mac = self.peers[i]
-            .as_ref()
-            .expect("peer slot validated by service_peer")
-            .mac;
+        let mac = self.peers[i].as_ref().ok_or(ClientError::NotConnected)?.mac;
         let bits = self.allocation(mac);
         // 02/01 reports that this server cannot provide the selected group.
         // Try another group without treating a known UCMM server as Group 2 Only.
@@ -1401,64 +1669,19 @@ impl<
             } else {
                 None
             };
-            let p = self.peers[i]
-                .as_mut()
-                .expect("peer slot validated by service_peer");
+            let p = self.peers[i].as_mut().ok_or(ClientError::NotConnected)?;
             let mut n = Self::originator(self.local, p.mac, next)?;
             n.on_time(self.now);
             p.source = next;
-            p.observed_ucmm = true;
+            p.flags.set(PeerFlags::OBSERVED_UCMM, true);
             p.channel = Some(PeerChannel::ucmm(n));
             p.control = Control::Open { retry: false };
             return Ok(());
         }
-        let p = self.peers[i]
-            .as_mut()
-            .expect("peer slot validated by service_peer");
+        let p = self.peers[i].as_mut().ok_or(ClientError::NotConnected)?;
         p.control = Control::Idle;
         if let Control::Open { retry } = op {
-            if result == Err(ClientError::Timeout) {
-                if !retry {
-                    let mut n = Self::originator(self.local, p.mac, p.source)?;
-                    n.on_time(self.now);
-                    p.channel = Some(PeerChannel::ucmm(n));
-                    p.control = Control::Open { retry: true };
-                    return Ok(());
-                }
-                if p.observed_ucmm {
-                    return Err(ClientError::Timeout);
-                }
-                if p.contested {
-                    return Err(ClientError::Busy);
-                }
-                // Only two unanswered UCMM Opens permit access to this unconnected port (§3-15.1).
-                p.source = None;
-                let mut ch =
-                    PeerChannel::group2(self.local, p.mac, connection::ALLOC_EXPLICIT | bits)?;
-                ch.control_node_mut().on_time(self.now);
-                p.channel = Some(ch);
-                p.control = Control::Allocate { reconciled: false };
-                p.status = PeerStatus::Allocating;
-                return Ok(());
-            }
-            result?;
-            p.used_source = true;
-            if bits != 0 {
-                p.channel
-                    .as_mut()
-                    .ok_or(ClientError::NotConnected)?
-                    .explicit(Request {
-                        service: service::ALLOCATE_MASTER_SLAVE,
-                        path: path(class_id::DEVICENET, 1, None),
-                        data: &[bits, self.local.get()],
-                    })?;
-                p.control = Control::Allocate { reconciled: false };
-                p.status = PeerStatus::Allocating;
-            } else {
-                p.status = PeerStatus::Configuring;
-                p.step = 0;
-            }
-            return Ok(());
+            return self.handle_open_result(i, retry, bits, result);
         }
         if op == (Control::Allocate { reconciled: false })
             && result
@@ -1494,48 +1717,10 @@ impl<
             Control::Heartbeat => {
                 p.heartbeat_due(self.now);
                 if let Some(proxy) = p.channel.as_mut().and_then(PeerChannel::proxy_mut) {
-                    let _ = proxy.set_local_transaction_active(false);
+                    proxy.end_local_transaction();
                 }
             }
-            Control::Reconcile => {
-                p.owned = 0;
-                if p.want_remove {
-                    if let Some(PeerChannel::Ucmm { link, .. }) = p.channel.as_mut() {
-                        link.close()?;
-                        p.control = Control::Close;
-                    } else {
-                        return Err(ClientError::NotConnected);
-                    }
-                } else {
-                    match p.channel.as_mut() {
-                        Some(PeerChannel::Group2 { .. }) => {
-                            let mut ch = PeerChannel::group2(
-                                self.local,
-                                p.mac,
-                                connection::ALLOC_EXPLICIT | bits,
-                            )?;
-                            ch.control_node_mut().on_time(self.now);
-                            p.channel = Some(ch);
-                            p.control = Control::Allocate { reconciled: true };
-                            p.status = PeerStatus::Allocating;
-                        }
-                        Some(PeerChannel::Ucmm { link, .. }) if bits != 0 => {
-                            link.explicit(Request {
-                                service: service::ALLOCATE_MASTER_SLAVE,
-                                path: path(class_id::DEVICENET, 1, None),
-                                data: &[bits, self.local.get()],
-                            })?;
-                            p.control = Control::Allocate { reconciled: true };
-                            p.status = PeerStatus::Allocating;
-                        }
-                        Some(PeerChannel::Ucmm { link, .. }) => {
-                            link.close()?;
-                            p.control = Control::Close;
-                        }
-                        None => return Err(ClientError::NotConnected),
-                    }
-                }
-            }
+            Control::Reconcile => return self.handle_reconcile_result(i, bits),
             Control::Release => {
                 p.owned = 0;
                 if let Some(PeerChannel::Ucmm { link, .. }) = p.channel.as_mut() {
@@ -1562,15 +1747,15 @@ impl<
         let Some(p) = self.peers[i].as_mut() else {
             return Ok(());
         };
-        if p.app_active
+        if p.flags.get(PeerFlags::APP_ACTIVE)
             && p.channel
                 .as_ref()
                 .and_then(PeerChannel::exchange)
                 .is_some_and(ExplicitExchange::has_result)
         {
-            p.app_active = false;
+            p.flags.set(PeerFlags::APP_ACTIVE, false);
             if let Some(proxy) = p.channel.as_mut().and_then(PeerChannel::proxy_mut) {
-                let _ = proxy.set_local_transaction_active(false);
+                proxy.end_local_transaction();
             }
             if let Some(error) = p
                 .channel
@@ -1589,10 +1774,10 @@ impl<
         {
             return Err(ClientError::Timeout);
         }
-        if p.control != Control::Idle || p.app_active {
+        if p.control != Control::Idle || p.flags.get(PeerFlags::APP_ACTIVE) {
             return Ok(());
         }
-        if p.want_remove {
+        if p.flags.get(PeerFlags::WANT_REMOVE) {
             if let Some(channel) = &mut p.channel {
                 if channel.proxy().is_some_and(Group2Proxy::downstream_busy) {
                     return Ok(());
@@ -1624,9 +1809,7 @@ impl<
             PeerStatus::Offline | PeerStatus::Recovering if self.now >= p.due => self.begin(i),
             PeerStatus::Configuring => {
                 if let Some((instance, attr, value)) = self.configuration(i) {
-                    let p = self.peers[i]
-                        .as_mut()
-                        .expect("peer slot validated in service_peer");
+                    let p = self.peers[i].as_mut().ok_or(ClientError::NotConnected)?;
                     p.channel
                         .as_mut()
                         .ok_or(ClientError::NotConnected)?
@@ -1657,7 +1840,7 @@ impl<
                 }
                 if self.now >= p.due {
                     if let Some(proxy) = p.channel.as_mut().and_then(PeerChannel::proxy_mut)
-                        && proxy.set_local_transaction_active(true).is_err()
+                        && proxy.begin_local_transaction().is_err()
                     {
                         return Ok(());
                     }
@@ -1681,7 +1864,7 @@ impl<
         let Some(p) = self.peers[i].as_ref() else {
             return true;
         };
-        if !(p.want_remove && (!self.online || p.channel.is_none())) {
+        if !(p.flags.get(PeerFlags::WANT_REMOVE) && (!self.online || p.channel.is_none())) {
             return false;
         }
         let remote = p.mac;
@@ -1698,11 +1881,11 @@ impl<
                 }
             }
         }
-        if !busy {
+        if busy {
+            false
+        } else {
             self.peers[i] = None;
             true
-        } else {
-            false
         }
     }
 
@@ -1851,7 +2034,7 @@ impl<
                 && is_competing_open(self.local, p.mac, frame)
             {
                 // §3-15.4.2: competing controller with a lower MAC takes precedence.
-                p.contested = true;
+                p.flags.set(PeerFlags::CONTESTED, true);
             }
             match &mut p.channel {
                 Some(PeerChannel::Ucmm { link, exchange }) => {
@@ -1903,7 +2086,10 @@ impl<
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        let net = self.network.as_ref().and_then(|n| n.next_deadline());
+        let net = self
+            .network
+            .as_ref()
+            .and_then(devicenet_core::NetworkAccess::next_deadline);
         if !self.online {
             return net;
         }
@@ -1918,8 +2104,8 @@ impl<
             let due = match p.status {
                 PeerStatus::OnlineGroup2 | PeerStatus::OnlineUcmm
                     if p.control == Control::Idle
-                        && !p.want_remove
-                        && !p.app_active
+                        && !p.flags.get(PeerFlags::WANT_REMOVE)
+                        && !p.flags.get(PeerFlags::APP_ACTIVE)
                         && !p
                             .channel
                             .as_ref()
@@ -1929,7 +2115,7 @@ impl<
                     Some(p.due)
                 }
                 PeerStatus::Offline | PeerStatus::Recovering
-                    if p.control == Control::Idle && !p.want_remove =>
+                    if p.control == Control::Idle && !p.flags.get(PeerFlags::WANT_REMOVE) =>
                 {
                     Some(p.due)
                 }
@@ -1961,20 +2147,22 @@ impl<
         self.wire.as_ref().map(|(_, f)| f)
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         let Some((source, frame)) = self.wire else {
             return;
         };
         if let Some(n) = self.node_mut(source)
             && n.pending_tx() == Some(&frame)
         {
-            n.tx_result(sent);
+            n.tx_result(outcome);
         }
         if source == Producer::Local && self.local_server.take_reset() {
             self.reset_network();
             return;
         }
-        if sent || self.node(source).and_then(Node::pending_tx) != Some(&frame) {
+        if outcome == TxOutcome::Sent
+            || self.node(source).and_then(Node::pending_tx) != Some(&frame)
+        {
             self.wire = None;
             self.generation = self.generation.wrapping_add(1);
         }
@@ -1995,8 +2183,8 @@ impl<
         Self::pending_transmission(self)
     }
 
-    fn complete_transmission(&mut self, token: u32, sent: bool) -> bool {
-        Self::complete_transmission(self, token, sent)
+    fn complete_transmission(&mut self, token: u32, outcome: TxOutcome) -> bool {
+        Self::complete_transmission(self, token, outcome)
     }
 }
 
@@ -2012,7 +2200,7 @@ mod tests {
 
     fn send(node: &mut impl Node) -> CanFrame {
         let f = *node.pending_tx().unwrap();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         f
     }
 
@@ -2040,7 +2228,7 @@ mod tests {
         let mut scanner = Scanner::<2, 0, 32, 0, 1, 0>::new(mac(1));
         scanner.add(mac(2), PeerConfig::default()).unwrap();
         scanner.add(mac(3), PeerConfig::default()).unwrap();
-        scanner.set_link_online(true);
+        scanner.set_link_state(LinkState::Online);
 
         // Drive MAC 2 (Group 2 Only) and MAC 3 (UCMM) discovery simultaneously.
         let mut ucmm_opened = false;
@@ -2053,7 +2241,7 @@ mod tests {
                 break;
             }
             if let Some(frame) = scanner.pending_tx().copied() {
-                scanner.tx_result(true);
+                scanner.tx_result(TxOutcome::Sent);
                 if frame.id() == 0x781 && frame.data()[0] & 0x3f == 3 && !ucmm_opened {
                     ucmm_opened = true;
                     let src_id = u16::from(frame.data()[3] & 0x0f);
@@ -2162,14 +2350,22 @@ mod tests {
         assert!(!TaggedNode::complete_transmission(
             scanner,
             t0.wrapping_add(1),
-            true
+            TxOutcome::Sent
         ));
         scanner.bus_off();
-        assert!(!TaggedNode::complete_transmission(scanner, t0, true));
+        assert!(!TaggedNode::complete_transmission(
+            scanner,
+            t0,
+            TxOutcome::Sent
+        ));
         scanner.reset_network();
         let (t1, _) = TaggedNode::pending_transmission(scanner).unwrap();
         assert_ne!(t1, t0);
-        assert!(TaggedNode::complete_transmission(scanner, t1, true));
+        assert!(TaggedNode::complete_transmission(
+            scanner,
+            t1,
+            TxOutcome::Sent
+        ));
     }
 
     #[test]
@@ -2200,7 +2396,7 @@ mod tests {
                 ack_retries: 0,
             })
             .unwrap();
-        scanner.set_link_online(true);
+        scanner.set_link_state(LinkState::Online);
 
         // Two unanswered UCMM Opens -> Group 2 Allocate.
         let open0 = send(&mut scanner);
@@ -2253,7 +2449,7 @@ mod tests {
             heartbeat_ms: 500,
         };
         scanner.add(mac(2), cfg).unwrap();
-        scanner.set_link_online(true);
+        scanner.set_link_state(LinkState::Online);
 
         // Two unanswered UCMM Opens -> Group 2 Allocate -> SetAttribute (EPR) -> OnlineGroup2.
         let _ = send(&mut scanner);

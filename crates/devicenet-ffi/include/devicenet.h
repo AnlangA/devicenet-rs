@@ -66,6 +66,27 @@ enum {
     DN_RESET_RESTORE_DEFAULTS = 1
 };
 
+/*
+ * Returns a non-NULL pointer to a static NUL-terminated ASCII string describing
+ * the compiled devicenet-rs stack version and enabled features, and its byte
+ * length excluding the trailing NUL terminator (always equal to
+ * strlen(dn_stack_version())).
+ */
+const char *dn_stack_version(void);
+size_t dn_stack_version_len(void);
+
+/*
+ * Storage and pointer contract for all dn_*_storage_t types (dn_device_storage_t,
+ * dn_host_storage_t, dn_group2_storage_t, dn_ucmm_storage_t, dn_scanner_storage_t):
+ * Zero-initialize storage (DN_STORAGE_INIT) before first use and supply
+ * sizeof(*storage) at init. Keep initialized storage at a fixed address and
+ * serialize access, including ISR access. Retire pending driver completions
+ * before deinit and reuse. All pointer arguments must be valid, aligned, and
+ * disjoint for the duration of the call. Output byte buffers may be uninitialized
+ * on entry; only the reported written/length bytes are initialized on success.
+ * Calls and callbacks are synchronous without unwinding or longjmp through Rust.
+ */
+
 /* For a standalone host/scanner build (--no-default-features --features host),
  * define DN_HOST_ONLY before including devicenet.h (or include devicenet_host.h). */
 #ifndef DN_HOST_ONLY
@@ -165,13 +186,10 @@ typedef struct {
 } dn_nv_callbacks_t;
 
 /*
- * Zero-initialize storage (DN_STORAGE_INIT) before first use and supply
- * sizeof(*storage) at init. Keep initialized storage at a fixed address and
- * serialize access, including ISR access. Retire pending driver completions
- * before deinit and reuse. All pointer arguments must be valid, aligned, and
- * disjoint for the duration of the call. Callback structs are copied by value
- * into the device slot; user contexts must stay valid until deinit. Calls and
- * callbacks are synchronous without unwinding or longjmp through Rust.
+ * Device storage follows the shared dn_*_storage_t lifecycle, fixed-address,
+ * serialization, and disjoint-pointer contract documented at the top of this
+ * header. Callback structs are copied by value into the device slot; user
+ * contexts must stay valid until dn_device_deinit.
  */
 int32_t dn_device_init(dn_device_storage_t *storage, size_t storage_bytes,
                        const dn_device_config_t *config, uint16_t device_type);

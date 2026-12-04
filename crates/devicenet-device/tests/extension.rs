@@ -52,6 +52,9 @@ fn claims(path: ObjectPath, service: u8) -> bool {
 fn declared_operations_extend_builtins_and_preserve_existing_checks() {
     // CIP Vol. 1 Ed. 3.37 Ch. 4, §§5A-2/3 and Appendix B; Vol. 3 Ed. 1.16 §5-4.
     let mac = MacId::new(2).unwrap();
+    #[cfg(feature = "group2-only")]
+    let cfg = DeviceConfig::group2_only(mac, identity());
+    #[cfg(not(feature = "group2-only"))]
     let cfg = DeviceConfig::new(mac, identity());
     let mut device: Device<_, NoStorage> =
         Device::new(cfg, DeclaredDictionary::new(Vendor(0), claims));
@@ -113,21 +116,21 @@ fn declared_operations_extend_builtins_and_preserve_existing_checks() {
 #[test]
 fn connected_explicit_port_routes_existing_class_extension() {
     // DeviceNet Vol. 3 Ed. 1.16 §§2-7.3, 3-14. The same extension is reachable on the wire.
-    use devicenet_core::{CanFrame, Node};
+    use devicenet_core::{CanFrame, Node, TxOutcome};
     let mut device: Device<_, NoStorage> = Device::new(
-        DeviceConfig::new(MacId::new(2).unwrap(), identity()),
+        DeviceConfig::group2_only(MacId::new(2).unwrap(), identity()),
         DeclaredDictionary::new(Vendor(0), claims),
     );
     for time in [0, 1_000] {
         device.on_time(time);
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
     }
     device.on_time(2_000);
     device
         .on_frame(&CanFrame::new(0x416, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
         .unwrap();
     assert_eq!(device.pending_tx().unwrap().data(), [1, 0xcb, 0]);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device
         .on_frame(&CanFrame::new(0x414, &[1, 0x0e, 1, 1, 0x80]).unwrap())
         .unwrap();
@@ -182,14 +185,12 @@ fn builtin_boi_validates_before_storage_and_routes_to_store_when_bound() {
 #[test]
 fn ucmm_owns_connection_lifetime_but_exposes_vendor_attributes_when_open() {
     // Vol. 3 Ed. 1.16 §2-7.2.1, CIP Vol. 1 Ed. 3.37 §3-4.
-    use devicenet_core::{CanFrame, Node};
+    use devicenet_core::{CanFrame, Node, TxOutcome};
     let dict = DeclaredDictionary::new(Vendor(0), |path: ObjectPath, _| {
         path.class == 5 && path.instance == 6
     });
-    let mut device: Device<_, NoStorage> = Device::new(
-        DeviceConfig::new(MacId::new(5).unwrap(), identity()).with_mode(DeviceMode::Ucmm),
-        dict,
-    );
+    let mut device: Device<_, NoStorage> =
+        Device::new(DeviceConfig::ucmm(MacId::new(5).unwrap(), identity()), dict);
     let mut output = [0; 1];
     let vendor_attr = request(5, 6, Some(0x80), 0x0e);
     assert_eq!(
@@ -198,13 +199,13 @@ fn ucmm_owns_connection_lifetime_but_exposes_vendor_attributes_when_open() {
     );
     for time in [0, 1_000] {
         device.on_time(time);
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
     }
     device.on_time(2_000);
     device
         .on_frame(&CanFrame::new(0x780, &[0x45, 0x4b, 2, 0x34]).unwrap())
         .unwrap();
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert_eq!(device.dispatch(vendor_attr, &mut output), Ok(1));
     assert_eq!(output, [0xa5]);
     assert_eq!(

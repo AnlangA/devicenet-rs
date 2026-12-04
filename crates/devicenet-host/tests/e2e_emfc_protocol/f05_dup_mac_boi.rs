@@ -8,7 +8,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use devicenet_core::{Node, ResetKind};
+use devicenet_core::{Node, ResetKind, TxOutcome};
 use devicenet_device::NetworkState;
 
 use crate::harness::{
@@ -31,7 +31,7 @@ fn tier1_f05_power_up_dup_mac_requests_spaced_1000ms_apart() {
     assert_eq!(&first.data()[1..3], &VENDOR_ID.to_le_bytes());
     assert_eq!(&first.data()[3..7], &SERIAL_NUMBER.to_le_bytes());
 
-    h.dut.tx_result(true);
+    h.dut.tx_result(TxOutcome::Sent);
     h.tx_wire.push((h.now_ms, first));
     assert_eq!(h.dut.next_deadline(), Some(1_000));
 
@@ -122,13 +122,13 @@ fn tier1_f05_identity_reset_type0_and_type1_confirm_0x85_before_reset() {
         h.dut.pending_tx(),
         Some(&can_frame(g2_id(DUT_MAC, 3), &[MASTER_MAC, 0x85]))
     );
-    // Before TX completion (or on tx_result(false)), reset has NOT occurred yet!
-    h.dut.tx_result(false);
+    // Before TX completion (or on tx_result(TxOutcome::Retry)), reset has NOT occurred yet!
+    h.dut.tx_result(TxOutcome::Retry);
     assert_eq!(h.dut.state(), NetworkState::Online);
     assert!(h.plant.borrow().resets.is_empty());
 
     // Confirm TX of 0x85 -> immediate reset & 1st DupMAC Req queued
-    h.dut.tx_result(true);
+    h.dut.tx_result(TxOutcome::Sent);
     assert_eq!(h.dut.state(), NetworkState::Checking);
     assert_eq!(h.plant.borrow().resets, vec![ResetKind::PowerCycle]);
     assert_eq!(h.nv.borrow().boi, Some(1));
@@ -150,7 +150,7 @@ fn tier1_f05_identity_reset_type0_and_type1_confirm_0x85_before_reset() {
         Some(&can_frame(g2_id(DUT_MAC, 3), &[MASTER_MAC, 0x85]))
     );
     assert_eq!(h.nv.borrow().clear_count, 0);
-    h.dut.tx_result(true);
+    h.dut.tx_result(TxOutcome::Sent);
     assert_eq!(h.dut.state(), NetworkState::Checking);
     assert_eq!(
         h.plant.borrow().resets,
@@ -359,15 +359,21 @@ fn tier2_f05_power_cycle_mac_change_nv_retry_and_tagged_stale_token() {
     assert_ne!(tok_before_reset, tok_after_reset);
     assert_eq!(frame_before_reset, frame_after_reset);
     // Stale token completion is rejected and does NOT start the 1000ms timer
-    assert!(!h1.dut.complete_transmission(tok_before_reset, true));
+    assert!(
+        !h1.dut
+            .complete_transmission(tok_before_reset, TxOutcome::Sent)
+    );
     assert_eq!(h1.dut.next_deadline(), None);
 
-    // CAN TX failure (tx_result(false)) keeps DupMAC frame queued and deadline None
-    assert!(h1.dut.complete_transmission(tok_after_reset, false));
+    // CAN TX failure (tx_result(TxOutcome::Retry)) keeps DupMAC frame queued and deadline None
+    assert!(
+        h1.dut
+            .complete_transmission(tok_after_reset, TxOutcome::Retry)
+    );
     h1.dut.on_time(5_000);
     assert_eq!(h1.dut.next_deadline(), None);
     let (retry_tok, _) = h1.dut.pending_transmission().expect("still pending");
-    assert!(h1.dut.complete_transmission(retry_tok, true));
+    assert!(h1.dut.complete_transmission(retry_tok, TxOutcome::Sent));
     assert_eq!(h1.dut.next_deadline(), Some(6_000));
 
     // Reboot at new MAC 15 sharing same NV store (models rotary switch MAC change + power cycle)

@@ -2,9 +2,10 @@
 //! including built-in explicit and Poll I/O fragmentation (Vol. 3 §2-9.2, §2-9.3).
 
 use crate::transaction::{Transaction, decode_format, matches_explicit};
-use crate::{ClientResponse, ExplicitExchange, ExplicitRoute, Group2Error, MessageBodyFormat};
+use crate::{ClientError, ClientResponse, ExplicitExchange, ExplicitRoute, MessageBodyFormat};
+use core::fmt;
 use devicenet_core::{
-    CanFrame, IoFragmenter, IoReassembly, MacId, Node, ObjectPath, ReceiveBusy, Request,
+    CanFrame, IoFragmenter, IoReassembly, MacId, Node, ObjectPath, ReceiveBusy, Request, TxOutcome,
     protocol::{
         additional_status, attr, can_id, class_id, connection,
         fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_XID_BIT},
@@ -12,20 +13,38 @@ use devicenet_core::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+const DEVICENET_CLASS_U8: u8 = {
+    assert!(
+        class_id::DEVICENET <= u8::MAX as u16,
+        "DeviceNet class ID fits u8"
+    );
+    class_id::DEVICENET as u8
+};
+
+/// Lifecycle state of a [`Group2Client`] session.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Group2State {
+    /// Waiting for the Group 2 Allocate Master/Slave reply.
     Allocating,
+    /// Predefined connections are allocated; Poll EPR must be configured before polling.
     ConfiguringPoll,
+    /// Explicit and Poll connections are ready for normal traffic.
     Ready,
     /// Operation outcome or remote ownership is unknown; release or requalify the node.
     Uncertain,
+    /// Session is closed or link admission was lost.
     Closed,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Operation {
+enum MgmtOp {
     Allocate,
     Release,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Operation {
+    Mgmt(MgmtOp),
     Poll,
 }
 
@@ -67,24 +86,48 @@ pub struct Group2Client<const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
     poll_tx_frag: Option<IoFragmenter>,
     poll_rx_buf: [u8; IO_CAP],
     poll_rx: IoReassembly,
-    result: Option<Result<ResultData, Group2Error>>,
+    result: Option<Result<ResultData, ClientError>>,
+}
+
+impl<const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug for Group2Client<EXP_CAP, IO_CAP> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Group2Client")
+            .field("local", &self.local)
+            .field("remote", &self.remote)
+            .field("format", &self.format)
+            .field("allocation", &self.allocation)
+            .field("state", &self.state)
+            .field("poll_input_size", &self.poll_input_size)
+            .field("poll_output_size", &self.poll_output_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// Adopt an already established and owned explicit + Poll connection set.
     /// The caller is responsible for completing address admission, allocation,
     /// Poll EPR setup and draining any previous transactions on this link.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidAddress`] when `local == remote`.
     pub fn attach(
         local: MacId,
         remote: MacId,
         format: MessageBodyFormat,
-    ) -> Result<Self, Group2Error> {
+    ) -> Result<Self, ClientError> {
         const {
-            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
-            assert!(IO_CAP <= u16::MAX as usize);
+            assert!(
+                EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
+                "Group2Client explicit capacity EXP_CAP must be in 7..=65535"
+            );
+            assert!(
+                IO_CAP <= u16::MAX as usize,
+                "Group2Client Poll I/O capacity IO_CAP must be <= 65535"
+            );
         }
         if local == remote {
-            return Err(Group2Error::InvalidAddress);
+            return Err(ClientError::InvalidAddress);
         }
         Ok(Self {
             local,
@@ -111,16 +154,26 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// Start an explicit + Poll allocation on the Group 2 unconnected port.
     /// Precondition: the two UCMM **Open** attempts required by Vol. 3 Ed.
     /// 1.16 §3-15.1 timed out; see [`crate::Group2Admission::take_result`].
-    pub fn allocate_prequalified(local: MacId, remote: MacId) -> Result<Self, Group2Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidAddress`] when `local == remote`.
+    pub fn allocate_prequalified(local: MacId, remote: MacId) -> Result<Self, ClientError> {
         Self::allocate_set(local, remote, DEFAULT_PREDEFINED_ALLOCATION)
     }
 
     /// Request a configured predefined connection set after normal controller admission.
-    pub fn allocate_set(local: MacId, remote: MacId, allocation: u8) -> Result<Self, Group2Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidRequest`] if `allocation` lacks the explicit
+    /// bit or sets disallowed bits, or [`ClientError::InvalidAddress`] when
+    /// `local == remote`.
+    pub fn allocate_set(local: MacId, remote: MacId, allocation: u8) -> Result<Self, ClientError> {
         if allocation & connection::ALLOC_EXPLICIT_BIT == 0
             || allocation & connection::ALLOC_DISALLOWED_MASK != 0
         {
-            return Err(Group2Error::InvalidRequest);
+            return Err(ClientError::InvalidRequest);
         }
         let mut client = Self::attach(local, remote, MessageBodyFormat::EightEight)?;
         client.allocation = allocation;
@@ -128,23 +181,27 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         let data = [
             local.get(),
             service::ALLOCATE_MASTER_SLAVE,
-            class_id::DEVICENET as u8,
+            DEVICENET_CLASS_U8,
             1,
             allocation,
             local.get(),
         ];
         client.queue(
-            Operation::Allocate,
+            Operation::Mgmt(MgmtOp::Allocate),
             group2(remote, can_id::GROUP2_MSG_ALLOC),
             &data,
         )?;
         Ok(client)
     }
 
+    /// Return the current lifecycle state of this Group 2 session.
+    #[must_use]
     pub fn state(&self) -> Group2State {
         self.state
     }
 
+    /// Return the negotiated short explicit message body format.
+    #[must_use]
     pub fn message_format(&self) -> MessageBodyFormat {
         self.format
     }
@@ -152,9 +209,13 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// Configure negotiated Poll input/output byte sizes (Class `0x05` Instance `2`
     /// Attributes `7` and `8`) so fragmented Poll (`> 8` bytes, including `0x3F`
     /// empty-idle frames when `output_size > 8`) is framed per Vol. 3 §2-9.2.
-    pub fn set_poll_sizes(&mut self, input_size: u16, output_size: u16) -> Result<(), Group2Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::TooLarge`] if `input_size` or `output_size` exceeds `IO_CAP`.
+    pub fn set_poll_sizes(&mut self, input_size: u16, output_size: u16) -> Result<(), ClientError> {
         if usize::from(input_size) > IO_CAP || usize::from(output_size) > IO_CAP {
-            return Err(Group2Error::TooLarge);
+            return Err(ClientError::TooLarge);
         }
         self.poll_input_size = Some(input_size);
         self.poll_output_size = Some(output_size);
@@ -172,23 +233,33 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         }
     }
 
-    pub fn reserve_explicit(&mut self) -> Result<ExplicitRoute, Group2Error> {
+    /// Reserve the next explicit transaction ID and return its route for an external [`ExplicitExchange`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// or [`ClientError::NotConnected`] if the session is not ready for explicit traffic.
+    pub fn reserve_explicit(&mut self) -> Result<ExplicitRoute, ClientError> {
         self.idle()?;
         if !matches!(
             self.state,
             Group2State::Ready | Group2State::ConfiguringPoll
         ) {
-            return Err(Group2Error::NotConnected);
+            return Err(ClientError::NotConnected);
         }
         let route = self.build_route(self.next_xid);
         self.next_xid ^= EXPLICIT_XID_BIT;
         Ok(route)
     }
 
+    /// Return `true` if a completed Allocate, Release, explicit, or Poll result is waiting.
+    #[must_use]
     pub fn has_result(&self) -> bool {
         self.explicit.has_result() || self.result.is_some()
     }
 
+    /// Return the payload length in bytes of a pending successful result without consuming it.
+    #[must_use]
     pub fn peek_result_len(&self) -> Option<usize> {
         if self.explicit.has_result() {
             self.explicit.peek_len()
@@ -205,8 +276,13 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
 
     /// Copy the response payload for Allocate, Release, explicit requests, or
     /// Poll into `out`, returning response metadata. If `out` is too small,
-    /// returns `Err(Group2Error::TooLarge)` without consuming the pending result.
-    pub fn take_result(&mut self, out: &mut [u8]) -> Result<Option<ClientResponse>, Group2Error> {
+    /// returns `Err(ClientError::TooLarge)` without consuming the pending result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::TooLarge`] without consuming the result if `out`
+    /// cannot hold the payload, or returns any stored transaction or CIP error.
+    pub fn take_result(&mut self, out: &mut [u8]) -> Result<Option<ClientResponse>, ClientError> {
         self.sync_explicit_completion();
         if self.explicit.has_result() {
             let service = self.explicit.service() | service::REPLY_BIT;
@@ -231,7 +307,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
                     ResultData::Poll(n) => (0, connection::INSTANCE_POLL, usize::from(n)),
                 };
                 if out.len() < len {
-                    return Err(Group2Error::TooLarge);
+                    return Err(ClientError::TooLarge);
                 }
                 match data {
                     ResultData::Allocate(format) => out[0] = format,
@@ -254,21 +330,21 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         }
     }
 
-    fn idle(&self) -> Result<(), Group2Error> {
+    fn idle(&self) -> Result<(), ClientError> {
         if self.transaction.is_some()
             || self.result.is_some()
             || self.explicit.busy()
             || self.explicit.has_result()
         {
-            Err(Group2Error::Busy)
+            Err(ClientError::Busy)
         } else {
             Ok(())
         }
     }
 
-    fn queue(&mut self, operation: Operation, id: u16, data: &[u8]) -> Result<(), Group2Error> {
+    fn queue(&mut self, operation: Operation, id: u16, data: &[u8]) -> Result<(), ClientError> {
         self.idle()?;
-        let frame = CanFrame::new(id, data).map_err(|_| Group2Error::TooLarge)?;
+        let frame = CanFrame::new(id, data).map_err(|_| ClientError::TooLarge)?;
         self.queue_frame(operation, frame);
         Ok(())
     }
@@ -283,13 +359,20 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// Send a connection-based explicit request in the negotiated DeviceNet
     /// body format (§2-7.3.1), supporting both single-frame and fragmented
     /// requests/responses up to `EXP_CAP` bytes.
-    pub fn explicit(&mut self, request: Request<'_>) -> Result<(), Group2Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// [`ClientError::NotConnected`] if not allocated, [`ClientError::InvalidRequest`]
+    /// for disallowed allocation/release requests or invalid paths, or
+    /// [`ClientError::TooLarge`] if the encoded request exceeds `EXP_CAP`.
+    pub fn explicit(&mut self, request: Request<'_>) -> Result<(), ClientError> {
         self.idle()?;
         if !matches!(
             self.state,
             Group2State::Ready | Group2State::ConfiguringPoll
         ) {
-            return Err(Group2Error::NotConnected);
+            return Err(ClientError::NotConnected);
         }
         if request.path.class == class_id::DEVICENET
             && request.path.instance == 1
@@ -298,7 +381,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
                 service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
             )
         {
-            return Err(Group2Error::InvalidRequest);
+            return Err(ClientError::InvalidRequest);
         }
         let route = self.build_route(self.next_xid);
         self.explicit.start(route, request)?;
@@ -325,7 +408,12 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(())
     }
 
-    pub fn configure_poll(&mut self, expected_packet_rate_ms: u16) -> Result<(), Group2Error> {
+    /// Write the Poll Connection Expected Packet Rate (Class `0x05`, Instance `2`, Attribute `9`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::explicit`].
+    pub fn configure_poll(&mut self, expected_packet_rate_ms: u16) -> Result<(), ClientError> {
         self.explicit(Request {
             service: service::SET_ATTRIBUTE_SINGLE,
             path: POLL_EPR,
@@ -335,12 +423,19 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
 
     /// Submit one output Assembly, or an idle command (empty), up to `IO_CAP` bytes.
     /// Fragments automatically when `output.len() > 8` or `output_size > 8`.
-    pub fn poll(&mut self, output: &[u8]) -> Result<(), Group2Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// [`ClientError::PollNotConfigured`] before Poll EPR setup completes,
+    /// [`ClientError::NotConnected`] if not ready, or [`ClientError::TooLarge`]
+    /// if `output` or the configured Poll sizes exceed `IO_CAP`.
+    pub fn poll(&mut self, output: &[u8]) -> Result<(), ClientError> {
         self.idle()?;
         match self.state {
             Group2State::Ready => {}
-            Group2State::ConfiguringPoll => return Err(Group2Error::PollNotConfigured),
-            _ => return Err(Group2Error::NotConnected),
+            Group2State::ConfiguringPoll => return Err(ClientError::PollNotConfigured),
+            _ => return Err(ClientError::NotConnected),
         }
         if output.len() > IO_CAP
             || self
@@ -350,7 +445,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
                 .poll_input_size
                 .is_some_and(|s| usize::from(s) > IO_CAP)
         {
-            return Err(Group2Error::TooLarge);
+            return Err(ClientError::TooLarge);
         }
         self.poll_rx.reset();
         let fragmented = output.len() > can_id::MAX_DLC
@@ -366,35 +461,41 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
                 output,
             );
         }
+        self.poll_tx_len = u16::try_from(output.len()).map_err(|_| ClientError::TooLarge)?;
         self.poll_tx_buf[..output.len()].copy_from_slice(output);
-        self.poll_tx_len = output.len() as u16;
         let mut frag = IoFragmenter::new();
         let first = frag
             .next_frame(
                 group2(self.remote, can_id::GROUP2_MSG_IO_CMD),
                 &self.poll_tx_buf[..output.len()],
             )
-            .ok_or(Group2Error::TooLarge)?;
+            .map_err(|_| ClientError::TooLarge)?
+            .ok_or(ClientError::TooLarge)?;
         self.poll_tx_frag = Some(frag);
         self.queue_frame(Operation::Poll, first);
         Ok(())
     }
 
     /// Release both connections via the unconnected port (§3-5.3, §3-14).
-    pub fn release(&mut self) -> Result<(), Group2Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// or [`ClientError::NotConnected`] if the session is already closed.
+    pub fn release(&mut self) -> Result<(), ClientError> {
         self.idle()?;
         if self.state == Group2State::Closed {
-            return Err(Group2Error::NotConnected);
+            return Err(ClientError::NotConnected);
         }
         let data = [
             self.local.get() | self.next_xid,
             service::RELEASE_MASTER_SLAVE,
-            class_id::DEVICENET as u8,
+            DEVICENET_CLASS_U8,
             1,
             self.allocation,
         ];
         self.queue(
-            Operation::Release,
+            Operation::Mgmt(MgmtOp::Release),
             group2(self.remote, can_id::GROUP2_MSG_ALLOC),
             &data,
         )
@@ -403,7 +504,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// Notify loss of link admission after the driver withdraws its TX mailbox.
     pub fn link_lost(&mut self) {
         if self.explicit.busy() {
-            self.explicit.abort(Group2Error::LinkLost);
+            self.explicit.abort(ClientError::LinkLost);
         } else {
             self.explicit.reset();
         }
@@ -411,7 +512,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         self.poll_tx_frag = None;
         self.poll_rx.reset();
         if self.transaction.take().is_some() {
-            self.result = Some(Err(Group2Error::LinkLost));
+            self.result = Some(Err(ClientError::LinkLost));
         }
         self.state = Group2State::Closed;
     }
@@ -456,22 +557,29 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         self.transaction = None;
         self.poll_tx_frag = None;
         self.poll_rx.reset();
-        self.result = Some(Ok(ResultData::Poll(len as u16)));
+        self.result = Some(
+            u16::try_from(len)
+                .map(ResultData::Poll)
+                .map_err(|_| ClientError::TooLarge),
+        );
     }
 
     fn finish_mgmt(&mut self, frame: CanFrame) {
         let Some(tx) = self.transaction.take() else {
             return;
         };
+        let Operation::Mgmt(mgmt) = tx.operation else {
+            return;
+        };
         let data = frame.data();
         let result = if data[0] & EXPLICIT_FRAG_BIT != 0 {
             self.state = Group2State::Uncertain;
-            Err(Group2Error::FragmentedResponse)
+            Err(ClientError::FragmentedResponse)
         } else if let [_, s, general, additional] = *data
             && s == service::ERROR_RESPONSE
         {
-            match tx.operation {
-                Operation::Allocate => {
+            match mgmt {
+                MgmtOp::Allocate => {
                     // §3-5.2: Already In Requested Mode for this allocator
                     // can follow a lost success. Other rejections grant no ownership.
                     self.state = if (general, additional)
@@ -484,16 +592,15 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
                         Group2State::Closed
                     };
                 }
-                Operation::Release => self.state = Group2State::Uncertain,
-                Operation::Poll => {}
+                MgmtOp::Release => self.state = Group2State::Uncertain,
             }
-            Err(Group2Error::Remote {
+            Err(ClientError::Remote {
                 general,
                 additional,
             })
         } else {
-            match tx.operation {
-                Operation::Allocate => {
+            match mgmt {
+                MgmtOp::Allocate => {
                     self.state = Group2State::Uncertain;
                     match data {
                         &[_, _, format_byte] => decode_format(format_byte).map(|format| {
@@ -501,17 +608,17 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
                             self.state = Group2State::ConfiguringPoll;
                             ResultData::Allocate(format_byte)
                         }),
-                        _ => Err(Group2Error::MalformedResponse),
+                        _ => Err(ClientError::MalformedResponse),
                     }
                 }
-                Operation::Release if data.len() == 2 => {
+                MgmtOp::Release if data.len() == 2 => {
                     self.state = Group2State::Closed;
                     self.explicit.reset();
                     Ok(ResultData::Release)
                 }
-                _ => {
+                MgmtOp::Release => {
                     self.state = Group2State::Uncertain;
-                    Err(Group2Error::MalformedResponse)
+                    Err(ClientError::MalformedResponse)
                 }
             }
         };
@@ -565,7 +672,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
                             let data = frame.data();
                             if data.len() > IO_CAP {
                                 self.transaction = None;
-                                self.result = Some(Err(Group2Error::TooLarge));
+                                self.result = Some(Err(ClientError::TooLarge));
                             } else {
                                 self.poll_rx_buf[..data.len()].copy_from_slice(data);
                                 self.finish_poll(data.len());
@@ -573,11 +680,10 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
                         }
                     }
                 }
-                Operation::Allocate | Operation::Release => {
-                    let success = match tx.operation {
-                        Operation::Allocate => service::UCMM_OPEN_REPLY,
-                        Operation::Release => service::UCMM_CLOSE_REPLY,
-                        Operation::Poll => unreachable!(),
+                Operation::Mgmt(mgmt) => {
+                    let success = match mgmt {
+                        MgmtOp::Allocate => service::UCMM_OPEN_REPLY,
+                        MgmtOp::Release => service::UCMM_CLOSE_REPLY,
                     };
                     if matches_explicit(
                         frame,
@@ -599,14 +705,17 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
     fn on_time(&mut self, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
         if let Some(tx) = &mut self.transaction
-            && tx.timed_out(self.now_ms, tx.operation == Operation::Allocate)
+            && tx.timed_out(
+                self.now_ms,
+                tx.operation == Operation::Mgmt(MgmtOp::Allocate),
+            )
         {
             // Replaying an application request or output may duplicate a side effect.
             self.transaction = None;
             self.poll_tx_frag = None;
             self.poll_rx.reset();
             self.state = Group2State::Uncertain;
-            self.result = Some(Err(Group2Error::Timeout));
+            self.result = Some(Err(ClientError::Timeout));
         }
         self.explicit.on_time(self.now_ms);
         self.sync_explicit_completion();
@@ -615,7 +724,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
     fn next_deadline(&self) -> Option<u64> {
         self.transaction
             .as_ref()
-            .and_then(|tx| tx.deadline())
+            .and_then(Transaction::deadline)
             .into_iter()
             .chain(self.explicit.next_deadline())
             .min()
@@ -627,23 +736,23 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
             .or_else(|| self.transaction.as_ref()?.pending_tx())
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         if self.explicit.pending_tx().is_some() {
-            self.explicit.tx_result(sent);
+            self.explicit.tx_result(outcome);
             self.sync_explicit_completion();
             return;
         }
         let Some(tx) = &mut self.transaction else {
             return;
         };
-        if !sent {
+        if outcome != TxOutcome::Sent {
             return;
         }
         if tx.operation == Operation::Poll
             && let Some(frag) = &mut self.poll_tx_frag
         {
             let snapshot = &self.poll_tx_buf[..usize::from(self.poll_tx_len)];
-            if let Some(next) =
+            if let Ok(Some(next)) =
                 frag.next_frame(group2(self.remote, can_id::GROUP2_MSG_IO_CMD), snapshot)
             {
                 tx.frame = next;
@@ -651,7 +760,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
             }
             self.poll_tx_frag = None;
         }
-        if let Some(reply) = tx.tx_result(self.now_ms, true) {
+        if let Some(reply) = tx.tx_result(self.now_ms, TxOutcome::Sent) {
             self.finish_mgmt(reply);
         }
     }
@@ -663,7 +772,7 @@ mod tests {
 
     fn send(node: &mut impl Node) -> CanFrame {
         let f = *node.pending_tx().unwrap();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         f
     }
 

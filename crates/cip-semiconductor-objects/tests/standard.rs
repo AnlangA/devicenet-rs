@@ -64,7 +64,7 @@ impl SemiconductorDevice for Plant {
     }
 
     fn real_inputs(&self) -> Result<RealInputs, CipError> {
-        if !self.caps.real {
+        if !self.caps.supports_real() {
             return Err(CipError::AttributeNotSupported);
         }
         Ok(RealInputs {
@@ -76,7 +76,7 @@ impl SemiconductorDevice for Plant {
     }
 
     fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
-        if !self.caps.real {
+        if !self.caps.supports_real() {
             return Err(CipError::AttributeNotSupported);
         }
         if let Some(sp) = update.setpoint {
@@ -91,9 +91,9 @@ impl SemiconductorDevice for Plant {
 
     fn supervisor_event(&mut self, event: SupervisorEvent) -> Result<(), CipError> {
         match event {
-            SupervisorEvent::IoOpened => {}
             SupervisorEvent::IoDataReceived => self.state = SupervisorState::Executing,
             SupervisorEvent::IoClosed => self.state = SupervisorState::Idle,
+            _ => {}
         }
         Ok(())
     }
@@ -134,6 +134,7 @@ impl SemiconductorDevice for Plant {
                 }
                 self.state = SupervisorState::SelfTesting;
             }
+            _ => return Err(CipError::ServiceNotSupported),
         }
         Ok(())
     }
@@ -141,7 +142,7 @@ impl SemiconductorDevice for Plant {
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
         match (path.class, path.instance, path.attribute) {
             (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::new(
-                if self.caps.gas_calibration {
+                if self.caps.supports_gas_calibration() {
                     "EMFC"
                 } else {
                     "MFC"
@@ -215,8 +216,7 @@ fn req(service: u8, class: u16, instance: u16, attribute: Option<u16>, data: &[u
 #[test]
 fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
     // CIP Vol. 1 Ed. 3.37 §§5A-35.4–6, Tables 5A-35.10–12.
-    use SupervisorState::*;
-    let mut plant = Plant::idle(DeviceCapabilities::mfc(false));
+    let mut plant = Plant::idle(DeviceCapabilities::mfc());
     let sensors = ProfileKind::Mfc.sensors();
 
     assert_eq!(
@@ -229,14 +229,14 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
         dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::DeviceStateConflict)
     );
-    assert_eq!(plant.state, Idle);
+    assert_eq!(plant.state, SupervisorState::Idle);
 
     plant.refuse = false;
     assert_eq!(
         dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Ok(0)
     );
-    assert_eq!(plant.state, Executing);
+    assert_eq!(plant.state, SupervisorState::Executing);
     assert_eq!(
         dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::AlreadyInRequestedMode)
@@ -266,7 +266,7 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
         Ok(0)
     );
     assert_eq!(plant.last_diag, Some(0));
-    assert_eq!(plant.state, Abort);
+    assert_eq!(plant.state, SupervisorState::Abort);
 
     assert_eq!(
         dispatch_standard(
@@ -284,7 +284,7 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
         dispatch_standard(&mut plant, req(0x05, 0x30, 1, None, &[]), &mut [], sensors),
         Ok(0)
     );
-    assert_eq!(plant.state, SelfTesting);
+    assert_eq!(plant.state, SupervisorState::SelfTesting);
     assert_eq!(
         dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
         Err(CipError::ObjectStateConflict)
@@ -292,15 +292,15 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
 
     notify_io_opened(&mut plant);
     notify_io_data(&mut plant);
-    assert_eq!(plant.state, Executing);
+    assert_eq!(plant.state, SupervisorState::Executing);
     notify_io_closed(&mut plant);
-    assert_eq!(plant.state, Idle);
+    assert_eq!(plant.state, SupervisorState::Idle);
 }
 
 #[test]
 fn identifies_profiles_and_encodes_manufacturer_and_detail_without_padding() {
     // CIP Vol. 1 Ed. 3.37 §§5A-35.2–3, 6-29.7.1, 6-39.9.1.
-    let mut mfc = Plant::idle(DeviceCapabilities::mfc(false).with_extended_exception(true));
+    let mut mfc = Plant::idle(DeviceCapabilities::mfc().with_extended_exception());
     let mut emfc = Plant::idle(DeviceCapabilities::emfc());
     let mut out = [0xcc; 16];
 
@@ -454,7 +454,7 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
     );
     assert_eq!(&out[..8], &[1, 0, 1, 0, 13, 0, 1, 0]);
 
-    let mfc_caps = DeviceCapabilities::mfc(false);
+    let mfc_caps = DeviceCapabilities::mfc();
     let emfc_caps = DeviceCapabilities::emfc();
     assert!(standard_declares(
         ObjectPath {
@@ -501,7 +501,7 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
 #[test]
 fn flow_controller_profile_coheres_numeric_exception_status_and_reset_kinds() {
     let mut profile = FlowControllerProfile::<_, 1>::new(Plant::idle(
-        DeviceCapabilities::mfc(true).with_real(true),
+        DeviceCapabilities::mfc_with_actuator().with_real(),
     ));
     let mut out = [0u8; 16];
 

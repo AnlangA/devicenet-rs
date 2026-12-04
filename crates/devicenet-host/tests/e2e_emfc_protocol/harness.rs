@@ -3,7 +3,10 @@
 //! Interacts strictly via public `Device`, `Node`, `TaggedNode`, `NonvolatileStore`,
 //! `ObjectDictionary`, `CanFrame`, and millisecond `on_time` boundaries.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared test harness helpers are selectively used across test submodules"
+)]
 
 use core::cell::RefCell;
 use std::collections::VecDeque;
@@ -11,7 +14,7 @@ use std::rc::Rc;
 
 use devicenet_core::{
     BaudRate, CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, ReceiveBusy, Request,
-    ResetKind,
+    ResetKind, TxOutcome,
 };
 use devicenet_device::{
     Device, DeviceConfig, DeviceMode, Identity, NetworkState, NonvolatileStore, PollConfig,
@@ -593,7 +596,7 @@ impl DutHarness {
     pub fn bring_online(&mut self) -> [CanFrame; 2] {
         let first = *self.dut.pending_tx().expect("1st DupMAC Req queued at t=0");
         self.tx_wire.push((self.now_ms, first));
-        self.dut.tx_result(true);
+        self.dut.tx_result(TxOutcome::Sent);
 
         self.now_ms += 1_000;
         self.dut.on_time(self.now_ms);
@@ -602,7 +605,7 @@ impl DutHarness {
             .pending_tx()
             .expect("2nd DupMAC Req queued at +1000ms");
         self.tx_wire.push((self.now_ms, second));
-        self.dut.tx_result(true);
+        self.dut.tx_result(TxOutcome::Sent);
 
         self.now_ms += 1_000;
         self.dut.on_time(self.now_ms);
@@ -621,7 +624,7 @@ impl DutHarness {
     pub fn pop_tx(&mut self) -> Option<CanFrame> {
         let frame = *self.dut.pending_tx()?;
         self.tx_wire.push((self.now_ms, frame));
-        self.dut.tx_result(true);
+        self.dut.tx_result(TxOutcome::Sent);
         Some(frame)
     }
 
@@ -716,18 +719,18 @@ impl DutHarness {
                     return frames;
                 }
                 (Some(df), Some(pf)) if df.id() <= pf.id() => {
-                    self.dut.tx_result(true);
+                    self.dut.tx_result(TxOutcome::Sent);
                     self.tx_wire.push((self.now_ms, df));
                     frames.push((true, df));
                     peer_rx.push_back(df);
                 }
                 (_, Some(pf)) => {
-                    peer.tx_result(true);
+                    peer.tx_result(TxOutcome::Sent);
                     frames.push((false, pf));
                     dut_rx.push_back(pf);
                 }
                 (Some(df), None) => {
-                    self.dut.tx_result(true);
+                    self.dut.tx_result(TxOutcome::Sent);
                     self.tx_wire.push((self.now_ms, df));
                     frames.push((true, df));
                     peer_rx.push_back(df);

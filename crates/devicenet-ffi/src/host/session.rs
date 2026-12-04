@@ -6,10 +6,14 @@ use crate::{
     DN_GROUP2_CLOSE_UNCONFIRMED, DN_GROUP2_OPEN_REJECTED, DN_GROUP2_UCMM_CAPABLE,
     DN_GROUP2_UNEXPECTED_RESPONSE, DN_INVALID, DN_LINK_LOST, DN_MALFORMED_RESPONSE, DN_OK,
     DN_POLL_NOT_CONFIGURED, DN_REMOTE_ERROR, DN_STATE, DN_TIMEOUT, DN_TOO_LARGE, DN_TOO_SMALL,
-    DN_UNSUPPORTED_FORMAT, DnCanFrame, DnRequest, read_input_slice, valid, write_output_slice,
+    DN_UNSUPPORTED_FORMAT, DnCanFrame, DnRequest, OutputBuffer, read_input_slice, valid,
 };
-use core::mem::{MaybeUninit, align_of, size_of};
-use devicenet_core::{ExplicitGroup, MacId, Node, ObjectPath, Request};
+use core::{
+    cell::UnsafeCell,
+    fmt,
+    mem::{MaybeUninit, align_of, needs_drop, size_of},
+};
+use devicenet_core::{ExplicitGroup, MacId, Node, ObjectPath, Request, TxOutcome};
 use devicenet_host::{
     AdmissionError, ClientError, Group2Admission, Group2Client, Group2State, UcmmClient, UcmmState,
 };
@@ -34,18 +38,33 @@ const DN_UCMM_CLOSING: u8 = 2;
 const DN_UCMM_UNCERTAIN: u8 = 3;
 const DN_UCMM_CLOSED: u8 = 4;
 
+/// Opaque, 8-byte-aligned caller-owned storage for one Group 2 session (`dn_group2_storage_t`).
 #[repr(C, align(8))]
 pub struct DnGroup2Storage {
     bytes: [u8; GROUP2_STORAGE_BYTES],
 }
 
+impl fmt::Debug for DnGroup2Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DnGroup2Storage").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, 8-byte-aligned caller-owned storage for one UCMM session (`dn_ucmm_storage_t`).
 #[repr(C, align(8))]
 pub struct DnUcmmStorage {
     bytes: [u8; UCMM_STORAGE_BYTES],
 }
 
+impl fmt::Debug for DnUcmmStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DnUcmmStorage").finish_non_exhaustive()
+    }
+}
+
+/// Result metadata returned by `dn_group2_take_result` and `dn_ucmm_take_result`.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DnSessionResult {
     pub status: i32,
     pub length: u16,
@@ -84,6 +103,7 @@ impl DnSessionResult {
                 connection_instance: instance,
                 ..Self::with_status(DN_GROUP2_CLOSE_UNCONFIRMED)
             },
+            _ => Self::with_status(DN_INVALID),
         }
     }
 
@@ -93,7 +113,6 @@ impl DnSessionResult {
 
     fn client_error(error: ClientError) -> Self {
         let status = match error {
-            ClientError::InvalidAddress | ClientError::InvalidRequest => DN_INVALID,
             ClientError::TooLarge => DN_TOO_LARGE,
             ClientError::Busy => DN_BUSY,
             ClientError::NotConnected => DN_STATE,
@@ -113,53 +132,61 @@ impl DnSessionResult {
                     ..Self::with_status(DN_REMOTE_ERROR)
                 };
             }
+            ClientError::InvalidAddress | ClientError::InvalidRequest | _ => DN_INVALID,
         };
         Self::with_status(status)
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "no_std fixed-size static FFI storage cannot heap-box Group2Client"
+)]
 enum Group2Phase {
     Admitting(Group2Admission),
     Client(Group2Client<SESSION_EXPLICIT_CAP, SESSION_IO_CAP>),
     Stopped(Option<DnSessionResult>),
 }
 
-#[repr(C)]
-struct Group2Slot {
-    marker: u32,
+struct Group2Inner {
     local: MacId,
     remote: MacId,
     now_ms: u64,
-    phase: MaybeUninit<Group2Phase>,
+    phase: Group2Phase,
+}
+
+#[repr(C)]
+struct Group2Slot {
+    marker: UnsafeCell<u32>,
+    inner: MaybeUninit<Group2Inner>,
+}
+
+struct UcmmInner {
+    now_ms: u64,
+    client: UcmmClient<SESSION_EXPLICIT_CAP>,
 }
 
 #[repr(C)]
 struct UcmmSlot {
-    marker: u32,
-    now_ms: u64,
-    client: MaybeUninit<UcmmClient<SESSION_EXPLICIT_CAP>>,
+    marker: UnsafeCell<u32>,
+    inner: MaybeUninit<UcmmInner>,
 }
 
 const _: () = assert!(size_of::<Group2Slot>() <= GROUP2_STORAGE_BYTES);
 const _: () = assert!(align_of::<Group2Slot>() <= align_of::<DnGroup2Storage>());
+const _: () = assert!(!needs_drop::<Group2Phase>());
+const _: () = assert!(!needs_drop::<Group2Inner>());
 const _: () = assert!(size_of::<UcmmSlot>() <= UCMM_STORAGE_BYTES);
 const _: () = assert!(align_of::<UcmmSlot>() <= align_of::<DnUcmmStorage>());
+const _: () = assert!(!needs_drop::<UcmmClient<SESSION_EXPLICIT_CAP>>());
+const _: () = assert!(!needs_drop::<UcmmInner>());
 
-impl Group2Slot {
-    fn phase(&self) -> &Group2Phase {
-        unsafe { self.phase.assume_init_ref() }
-    }
-
-    fn phase_mut(&mut self) -> &mut Group2Phase {
-        unsafe { self.phase.assume_init_mut() }
-    }
-
+impl Group2Inner {
     fn advance(&mut self) {
-        if let Group2Phase::Admitting(node) = self.phase_mut()
+        if let Group2Phase::Admitting(node) = &mut self.phase
             && let Some(result) = node.take_result()
         {
-            let next = match result {
+            self.phase = match result {
                 Ok(()) => match Group2Client::allocate_prequalified(self.local, self.remote) {
                     Ok(mut client) => {
                         client.on_time(self.now_ms);
@@ -169,12 +196,11 @@ impl Group2Slot {
                 },
                 Err(error) => Group2Phase::Stopped(Some(DnSessionResult::admission(error))),
             };
-            *self.phase_mut() = next;
         }
     }
 
     fn node(&mut self) -> Option<&mut dyn Node> {
-        match self.phase_mut() {
+        match &mut self.phase {
             Group2Phase::Admitting(node) => Some(node),
             Group2Phase::Client(node) => Some(node),
             Group2Phase::Stopped(_) => None,
@@ -188,7 +214,7 @@ impl Group2Slot {
         ) -> Result<(), ClientError>,
     ) -> i32 {
         self.advance();
-        match self.phase_mut() {
+        match &mut self.phase {
             Group2Phase::Client(client) => {
                 f(client).map_or_else(DnSessionResult::client_status, |()| DN_OK)
             }
@@ -197,31 +223,58 @@ impl Group2Slot {
     }
 }
 
+/// Runs `f` on a live Group 2 session inside `storage`.
+///
+/// # Safety
+/// If non-null and aligned, `storage` must point to caller-owned `DnGroup2Storage` zero-initialized
+/// before first use and accessed serially per `include/devicenet_host.h`.
 unsafe fn with_group2(
     storage: *mut DnGroup2Storage,
-    f: impl FnOnce(&mut Group2Slot) -> i32,
+    f: impl FnOnce(&mut Group2Inner) -> i32,
 ) -> i32 {
     if !valid(storage) {
         return DN_INVALID;
     }
     let ptr = storage.cast::<Group2Slot>();
-    if unsafe { (&raw const (*ptr).marker).read() } != GROUP2_MARKER {
+    // SAFETY: `storage` is non-null, aligned, and valid for `Group2Slot`.
+    let marker = UnsafeCell::raw_get(unsafe { &raw const (*ptr).marker });
+    // SAFETY: `marker` is initialized (zeroed before first use or maintained by this module).
+    if unsafe { marker.read() } != GROUP2_MARKER {
         return DN_STATE;
     }
-    f(unsafe { &mut *ptr })
+    // SAFETY: `marker == GROUP2_MARKER` guarantees `inner` was initialized in `dn_group2_init`
+    // and not yet deinitialized; projecting `(*ptr).inner` leaves `marker` unborrowed.
+    let inner = unsafe { (*ptr).inner.assume_init_mut() };
+    f(inner)
 }
 
-unsafe fn with_ucmm(storage: *mut DnUcmmStorage, f: impl FnOnce(&mut UcmmSlot) -> i32) -> i32 {
+/// Runs `f` on a live UCMM session inside `storage`.
+///
+/// # Safety
+/// If non-null and aligned, `storage` must point to caller-owned `DnUcmmStorage` zero-initialized
+/// before first use and accessed serially per `include/devicenet_host.h`.
+unsafe fn with_ucmm(storage: *mut DnUcmmStorage, f: impl FnOnce(&mut UcmmInner) -> i32) -> i32 {
     if !valid(storage) {
         return DN_INVALID;
     }
     let ptr = storage.cast::<UcmmSlot>();
-    if unsafe { (&raw const (*ptr).marker).read() } != UCMM_MARKER {
+    // SAFETY: `storage` is non-null, aligned, and valid for `UcmmSlot`.
+    let marker = UnsafeCell::raw_get(unsafe { &raw const (*ptr).marker });
+    // SAFETY: `marker` is initialized (zeroed before first use or maintained by this module).
+    if unsafe { marker.read() } != UCMM_MARKER {
         return DN_STATE;
     }
-    f(unsafe { &mut *ptr })
+    // SAFETY: `marker == UCMM_MARKER` guarantees `inner` was initialized in `dn_ucmm_init`
+    // and not yet deinitialized; projecting `(*ptr).inner` leaves `marker` unborrowed.
+    let inner = unsafe { (*ptr).inner.assume_init_mut() };
+    f(inner)
 }
 
+/// Validates and parses a C explicit request descriptor and payload buffer.
+///
+/// # Safety
+/// If non-null and aligned, `req` must point to an initialized `DnRequest`; whenever `len > 0`,
+/// `data` must point to `len` initialized readable bytes valid for lifetime `'a`.
 unsafe fn parse_request<'a>(
     req: *const DnRequest,
     data: *const u8,
@@ -230,12 +283,14 @@ unsafe fn parse_request<'a>(
     if !valid(req) {
         return Err(DN_INVALID);
     }
-    let r = unsafe { &*req };
+    // SAFETY: `req` was validated non-null and aligned and points to an initialized `DnRequest`.
+    let r = unsafe { req.read() };
     let attribute = match r.has_attribute {
         0 => None,
         1 => Some(r.attribute_id),
         _ => return Err(DN_INVALID),
     };
+    // SAFETY: Caller guarantees `data` is valid for `len` readable bytes for `'a` when `len > 0`.
     let payload = unsafe { read_input_slice(data, usize::from(len))? };
     if usize::from(len) > SESSION_EXPLICIT_CAP {
         return Err(DN_TOO_LARGE);
@@ -251,6 +306,8 @@ unsafe fn parse_request<'a>(
     })
 }
 
+/// Initializes a standalone Group 2 Only originator session inside caller-owned storage.
+///
 /// # Safety
 /// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
 #[unsafe(no_mangle)]
@@ -260,30 +317,38 @@ pub unsafe extern "C" fn dn_group2_init(
     local: u8,
     remote: u8,
 ) -> i32 {
-    if !valid(storage) || storage_bytes < GROUP2_STORAGE_BYTES {
+    if !valid(storage) || storage_bytes < size_of::<DnGroup2Storage>() {
         return DN_INVALID;
     }
     let (Some(local), Some(remote)) = (MacId::new(local), MacId::new(remote)) else {
         return DN_INVALID;
     };
     let slot = storage.cast::<Group2Slot>();
-    if unsafe { (&raw const (*slot).marker).read() } != 0 {
+    // SAFETY: `storage` is non-null, aligned, and sized for `Group2Slot`.
+    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
+    // SAFETY: Caller zero-initialized `storage` before first use.
+    if unsafe { marker.read() } != 0 {
         return DN_STATE;
     }
     let admission = match Group2Admission::new(local, remote) {
         Ok(node) => node,
         Err(error) => return DnSessionResult::client_status(error),
     };
+    // SAFETY: `marker == 0` and access is serialized; initialize `inner` before publishing `marker`.
     unsafe {
-        (&raw mut (*slot).local).write(local);
-        (&raw mut (*slot).remote).write(remote);
-        (&raw mut (*slot).now_ms).write(0);
-        (&raw mut (*slot).phase).write(MaybeUninit::new(Group2Phase::Admitting(admission)));
-        (&raw mut (*slot).marker).write(GROUP2_MARKER);
+        (&raw mut (*slot).inner).write(MaybeUninit::new(Group2Inner {
+            local,
+            remote,
+            now_ms: 0,
+            phase: Group2Phase::Admitting(admission),
+        }));
+        marker.write(GROUP2_MARKER);
     }
     DN_OK
 }
 
+/// Deinitializes a live Group 2 session and marks its storage reusable.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
@@ -292,16 +357,22 @@ pub unsafe extern "C" fn dn_group2_deinit(storage: *mut DnGroup2Storage) -> i32 
         return DN_INVALID;
     }
     let slot = storage.cast::<Group2Slot>();
-    if unsafe { (&raw const (*slot).marker).read() } != GROUP2_MARKER {
+    // SAFETY: `storage` is non-null, aligned, and valid for `Group2Slot`.
+    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
+    // SAFETY: `marker` is initialized and never borrowed by `&mut`.
+    if unsafe { marker.read() } != GROUP2_MARKER {
         return DN_STATE;
     }
+    // SAFETY: `marker == GROUP2_MARKER` guarantees `inner` is initialized; drop disjointly from `marker`.
     unsafe {
-        (*slot).phase.assume_init_drop();
-        (&raw mut (*slot).marker).write(0);
+        (*slot).inner.assume_init_drop();
+        marker.write(0);
     }
     DN_OK
 }
 
+/// Queries the current Group 2 session state (`DN_GROUP2_*`).
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -309,10 +380,11 @@ pub unsafe extern "C" fn dn_group2_state(storage: *mut DnGroup2Storage, out: *mu
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_group2(storage, |s| {
             s.advance();
-            let state = match s.phase() {
+            let state = match &s.phase {
                 Group2Phase::Admitting(_) => DN_GROUP2_ADMITTING,
                 Group2Phase::Client(node) => match node.state() {
                     Group2State::Allocating => DN_GROUP2_ALLOCATING,
@@ -323,16 +395,20 @@ pub unsafe extern "C" fn dn_group2_state(storage: *mut DnGroup2Storage, out: *mu
                 },
                 Group2Phase::Stopped(_) => DN_GROUP2_CLOSED,
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(state);
             DN_OK
         })
     }
 }
 
+/// Advances Group 2 session timers to the monotonic millisecond timestamp `now_ms`.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_on_time(storage: *mut DnGroup2Storage, now_ms: u64) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_group2(storage, |s| {
             s.now_ms = s.now_ms.max(now_ms);
@@ -345,6 +421,8 @@ pub unsafe extern "C" fn dn_group2_on_time(storage: *mut DnGroup2Storage, now_ms
     }
 }
 
+/// Queries the next monotonic millisecond deadline at which `dn_group2_on_time` should run.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -355,18 +433,22 @@ pub unsafe extern "C" fn dn_group2_next_deadline(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_group2(storage, |s| {
             s.advance();
             let Some(deadline) = s.node().and_then(|node| node.next_deadline()) else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(deadline);
             DN_OK
         })
     }
 }
 
+/// Delivers one received classic CAN frame to the Group 2 session.
+///
 /// # Safety
 /// Storage and `frame` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -374,10 +456,12 @@ pub unsafe extern "C" fn dn_group2_on_frame(
     storage: *mut DnGroup2Storage,
     frame: *const DnCanFrame,
 ) -> i32 {
+    // SAFETY: Caller guarantees `frame` is readable for `id`, `len`, and `data[..len]` if non-null.
     let frame = match unsafe { DnCanFrame::read_from(frame) } {
         Ok(frame) => frame,
         Err(error) => return error,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_group2(storage, |s| {
             if let Some(node) = s.node()
@@ -391,6 +475,8 @@ pub unsafe extern "C" fn dn_group2_on_frame(
     }
 }
 
+/// Peeks the next pending outbound CAN frame from the Group 2 session.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -401,25 +487,32 @@ pub unsafe extern "C" fn dn_group2_pending_tx(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_group2(storage, |s| {
             s.advance();
             let Some(frame) = s.node().and_then(|node| node.pending_tx()) else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(DnCanFrame::from(frame));
             DN_OK
         })
     }
 }
 
+/// Reports whether the pending outbound CAN frame was transmitted (`1`) or cancelled (`0`).
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_tx_result(storage: *mut DnGroup2Storage, sent: u8) -> i32 {
-    if sent > 1 {
-        return DN_INVALID;
-    }
+    let outcome = match sent {
+        0 => TxOutcome::Retry,
+        1 => TxOutcome::Sent,
+        _ => return DN_INVALID,
+    };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_group2(storage, |s| {
             s.advance();
@@ -429,24 +522,27 @@ pub unsafe extern "C" fn dn_group2_tx_result(storage: *mut DnGroup2Storage, sent
             if node.pending_tx().is_none() {
                 return DN_STATE;
             }
-            node.tx_result(sent != 0);
+            node.tx_result(outcome);
             s.advance();
             DN_OK
         })
     }
 }
 
+/// Notifies the Group 2 session that local CAN link admission was lost.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_group2(storage, |s| {
-            if let Group2Phase::Admitting(node) = s.phase_mut() {
-                node.tx_result(false);
+            if let Group2Phase::Admitting(node) = &mut s.phase {
+                node.tx_result(TxOutcome::Retry);
             }
             s.advance();
-            match s.phase_mut() {
+            match &mut s.phase {
                 Group2Phase::Admitting(node) => {
                     let result = match node.pending_close_instance() {
                         Some(instance) => {
@@ -456,7 +552,7 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> i
                         }
                         None => DnSessionResult::with_status(DN_LINK_LOST),
                     };
-                    *s.phase_mut() = Group2Phase::Stopped(Some(result));
+                    s.phase = Group2Phase::Stopped(Some(result));
                 }
                 Group2Phase::Client(node) => node.link_lost(),
                 Group2Phase::Stopped(_) => {}
@@ -466,6 +562,8 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> i
     }
 }
 
+/// Starts a connected explicit request over the Group 2 predefined explicit connection.
+///
 /// # Safety
 /// Storage and request pointers must be valid and disjoint; `data` may be NULL if `len == 0`.
 #[unsafe(no_mangle)]
@@ -475,13 +573,17 @@ pub unsafe extern "C" fn dn_group2_explicit(
     data: *const u8,
     len: u16,
 ) -> i32 {
+    // SAFETY: Caller guarantees `request` and `data[..len]` are readable for the duration of the call.
     let req = match unsafe { parse_request(request, data, len) } {
         Ok(req) => req,
         Err(err) => return err,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe { with_group2(storage, |s| s.begin(|node| node.explicit(req))) }
 }
 
+/// Configures the Poll connection Expected Packet Rate (`0x05/2/9`) on the remote device.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
@@ -489,9 +591,12 @@ pub unsafe extern "C" fn dn_group2_configure_poll(
     storage: *mut DnGroup2Storage,
     epr_ms: u16,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe { with_group2(storage, |s| s.begin(|node| node.configure_poll(epr_ms))) }
 }
 
+/// Sets negotiated Poll produced/consumed sizes so fragmented Poll frames are packed accurately.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
@@ -500,6 +605,7 @@ pub unsafe extern "C" fn dn_group2_set_poll_sizes(
     input_size: u16,
     output_size: u16,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_group2(storage, |s| {
             s.begin(|node| node.set_poll_sizes(input_size, output_size))
@@ -507,6 +613,8 @@ pub unsafe extern "C" fn dn_group2_set_poll_sizes(
     }
 }
 
+/// Starts one Poll command/response transaction with output payload `data[..len]`.
+///
 /// # Safety
 /// Storage must be live and serialized; `data` may be NULL if `len == 0`.
 #[unsafe(no_mangle)]
@@ -515,6 +623,7 @@ pub unsafe extern "C" fn dn_group2_poll(
     data: *const u8,
     len: u16,
 ) -> i32 {
+    // SAFETY: Caller guarantees `data` is readable for `len` bytes when `len > 0`.
     let payload = match unsafe { read_input_slice(data, usize::from(len)) } {
         Ok(slice) => slice,
         Err(err) => return err,
@@ -522,16 +631,22 @@ pub unsafe extern "C" fn dn_group2_poll(
     if payload.len() > SESSION_IO_CAP {
         return DN_TOO_LARGE;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe { with_group2(storage, |s| s.begin(|node| node.poll(payload))) }
 }
 
+/// Releases the Group 2 Master/Slave predefined connection set on the remote device.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_release(storage: *mut DnGroup2Storage) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe { with_group2(storage, |s| s.begin(Group2Client::release)) }
 }
 
+/// Peeks the payload byte length of a completed Group 2 response without consuming it.
+///
 /// # Safety
 /// Storage and `out_len` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -542,21 +657,25 @@ pub unsafe extern "C" fn dn_group2_peek_result_len(
     if !valid(out_len) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out_len` contract.
     unsafe {
         with_group2(storage, |s| {
             s.advance();
-            let Group2Phase::Client(client) = s.phase() else {
+            let Group2Phase::Client(client) = &s.phase else {
                 return DN_EMPTY;
             };
             let Some(len) = client.peek_result_len() else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out_len` was validated non-null and aligned and is writable and disjoint from `storage`.
             out_len.write(len as u16);
             DN_OK
         })
     }
 }
 
+/// Consumes a completed Group 2 session result into `data` and `out`.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint; `data` may be NULL if `capacity == 0`.
 #[unsafe(no_mangle)]
@@ -569,19 +688,21 @@ pub unsafe extern "C" fn dn_group2_take_result(
     if !valid(out) {
         return DN_INVALID;
     }
-    let dest = match unsafe { write_output_slice(data, usize::from(capacity)) } {
-        Ok(slice) => slice,
+    let out_buf = match OutputBuffer::new(data, usize::from(capacity)) {
+        Ok(buf) => buf,
         Err(err) => return err,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out`/`data` contract.
     unsafe {
         with_group2(storage, |s| {
             s.advance();
-            match s.phase_mut() {
+            match &mut s.phase {
                 Group2Phase::Admitting(_) => DN_EMPTY,
                 Group2Phase::Stopped(res) => {
                     let Some(r) = res.take() else {
                         return DN_EMPTY;
                     };
+                    // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                     out.write(r);
                     DN_OK
                 }
@@ -590,8 +711,9 @@ pub unsafe extern "C" fn dn_group2_take_result(
                         return DN_EMPTY;
                     }
                     if let Some(needed) = client.peek_result_len()
-                        && dest.len() < needed
+                        && out_buf.len() < needed
                     {
+                        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                         out.write(DnSessionResult {
                             status: DN_TOO_SMALL,
                             length: needed as u16,
@@ -599,8 +721,13 @@ pub unsafe extern "C" fn dn_group2_take_result(
                         });
                         return DN_TOO_SMALL;
                     }
-                    match client.take_result(dest) {
+                    let mut stage = [0u8; SESSION_EXPLICIT_CAP];
+                    let cap = out_buf.len().min(stage.len());
+                    match client.take_result(&mut stage[..cap]) {
                         Ok(Some(resp)) => {
+                            // SAFETY: `resp.len <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
+                            let _ = out_buf.write_from(&stage[..resp.len]);
+                            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                             out.write(DnSessionResult {
                                 status: DN_OK,
                                 length: resp.len as u16,
@@ -613,6 +740,7 @@ pub unsafe extern "C" fn dn_group2_take_result(
                         }
                         Ok(None) => DN_EMPTY,
                         Err(err) => {
+                            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                             out.write(DnSessionResult::client_error(err));
                             DN_OK
                         }
@@ -623,6 +751,8 @@ pub unsafe extern "C" fn dn_group2_take_result(
     }
 }
 
+/// Initializes a standalone dynamic UCMM originator session inside caller-owned storage.
+///
 /// # Safety
 /// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
 #[unsafe(no_mangle)]
@@ -634,7 +764,7 @@ pub unsafe extern "C" fn dn_ucmm_init(
     group_select: u8,
     source_id: u8,
 ) -> i32 {
-    if !valid(storage) || storage_bytes < UCMM_STORAGE_BYTES {
+    if !valid(storage) || storage_bytes < size_of::<DnUcmmStorage>() {
         return DN_INVALID;
     }
     let Some(group) = ExplicitGroup::from_select(group_select) else {
@@ -644,21 +774,26 @@ pub unsafe extern "C" fn dn_ucmm_init(
         return DN_INVALID;
     };
     let slot = storage.cast::<UcmmSlot>();
-    if unsafe { (&raw const (*slot).marker).read() } != 0 {
+    // SAFETY: `storage` is non-null, aligned, and sized for `UcmmSlot`.
+    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
+    // SAFETY: Caller zero-initialized `storage` before first use.
+    if unsafe { marker.read() } != 0 {
         return DN_STATE;
     }
     let client = match UcmmClient::open_in_group(local, remote, group, source_id) {
         Ok(node) => node,
         Err(error) => return DnSessionResult::client_status(error),
     };
+    // SAFETY: `marker == 0` and access is serialized; initialize `inner` before publishing `marker`.
     unsafe {
-        (&raw mut (*slot).now_ms).write(0);
-        (&raw mut (*slot).client).write(MaybeUninit::new(client));
-        (&raw mut (*slot).marker).write(UCMM_MARKER);
+        (&raw mut (*slot).inner).write(MaybeUninit::new(UcmmInner { now_ms: 0, client }));
+        marker.write(UCMM_MARKER);
     }
     DN_OK
 }
 
+/// Deinitializes a live UCMM session and marks its storage reusable.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
@@ -667,16 +802,22 @@ pub unsafe extern "C" fn dn_ucmm_deinit(storage: *mut DnUcmmStorage) -> i32 {
         return DN_INVALID;
     }
     let slot = storage.cast::<UcmmSlot>();
-    if unsafe { (&raw const (*slot).marker).read() } != UCMM_MARKER {
+    // SAFETY: `storage` is non-null, aligned, and valid for `UcmmSlot`.
+    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
+    // SAFETY: `marker` is initialized and never borrowed by `&mut`.
+    if unsafe { marker.read() } != UCMM_MARKER {
         return DN_STATE;
     }
+    // SAFETY: `marker == UCMM_MARKER` guarantees `inner` is initialized; drop disjointly from `marker`.
     unsafe {
-        (*slot).client.assume_init_drop();
-        (&raw mut (*slot).marker).write(0);
+        (*slot).inner.assume_init_drop();
+        marker.write(0);
     }
     DN_OK
 }
 
+/// Queries the current UCMM session state (`DN_UCMM_*`).
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -684,10 +825,11 @@ pub unsafe extern "C" fn dn_ucmm_state(storage: *mut DnUcmmStorage, out: *mut u8
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let client = s.client.assume_init_ref();
-            out.write(match client.state() {
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
+            out.write(match s.client.state() {
                 UcmmState::Opening => DN_UCMM_OPENING,
                 UcmmState::Open => DN_UCMM_OPEN,
                 UcmmState::Closing => DN_UCMM_CLOSING,
@@ -699,6 +841,8 @@ pub unsafe extern "C" fn dn_ucmm_state(storage: *mut DnUcmmStorage, out: *mut u8
     }
 }
 
+/// Queries the dynamically assigned remote Connection instance ID, if open.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -706,30 +850,37 @@ pub unsafe extern "C" fn dn_ucmm_instance(storage: *mut DnUcmmStorage, out: *mut
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let Some(instance) = s.client.assume_init_ref().instance() else {
+            let Some(instance) = s.client.instance() else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(instance);
             DN_OK
         })
     }
 }
 
+/// Advances UCMM session timers to the monotonic millisecond timestamp `now_ms`.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_on_time(storage: *mut DnUcmmStorage, now_ms: u64) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
             s.now_ms = s.now_ms.max(now_ms);
-            s.client.assume_init_mut().on_time(now_ms);
+            s.client.on_time(now_ms);
             DN_OK
         })
     }
 }
 
+/// Queries the next monotonic millisecond deadline at which `dn_ucmm_on_time` should run.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -737,17 +888,21 @@ pub unsafe extern "C" fn dn_ucmm_next_deadline(storage: *mut DnUcmmStorage, out:
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let Some(deadline) = s.client.assume_init_ref().next_deadline() else {
+            let Some(deadline) = s.client.next_deadline() else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(deadline);
             DN_OK
         })
     }
 }
 
+/// Delivers one received classic CAN frame to the UCMM session.
+///
 /// # Safety
 /// Storage and `frame` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -755,13 +910,15 @@ pub unsafe extern "C" fn dn_ucmm_on_frame(
     storage: *mut DnUcmmStorage,
     frame: *const DnCanFrame,
 ) -> i32 {
+    // SAFETY: Caller guarantees `frame` is readable for `id`, `len`, and `data[..len]` if non-null.
     let frame = match unsafe { DnCanFrame::read_from(frame) } {
         Ok(frame) => frame,
         Err(error) => return error,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            if s.client.assume_init_mut().on_frame(&frame).is_err() {
+            if s.client.on_frame(&frame).is_err() {
                 return DN_BUSY;
             }
             DN_OK
@@ -769,6 +926,8 @@ pub unsafe extern "C" fn dn_ucmm_on_frame(
     }
 }
 
+/// Peeks the next pending outbound CAN frame from the UCMM session.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -779,48 +938,59 @@ pub unsafe extern "C" fn dn_ucmm_pending_tx(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let Some(frame) = s.client.assume_init_ref().pending_tx() else {
+            let Some(frame) = s.client.pending_tx() else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(DnCanFrame::from(frame));
             DN_OK
         })
     }
 }
 
+/// Reports whether the pending outbound CAN frame was transmitted (`1`) or cancelled (`0`).
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_tx_result(storage: *mut DnUcmmStorage, sent: u8) -> i32 {
-    if sent > 1 {
-        return DN_INVALID;
-    }
+    let outcome = match sent {
+        0 => TxOutcome::Retry,
+        1 => TxOutcome::Sent,
+        _ => return DN_INVALID,
+    };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let client = s.client.assume_init_mut();
-            if client.pending_tx().is_none() {
+            if s.client.pending_tx().is_none() {
                 return DN_STATE;
             }
-            client.tx_result(sent != 0);
+            s.client.tx_result(outcome);
             DN_OK
         })
     }
 }
 
+/// Notifies the UCMM session that local CAN link admission was lost.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_link_lost(storage: *mut DnUcmmStorage) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            s.client.assume_init_mut().link_lost();
+            s.client.link_lost();
             DN_OK
         })
     }
 }
 
+/// Starts a connected explicit request over the open dynamic UCMM connection.
+///
 /// # Safety
 /// Storage and request pointers must be valid and disjoint; `data` may be NULL if `len == 0`.
 #[unsafe(no_mangle)]
@@ -830,34 +1000,39 @@ pub unsafe extern "C" fn dn_ucmm_explicit(
     data: *const u8,
     len: u16,
 ) -> i32 {
+    // SAFETY: Caller guarantees `request` and `data[..len]` are readable for the duration of the call.
     let req = match unsafe { parse_request(request, data, len) } {
         Ok(req) => req,
         Err(err) => return err,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
             s.client
-                .assume_init_mut()
                 .explicit(req)
                 .map_or_else(DnSessionResult::client_status, |()| DN_OK)
         })
     }
 }
 
+/// Sends a UCMM Close request to release the dynamic explicit connection.
+///
 /// # Safety
 /// Storage must be live and serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_close(storage: *mut DnUcmmStorage) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
             s.client
-                .assume_init_mut()
                 .close()
                 .map_or_else(DnSessionResult::client_status, |()| DN_OK)
         })
     }
 }
 
+/// Peeks the payload byte length of a completed UCMM response without consuming it.
+///
 /// # Safety
 /// Storage and `out_len` must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -868,17 +1043,21 @@ pub unsafe extern "C" fn dn_ucmm_peek_result_len(
     if !valid(out_len) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out_len` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let Some(len) = s.client.assume_init_ref().peek_result_len() else {
+            let Some(len) = s.client.peek_result_len() else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out_len` was validated non-null and aligned and is writable and disjoint from `storage`.
             out_len.write(len as u16);
             DN_OK
         })
     }
 }
 
+/// Consumes a completed UCMM session result into `data` and `out`.
+///
 /// # Safety
 /// Storage and `out` must be valid and disjoint; `data` may be NULL if `capacity == 0`.
 #[unsafe(no_mangle)]
@@ -891,19 +1070,21 @@ pub unsafe extern "C" fn dn_ucmm_take_result(
     if !valid(out) {
         return DN_INVALID;
     }
-    let dest = match unsafe { write_output_slice(data, usize::from(capacity)) } {
-        Ok(slice) => slice,
+    let out_buf = match OutputBuffer::new(data, usize::from(capacity)) {
+        Ok(buf) => buf,
         Err(err) => return err,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out`/`data` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            let client = s.client.assume_init_mut();
+            let client = &mut s.client;
             if !client.has_result() {
                 return DN_EMPTY;
             }
             if let Some(needed) = client.peek_result_len()
-                && dest.len() < needed
+                && out_buf.len() < needed
             {
+                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                 out.write(DnSessionResult {
                     status: DN_TOO_SMALL,
                     length: needed as u16,
@@ -911,8 +1092,13 @@ pub unsafe extern "C" fn dn_ucmm_take_result(
                 });
                 return DN_TOO_SMALL;
             }
-            match client.take_result(dest) {
+            let mut stage = [0u8; SESSION_EXPLICIT_CAP];
+            let cap = out_buf.len().min(stage.len());
+            match client.take_result(&mut stage[..cap]) {
                 Ok(Some(resp)) => {
+                    // SAFETY: `resp.len <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
+                    let _ = out_buf.write_from(&stage[..resp.len]);
+                    // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                     out.write(DnSessionResult {
                         status: DN_OK,
                         length: resp.len as u16,
@@ -927,6 +1113,7 @@ pub unsafe extern "C" fn dn_ucmm_take_result(
                 Err(err) => {
                     let mut res = DnSessionResult::client_error(err);
                     res.connection_instance = client.instance().unwrap_or(0);
+                    // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
                     out.write(res);
                     DN_OK
                 }
@@ -957,6 +1144,7 @@ mod tests {
         let mut result = DnSessionResult::default();
         let mut instance = 0;
         let mut buf = [0u8; 64];
+        // SAFETY: All storage and output pointers are stack-owned, aligned, and disjoint.
         unsafe {
             assert_eq!(
                 dn_ucmm_init(&mut storage, UCMM_STORAGE_BYTES, 1, 2, 3, 5),
@@ -1027,6 +1215,7 @@ mod tests {
         };
         let mut result = DnSessionResult::default();
         let mut buf = [0u8; 64];
+        // SAFETY: All storage and output pointers are stack-owned, aligned, and disjoint.
         unsafe {
             assert_eq!(
                 dn_group2_init(&mut storage, GROUP2_STORAGE_BYTES, 1, 2),
@@ -1072,6 +1261,7 @@ mod tests {
             len: 0,
             data: [0; 8],
         };
+        // SAFETY: All storage and output pointers are stack-owned, aligned, and disjoint.
         unsafe {
             assert_eq!(dn_group2_init(&mut g2, GROUP2_STORAGE_BYTES, 1, 2), DN_OK);
             assert_eq!(dn_group2_tx_result(&mut g2, 1), DN_OK);
@@ -1161,6 +1351,57 @@ mod tests {
             assert_eq!(out.service, 0x90);
             assert_eq!(out.length, 8);
             assert_eq!(&buf[..8], &[9, 8, 7, 6, 5, 4, 3, 2]);
+            assert_eq!(dn_group2_deinit(&mut g2), DN_OK);
+        }
+    }
+
+    #[test]
+    fn take_result_handles_uninitialized_output_buffers_and_inactive_storage() {
+        let mut g2 = DnGroup2Storage {
+            bytes: [0; GROUP2_STORAGE_BYTES],
+        };
+        let mut ucmm = DnUcmmStorage {
+            bytes: [0; UCMM_STORAGE_BYTES],
+        };
+        let mut uninit_buf = MaybeUninit::<[u8; 64]>::uninit();
+        let mut res = DnSessionResult {
+            status: 99,
+            length: 77,
+            ..DnSessionResult::default()
+        };
+        // SAFETY: Inactive storage must return `DN_STATE` without writing `res` or `uninit_buf`.
+        unsafe {
+            assert_eq!(
+                dn_group2_take_result(&mut g2, uninit_buf.as_mut_ptr().cast(), 64, &mut res),
+                DN_STATE
+            );
+            assert_eq!(
+                dn_ucmm_take_result(&mut ucmm, uninit_buf.as_mut_ptr().cast(), 64, &mut res),
+                DN_STATE
+            );
+        }
+        assert_eq!((res.status, res.length), (99, 77));
+
+        let alloc_rsp = DnCanFrame {
+            id: 0x413,
+            len: 3,
+            data: [1, 0xcb, 0x02, 0, 0, 0, 0, 0],
+        };
+        // SAFETY: Stack-owned storage and uninitialized output buffer are valid and disjoint.
+        unsafe {
+            assert_eq!(dn_group2_init(&mut g2, GROUP2_STORAGE_BYTES, 1, 2), DN_OK);
+            assert_eq!(dn_group2_tx_result(&mut g2, 1), DN_OK);
+            assert_eq!(dn_group2_on_time(&mut g2, 1_000), DN_OK);
+            assert_eq!(dn_group2_tx_result(&mut g2, 1), DN_OK);
+            assert_eq!(dn_group2_on_time(&mut g2, 2_000), DN_OK);
+            assert_eq!(dn_group2_tx_result(&mut g2, 1), DN_OK);
+            assert_eq!(dn_group2_on_frame(&mut g2, &alloc_rsp), DN_OK);
+            assert_eq!(
+                dn_group2_take_result(&mut g2, uninit_buf.as_mut_ptr().cast(), 64, &mut res),
+                DN_OK
+            );
+            assert_eq!((res.status, res.length), (DN_OK, 1));
+            assert_eq!(uninit_buf.as_ptr().cast::<u8>().read(), 0x02);
             assert_eq!(dn_group2_deinit(&mut g2), DN_OK);
         }
     }

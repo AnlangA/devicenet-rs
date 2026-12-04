@@ -1,5 +1,5 @@
 //! DeviceNet Vol. 3 Ed. 1.16 §§3-15.2–3; §2-9.3 for acknowledged fragmentation.
-use devicenet_core::{CanFrame, MacId, Node};
+use devicenet_core::{CanFrame, MacId, Node, TxOutcome};
 use devicenet_host::{ClientError, Group2Proxy, MessageBodyFormat};
 
 fn mac(n: u8) -> MacId {
@@ -13,7 +13,7 @@ fn rx(n: &mut impl Node, id: u16, data: &[u8]) {
 }
 fn tx(n: &mut impl Node, id: u16, data: &[u8]) {
     assert_eq!(n.pending_tx(), Some(&frame(id, data)));
-    n.tx_result(true);
+    n.tx_result(TxOutcome::Sent);
 }
 fn new_proxy() -> Group2Proxy<2, 16> {
     Group2Proxy::new(mac(3), mac(0x10), MessageBodyFormat::EightEight).unwrap()
@@ -65,14 +65,14 @@ fn per_tool_queue_shares_one_explicit_port_with_the_controller() {
     let mut n = new_proxy();
     open(&mut n, 5, 0);
     open(&mut n, 6, 1);
-    n.set_local_transaction_active(true).unwrap();
+    n.begin_local_transaction().unwrap();
     rx(&mut n, 0x605, &[0x50, 0x0e, 5, 2, 9]);
     rx(&mut n, 0x646, &[0x10, 0x10, 0x31, 1, 1, 7]);
     assert!(n.pending_tx().is_none());
-    n.set_local_transaction_active(false).unwrap();
-    n.tx_result(false);
+    n.end_local_transaction();
+    n.tx_result(TxOutcome::Retry);
     assert!(n.downstream_busy());
-    assert_eq!(n.set_local_transaction_active(true), Err(ClientError::Busy));
+    assert_eq!(n.begin_local_transaction(), Err(ClientError::Busy));
     tx(&mut n, 0x484, &[0x43, 0x0e, 5, 2, 9]);
     rx(&mut n, 0x483, &[0x03, 0x8e, 10, 0]);
     assert!(n.pending_tx().is_none());
@@ -155,7 +155,7 @@ fn actual_ucmm_tool_reads_identity_on_actual_group2_only_server() {
     use devicenet_host::{ClientResponse, UcmmClient, UcmmState};
     fn transfer(source: &mut impl Node, peer: &mut impl Node) -> CanFrame {
         let message = *source.pending_tx().unwrap();
-        source.tx_result(true);
+        source.tx_result(TxOutcome::Sent);
         peer.on_frame(&message).unwrap();
         message
     }
@@ -169,11 +169,11 @@ fn actual_ucmm_tool_reads_identity_on_actual_group2_only_server() {
         serial_number: 34,
     };
     let mut server: Device<_> = Device::new(
-        DeviceConfig::new(mac(16), identity),
+        DeviceConfig::group2_only(mac(16), identity),
         StaticDictionary::new(),
     );
     for now in [1000, 2000] {
-        server.tx_result(true);
+        server.tx_result(TxOutcome::Sent);
         server.on_time(now);
     }
     assert_eq!(server.state(), NetworkState::Online);

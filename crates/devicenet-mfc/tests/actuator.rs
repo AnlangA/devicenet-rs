@@ -33,7 +33,7 @@ impl Controller {
 
 impl SemiconductorDevice for Controller {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::mfc(true)
+        DeviceCapabilities::mfc_with_actuator()
     }
 
     fn int_inputs(&self) -> IntInputs {
@@ -70,7 +70,7 @@ struct MinimalNoActuator;
 
 impl SemiconductorDevice for MinimalNoActuator {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::mfc(false)
+        DeviceCapabilities::mfc()
     }
 
     fn int_inputs(&self) -> IntInputs {
@@ -98,7 +98,7 @@ struct DualFormat(Controller);
 
 impl SemiconductorDevice for DualFormat {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::mfc(true).with_real(true)
+        DeviceCapabilities::mfc_with_actuator().with_real()
     }
 
     fn int_inputs(&self) -> IntInputs {

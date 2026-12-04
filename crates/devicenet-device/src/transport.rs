@@ -23,7 +23,7 @@ pub(crate) struct ExplicitPortState<const EXP_CAP: usize> {
 impl<const EXP_CAP: usize> ExplicitPortState<EXP_CAP> {
     pub(crate) const fn new() -> Self {
         const {
-            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
+            crate::assert_exp_cap::<EXP_CAP>();
         }
         Self {
             engine: ExplicitFragmentEngine::new(),
@@ -80,7 +80,10 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> UcmmTransport<EXP_CAP, IO_CAP> {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "no_std fixed-capacity transport avoids heap allocation; variant size delta depends on compiled features and target pointer width"
+)]
 pub(crate) enum Transport<const EXP_CAP: usize, const IO_CAP: usize> {
     Local,
     #[cfg(feature = "group2-only")]
@@ -90,7 +93,7 @@ pub(crate) enum Transport<const EXP_CAP: usize, const IO_CAP: usize> {
 }
 
 impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn empty(mode: DeviceMode) -> Self {
         match mode {
             DeviceMode::Local => Self::Local,
@@ -108,6 +111,23 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
             Self::Group2(_) => DeviceMode::Group2Only,
             #[cfg(feature = "ucmm")]
             Self::Ucmm(_) => DeviceMode::Ucmm,
+        }
+    }
+
+    pub(crate) fn connection_instance_stats(&self) -> (u16, u16) {
+        match self {
+            Self::Local => (0, 0),
+            #[cfg(feature = "group2-only")]
+            Self::Group2(g) => g.predefined.instance_stats(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => {
+                let (mut max_id, mut count) = u.predefined.instance_stats();
+                if u.ucmm.is_open() {
+                    max_id = max_id.max(devicenet_core::UCMM_INSTANCE);
+                    count += 1;
+                }
+                (max_id, count)
+            }
         }
     }
 

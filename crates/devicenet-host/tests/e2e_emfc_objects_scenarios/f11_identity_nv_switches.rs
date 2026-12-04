@@ -50,7 +50,7 @@ fn tier1_f11_nv_persistence_across_reset_type_0_and_2() {
     let mut bus = CanBus::with_baud_and_store(
         DUT_MAC,
         BaudRate::Baud500k,
-        DeviceCapabilities::emfc().with_real(true),
+        DeviceCapabilities::emfc().with_real(),
         TestNvStore::new(),
     );
     bus.bind_store().unwrap();
@@ -103,7 +103,7 @@ fn tier1_f11_nv_persistence_across_reset_type_0_and_2() {
 
 #[test]
 fn tier1_f11_reset_type_1_out_of_box_factory_restore() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bind_store().unwrap();
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
@@ -173,7 +173,7 @@ fn tier1_f11_hw_switch_mismatch_flags_0x03_attrs_6_to_9() {
 
 #[test]
 fn tier1_f11_exception_status_and_details_coherence() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.connect_poll(6, 8, 100);
 
     // Inject warning + alarm in plant state.
@@ -229,7 +229,7 @@ fn tier2_f11_nv_corruption_and_graceful_fallback_defaults() {
     );
 
     // Corrupted Data_Type NV value -> rejected on GET, recovers cleanly on Reset Type 0/1.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.plant_state
         .borrow_mut()
         .nv_data_types

@@ -2,7 +2,7 @@
 
 use devicenet_core::{
     BaudRate, CanFrame, CipClass, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request,
-    StaticDictionary,
+    StaticDictionary, TxOutcome,
 };
 use devicenet_device::{Device, DeviceConfig, Identity, NetworkState, NoStorage, ReceiveBusy};
 
@@ -50,12 +50,13 @@ fn online_with_cap<const EXP_CAP: usize>() -> Device<Application, NoStorage, EXP
         serial_number: 0x01020304,
     };
     let mut device = Device::new(
-        DeviceConfig::new(MacId::new(2).unwrap(), identity).with_baud_rate(BaudRate::Baud250k),
+        DeviceConfig::group2_only(MacId::new(2).unwrap(), identity)
+            .with_baud_rate(BaudRate::Baud250k),
         Application::default(),
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
     assert_eq!(device.state(), NetworkState::Online);
     device
@@ -73,7 +74,7 @@ fn exchange<const EXP_CAP: usize>(
 ) {
     device.try_on_frame(&frame(id, req)).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x413, reply)));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
 }
 
 #[test]
@@ -183,7 +184,8 @@ fn mandatory_devicenet_and_message_router_attributes_are_accessible() {
     };
     let dict = StaticDictionary::new().with(CustomClass).unwrap();
     let mut device: Device<_> = Device::new(
-        DeviceConfig::new(MacId::new(7).unwrap(), identity).with_baud_rate(BaudRate::Baud500k),
+        DeviceConfig::group2_only(MacId::new(7).unwrap(), identity)
+            .with_baud_rate(BaudRate::Baud500k),
         dict,
     );
     let mut out = [0u8; 32];
@@ -243,19 +245,19 @@ fn tx_backpressure_and_duplicate_mac_response_keep_their_own_acknowledgements() 
     exchange(&mut device, 0x416, &[1, 0x4b, 3, 1, 1, 1], &[1, 0xcb, 0]);
     let write = frame(0x414, &[1, 0x10, 0x64, 1, 1, 42]);
     device.try_on_frame(&write).unwrap();
-    device.tx_result(false);
+    device.tx_result(TxOutcome::Retry);
     assert_eq!(device.try_on_frame(&write), Err(ReceiveBusy));
     assert_eq!(device.dictionary().writes, 1);
     device
         .on_frame(&frame(0x417, &[0, 0, 1, 2, 3, 4, 5]))
         .unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x413, &[1, 0x90])));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert_eq!(
         device.pending_tx(),
         Some(&frame(0x417, &[0x80, 0x34, 0x12, 4, 3, 2, 1]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert!(device.pending_tx().is_none());
 }
 
@@ -268,7 +270,7 @@ fn repeated_duplicate_requests_each_get_a_response_and_faults_interrupt_immediat
     device.on_frame(&request).unwrap();
     assert_eq!(device.on_frame(&request), Err(ReceiveBusy));
     assert_eq!(device.pending_tx(), Some(&response));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_frame(&request).unwrap();
     assert_eq!(device.pending_tx(), Some(&response));
     device
@@ -312,10 +314,10 @@ fn allocated_poll_applies_one_output_and_snapshots_one_response() {
     assert_eq!(device.dictionary().writes, 0);
     device.try_on_frame(&poll).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[21])));
-    device.tx_result(false);
+    device.tx_result(TxOutcome::Retry);
     assert_eq!(device.try_on_frame(&poll), Err(ReceiveBusy));
     assert_eq!(device.dictionary().writes, 1);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_frame(&frame(0x415, &[])).unwrap(); // Idle, hold application output.
     assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[21])));
     assert_eq!(device.dictionary().writes, 1);
@@ -345,9 +347,9 @@ fn ucmm_discovery_and_predefined_group2_are_distinct_ports() {
         .with_mode(DeviceMode::Ucmm),
         Application::default(),
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1_000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2_000);
     device
         .on_frame(&frame(0x416, &[1, 0x4b, 3, 1, 1, 1]))

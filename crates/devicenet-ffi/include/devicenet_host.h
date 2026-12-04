@@ -7,6 +7,13 @@
 extern "C" {
 #endif
 
+/*
+ * All host storage types in this header (dn_host_storage_t, dn_group2_storage_t,
+ * dn_ucmm_storage_t, dn_scanner_storage_t) follow the shared DN_STORAGE_INIT
+ * zero-initialization, fixed-address, serialized-access, and disjoint-pointer
+ * contract documented in devicenet.h.
+ */
+
 /* ---- Host Ping (Node Ping inventory) ---- */
 #define DN_HOST_CAPACITY 8u
 #define DN_HOST_STORAGE_BYTES 512u

@@ -6,7 +6,7 @@
 
 /// Standard CIP Common Class IDs (CIP Vol. 1 Ed. 3.37 §5A-1 Table 5A-1.1).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CipClassId {
     /// Identity Object (CIP Vol. 1 §5A-2).
     Identity = 0x01,
@@ -26,7 +26,7 @@ pub enum CipClassId {
 
 /// Standard CIP Instance IDs (CIP Vol. 1 Ed. 3.37 §4-4.1).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CipInstanceId {
     /// Class object instance (`0`).
     Class = 0,
@@ -36,7 +36,7 @@ pub enum CipInstanceId {
 
 /// DeviceNet Predefined Master-Slave Connection Object (`0x05`) instance IDs (Vol. 3 §3-8.1 Table 3-8.1).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PredefinedConnectionInstance {
     /// Explicit Messaging connection (`1`).
     Explicit = 1,
@@ -52,7 +52,7 @@ pub enum PredefinedConnectionInstance {
 
 /// Standard CIP Common Service codes and DeviceNet reply markers (CIP Vol. 1 Appendix A Table A-3.1, Vol. 3 §2-7.3).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CipService {
     /// Get_Attributes_All (CIP Vol. 1 §A-4.1).
     GetAttributesAll = 0x01,
@@ -110,7 +110,7 @@ pub enum CipService {
 
 /// DeviceNet Object (`0x03`) specific service codes (Vol. 3 §5-4.4 Table 5-4.10).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DeviceNetService {
     /// Allocate_Master/Slave_Connection_Set (`0x4B`, Vol. 3 §3-5.1).
     AllocateMasterSlave = 0x4B,
@@ -122,7 +122,7 @@ pub enum DeviceNetService {
 
 /// DeviceNet UCMM Management service codes (Vol. 3 §2-7.2).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UcmmService {
     /// UCMM Open Request (`0x4B`, Vol. 3 §2-7.2.1).
     Open = 0x4B,
@@ -136,7 +136,7 @@ pub enum UcmmService {
 
 /// Acknowledge Handler Object (`0x2B`) specific service codes (CIP Vol. 1 §5A-31.5 Table 5A-31.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum AckHandlerService {
     /// Add_AckData_Path (`0x4B`).
     AddAckdataPath = 0x4B,
@@ -146,7 +146,7 @@ pub enum AckHandlerService {
 
 /// Standard CIP General Status codes (CIP Vol. 1 Ed. 3.37 Appendix B Table B-1.1).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CipGeneralStatus {
     Success = 0x00,
     ConnectionFailure = 0x01,
@@ -233,7 +233,7 @@ impl From<crate::CipError> for CipGeneralStatus {
 
 /// DeviceNet Group 2 allocation / response Additional Status codes (Vol. 3 §3-5.5 Table 3-5.6, Vol. 1 B-1).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DeviceNetAdditionalStatus {
     /// Allocation conflict / invalid allocation choice (`0x01`).
     AllocConflict = 0x01,
@@ -249,7 +249,7 @@ pub enum DeviceNetAdditionalStatus {
 
 /// Standard CIP Elementary Data Type codes (CIP Vol. 1 Ed. 3.37 Appendix C Table C-6.1).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CipDataType {
     Utime = 0xC0,
     Bool = 0xC1,
@@ -287,7 +287,7 @@ pub enum CipDataType {
 
 /// Standard CIP Class (Instance `0`) attribute IDs (CIP Vol. 1 Ed. 3.37 §4-4.1 Table 4-4.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CipClassAttr {
     Revision = 1,
     MaxInstance = 2,
@@ -302,7 +302,7 @@ pub enum CipClassAttr {
 
 /// Identity Object (`0x01`) standard instance attribute IDs (CIP Vol. 1 §5A-2.3 Table 5A-2.3).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IdentityAttr {
     VendorId = 1,
     DeviceType = 2,
@@ -326,7 +326,7 @@ pub enum IdentityAttr {
 
 /// Identity Object (`0x01/1/5`) Status word bitmasks (CIP Vol. 1 §5A-2.3.5 Table 5A-2.5).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IdentityStatusBit {
     Owned = 0x0001,
     Configured = 0x0004,
@@ -342,7 +342,7 @@ pub const IDENTITY_STATUS_EXT_SHIFT: u16 = 4;
 
 /// Identity Object (`0x01/1/5`) Extended Device Status values (bits `4..=7`, CIP Vol. 1 Table 5A-2.6).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IdentityExtStatus {
     SelfTesting = 0,
     FirmwareUpdate = 1,
@@ -357,7 +357,7 @@ pub enum IdentityExtStatus {
 
 /// Identity Reset (`0x05`) service Type parameter values (CIP Vol. 1 §5A-2.4.1, Vol. 3 Table 5-4.9).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IdentityResetType {
     PowerCycle = 0,
     RestoreOutOfBox = 1,
@@ -366,7 +366,7 @@ pub enum IdentityResetType {
 
 /// Message Router Object (`0x02`) standard instance attribute IDs (CIP Vol. 1 §5A-3.2 Table 5A-3.2).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MessageRouterAttr {
     ObjectList = 1,
     NumberAvailable = 2,
@@ -376,7 +376,7 @@ pub enum MessageRouterAttr {
 
 /// DeviceNet Object (`0x03`) standard instance attribute IDs (Vol. 3 §5-4.2 Table 5-4.3).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DeviceNetAttr {
     MacId = 1,
     BaudRate = 2,
@@ -394,7 +394,7 @@ pub enum DeviceNetAttr {
 
 /// DeviceNet Object (`0x03/1/3`) Bus-Off Interrupt (`BOI`) values (Vol. 3 Table 5-4.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DeviceNetBoi {
     Hold = 0,
     ResetAndResume = 1,
@@ -402,7 +402,7 @@ pub enum DeviceNetBoi {
 
 /// DeviceNet Allocation Choice (`0x4B`/`0x4C` and `0x03/1/5`) bitflags (Vol. 3 Table 3-5.2).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DeviceNetAllocFlag {
     Explicit = 0x01,
     Poll = 0x02,
@@ -421,7 +421,7 @@ pub const DEVICENET_MAC_ID_OUT_OF_BOX: u8 = 63;
 
 /// Assembly Object (`0x04`) standard instance attribute IDs (CIP Vol. 1 §5A-5.2 Table 5A-5.4).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum AssemblyAttr {
     NumMembers = 1,
     MemberList = 2,
@@ -432,7 +432,7 @@ pub enum AssemblyAttr {
 
 /// Connection Object (`0x05`) standard instance attribute IDs (CIP Vol. 1 §3-4.5 Table 3-4.10).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConnectionAttr {
     State = 1,
     InstanceType = 2,
@@ -457,7 +457,7 @@ pub enum ConnectionAttr {
 
 /// Connection Object (`0x05/<inst>/1`) State values (CIP Vol. 1 Table 3-4.11).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConnectionState {
     NonExistent = 0,
     Configuring = 1,
@@ -470,7 +470,7 @@ pub enum ConnectionState {
 
 /// Connection Object (`0x05/<inst>/2`) Instance Type values (CIP Vol. 1 Table 3-4.12).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConnectionInstanceType {
     Explicit = 0,
     Io = 1,
@@ -479,7 +479,7 @@ pub enum ConnectionInstanceType {
 
 /// Connection Object (`0x05/<inst>/12`) Watchdog Timeout Action values (CIP Vol. 1 Table 3-4.19).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConnectionWatchdogAction {
     TimedOut = 0,
     AutoDelete = 1,
@@ -489,7 +489,7 @@ pub enum ConnectionWatchdogAction {
 
 /// Acknowledge Handler Object (`0x2B`) standard instance attribute IDs (CIP Vol. 1 §5A-31.3 Table 5A-31.3).
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum AckHandlerAttr {
     AckTimer = 1,
     RetryLimit = 2,
@@ -736,7 +736,7 @@ pub mod connection {
 
     /// Connection `state` attribute (`0x05/*/1`) wire values.
     #[repr(u8)]
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub enum State {
         Absent = ConnectionState::NonExistent as u8,
         Configuring = ConnectionState::Configuring as u8,

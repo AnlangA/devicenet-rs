@@ -7,7 +7,7 @@ use crate::harness::{CanBus, DUT_MAC, MASTER_MAC};
 #[test]
 fn tier1_f09_supervisor_attrs_and_strict_services() {
     // CIP Vol. 1 Ed. 3.37 §5A-35 (S-Device Supervisor).
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -66,7 +66,7 @@ fn tier1_f09_supervisor_attrs_and_strict_services() {
 #[test]
 fn tier1_f09_analog_sensor_three_instances_cal_and_attr35() {
     // CIP Vol. 1 Ed. 3.37 §5A-36, §6-39.4 Table 6-39.2; CIP PCTS §4.34 p.272/281.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.plant_state.borrow_mut().flow_int = 250;
     bus.plant_state.borrow_mut().pressure_int = 1020;
     bus.plant_state.borrow_mut().temperature_int = 298;
@@ -111,7 +111,7 @@ fn tier1_f09_analog_sensor_three_instances_cal_and_attr35() {
 #[test]
 fn tier1_f09_analog_actuator_override_value_status_datatype() {
     // CIP Vol. 1 Ed. 3.37 §5A-37.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -140,7 +140,7 @@ fn tier1_f09_analog_actuator_override_value_status_datatype() {
 #[test]
 fn tier1_f09_single_stage_controller_setpoint_and_no_attr8_9() {
     // CIP Vol. 1 Ed. 3.37 §5A-38 & §6-39.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.plant_state
         .borrow_mut()
         .expose_forbidden_controller_attrs = true;
@@ -165,7 +165,7 @@ fn tier1_f09_single_stage_controller_setpoint_and_no_attr8_9() {
 #[test]
 fn tier1_f09_gas_calibration_get_all_instances_and_attrs() {
     // CIP Vol. 1 Ed. 3.37 §5A-39 Tables 5A-39.2 / 5A-39.5; CIP PCTS §4.37.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -198,7 +198,7 @@ fn tier1_f09_gas_calibration_get_all_instances_and_attrs() {
 #[test]
 fn tier1_f09_cprofiletest_full_class_scan_0x01_to_0xff() {
     // CT31.4-DN CProfileTest: query 0x01..=0xFF Instance 1 Attr 1 (or 3 for 0x04/0x30..0x34).
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -229,7 +229,7 @@ fn tier1_f09_cprofiletest_full_class_scan_0x01_to_0xff() {
 
 #[test]
 fn tier2_f09_supervisor_wrong_state_invalid_diag_and_ro_set() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -269,7 +269,7 @@ fn tier2_f09_supervisor_wrong_state_invalid_diag_and_ro_set() {
 
 #[test]
 fn tier2_f09_sensor_invalid_attr35_and_datatype_assembly_conflict() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -300,7 +300,7 @@ fn tier2_f09_sensor_invalid_attr35_and_datatype_assembly_conflict() {
 
     // Data_Type vs active Poll Assembly conflict -> 0x0C
     bus.release_group2();
-    let mut active_bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut active_bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     active_bus.connect_poll(2, 7, 100);
     assert_eq!(
         active_bus.set_attr(0x31, 1, 3, &[DataType::Real as u8]),
@@ -311,7 +311,7 @@ fn tier2_f09_sensor_invalid_attr35_and_datatype_assembly_conflict() {
 
 #[test]
 fn tier2_f09_actuator_invalid_override_datatype_nonfinite_and_ro_status() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -338,7 +338,7 @@ fn tier2_f09_actuator_invalid_override_datatype_nonfinite_and_ro_status() {
 
 #[test]
 fn tier2_f09_controller_attr8_9_rejected_ro_status_and_state_conflict() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.plant_state
         .borrow_mut()
         .expose_forbidden_controller_attrs = true;
@@ -372,7 +372,7 @@ fn tier2_f09_controller_attr8_9_rejected_ro_status_and_state_conflict() {
 
 #[test]
 fn tier2_f09_gas_calibration_ro_attrs_invalid_sensor_and_absent_instance() {
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 

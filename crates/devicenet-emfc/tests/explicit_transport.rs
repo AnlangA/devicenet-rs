@@ -1,10 +1,10 @@
-//! DeviceNet Vol. 3 Ed. 1.16 §§2-7.3, 2-9.3 and 3-5, with the EMFC
+//! `DeviceNet` Vol. 3 Ed. 1.16 §§2-7.3, 2-9.3 and 3-5, with the EMFC
 //! assemblies in CIP Vol. 1 Ed. 3.37, Tables 6-39.7/8.
 
 use core::cell::Cell;
-use devicenet_core::{CanFrame, CipError, MacId, Node, ReceiveBusy};
+use devicenet_core::{CanFrame, CipError, MacId, Node, ReceiveBusy, TxOutcome};
 use devicenet_emfc::{
-    Device, DeviceCapabilities, DeviceConfig, DeviceMode, Emfc, IntInputs, IntUpstream, NoStorage,
+    Device, DeviceCapabilities, DeviceConfig, Emfc, IntInputs, IntUpstream, NoStorage,
     OutputUpdate, SemiconductorDevice, ValveOverride,
 };
 
@@ -55,21 +55,20 @@ fn sent(node: &mut impl Node, expected: &[u8]) {
         node.pending_tx(),
         Some(&CanFrame::new(0x413, expected).unwrap())
     );
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
 }
 
 fn online(plant: &Plant) -> Device<Emfc<Application<'_>>, NoStorage, 34, 16> {
     let mut node = Device::new(
-        DeviceConfig::new(
+        DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
             devicenet_emfc::identity(1, 1, 1, 0, 1),
-        )
-        .with_mode(DeviceMode::Group2Only),
+        ),
         Emfc::new(Application(plant)),
     );
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(1_000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(2_000);
     receive(&mut node, 0x416, &[1, 0x4b, 3, 1, 1, 1]);
     sent(&mut node, &[1, 0xcb, 0]);
@@ -118,7 +117,7 @@ fn duplicate_output_fragments_apply_one_complete_emfc_command() {
     assert_eq!(plant.writes.get(), 0);
     receive(&mut node, 0x414, &last);
     assert_eq!(plant.writes.get(), 0);
-    node.tx_result(false);
+    node.tx_result(TxOutcome::Retry);
     assert_eq!(
         node.pending_tx(),
         Some(&CanFrame::new(0x413, &[0xc1, 0xc1, 0]).unwrap())
@@ -200,9 +199,9 @@ fn reset_and_bus_off_invalidate_an_unacknowledged_transmit() {
         }
         node.reset();
         assert_eq!(node.pending_tx().unwrap().id(), 0x417);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(3_000);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(4_000);
         receive(&mut node, 0x416, &[1, 0x4b, 3, 1, 1, 1]);
         sent(&mut node, &[1, 0xcb, 0]);
@@ -220,9 +219,9 @@ fn identical_first_fragments_across_reset_have_distinct_driver_tokens() {
     receive(&mut node, 0x414, &read);
     let (stale, &old_frame) = node.pending_transmission().unwrap();
     node.reset();
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(3_000);
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     node.on_time(4_000);
     receive(&mut node, 0x416, &[1, 0x4b, 3, 1, 1, 1]);
     sent(&mut node, &[1, 0xcb, 0]);
@@ -230,10 +229,10 @@ fn identical_first_fragments_across_reset_have_distinct_driver_tokens() {
     let (current, &new_frame) = node.pending_transmission().unwrap();
     assert_eq!(new_frame, old_frame);
     assert_ne!(current, stale);
-    assert!(!node.complete_transmission(stale, true));
+    assert!(!node.complete_transmission(stale, TxOutcome::Sent));
     assert_eq!(node.pending_transmission(), Some((current, &new_frame)));
-    assert!(node.complete_transmission(current, true));
-    assert!(!node.complete_transmission(current, true));
+    assert!(node.complete_transmission(current, TxOutcome::Sent));
+    assert!(!node.complete_transmission(current, TxOutcome::Sent));
 }
 
 #[test]
@@ -242,7 +241,7 @@ fn ack_arriving_during_a_retry_waits_for_the_driver_completion() {
     let mut node = online(&plant);
     receive(&mut node, 0x414, &[1, 0x0e, 4, 21, 3]);
     let (original, &first) = node.pending_transmission().unwrap();
-    assert!(node.complete_transmission(original, true));
+    assert!(node.complete_transmission(original, TxOutcome::Sent));
     node.on_time(node.next_deadline().unwrap());
     let (retry, &in_flight) = node.pending_transmission().unwrap();
     assert_eq!(first, in_flight);
@@ -250,7 +249,7 @@ fn ack_arriving_during_a_retry_waits_for_the_driver_completion() {
     let ack = CanFrame::new(0x414, &[0x81, 0xc0, 0]).unwrap();
     assert_eq!(node.on_frame(&ack), Err(ReceiveBusy));
     assert_eq!(node.pending_transmission(), Some((retry, &in_flight)));
-    assert!(node.complete_transmission(retry, true));
+    assert!(node.complete_transmission(retry, TxOutcome::Sent));
     node.on_frame(&ack).unwrap();
     sent(&mut node, &[0x81, 0x81, 0, 0]);
     assert_eq!(plant.samples.get(), 1);

@@ -36,7 +36,7 @@ fn assembly(instance: u16, service: u8, data: &[u8]) -> Request<'_> {
 impl<const IO_CAP: usize> PollIo<IO_CAP> {
     pub(crate) const fn new() -> Self {
         const {
-            assert!(IO_CAP >= 16 && IO_CAP <= 255);
+            crate::assert_io_cap::<IO_CAP>();
         }
         Self {
             image: [0; IO_CAP],
@@ -107,7 +107,8 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
             };
             self.next_response(response_id)
         } else {
-            CanFrame::new(response_id, &self.image[..usize::from(len)]).ok()
+            let payload = self.image.get(..usize::from(len))?;
+            CanFrame::new(response_id, payload).ok()
         }
     }
 
@@ -115,7 +116,8 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         let Sequence::Producing { cursor, len } = &mut self.sequence else {
             return None;
         };
-        let frame = cursor.next_frame(response_id, &self.image[..usize::from(*len)]);
+        let payload = self.image.get(..usize::from(*len))?;
+        let frame = cursor.next_frame(response_id, payload).ok().flatten();
         if frame.is_none() {
             self.sequence = Sequence::default();
         }

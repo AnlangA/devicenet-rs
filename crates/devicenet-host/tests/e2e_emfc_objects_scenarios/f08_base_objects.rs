@@ -13,7 +13,7 @@ use crate::harness::{
 #[test]
 fn tier1_f08_identity_attrs_gaa_and_reset_0_1_2_after_tx_confirm() {
     // CIP Vol. 1 Ed. 3.37 §5A-2.3, §5A-2.4.1, Table 5A-2.15 & 5A-2.17.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bind_store().unwrap();
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
@@ -94,7 +94,7 @@ fn tier1_f08_identity_attrs_gaa_and_reset_0_1_2_after_tx_confirm() {
 #[test]
 fn tier1_f08_message_router_object_list_and_routing() {
     // CIP Vol. 1 Ed. 3.37 §5A-3.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -186,7 +186,7 @@ fn tier1_f08_devicenet_object_attrs_1_to_9() {
 #[test]
 fn tier1_f08_assembly_class_and_int_real_mandatory_mappings() {
     // CIP Vol. 1 Ed. 3.37 §5A-5, §6-39.7.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -427,7 +427,7 @@ fn tier2_f08_devicenet_invalid_baud_boi_hw_switch_and_busoff_counter() {
 #[test]
 fn tier2_f08_assembly_int_real_lock_conflict_lengths_and_ro() {
     // INT vs REAL lock conflict, active output assembly conflict, bad lengths, RO inputs.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -440,7 +440,7 @@ fn tier2_f08_assembly_int_real_lock_conflict_lengths_and_ro() {
     bus.release_group2();
 
     // Establish Poll on INT (6, 8): opposite REAL output (19, 20) & Data_Type=0xCA & active Out8 rejected with 0x0C.
-    let mut int_bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut int_bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     int_bus.connect_poll(6, 8, 100);
     assert_eq!(int_bus.set_attr(0x04, 8, 3, &[0, 10, 0]), Err((0x0c, 0xff)));
     assert_eq!(
@@ -453,7 +453,7 @@ fn tier2_f08_assembly_int_real_lock_conflict_lengths_and_ro() {
     );
 
     // Establish Poll on REAL (18, 20): opposite INT output (7, 8) & Data_Type=0xC3 rejected with 0x0C.
-    let mut real_bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut real_bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     real_bus.connect_poll(18, 20, 100);
     assert_eq!(real_bus.set_attr(0x04, 7, 3, &[10, 0]), Err((0x0c, 0xff)));
     assert_eq!(
@@ -501,7 +501,7 @@ fn tier2_f08_connection_and_ack_handler_invalid_params() {
     assert_eq!(bus.set_attr(0x05, 2, 14, &path_asm18), Err((0x0c, 0xff)));
     assert_eq!(bus.set_attr(0x05, 2, 16, &path_asm19), Err((0x0c, 0xff)));
 
-    let mut bus_cfg = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus_cfg = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus_cfg.dut.select_poll(2, 7).unwrap();
     bus_cfg.bring_dut_online();
     bus_cfg.allocate_group2(MASTER_MAC, DUT_MAC);
@@ -525,9 +525,9 @@ fn tier2_f08_connection_and_ack_handler_invalid_params() {
     // 0x2B Ack Handler Ack_Time = 0 -> 0x09
     assert_eq!(bus.set_attr(0x2b, 1, 1, &[0, 0]), Err((0x09, 0xff)));
 
-    // Verify Device::new with default config builds cleanly in Group2Only mode.
-    let _standalone: EmfcDevice<crate::harness::EmfcPlant> = EmfcDevice::new(
-        DeviceConfig::new(mac(3), default_emfc_identity()),
+    // Verify devicenet_emfc::new_device builds cleanly in Group2Only mode.
+    let _standalone: EmfcDevice<crate::harness::EmfcPlant> = devicenet_emfc::new_device(
+        DeviceConfig::group2_only(mac(3), default_emfc_identity()),
         crate::harness::EmfcPlant::new(DeviceCapabilities::emfc()),
     );
 }

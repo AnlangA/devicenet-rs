@@ -2,8 +2,8 @@
 
 use cip_semiconductor_objects::{DataType, DeviceCapabilities, SupervisorState, ValveOverride};
 use devicenet_core::{BaudRate, NetworkState};
-use devicenet_host::Group2Admission;
 use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner};
+use devicenet_host::{Group2Admission, LinkState};
 
 use crate::harness::{
     ALT_MASTER_MAC, CanBus, DUT_MAC, MASTER_MAC, TestNvStore, can_frame, g2_id, mac,
@@ -39,7 +39,7 @@ fn tier4_s01_etch_chamber_cold_boot_to_closed_loop_flow_control() {
 #[test]
 fn tier4_s02_real_multivariable_control_and_fragmented_poll() {
     // REAL Assemblies 19/20 + fragmented 18 (14B) & 23 (13B) single-snapshot Poll.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     {
         let mut p = bus.plant_state.borrow_mut();
         p.pressure_real = 24.5;
@@ -73,7 +73,7 @@ fn tier4_s02_real_multivariable_control_and_fragmented_poll() {
 #[test]
 fn tier4_s03_zero_gain_calibration_and_multi_gas_switching() {
     // 0x30 Idle -> 0x31 Zero_Adjust (0x4B) / Gain_Adjust (0x4C) -> 0x34 Get_All_Instances >= 5 -> switch 0x31/1/35.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
@@ -132,7 +132,7 @@ fn tier4_s04_emergency_abort_valve_safe_state_override_and_recovery() {
 #[test]
 fn tier4_s05_concurrent_poll_fragmented_explicit_and_gt7f_malformed_resilience() {
     // Concurrent live Poll + fragmented Explicit inspection + >0x7F malformed frame silent drop.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.connect_poll(18, 20, 100);
 
     let mut out20 = vec![0u8];
@@ -192,7 +192,7 @@ fn tier4_s06_busoff_fault_storm_boi1_recovery_and_counters() {
 #[test]
 fn tier4_s07_field_maintenance_reset_0_1_2_nv_lifecycle_and_tx_confirm() {
     // Reset 0/1/2 lifecycle, 0x85 arbitration-loss retry + TX confirm, DupMAC re-entry, NV persistence vs restore.
-    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real(true));
+    let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.bind_store().unwrap();
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
@@ -240,7 +240,7 @@ fn tier4_s08_ct31_4_conformance_discovery_and_profile_audit_gauntlet() {
     let mut bus = CanBus::with_baud_and_store(
         DUT_MAC,
         BaudRate::Baud500k,
-        DeviceCapabilities::emfc().with_real(true),
+        DeviceCapabilities::emfc().with_real(),
         TestNvStore::new(),
     );
     bus.dut.select_poll(2, 7).unwrap();
@@ -257,7 +257,7 @@ fn tier4_s08_ct31_4_conformance_discovery_and_profile_audit_gauntlet() {
     // 2. Scanner or Group2Client allocates on MsgID 6, configures Poll, scans profile, polls, and releases.
     let mut scanner = Scanner::<4, 2, 64, 16>::new(mac(MASTER_MAC));
     scanner.add(mac(DUT_MAC), PeerConfig::default()).unwrap();
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     bus.scanner = Some(scanner);
     bus.advance(2_001);
     assert_eq!(

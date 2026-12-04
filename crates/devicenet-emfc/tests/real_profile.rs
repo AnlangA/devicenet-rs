@@ -4,12 +4,12 @@
 
 use core::cell::Cell;
 use devicenet_core::{
-    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, ResetKind,
+    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, ResetKind, TxOutcome,
 };
 use devicenet_emfc::{
     DataType, Device, DeviceCapabilities, DeviceConfig, Emfc, EmfcDevice, IntInputs, IntUpstream,
     OutputUpdate, RealInputs, RealOutputUpdate, RealUpstream, SemiconductorDevice, StandardValue,
-    SupervisorState, ValveOverride,
+    SupervisorState, ValveOverride, new_device,
 };
 
 #[derive(Default)]
@@ -23,7 +23,7 @@ struct Plant {
 
 impl SemiconductorDevice for Plant {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::emfc().with_real(true)
+        DeviceCapabilities::emfc().with_real()
     }
 
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
@@ -176,15 +176,15 @@ fn exchange(node: &mut impl Node, id: u16, payload: &[u8], reply: &[u8]) {
         node.pending_tx(),
         Some(&CanFrame::new(0x413, reply).unwrap())
     );
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
 }
 
 #[test]
 fn wire_establishment_and_release_control_the_device_wide_format() {
     // Volume 3 Ed. 1.16 §§3-5 and 3-11: Allocation configures the Poll
     // connection. Setting its EPR establishes it and selects its representations.
-    let mut dut: EmfcDevice<Plant> = EmfcDevice::new(
-        DeviceConfig::new(
+    let mut dut: EmfcDevice<Plant> = new_device(
+        DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
             devicenet_emfc::identity(1, 1, 1, 0, 1),
         ),
@@ -194,9 +194,9 @@ fn wire_establishment_and_release_control_the_device_wide_format() {
     let mut out = [0; 8];
     let flow = req(0x31, 1, 6, 14, &[]);
     assert_eq!(dut.dispatch(flow, &mut out), Ok(2));
-    dut.tx_result(true);
+    dut.tx_result(TxOutcome::Sent);
     dut.on_time(1000);
-    dut.tx_result(true);
+    dut.tx_result(TxOutcome::Sent);
     dut.on_time(2000);
     exchange(&mut dut, 0x416, &[1, 0x4b, 3, 1, 3, 1], &[1, 0xcb, 0]);
     assert_eq!(dut.dispatch(flow, &mut out), Ok(2));

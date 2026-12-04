@@ -5,8 +5,9 @@ use crate::transaction::{Transaction, decode_format, matches_explicit};
 use crate::{
     ClientError, ClientResponse, ExplicitExchange, ExplicitRoute, MessageBodyFormat, UCMM_RESPONSE,
 };
+use core::fmt;
 use devicenet_core::{
-    CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy, Request,
+    CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy, Request, TxOutcome,
     protocol::{
         additional_status, can_id, class_id,
         fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_XID_BIT},
@@ -14,14 +15,19 @@ use devicenet_core::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Lifecycle state of a [`UcmmClient`] dynamic explicit connection.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UcmmState {
+    /// Waiting for the UCMM Open reply.
     Opening,
+    /// Dynamic explicit connection is open and ready for requests.
     Open,
+    /// Waiting for the UCMM Close reply.
     Closing,
     /// No further application transactions are permitted. When the instance
     /// is known, the caller can still request a Close.
     Uncertain,
+    /// Connection is closed or link admission was lost.
     Closed,
 }
 
@@ -61,12 +67,38 @@ pub struct UcmmClient<const EXP_CAP: usize = 64> {
     result: Option<Result<MgmtSuccess, ClientError>>,
 }
 
+impl<const EXP_CAP: usize> fmt::Debug for UcmmClient<EXP_CAP> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UcmmClient")
+            .field("local", &self.local)
+            .field("remote", &self.remote)
+            .field("source_id", &self.source_id)
+            .field("group", &self.group)
+            .field("state", &self.state)
+            .field("instance", &self.instance)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
+    /// Open a dynamic Group 3 explicit connection to `remote` using local `source_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidAddress`] when `local == remote`, or
+    /// [`ClientError::InvalidRequest`] if `source_id` exceeds the Group 3 range.
     pub fn open(local: MacId, remote: MacId, source_id: u8) -> Result<Self, ClientError> {
         Self::open_in_group(local, remote, ExplicitGroup::Three, source_id)
     }
 
+    /// Open a dynamic explicit connection in the selected message group.
     /// Group 2 obtains both identifiers from the responder; pass zero as its source ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidAddress`] when `local == remote`, or
+    /// [`ClientError::InvalidRequest`] if `source_id` is invalid for `group`.
     pub fn open_in_group(
         local: MacId,
         remote: MacId,
@@ -74,7 +106,10 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         source_id: u8,
     ) -> Result<Self, ClientError> {
         const {
-            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
+            assert!(
+                EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
+                "UcmmClient explicit capacity EXP_CAP must be in 7..=65535"
+            );
         }
         if local == remote {
             return Err(ClientError::InvalidAddress);
@@ -102,15 +137,20 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         })
     }
 
+    /// Return the current lifecycle state of this UCMM connection.
+    #[must_use]
     pub fn state(&self) -> UcmmState {
         self.state
     }
 
     /// Remote Connection Object instance, including during recovery.
+    #[must_use]
     pub fn instance(&self) -> Option<u16> {
         self.instance
     }
 
+    /// Return the negotiated short explicit message body format.
+    #[must_use]
     pub fn message_format(&self) -> MessageBodyFormat {
         self.format
     }
@@ -128,6 +168,13 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         })
     }
 
+    /// Reserve the next explicit transaction ID and return its route for an external [`ExplicitExchange`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// [`ClientError::NotConnected`] if not open, or [`ClientError::InvalidRequest`]
+    /// if the negotiated CAN identifier cannot be constructed.
     pub fn reserve_explicit(&mut self) -> Result<ExplicitRoute, ClientError> {
         self.idle()?;
         if self.state != UcmmState::Open {
@@ -139,10 +186,14 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         Ok(route)
     }
 
+    /// Return `true` if a completed Open, explicit, or Close result is ready.
+    #[must_use]
     pub fn has_result(&self) -> bool {
         self.explicit.has_result() || self.result.is_some()
     }
 
+    /// Return the payload length in bytes of a pending successful result without consuming it.
+    #[must_use]
     pub fn peek_result_len(&self) -> Option<usize> {
         if self.explicit.has_result() {
             self.explicit.peek_len()
@@ -156,6 +207,11 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
     /// Copy the response payload for Open, connected explicit requests, or Close
     /// into `out`, returning response metadata. If `out` is too small, returns
     /// `Err(ClientError::TooLarge)` without consuming the pending result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::TooLarge`] without consuming the result if `out`
+    /// is too small, or returns any stored transport or CIP error.
     pub fn take_result(&mut self, out: &mut [u8]) -> Result<Option<ClientResponse>, ClientError> {
         if self.explicit.has_result() {
             let service = self.explicit.service() | service::REPLY_BIT;
@@ -198,6 +254,14 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         }
     }
 
+    /// Send a connected explicit request over this open UCMM session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// [`ClientError::NotConnected`] if not open, [`ClientError::InvalidRequest`]
+    /// if attempting to delete this session's own Connection instance or encode an
+    /// invalid path, or [`ClientError::TooLarge`] if the request exceeds `EXP_CAP`.
     pub fn explicit(&mut self, request: Request<'_>) -> Result<(), ClientError> {
         self.idle()?;
         if self.state != UcmmState::Open {
@@ -217,6 +281,12 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         Ok(())
     }
 
+    /// Close the remote dynamic Connection Object instance via UCMM Close.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Busy`] if another transaction or result is pending,
+    /// or [`ClientError::NotConnected`] if the session has no closable instance.
     pub fn close(&mut self) -> Result<(), ClientError> {
         self.idle()?;
         if !matches!(self.state, UcmmState::Open | UcmmState::Uncertain) {
@@ -371,7 +441,7 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
     fn next_deadline(&self) -> Option<u64> {
         self.transaction
             .as_ref()
-            .and_then(|tx| tx.deadline())
+            .and_then(Transaction::deadline)
             .into_iter()
             .chain(self.explicit.next_deadline())
             .min()
@@ -383,12 +453,12 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
             .or_else(|| self.transaction.as_ref()?.pending_tx())
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         if self.explicit.pending_tx().is_some() {
-            self.explicit.tx_result(sent);
+            self.explicit.tx_result(outcome);
             self.sync_explicit_state();
         } else if let Some(tx) = &mut self.transaction
-            && let Some(reply) = tx.tx_result(self.now_ms, sent)
+            && let Some(reply) = tx.tx_result(self.now_ms, outcome)
         {
             self.finish_mgmt(reply);
         }
@@ -402,7 +472,7 @@ mod tests {
 
     fn send(node: &mut impl Node) -> CanFrame {
         let f = *node.pending_tx().unwrap();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         f
     }
 

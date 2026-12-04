@@ -19,6 +19,7 @@ fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
         mode,
         switches: DnSwitchConfig::default(),
     };
+    // SAFETY: `storage` is zero-initialized, aligned, and valid for `size_of::<DnDeviceStorage>()`.
     let status = unsafe {
         dn_device_init(
             storage.as_mut_ptr(),
@@ -32,6 +33,7 @@ fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
 
 fn capability(storage: &mut MaybeUninit<DnDeviceStorage>, choice: u8) -> u8 {
     let mut value = 0xff;
+    // SAFETY: `storage` is live and disjoint from stack-owned `value`.
     let status =
         unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), choice, &mut value) };
     assert_eq!(status, DN_OK);
@@ -63,6 +65,7 @@ fn generic_device_reports_compiled_choices_and_its_missing_poll_bindings() {
             if selected { 2 } else { 0 }
         );
     }
+    // SAFETY: `storage` holds a live device initialized by `init`.
     assert_eq!(unsafe { dn_device_deinit(storage.as_mut_ptr()) }, DN_OK);
 }
 
@@ -72,6 +75,7 @@ fn predefined_explicit_is_natively_allocatable_on_ucmm_mode() {
     let mut storage = MaybeUninit::zeroed();
     init(&mut storage, 2);
     assert_eq!(capability(&mut storage, 1), 3);
+    // SAFETY: `storage` holds a live device initialized by `init`.
     assert_eq!(unsafe { dn_device_deinit(storage.as_mut_ptr()) }, DN_OK);
 }
 
@@ -80,22 +84,27 @@ fn query_rejects_invalid_choices_and_inactive_storage() {
     let mut storage = MaybeUninit::zeroed();
     let mut out = 0xff;
     assert_eq!(
+        // SAFETY: `storage` is zero-initialized and disjoint from `out`.
         unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, &mut out) },
         DN_STATE
     );
     init(&mut storage, 0);
     for choice in [0, 3, 0x40, 0x80] {
         assert_eq!(
+            // SAFETY: `storage` is live and disjoint from `out`.
             unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), choice, &mut out) },
             DN_INVALID
         );
     }
     assert_eq!(
+        // SAFETY: `storage` is live; null `out` is tested for `DN_INVALID`.
         unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, ptr::null_mut()) },
         DN_INVALID
     );
+    // SAFETY: `storage` holds a live device.
     assert_eq!(unsafe { dn_device_deinit(storage.as_mut_ptr()) }, DN_OK);
     assert_eq!(
+        // SAFETY: `storage` was deinitialized and is disjoint from `out`.
         unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, &mut out) },
         DN_STATE
     );

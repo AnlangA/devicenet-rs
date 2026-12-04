@@ -4,15 +4,32 @@ use devicenet_core::{CipError, ObjectPath};
 /// Synchronous, instance-local storage for nonvolatile CIP attributes. A missing
 /// key selects its factory default. A failed save must preserve the old value.
 pub trait NonvolatileStore {
+    /// Loads the persisted bytes for `key` into `out`, returning `Ok(None)` if unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the backing store fails to read or `out` is too small.
     fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError>;
+
+    /// Persists `data` under `key`, leaving the prior value intact on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the backing store rejects or fails the write.
     fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError>;
+
     /// Clears persisted attributes for Identity Reset Type 1 (factory defaults).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the backing store fails to erase persisted state.
     fn clear_all(&mut self) -> Result<(), CipError> {
         Ok(())
     }
 }
 
 /// The default device has no nonvolatile storage provider.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NoStorage {}
 
 impl NonvolatileStore for NoStorage {

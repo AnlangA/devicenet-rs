@@ -11,10 +11,7 @@ struct Application {
 
 impl SemiconductorDevice for Application {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities {
-            actuator: false,
-            ..DeviceCapabilities::emfc()
-        }
+        DeviceCapabilities::emfc().without_actuator()
     }
 
     fn int_inputs(&self) -> IntInputs {

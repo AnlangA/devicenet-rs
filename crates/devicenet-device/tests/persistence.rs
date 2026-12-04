@@ -2,7 +2,7 @@ use devicenet_core::{CipError, MacId, ObjectPath, Request, ResetKind, StaticDict
 use devicenet_device::{Device, DeviceConfig, DeviceMode, NoStorage, NonvolatileStore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use {
-    devicenet_core::{CanFrame, Node},
+    devicenet_core::{CanFrame, Node, TxOutcome},
     devicenet_device::NetworkState,
 };
 
@@ -187,13 +187,22 @@ fn identity_reset_type0_retains_nv_boi_while_type1_clears_nv_boi() {
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+fn network_config(mac: MacId) -> DeviceConfig {
+    #[cfg(feature = "group2-only")]
+    {
+        DeviceConfig::group2_only(mac, default_identity())
+    }
+    #[cfg(all(not(feature = "group2-only"), feature = "ucmm"))]
+    {
+        DeviceConfig::ucmm(mac, default_identity())
+    }
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 #[test]
 fn stale_mailbox_confirmations_do_not_advance_restarted_admission() {
     let mac = MacId::new(2).unwrap();
-    let mut device: Device<_> = Device::new(
-        DeviceConfig::new(mac, default_identity()),
-        StaticDictionary::new(),
-    );
+    let mut device: Device<_> = Device::new(network_config(mac), StaticDictionary::new());
     let (old, old_frame) = device
         .pending_transmission()
         .map(|(id, frame)| (id, *frame))
@@ -202,11 +211,11 @@ fn stale_mailbox_confirmations_do_not_advance_restarted_admission() {
     let (current, frame) = device.pending_transmission().unwrap();
     assert_eq!(*frame, old_frame);
     assert_ne!(current, old);
-    assert!(!device.complete_transmission(old, true));
+    assert!(!device.complete_transmission(old, TxOutcome::Sent));
     assert_eq!(device.next_deadline(), None);
-    assert!(device.complete_transmission(current, true));
+    assert!(device.complete_transmission(current, TxOutcome::Sent));
     assert_eq!(device.next_deadline(), Some(1000));
-    assert!(!device.complete_transmission(current, true));
+    assert!(!device.complete_transmission(current, TxOutcome::Sent));
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -215,7 +224,7 @@ fn recovered_port_rechecks_address_and_second_bus_off_holds_in_reset() {
     let mut saved = Some(1);
     let mut clears = 0;
     let mut device: Device<_, Store<'_>> = Device::new(
-        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()),
+        network_config(MacId::new(2).unwrap()),
         StaticDictionary::new(),
     );
     device
@@ -225,9 +234,9 @@ fn recovered_port_rechecks_address_and_second_bus_off_holds_in_reset() {
             clears: &mut clears,
         })
         .unwrap();
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
     assert_eq!(device.state(), NetworkState::Online);
     device.bus_off();
@@ -244,12 +253,12 @@ fn recovered_port_rechecks_address_and_second_bus_off_holds_in_reset() {
 #[test]
 fn duplicate_mac_probe_while_defense_pending_returns_receive_busy() {
     let mut device: Device<_> = Device::new(
-        DeviceConfig::new(MacId::new(2).unwrap(), default_identity()),
+        network_config(MacId::new(2).unwrap()),
         StaticDictionary::new(),
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
     assert_eq!(device.state(), NetworkState::Online);
 
@@ -257,7 +266,7 @@ fn duplicate_mac_probe_while_defense_pending_returns_receive_busy() {
     device.on_frame(&probe).unwrap();
     assert_eq!(device.on_frame(&probe), Err(devicenet_device::ReceiveBusy));
     assert!(device.pending_tx().is_some());
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert!(device.pending_tx().is_none());
 }
 

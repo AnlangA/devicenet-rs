@@ -1,5 +1,10 @@
 use crate::protocol::{attr, class_id, service};
-use crate::{CipClass, CipError, ExplicitError, ObjectDictionary, ObjectPath, Request, ResetKind};
+use crate::{
+    CipClass, CipError, ExplicitError, IoDirection, ObjectDictionary, ObjectPath, Request,
+    ResetKind,
+};
+use core::error::Error;
+use core::fmt;
 
 /// A dictionary that can identify its operations without executing a request.
 pub trait RoutedDictionary: ObjectDictionary {
@@ -13,12 +18,16 @@ pub trait RoutedDictionary: ObjectDictionary {
 
 /// Supplies route metadata for an existing dictionary without changing it.
 /// A matcher only inspects the operation and must not run application callbacks.
+#[derive(Debug)]
 pub struct DeclaredDictionary<D, M> {
+    /// Wrapped inner dictionary.
     pub dictionary: D,
     matcher: M,
 }
 
 impl<D, M> DeclaredDictionary<D, M> {
+    /// Wraps `dictionary` with a pure route-declaration `matcher`.
+    #[must_use]
     pub const fn new(dictionary: D, matcher: M) -> Self {
         Self {
             dictionary,
@@ -30,6 +39,17 @@ impl<D, M> DeclaredDictionary<D, M> {
 impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> ObjectDictionary
     for DeclaredDictionary<D, M>
 {
+    fn supports_io_path_config(&self) -> bool {
+        self.dictionary.supports_io_path_config()
+    }
+    fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        direction: IoDirection,
+    ) -> Result<usize, CipError> {
+        self.dictionary
+            .resolve_io_assembly_size(instance, direction)
+    }
     fn io_data_received(&mut self) {
         self.dictionary.io_data_received();
     }
@@ -85,12 +105,17 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> RoutedDictionary
 /// Adds operations to a profile without replacing operations declared by it.
 /// The base handles undeclared requests so its precise CIP errors are preserved.
 /// Both dictionaries are owned inline. Composed dictionaries can be extended again.
+#[derive(Debug)]
 pub struct ExtendedDictionary<Base, Extension> {
+    /// Primary dictionary whose declared operations take precedence.
     pub base: Base,
+    /// Extension dictionary handling operations it declares outside `base`.
     pub extension: Extension,
 }
 
 impl<Base, Extension> ExtendedDictionary<Base, Extension> {
+    /// Composes `base` with an `extension` dictionary.
+    #[must_use]
     pub const fn new(base: Base, extension: Extension) -> Self {
         Self { base, extension }
     }
@@ -145,6 +170,29 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ExtendedDictionary<Bas
 impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
     for ExtendedDictionary<Base, Extension>
 {
+    fn supports_io_path_config(&self) -> bool {
+        self.base.supports_io_path_config() || self.extension.supports_io_path_config()
+    }
+    fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        direction: IoDirection,
+    ) -> Result<usize, CipError> {
+        let svc = match direction {
+            IoDirection::Produced => service::GET_ATTRIBUTE_SINGLE,
+            IoDirection::Consumed => service::SET_ATTRIBUTE_SINGLE,
+        };
+        let path = ObjectPath {
+            class: class_id::ASSEMBLY,
+            instance,
+            attribute: Some(attr::assembly::DATA),
+        };
+        if self.base_owns(path, svc) {
+            self.base.resolve_io_assembly_size(instance, direction)
+        } else {
+            self.extension.resolve_io_assembly_size(instance, direction)
+        }
+    }
     fn io_data_received(&mut self) {
         self.base.io_data_received();
         self.extension.io_data_received();
@@ -252,6 +300,8 @@ pub struct StaticDictionary<Classes = ()> {
 }
 
 impl StaticDictionary {
+    /// Creates an empty static object dictionary.
+    #[must_use]
     pub const fn new() -> Self {
         Self { classes: () }
     }
@@ -263,8 +313,17 @@ impl Default for StaticDictionary {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Error returned by [`StaticDictionary::with`] when a CIP class ID is already registered.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DuplicateClass(pub u16);
+
+impl fmt::Display for DuplicateClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "duplicate CIP class 0x{:04x}", self.0)
+    }
+}
+
+impl Error for DuplicateClass {}
 
 /// Implementations correspond to the nested class list owned by a dictionary.
 pub trait ClassList {
@@ -379,6 +438,11 @@ impl<C: CipClass, Rest: ClassList> ClassList for (C, Rest) {
 }
 
 impl<Classes: ClassList> StaticDictionary<Classes> {
+    /// Registers an additional CIP class in this dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DuplicateClass`] if a class with `C::CLASS_ID` is already present.
     pub fn with<C: CipClass>(
         self,
         class: C,
@@ -533,5 +597,107 @@ mod tests {
         assert_eq!(composed.class_ids(&mut tiny), 2);
         assert_eq!(tiny, [0x04, 0x30]);
         assert_eq!(composed.class_ids(&mut []), 0);
+    }
+
+    #[test]
+    fn declared_and_extended_dictionaries_forward_io_path_config() {
+        const _: () = {
+            const fn assert_error_bounds<T: Error + Send + Sync + 'static>() {}
+            assert_error_bounds::<DuplicateClass>();
+        };
+
+        struct PathDict {
+            input_inst: u16,
+            input_size: usize,
+            output_inst: u16,
+            output_size: usize,
+        }
+
+        impl ObjectDictionary for PathDict {
+            fn supports_io_path_config(&self) -> bool {
+                true
+            }
+            fn resolve_io_assembly_size(
+                &self,
+                instance: u16,
+                direction: IoDirection,
+            ) -> Result<usize, CipError> {
+                match direction {
+                    IoDirection::Produced if instance == self.input_inst => Ok(self.input_size),
+                    IoDirection::Consumed if instance == self.output_inst => Ok(self.output_size),
+                    _ => Err(CipError::InvalidAttributeValue),
+                }
+            }
+            fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
+                Err(CipError::PathDestinationUnknown)
+            }
+        }
+
+        let base = DeclaredDictionary::new(
+            PathDict {
+                input_inst: 6,
+                input_size: 4,
+                output_inst: 8,
+                output_size: 2,
+            },
+            |path: ObjectPath, svc| {
+                path.class == class_id::ASSEMBLY
+                    && path.attribute == Some(attr::assembly::DATA)
+                    && ((svc == service::GET_ATTRIBUTE_SINGLE && path.instance == 6)
+                        || (svc == service::SET_ATTRIBUTE_SINGLE && path.instance == 8))
+            },
+        );
+        assert!(base.supports_io_path_config());
+        assert_eq!(
+            base.resolve_io_assembly_size(6, IoDirection::Produced),
+            Ok(4)
+        );
+        assert_eq!(
+            base.resolve_io_assembly_size(8, IoDirection::Consumed),
+            Ok(2)
+        );
+        assert_eq!(
+            base.resolve_io_assembly_size(99, IoDirection::Produced),
+            Err(CipError::InvalidAttributeValue)
+        );
+
+        let ext = DeclaredDictionary::new(
+            PathDict {
+                input_inst: 100,
+                input_size: 12,
+                output_inst: 101,
+                output_size: 8,
+            },
+            |path: ObjectPath, svc| {
+                path.class == class_id::ASSEMBLY
+                    && path.attribute == Some(attr::assembly::DATA)
+                    && ((svc == service::GET_ATTRIBUTE_SINGLE && path.instance == 100)
+                        || (svc == service::SET_ATTRIBUTE_SINGLE && path.instance == 101))
+            },
+        );
+        let composed = ExtendedDictionary::new(base, ext);
+        assert!(composed.supports_io_path_config());
+        assert_eq!(
+            composed.resolve_io_assembly_size(6, IoDirection::Produced),
+            Ok(4)
+        );
+        assert_eq!(
+            composed.resolve_io_assembly_size(8, IoDirection::Consumed),
+            Ok(2)
+        );
+        assert_eq!(
+            composed.resolve_io_assembly_size(100, IoDirection::Produced),
+            Ok(12)
+        );
+        assert_eq!(
+            composed.resolve_io_assembly_size(101, IoDirection::Consumed),
+            Ok(8)
+        );
+        assert_eq!(
+            composed.resolve_io_assembly_size(100, IoDirection::Consumed),
+            Err(CipError::InvalidAttributeValue)
+        );
+
+        assert!(DuplicateClass(0x30).source().is_none());
     }
 }

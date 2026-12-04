@@ -7,7 +7,7 @@
 ))]
 //! DeviceNet Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-10, 3-12, 3-16.
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
 #[cfg(feature = "group2-only")]
 use devicenet_device::ReceiveBusy;
 use devicenet_device::{
@@ -68,9 +68,9 @@ fn online_mode(mode: DeviceMode) -> TestDevice {
         .with_mode(mode),
         Process::default(),
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
     device
 }
@@ -97,7 +97,7 @@ fn frame(id: u16, data: &[u8]) -> CanFrame {
 fn explicit(device: &mut TestDevice, id: u16, request: &[u8], response: &[u8]) {
     device.on_frame(&frame(id, request)).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x44b, response)));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
 }
 
 #[cfg(all(feature = "ucmm", feature = "bit-strobe"))]
@@ -117,7 +117,7 @@ fn allocate_ucmm_strobe() -> TestDevice {
     ] {
         device.on_frame(&frame(id, request)).unwrap();
         assert_eq!(device.pending_tx(), Some(&response));
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
     }
     device
 }
@@ -132,11 +132,11 @@ fn dynamic_parent_close_reaps_configuring_strobe_and_preserves_established_strob
                 .on_frame(&frame(0x701, &[9, 0x10, 5, 3, 9, 0, 0]))
                 .unwrap();
             assert_eq!(device.pending_tx(), Some(&frame(0x609, &[1, 0x90, 0, 0])));
-            device.tx_result(true);
+            device.tx_result(TxOutcome::Sent);
         }
         device.on_frame(&frame(0x781, &[9, 0x4c, 6, 0])).unwrap();
         assert_eq!(device.pending_tx(), Some(&frame(0x749, &[1, 0xcc])));
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
         let mut owner = [0; 2];
         let allocation = Request {
             service: 0x0e,
@@ -173,13 +173,13 @@ fn ucmm_close_or_connected_delete_can_address_a_predefined_io_instance() {
         };
         device.on_frame(&frame(id, request)).unwrap();
         assert_eq!(device.pending_tx(), Some(&frame(reply_id, response)));
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
         device.on_frame(&frame(id, request)).unwrap();
         assert_eq!(
             device.pending_tx(),
             Some(&frame(reply_id, &[response[0], 0x94, 0x16, 0xff]))
         );
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
         device.on_frame(&frame(0x701, &[9, 0x0e, 1, 1, 1])).unwrap();
         assert_eq!(device.pending_tx(), Some(&frame(0x609, &[1, 0x8e, 1, 0])));
     }
@@ -212,14 +212,14 @@ fn strobe_consumes_only_its_bit_and_retries_without_repeating_a_write() {
     assert!(device.pending_tx().is_none());
     device.on_frame(&run).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0xa5; 2])));
-    device.tx_result(false);
+    device.tx_result(TxOutcome::Retry);
     device.on_frame(&frame(0x408, &[9; 7])).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0xa5; 2])));
     assert_eq!(device.on_frame(&run), Err(ReceiveBusy));
     assert_eq!(device.dictionary().last[0], 1);
     assert_eq!(device.dictionary().writes, 1);
     assert_eq!(device.dictionary().runs, 1);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     // Idle holds outputs and still samples input. A cleared bit is a new run command.
     device.on_frame(&frame(0x408, &[])).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0xa5; 2])));
@@ -228,14 +228,14 @@ fn strobe_consumes_only_its_bit_and_retries_without_repeating_a_write() {
         (device.dictionary().reads, device.dictionary().writes),
         (2, 1)
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device
         .on_frame(&frame(0x408, &[0xff, 0xfd, 0, 0, 0, 0, 0, 0]))
         .unwrap();
     assert_eq!(device.dictionary().last[0], 0);
     assert_eq!(device.dictionary().writes, 2);
     assert_eq!(device.dictionary().runs, 2);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     explicit(&mut device, 0x44e, &[1, 0x4c, 3, 1, 4], &[1, 0xcc]);
     device.on_frame(&run).unwrap();
     assert!(device.pending_tx().is_none());
@@ -291,7 +291,7 @@ fn multicast_device(input: u8, output: u8) -> TestDevice {
         .on_frame(&frame(0x44c, &[1, 0x10, 5, 5, 9, 0, 0]))
         .unwrap();
     assert_eq!(device.pending_tx().unwrap().data(), &[1, 0x94, 9, 5]);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     explicit(&mut device, 0x44c, &[1, 0x10, 5, 5, 5, 0x61, 4], &[1, 0x90]);
     explicit(
         &mut device,
@@ -311,7 +311,7 @@ fn multicast_checks_its_assigned_group_and_holds_output_on_idle() {
         .on_frame(&frame(0x44c, &[1, 0x10, 5, 5, 5, 0x62, 4]))
         .unwrap();
     assert_eq!(&device.pending_tx().unwrap().data()[..3], &[1, 0x94, 9]);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     explicit(&mut device, 0x44c, &[1, 0x0e, 5, 5, 5], &[1, 0x8e, 0x61, 4]);
     device.on_frame(&frame(0x449, &[88])).unwrap();
     assert!(device.pending_tx().is_none());
@@ -320,7 +320,7 @@ fn multicast_checks_its_assigned_group_and_holds_output_on_idle() {
     assert_eq!(device.dictionary().last[0], 42);
     assert_eq!(device.on_frame(&frame(0x461, &[44])), Err(ReceiveBusy));
     assert_eq!(device.dictionary().writes, 1);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     explicit(&mut device, 0x44c, &[1, 0x10, 5, 5, 5, 0xf1, 5], &[1, 0x90]);
     device.on_frame(&frame(0x461, &[88])).unwrap();
     assert!(device.pending_tx().is_none());
@@ -355,12 +355,12 @@ fn multicast_freezes_one_sample_and_reassembles_only_within_the_same_group() {
         Some(&frame(0x309, &[0, 77, 77, 77, 77, 77, 77, 77]))
     );
     device.dictionary_mut().sample = 91;
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert_eq!(
         device.pending_tx(),
         Some(&frame(0x309, &[0x81, 77, 77, 77]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert!(device.pending_tx().is_none());
     assert_eq!(
         (device.dictionary().reads, device.dictionary().writes),

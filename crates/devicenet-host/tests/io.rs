@@ -1,4 +1,4 @@
-use devicenet_core::{CanFrame, IoFragmenter, MacId, Node};
+use devicenet_core::{CanFrame, IoFragmenter, MacId, Node, TxOutcome};
 use devicenet_host::io::{IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoScanner, IoStatus};
 
 fn mac(n: u8) -> MacId {
@@ -22,7 +22,7 @@ fn cfg(n: u8, mode: IoMode, rx: u16, tx: u16) -> IoChannelConfig {
 }
 fn sent(node: &mut impl Node) -> CanFrame {
     let f = *node.pending_tx().expect("a command is due");
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     f
 }
 
@@ -36,7 +36,7 @@ fn poll_nodes_have_independent_timeouts_and_recover_without_another_nodes_data()
     }
     scan.on_time(5);
     assert_eq!(scan.pending_tx(), Some(&frame(0x44d, &[9])));
-    scan.tx_result(false);
+    scan.tx_result(TxOutcome::Retry);
     scan.on_time(12);
     assert_eq!(sent(&mut scan), frame(0x44d, &[9]));
     assert_eq!(sent(&mut scan), frame(0x5f5, &[62]));
@@ -94,17 +94,23 @@ fn multicast_freezes_one_shared_fragmented_output_and_reassembles_per_member() {
         .unwrap();
     scan.on_time(0);
     let mut cursor = IoFragmenter::new();
-    assert_eq!(sent(&mut scan), cursor.next_frame(0x449, &[1; 12]).unwrap());
+    assert_eq!(
+        sent(&mut scan),
+        cursor.next_frame(0x449, &[1; 12]).unwrap().unwrap()
+    );
     scan.write_output(mac(9), IoKind::MulticastPoll, &[3; 12])
         .unwrap();
-    assert_eq!(sent(&mut scan), cursor.next_frame(0x449, &[1; 12]).unwrap());
+    assert_eq!(
+        sent(&mut scan),
+        cursor.next_frame(0x449, &[1; 12]).unwrap().unwrap()
+    );
     assert!(scan.pending_tx().is_none());
     let mut a = IoFragmenter::new();
     let mut b = IoFragmenter::new();
     for _ in 0..2 {
-        scan.on_frame(&a.next_frame(0x309, &[4; 12]).unwrap())
+        scan.on_frame(&a.next_frame(0x309, &[4; 12]).unwrap().unwrap())
             .unwrap();
-        scan.on_frame(&b.next_frame(0x33e, &[5; 12]).unwrap())
+        scan.on_frame(&b.next_frame(0x33e, &[5; 12]).unwrap().unwrap())
             .unwrap();
     }
     assert_eq!(
@@ -118,7 +124,10 @@ fn multicast_freezes_one_shared_fragmented_output_and_reassembles_per_member() {
     scan.on_time(100);
     assert_eq!(
         sent(&mut scan),
-        IoFragmenter::new().next_frame(0x449, &[3; 12]).unwrap()
+        IoFragmenter::new()
+            .next_frame(0x449, &[3; 12])
+            .unwrap()
+            .unwrap()
     );
 }
 
@@ -234,9 +243,9 @@ fn optional_ack_paths_have_independent_fragment_buffers() {
     let mut input = IoFragmenter::new();
     let mut ack = IoFragmenter::new();
     for _ in 0..2 {
-        scan.on_frame(&input.next_frame(0x342, &[1; 10]).unwrap())
+        scan.on_frame(&input.next_frame(0x342, &[1; 10]).unwrap().unwrap())
             .unwrap();
-        scan.on_frame(&ack.next_frame(0x3c2, &[2; 10]).unwrap())
+        scan.on_frame(&ack.next_frame(0x3c2, &[2; 10]).unwrap().unwrap())
             .unwrap();
     }
     assert_eq!(scan.input(mac(2), IoKind::Cyclic), Some(&[1; 10][..]));
@@ -245,7 +254,7 @@ fn optional_ack_paths_have_independent_fragment_buffers() {
     for _ in 0..2 {
         assert_eq!(
             sent(&mut scan),
-            ack_out.next_frame(0x412, &[3; 12]).unwrap()
+            ack_out.next_frame(0x412, &[3; 12]).unwrap().unwrap()
         );
     }
 }
@@ -262,7 +271,7 @@ fn suspending_a_peer_preserves_driver_ownership_but_skips_unsent_fragments() {
     let first = *scan.pending_tx().unwrap();
     scan.suspend_remote(mac(9));
     assert_eq!(scan.detach(mac(9), IoKind::Poll), Err(IoError::Busy));
-    scan.tx_result(false);
+    scan.tx_result(TxOutcome::Retry);
     assert_eq!(sent(&mut scan), first);
     assert_eq!(scan.pending_tx().unwrap().id(), 0x5f5);
     assert_eq!(scan.status(mac(9), IoKind::Poll), Some(IoStatus::Suspended));

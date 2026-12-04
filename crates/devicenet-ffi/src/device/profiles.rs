@@ -2,7 +2,7 @@ use super::{DnDeviceStorage, ProfileDictionary, run};
 use crate::{DN_OK, DN_STATE};
 use cip_semiconductor_objects::{SensorCalibrationCommand, SensorCalibrationValue};
 use core::{ffi::c_void, ptr};
-use devicenet_core::{CipError, ObjectPath};
+use devicenet_core::{CipError, ObjectPath, ResetKind};
 
 #[cfg(all(not(feature = "mfc"), feature = "emfc"))]
 use devicenet_emfc as shared;
@@ -14,8 +14,9 @@ pub(crate) use shared::{
     SupervisorEvent, SupervisorState,
 };
 
+/// Baseline `INT` flow process inputs (`dn_mfc_int_inputs_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DnFlowIntInputs {
     pub status: u8,
     pub override_mode: u8,
@@ -24,8 +25,9 @@ pub struct DnFlowIntInputs {
     pub valve: i16,
 }
 
+/// Baseline `REAL` flow process inputs (`dn_mfc_real_inputs_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DnFlowRealInputs {
     pub status: u8,
     pub override_mode: u8,
@@ -57,8 +59,9 @@ const DN_CAL_TARGET_NONE: u8 = 0;
 const DN_CAL_TARGET_INT: u8 = 1;
 const DN_CAL_TARGET_REAL: u8 = 2;
 
+/// Partial `INT` controller/actuator output update (`dn_int_output_update_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DnIntOutputUpdate {
     pub fields: u8,
     pub override_mode: u8,
@@ -87,8 +90,9 @@ impl From<OutputUpdate> for DnIntOutputUpdate {
     }
 }
 
+/// Partial `REAL` controller/actuator output update (`dn_real_output_update_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DnRealOutputUpdate {
     pub fields: u8,
     pub override_mode: u8,
@@ -117,8 +121,9 @@ impl From<RealOutputUpdate> for DnRealOutputUpdate {
     }
 }
 
+/// CIP path key for standard S-series attribute callbacks (`dn_standard_key_t`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct DnStandardKey {
     pub class_id: u16,
     pub instance_id: u16,
@@ -137,8 +142,9 @@ impl TryFrom<ObjectPath> for DnStandardKey {
     }
 }
 
+/// Tagged CIP S-series attribute value (`dn_standard_value_t`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct DnStandardValue {
     pub kind: u8,
     pub len: u8,
@@ -262,17 +268,22 @@ impl From<StandardValue> for DnStandardValue {
                 out.kind = DN_STANDARD_REAL;
                 out.real_val = v;
             }
-            StandardValue::Bytes { len, data } => {
+            StandardValue::Bytes(bytes) => {
                 out.kind = DN_STANDARD_BYTES;
-                let n = usize::from(len).min(data.len());
-                out.len = n as u8;
-                out.bytes[..n].copy_from_slice(&data[..n]);
+                let slice = bytes.as_slice();
+                out.len = slice.len() as u8;
+                out.bytes[..slice.len()].copy_from_slice(slice);
             }
+            _ => {}
         }
         out
     }
 }
 
+pub(crate) type ApplyIntOutputsFn =
+    unsafe extern "C" fn(*mut c_void, *const DnIntOutputUpdate) -> u8;
+pub(crate) type ApplyRealOutputsFn =
+    unsafe extern "C" fn(*mut c_void, *const DnRealOutputUpdate) -> u8;
 pub(crate) type ReadStandardFn =
     unsafe extern "C" fn(*mut c_void, DnStandardKey, *mut DnStandardValue) -> u8;
 pub(crate) type WriteStandardFn =
@@ -285,8 +296,9 @@ pub(crate) type ResetApplicationFn = unsafe extern "C" fn(*mut c_void, u8);
 pub(crate) type CalibrateSensorFn =
     unsafe extern "C" fn(*mut c_void, *const DnSensorCalibration) -> u8;
 
+/// S-Analog Sensor calibration service arguments (`dn_sensor_calibration_t`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct DnSensorCalibration {
     pub instance_id: u16,
     pub command: u8,
@@ -305,16 +317,9 @@ impl From<SensorCalibrationCommand> for DnSensorCalibration {
             SensorCalibrationCommand::GainAdjust { instance, target } => {
                 (instance, DN_CAL_GAIN_ADJUST, Some(target))
             }
+            _ => (0, DN_CAL_ZERO_ADJUST, None),
         };
         match target {
-            None => Self {
-                instance_id,
-                command: op,
-                target_kind: DN_CAL_TARGET_NONE,
-                int_val: 0,
-                reserved: 0,
-                real_val: 0.0,
-            },
             Some(SensorCalibrationValue::Int(val)) => Self {
                 instance_id,
                 command: op,
@@ -330,6 +335,14 @@ impl From<SensorCalibrationCommand> for DnSensorCalibration {
                 int_val: 0,
                 reserved: 0,
                 real_val: val,
+            },
+            None | Some(_) => Self {
+                instance_id,
+                command: op,
+                target_kind: DN_CAL_TARGET_NONE,
+                int_val: 0,
+                reserved: 0,
+                real_val: 0.0,
             },
         }
     }
@@ -350,6 +363,126 @@ impl Default for CalibrationHook {
     }
 }
 
+/// Shared callback dispatch glue used by both MFC and EMFC FFI backends.
+#[derive(Clone, Copy)]
+pub(crate) struct CommonCallbacks {
+    pub(crate) ctx: *mut c_void,
+    pub(crate) apply_int_outputs: ApplyIntOutputsFn,
+    pub(crate) apply_real_outputs: Option<ApplyRealOutputsFn>,
+    pub(crate) read_standard: Option<ReadStandardFn>,
+    pub(crate) write_standard: Option<WriteStandardFn>,
+    pub(crate) supervisor_state: Option<SupervisorStateFn>,
+    pub(crate) supervisor_command: Option<SupervisorCommandFn>,
+    pub(crate) supervisor_io_state: Option<SupervisorIoStateFn>,
+    pub(crate) identity_status: Option<IdentityStatusFn>,
+    pub(crate) reset_application: Option<ResetApplicationFn>,
+    pub(crate) calibration: CalibrationHook,
+}
+
+impl CommonCallbacks {
+    pub(crate) fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
+        let raw = DnIntOutputUpdate::from(update);
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`; `&raw`
+        // points to an initialized `DnIntOutputUpdate` for the duration of the synchronous call.
+        application_result(unsafe { (self.apply_int_outputs)(self.ctx, &raw) })
+    }
+
+    pub(crate) fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
+        let apply = self
+            .apply_real_outputs
+            .ok_or(CipError::AttributeNotSupported)?;
+        let raw = DnRealOutputUpdate::from(update);
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`; `&raw`
+        // points to an initialized `DnRealOutputUpdate` for the duration of the synchronous call.
+        application_result(unsafe { apply(self.ctx, &raw) })
+    }
+
+    pub(crate) fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+        let read = self.read_standard.ok_or(CipError::AttributeNotSupported)?;
+        let mut out = DnStandardValue::default();
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`; `&mut out`
+        // is a valid, initialized local `DnStandardValue` for the duration of the synchronous call.
+        application_result(unsafe { read(self.ctx, path.try_into()?, &mut out) })?;
+        out.decode()
+    }
+
+    pub(crate) fn write_standard(
+        &mut self,
+        path: ObjectPath,
+        value: StandardValue,
+    ) -> Result<(), CipError> {
+        let write = self.write_standard.ok_or(CipError::AttributeNotSupported)?;
+        let raw = DnStandardValue::from(value);
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`; `&raw`
+        // points to an initialized `DnStandardValue` for the duration of the synchronous call.
+        application_result(unsafe { write(self.ctx, DnStandardKey::try_from(path)?, &raw) })
+    }
+
+    pub(crate) fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
+        let read = self.supervisor_state.ok_or(CipError::ResourceUnavailable)?;
+        let mut raw = 0u8;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`; `&mut raw`
+        // is a valid local byte for the duration of the synchronous call.
+        application_result(unsafe { read(self.ctx, &mut raw) })?;
+        SupervisorState::from_raw(raw)
+    }
+
+    pub(crate) fn supervisor_event(&mut self, event: SupervisorEvent) -> Result<(), CipError> {
+        if let Some(notify) = self.supervisor_io_state
+            && let Some(next) = supervisor_event_state(event)
+        {
+            // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
+            unsafe { notify(self.ctx, next) };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supervisor_command(
+        &mut self,
+        command: SupervisorCommand,
+    ) -> Result<(), CipError> {
+        let send = self
+            .supervisor_command
+            .ok_or(CipError::ServiceNotSupported)?;
+        let (op, test_id, next) = supervisor_command_args(command);
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
+        application_result(unsafe { send(self.ctx, op, test_id, next) })
+    }
+
+    pub(crate) fn calibrate_sensor(
+        &mut self,
+        command: SensorCalibrationCommand,
+    ) -> Result<(), CipError> {
+        let Some(cb) = self.calibration.cb else {
+            return Ok(());
+        };
+        let raw = DnSensorCalibration::from(command);
+        // SAFETY: Callback pointer and `self.calibration.ctx` remain valid until replaced or
+        // `dn_device_deinit`; `&raw` is a valid initialized `DnSensorCalibration`.
+        application_result(unsafe { cb(self.calibration.ctx, &raw) })
+    }
+
+    pub(crate) fn reset_application(&mut self, kind: ResetKind) {
+        if let Some(reset) = self.reset_application {
+            // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
+            unsafe { reset(self.ctx, kind.as_u8()) };
+        }
+    }
+
+    pub(crate) fn extra_identity_status(&self) -> u16 {
+        self.identity_status.map_or(0, |read| {
+            // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
+            unsafe { read(self.ctx) }
+        })
+    }
+
+    pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
+        self.calibration = hook;
+    }
+}
+
+/// Registers or clears the optional S-Analog Sensor (`0x31`) Zero/Gain calibration callback.
+///
 /// # Safety
 /// Storage must hold a live MFC or EMFC device initialized via `dn_mfc_init` or `dn_emfc_init`.
 #[unsafe(no_mangle)]
@@ -358,6 +491,7 @@ pub unsafe extern "C" fn dn_device_set_sensor_calibration_callback(
     cb: Option<CalibrateSensorFn>,
     ctx: *mut c_void,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract and keeps `ctx` valid while bound.
     unsafe {
         run(storage, |device| {
             let hook = CalibrationHook {
@@ -409,7 +543,6 @@ pub(crate) const DN_SUP_CMD_DIAGNOSTICS: u8 = 5;
 
 pub(crate) fn supervisor_command_args(cmd: SupervisorCommand) -> (u8, u8, u8) {
     match cmd {
-        SupervisorCommand::Reset => (DN_SUP_CMD_RESET, 0, SupervisorState::Idle as u8),
         SupervisorCommand::Start => (DN_SUP_CMD_START, 0, SupervisorState::Executing as u8),
         SupervisorCommand::Stop => (DN_SUP_CMD_STOP, 0, SupervisorState::Idle as u8),
         SupervisorCommand::Abort => (DN_SUP_CMD_ABORT, 0, SupervisorState::Abort as u8),
@@ -419,13 +552,14 @@ pub(crate) fn supervisor_command_args(cmd: SupervisorCommand) -> (u8, u8, u8) {
             id,
             SupervisorState::SelfTesting as u8,
         ),
+        SupervisorCommand::Reset | _ => (DN_SUP_CMD_RESET, 0, SupervisorState::Idle as u8),
     }
 }
 
 pub(crate) fn supervisor_event_state(event: SupervisorEvent) -> Option<u8> {
     match event {
         SupervisorEvent::IoOpened => Some(SupervisorState::Executing as u8),
-        SupervisorEvent::IoDataReceived => None,
         SupervisorEvent::IoClosed => Some(SupervisorState::Idle as u8),
+        SupervisorEvent::IoDataReceived | _ => None,
     }
 }

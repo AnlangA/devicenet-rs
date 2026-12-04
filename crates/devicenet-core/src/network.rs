@@ -3,12 +3,12 @@
 use crate::protocol::can_id::{
     DUP_MAC_FRAME_LEN, DUP_MAC_RESPONSE_BIT, GROUP2_DUP_MAC_BASE, MAC_SHIFT,
 };
-use crate::{CanFrame, MacId, Node, ReceiveBusy, TaggedNode};
+use crate::{CanFrame, MacId, Node, ReceiveBusy, TaggedNode, TxOutcome};
 
 const DUPLICATE_WAIT_MS: u64 = 1_000;
 
 /// Network access state visible to the driver or application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NetworkState {
     AwaitingIdentity,
     Checking,
@@ -16,7 +16,7 @@ pub enum NetworkState {
     CommunicationFault,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Access {
     AwaitingIdentity,
     Sending { second: bool },
@@ -27,6 +27,7 @@ enum Access {
 
 /// Duplicate MAC ID check and address defence for one network attachment.
 /// Keep the local CAN controller's transmit echo out of this receiver.
+#[derive(Debug)]
 pub struct NetworkAccess {
     mac: MacId,
     identity: Option<(u16, u32)>,
@@ -38,6 +39,7 @@ pub struct NetworkAccess {
 
 impl NetworkAccess {
     /// Construct an offline attachment for statically initialized driver state.
+    #[must_use]
     pub const fn awaiting_identity(mac: MacId) -> Self {
         Self {
             mac,
@@ -51,6 +53,7 @@ impl NetworkAccess {
 
     /// Identity is (vendor ID, serial number). A configured node immediately
     /// queues its first check, with the timer starting at actual CAN completion.
+    #[must_use]
     pub fn new(mac: MacId, identity: Option<(u16, u32)>) -> Self {
         let mut network = Self::awaiting_identity(mac);
         if let Some((vendor, serial)) = identity {
@@ -72,6 +75,8 @@ impl NetworkAccess {
         self.reset();
     }
 
+    /// Returns the current duplicate-MAC admission state.
+    #[must_use]
     pub fn state(&self) -> NetworkState {
         match self.access {
             Access::AwaitingIdentity => NetworkState::AwaitingIdentity,
@@ -81,6 +86,8 @@ impl NetworkAccess {
         }
     }
 
+    /// Returns the current transmit generation token.
+    #[must_use]
     pub fn tx_generation(&self) -> u32 {
         self.generation
     }
@@ -103,6 +110,7 @@ impl NetworkAccess {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Advances the duplicate-MAC wait timer to `now` milliseconds.
     pub fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
         if let Access::Waiting { second, deadline } = self.access
@@ -116,6 +124,8 @@ impl NetworkAccess {
         }
     }
 
+    /// Returns the next duplicate-MAC wait deadline in milliseconds, if waiting.
+    #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         match self.access {
             Access::Waiting { deadline, .. } => Some(deadline),
@@ -123,12 +133,15 @@ impl NetworkAccess {
         }
     }
 
+    /// Returns the pending duplicate-MAC check or defense CAN frame, if any.
+    #[must_use]
     pub fn pending_tx(&self) -> Option<&CanFrame> {
         self.pending.as_ref()
     }
 
-    pub fn tx_result(&mut self, sent: bool) {
-        if sent && self.pending.take().is_some() {
+    /// Reports the CAN transmission result for the pending duplicate-MAC frame.
+    pub fn tx_result(&mut self, outcome: TxOutcome) {
+        if outcome == TxOutcome::Sent && self.pending.take().is_some() {
             self.generation = self.generation.wrapping_add(1);
             if let Access::Sending { second } = self.access {
                 self.access = Access::Waiting {
@@ -139,10 +152,16 @@ impl NetworkAccess {
         }
     }
 
-    /// Returns `Ok(true)` for traffic on this attachment's duplicate-check port.
-    /// Returns `Err(ReceiveBusy)` when online and a duplicate-MAC check request
-    /// arrives while a defense response is still pending transmission.
+    /// Processes a received CAN frame for duplicate-MAC check traffic.
+    ///
+    /// Returns `Ok(true)` for traffic on this attachment's duplicate-check port,
+    /// or `Ok(false)` for unrelated identifiers.
     /// The adapter supplies received bus traffic with local TX echoes removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReceiveBusy`] when online and a duplicate-MAC check request
+    /// arrives while a defense response is still pending transmission.
     pub fn receive_duplicate(&mut self, frame: &CanFrame) -> Result<bool, ReceiveBusy> {
         if frame.id() != self.identifier() {
             return Ok(false);
@@ -190,7 +209,7 @@ impl Node for NetworkAccess {
         self.receive_duplicate(frame).map(|_| ())
     }
     fn on_time(&mut self, now_ms: u64) {
-        Self::on_time(self, now_ms)
+        Self::on_time(self, now_ms);
     }
     fn next_deadline(&self) -> Option<u64> {
         Self::next_deadline(self)
@@ -198,8 +217,8 @@ impl Node for NetworkAccess {
     fn pending_tx(&self) -> Option<&CanFrame> {
         Self::pending_tx(self)
     }
-    fn tx_result(&mut self, sent: bool) {
-        Self::tx_result(self, sent);
+    fn tx_result(&mut self, outcome: TxOutcome) {
+        Self::tx_result(self, outcome);
     }
 }
 
@@ -208,11 +227,11 @@ impl TaggedNode for NetworkAccess {
         self.pending.as_ref().map(|frame| (self.generation, frame))
     }
 
-    fn complete_transmission(&mut self, token: u32, sent: bool) -> bool {
+    fn complete_transmission(&mut self, token: u32, outcome: TxOutcome) -> bool {
         if self.pending.is_none() || token != self.generation {
             return false;
         }
-        self.tx_result(sent);
+        self.tx_result(outcome);
         true
     }
 }
@@ -232,9 +251,9 @@ mod tests {
     }
 
     fn bring_online(node: &mut NetworkAccess) {
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(1_000);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(2_000);
         assert_eq!(node.state(), NetworkState::Online);
     }
@@ -245,18 +264,18 @@ mod tests {
         let mut node = node();
         assert_eq!(node.pending_tx().unwrap().id(), 0x457);
         assert_eq!(node.pending_tx().unwrap().data(), [0, 5, 0, 4, 3, 2, 1]);
-        node.tx_result(false);
+        node.tx_result(TxOutcome::Retry);
         node.on_time(5_000);
         assert!(node.pending_tx().is_some());
         assert_eq!(node.next_deadline(), None);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         assert_eq!(node.next_deadline(), Some(6_000));
         node.on_time(5_999);
         assert!(node.pending_tx().is_none());
         node.on_time(6_000);
         assert!(node.pending_tx().is_some());
         node.on_time(9_000);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(9_999);
         assert_eq!(node.state(), NetworkState::Checking);
         node.on_time(10_000);
@@ -285,7 +304,7 @@ mod tests {
             );
             assert_eq!(node.state(), NetworkState::CommunicationFault);
             assert!(node.pending_tx().is_none());
-            node.tx_result(true);
+            node.tx_result(TxOutcome::Sent);
             node.on_time(20_000);
             assert_eq!(node.next_deadline(), None);
             node.reset();
@@ -311,9 +330,9 @@ mod tests {
         assert_eq!(node.on_frame(&duplicate(0x457, false)), Err(ReceiveBusy));
         assert_eq!(node.pending_tx().unwrap().data(), defense);
 
-        node.tx_result(false);
+        node.tx_result(TxOutcome::Retry);
         assert!(node.pending_tx().is_some());
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         assert_eq!(node.receive_duplicate(&duplicate(0x457, false)), Ok(true));
         assert_eq!(node.pending_tx().unwrap().data(), defense);
         assert_eq!(node.receive_duplicate(&duplicate(0x457, true)), Ok(true));
@@ -326,16 +345,16 @@ mod tests {
         let mut node = node();
         let (t0, _) = node.pending_transmission().unwrap();
         assert_eq!(t0, node.tx_generation());
-        assert!(!node.complete_transmission(t0.wrapping_add(1), true));
+        assert!(!node.complete_transmission(t0.wrapping_add(1), TxOutcome::Sent));
         assert!(node.pending_tx().is_some());
 
         node.reset();
         let (t1, _) = node.pending_transmission().unwrap();
         assert_ne!(t1, t0);
-        assert!(!node.complete_transmission(t0, true));
-        assert!(node.complete_transmission(t1, false));
+        assert!(!node.complete_transmission(t0, TxOutcome::Sent));
+        assert!(node.complete_transmission(t1, TxOutcome::Retry));
         assert!(node.pending_tx().is_some());
-        assert!(node.complete_transmission(t1, true));
+        assert!(node.complete_transmission(t1, TxOutcome::Sent));
         assert!(node.pending_tx().is_none());
 
         node.on_time(1_000);
@@ -343,7 +362,7 @@ mod tests {
         assert_ne!(t2, t1);
         node.bus_off();
         assert_ne!(node.tx_generation(), t2);
-        assert!(!node.complete_transmission(t2, true));
+        assert!(!node.complete_transmission(t2, TxOutcome::Sent));
     }
 
     #[test]
@@ -352,7 +371,7 @@ mod tests {
         assert_eq!(node.state(), NetworkState::AwaitingIdentity);
         assert!(node.pending_tx().is_none());
         node.set_identity(5, 0x1122_3344);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.bus_off();
         assert_eq!(node.next_deadline(), None);
         assert_eq!(node.state(), NetworkState::CommunicationFault);

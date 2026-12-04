@@ -120,8 +120,39 @@ static int test_mfc(void) {
 }
 #endif
 
+static int test_stack_version(void) {
+    const char *ver = dn_stack_version();
+    size_t declared_len = dn_stack_version_len();
+    size_t measured_len = 0;
+    const char needle[] = "0.1.0";
+    size_t needle_len = sizeof(needle) - 1u;
+    int found = 0;
+
+    CHECK(ver != NULL);
+    CHECK(declared_len > 0u);
+    while (ver[measured_len] != '\0') {
+        unsigned char ch = (unsigned char)ver[measured_len];
+        CHECK(ch >= 0x20u && ch <= 0x7Eu);
+        measured_len++;
+    }
+    CHECK(measured_len == declared_len);
+    for (size_t i = 0; i + needle_len <= measured_len; ++i) {
+        size_t j = 0;
+        while (j < needle_len && ver[i + j] == needle[j]) {
+            j++;
+        }
+        if (j == needle_len) {
+            found = 1;
+            break;
+        }
+    }
+    CHECK(found);
+    return 0;
+}
+
 int main(void) {
-    int rc = test_generic();
+    int rc = test_stack_version();
+    if (!rc) rc = test_generic();
 #ifdef DN_ENABLE_MFC
     if (!rc) rc = test_mfc();
 #endif

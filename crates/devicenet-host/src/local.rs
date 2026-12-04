@@ -1,6 +1,7 @@
 //! The scanner's own explicit-message endpoint. DeviceNet Vol. 3 Ed. 1.16
 //! §§2-7.2, 3-15.4.2, 3-16.1. This is addressed to the controller itself.
 
+use core::fmt;
 pub use devicenet_core::Identity as LocalIdentity;
 use devicenet_core::objects::{GET, SET, read_only, write_value};
 use devicenet_core::protocol::{
@@ -9,11 +10,23 @@ use devicenet_core::protocol::{
     identity_status, service,
 };
 use devicenet_core::{
-    CanFrame, CipError, ExplicitFragmentEngine, MacId, Node, ObjectPath, ReceiveBusy, Request,
-    UCMM_INSTANCE, UcmmResponder, decode_explicit_path,
+    CanFrame, CipError, ExplicitFragmentEngine, MacId, MessageBodyFormat, Node, ObjectPath,
+    ReceiveBusy, Request, TxOutcome, UCMM_INSTANCE, UcmmResponder,
 };
 
 const LOCAL_EXPLICIT_CAP: usize = 64;
+const LOCAL_EXPLICIT_CAP_U16: u16 = {
+    assert!(
+        LOCAL_EXPLICIT_CAP <= u16::MAX as usize,
+        "local explicit buffer capacity fits u16"
+    );
+    LOCAL_EXPLICIT_CAP as u16
+};
+const DEFAULT_SCANNER_NAME: &str = "DeviceNet scanner";
+const _: () = assert!(
+    DEFAULT_SCANNER_NAME.len() <= identity_status::MAX_PRODUCT_NAME_LEN,
+    "default scanner product name fits MAX_PRODUCT_NAME_LEN"
+);
 const DEFAULT_CLASS_REVISION: u16 = 1;
 const DEVICENET_CLASS_REVISION: u16 = 2;
 const LOCAL_NUMBER_AVAILABLE: u16 = 1;
@@ -41,6 +54,7 @@ const fn build_object_list() -> [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] {
 
 const LOCAL_OBJECT_LIST: [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] = build_object_list();
 
+/// Local UCMM explicit server handling requests addressed to the controller itself.
 pub struct LocalServer {
     mac: MacId,
     identity: Option<LocalIdentity>,
@@ -56,7 +70,22 @@ pub struct LocalServer {
     now: u64,
 }
 
+impl fmt::Debug for LocalServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalServer")
+            .field("mac", &self.mac)
+            .field("configured", &self.identity.is_some())
+            .field("status", &self.status)
+            .field("reset_after_reply", &self.reset_after_reply)
+            .field("reset_requested", &self.reset_requested)
+            .field("now", &self.now)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LocalServer {
+    /// Create an unconfigured local explicit server bound to `mac`.
+    #[must_use]
     pub const fn new(mac: MacId) -> Self {
         Self {
             mac,
@@ -73,6 +102,11 @@ impl LocalServer {
             now: 0,
         }
     }
+    /// Set the controller's CIP Identity Object attributes and product name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `name.len()` exceeds 32 bytes.
     pub fn configure(&mut self, identity: LocalIdentity, name: &str) -> Result<(), CipError> {
         if name.len() > self.name.len() {
             return Err(CipError::InvalidAttributeValue);
@@ -82,9 +116,13 @@ impl LocalServer {
         self.identity = Some(identity);
         Ok(())
     }
+    /// Return `true` once [`Self::configure`] or [`Self::set_network_identity`] has populated Identity.
+    #[must_use]
     pub fn configured(&self) -> bool {
         self.identity.is_some()
     }
+    /// Return the configured [`LocalIdentity`], if set.
+    #[must_use]
     pub fn identity(&self) -> Option<LocalIdentity> {
         self.identity
     }
@@ -111,8 +149,7 @@ impl LocalServer {
                 major_revision: 1,
                 minor_revision: 0,
             };
-            self.configure(id, "DeviceNet scanner")
-                .expect("fixed scanner name fits");
+            let _ = self.configure(id, DEFAULT_SCANNER_NAME);
         }
     }
     /// The adapter must withdraw any old driver-owned frame before resetting.
@@ -124,13 +161,20 @@ impl LocalServer {
         self.reset_requested = false;
         self.reset_after_reply = false;
     }
+    /// Reset the local explicit server and bind it to a new MAC address.
     pub fn set_address(&mut self, mac: MacId) {
         self.reset();
         self.mac = mac;
     }
 
-    /// `false` leaves frames for the scanner's originator and proxy routes.
-    /// `ReceiveBusy` leaves this request unconsumed for driver retry.
+    /// Process a CAN frame if it targets this controller's UCMM or connected explicit port.
+    ///
+    /// `Ok(false)` leaves frames for the scanner's originator and proxy routes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReceiveBusy`] if a previous reply occupies the transmit mailbox,
+    /// leaving the frame unconsumed for driver retry.
     pub fn try_receive(&mut self, frame: &CanFrame) -> Result<bool, ReceiveBusy> {
         let &[header, service, ref data @ ..] = frame.data() else {
             return Ok(false);
@@ -143,7 +187,7 @@ impl LocalServer {
             if self.pending_tx().is_some() {
                 return Err(ReceiveBusy);
             }
-            let peer = (frame.id() as u8) & can_id::MAC_MASK;
+            let peer = u8::try_from(frame.id() & u16::from(can_id::MAC_MASK)).unwrap_or(0);
             let was_open = self.connection.is_open();
             let mut bytes = [0; 8];
             bytes[0] = (header & EXPLICIT_XID_BIT) | peer;
@@ -155,7 +199,8 @@ impl LocalServer {
                     bytes[1] = service | service::REPLY_BIT;
                     n + 2
                 }
-                Err((general, additional)) => {
+                Err(err) => {
+                    let (general, additional) = err.codes();
                     bytes[1..4].copy_from_slice(&[service::ERROR_RESPONSE, general, additional]);
                     4
                 }
@@ -184,7 +229,7 @@ impl LocalServer {
         let ready = if header & EXPLICIT_FRAG_BIT != 0 {
             let complete = self
                 .fragments
-                .receive_fragment(frame.data(), reply_id, reply_header, self.now)?
+                .receive_fragment(frame.data(), reply_id, reply_header)?
                 .is_some();
             if self.fragments.take_received_activity() {
                 self.connection.touch(self.now);
@@ -204,10 +249,13 @@ impl LocalServer {
             };
             match body.split_first() {
                 Some((&service, args)) if service & service::REPLY_BIT == 0 => {
-                    let name = core::str::from_utf8(&self.name[..self.name_len])
-                        .expect("name copied from str");
-                    let result =
-                        parse(self.connection.body_format(), service, args).and_then(|req| {
+                    let name = core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("");
+                    let result = self
+                        .connection
+                        .body_format()
+                        .ok_or(CipError::ObjectStateConflict)
+                        .and_then(|format| parse(format, service, args))
+                        .and_then(|req| {
                             if req.path.class == class_id::IDENTITY
                                 && req.service == service::RESET
                                 && req.path.instance == 1
@@ -245,7 +293,7 @@ impl LocalServer {
                             3
                         }
                     };
-                    self.fragments.finish_response(len, reply_id, reply_header);
+                    let _ = self.fragments.finish_response(len, reply_id, reply_header);
                 }
                 None if header & EXPLICIT_FRAG_BIT != 0 => {
                     output[..3].copy_from_slice(&[
@@ -253,7 +301,7 @@ impl LocalServer {
                         CipError::NotEnoughData.code(),
                         additional_status::NONE,
                     ]);
-                    self.fragments.finish_response(3, reply_id, reply_header);
+                    let _ = self.fragments.finish_response(3, reply_id, reply_header);
                 }
                 _ => {}
             }
@@ -262,9 +310,8 @@ impl LocalServer {
     }
 }
 
-fn parse(format: u8, service: u8, args: &[u8]) -> Result<Request<'_>, CipError> {
-    let (class, instance, args) =
-        decode_explicit_path(format, args).ok_or(CipError::NotEnoughData)?;
+fn parse(format: MessageBodyFormat, service: u8, args: &[u8]) -> Result<Request<'_>, CipError> {
+    let (class, instance, args) = format.decode_path(args).ok_or(CipError::NotEnoughData)?;
     let (attribute, data) = if matches!(service, GET | SET) {
         let (&a, d) = args.split_first().ok_or(CipError::NotEnoughData)?;
         (Some(u16::from(a)), d)
@@ -327,12 +374,11 @@ fn dispatch(
             ) && req.service == GET
             {
                 read_only(req)?;
-                write_value(out, &(LOCAL_EXPLICIT_CAP as u16).to_le_bytes())
+                write_value(out, &LOCAL_EXPLICIT_CAP_U16.to_le_bytes())
             } else {
                 link.object(mac, req, out, now)
             }
         }
-        class_id::CONNECTION => Err(CipError::ObjectDoesNotExist),
         class_id::MESSAGE_ROUTER | class_id::DEVICENET if instance <= 1 => {
             read_only(req)?;
             match (class, instance, attribute) {
@@ -376,7 +422,9 @@ fn dispatch(
                 _ => Err(CipError::AttributeNotSupported),
             }
         }
-        class_id::MESSAGE_ROUTER | class_id::DEVICENET => Err(CipError::ObjectDoesNotExist),
+        class_id::CONNECTION | class_id::MESSAGE_ROUTER | class_id::DEVICENET => {
+            Err(CipError::ObjectDoesNotExist)
+        }
         _ => Err(CipError::PathDestinationUnknown),
     }
 }
@@ -404,8 +452,8 @@ impl Node for LocalServer {
             .or(self.retired.as_ref())
             .or(self.fragments.pending())
     }
-    fn tx_result(&mut self, sent: bool) {
-        if !sent {
+    fn tx_result(&mut self, outcome: TxOutcome) {
+        if outcome != TxOutcome::Sent {
             return;
         }
         if self.reset_after_reply
@@ -425,7 +473,7 @@ impl Node for LocalServer {
             return;
         }
         if self.management.take().is_none() && self.retired.take().is_none() {
-            self.fragments.tx_result(true, self.now);
+            self.fragments.tx_result(TxOutcome::Sent, self.now);
         }
     }
     fn next_deadline(&self) -> Option<u64> {
@@ -446,7 +494,7 @@ mod tests {
     fn request(server: &mut LocalServer, id: u16, data: &[u8]) -> CanFrame {
         assert_eq!(server.try_receive(&frame(id, data)), Ok(true));
         let reply = *server.pending_tx().unwrap();
-        server.tx_result(true);
+        server.tx_result(TxOutcome::Sent);
         reply
     }
     fn online() -> LocalServer {
@@ -511,9 +559,9 @@ mod tests {
         assert!(node.try_receive(&original).unwrap());
         let first = frame(0x703, &[0x85, 0, 0x8e, 15, b't', b'e', b's', b't']);
         assert_eq!(node.pending_tx(), Some(&first));
-        node.tx_result(false);
+        node.tx_result(TxOutcome::Retry);
         assert_eq!(node.try_receive(&original), Err(ReceiveBusy));
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         assert_eq!(
             request(&mut node, 0x685, &[0x83, 0xc0, 0]),
             frame(0x703, &[0x85, 0x41, b' ', b'c', b'o', b'n', b't', b'r'])
@@ -564,9 +612,9 @@ mod tests {
             assert!(!node.take_reset());
             assert_eq!(node.try_receive(&frame(0x685, req)), Ok(true));
             assert_eq!(node.pending_tx(), Some(&frame(0x703, &[5, 0x85])));
-            node.tx_result(false);
+            node.tx_result(TxOutcome::Retry);
             assert!(!node.take_reset());
-            node.tx_result(true);
+            node.tx_result(TxOutcome::Sent);
             assert!(node.take_reset());
             assert!(!node.take_reset());
             assert!(
@@ -597,12 +645,12 @@ mod tests {
         );
         assert!(node.try_receive(&frame(0x685, &[0x83, 0x81])).unwrap());
         assert_eq!(node.pending_tx(), Some(&frame(0x703, &[0x85, 0xc1, 0])));
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         assert_eq!(
             node.pending_tx(),
             Some(&frame(0x703, &[5, 0x94, 0x13, 0xff]))
         );
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         assert!(node.pending_tx().is_none());
     }
 }

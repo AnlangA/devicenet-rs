@@ -1,6 +1,8 @@
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request};
+use devicenet_core::{
+    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome,
+};
 use devicenet_device::{Device, DeviceConfig, Identity, NetworkState, PollConfig};
-use devicenet_host::{ClientResponse, Group2Client, Group2Error, Group2State, MessageBodyFormat};
+use devicenet_host::{ClientError, ClientResponse, Group2Client, Group2State, MessageBodyFormat};
 
 #[derive(Default)]
 struct ProcessImage {
@@ -83,24 +85,24 @@ fn allocation_denied_for_another_owner_cannot_trigger_a_release() {
         MacId::new(2).unwrap(),
     )
     .unwrap();
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     host.on_frame(&frame(0x413, &[1, 0x94, 0x0c, 1])).unwrap();
     let mut buf = [0u8; 64];
     assert_eq!(
         host.take_result(&mut buf),
-        Err(Group2Error::Remote {
+        Err(ClientError::Remote {
             general: 0x0c,
             additional: 1
         })
     );
     assert_eq!(host.state(), Group2State::Closed);
-    assert_eq!(host.release(), Err(Group2Error::NotConnected));
+    assert_eq!(host.release(), Err(ClientError::NotConnected));
     assert!(host.pending_tx().is_none());
 }
 
 fn transmit(source: &mut impl Node, peer: &mut impl Node) -> CanFrame {
     let sent = *source.pending_tx().expect("expected a transmit frame");
-    source.tx_result(true);
+    source.tx_result(TxOutcome::Sent);
     peer.on_frame(&sent).unwrap();
     sent
 }
@@ -109,12 +111,12 @@ fn pump(left: &mut impl Node, right: &mut impl Node) {
     for _ in 0..64 {
         let mut progress = false;
         if let Some(f) = left.pending_tx().copied() {
-            left.tx_result(true);
+            left.tx_result(TxOutcome::Sent);
             right.on_frame(&f).unwrap();
             progress = true;
         }
         if let Some(f) = right.pending_tx().copied() {
-            right.tx_result(true);
+            right.tx_result(TxOutcome::Sent);
             left.on_frame(&f).unwrap();
             progress = true;
         }
@@ -137,7 +139,7 @@ fn allocated_peer_reads_identity_configures_poll_and_exchanges_process_data() {
         serial_number: 123,
     };
     let mut peer: Device<_> = Device::new(
-        DeviceConfig::new(MacId::new(2).unwrap(), identity),
+        DeviceConfig::group2_only(MacId::new(2).unwrap(), identity),
         ProcessImage::default(),
     );
     peer.configure_poll(PollConfig {
@@ -149,7 +151,7 @@ fn allocated_peer_reads_identity_configures_poll_and_exchanges_process_data() {
     .unwrap();
     for deadline in [1_000, 2_000] {
         assert_eq!(peer.pending_tx().unwrap().id(), 0x417);
-        peer.tx_result(true);
+        peer.tx_result(TxOutcome::Sent);
         peer.on_time(deadline);
     }
     assert_eq!(peer.state(), NetworkState::Online);
@@ -236,7 +238,7 @@ fn allocated_peer_reads_identity_configures_poll_and_exchanges_process_data() {
     );
     assert_eq!(&buf[..2], [1, 42]);
     assert_eq!(peer.dictionary().writes, 1);
-    assert_eq!(host.poll(&[0; 17]), Err(Group2Error::TooLarge));
+    assert_eq!(host.poll(&[0; 17]), Err(ClientError::TooLarge));
 
     host.release().unwrap();
     transmit(&mut host, &mut peer);
@@ -264,7 +266,7 @@ fn group2_client_handles_fragmented_explicit_and_fragmented_poll_end_to_end() {
         serial_number: 123,
     };
     let mut peer: Device<_> = Device::new(
-        DeviceConfig::new(MacId::new(2).unwrap(), identity),
+        DeviceConfig::group2_only(MacId::new(2).unwrap(), identity),
         ProcessImage::default(),
     );
     peer.configure_poll(PollConfig {
@@ -275,7 +277,7 @@ fn group2_client_handles_fragmented_explicit_and_fragmented_poll_end_to_end() {
     })
     .unwrap();
     for deadline in [1_000, 2_000] {
-        peer.tx_result(true);
+        peer.tx_result(TxOutcome::Sent);
         peer.on_time(deadline);
     }
 
@@ -325,7 +327,7 @@ fn explicit_filters_echo_wrong_target_and_stale_xid_and_preserves_remote_error()
     host.explicit(request(0x0e, 1, 1, 3, &[])).unwrap();
     let sent = *host.pending_tx().unwrap();
     let header = sent.data()[0];
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     host.on_frame(&sent).unwrap();
     for unrelated in [
         frame(0x41b, &[header, 0x8e]),
@@ -341,7 +343,7 @@ fn explicit_filters_echo_wrong_target_and_stale_xid_and_preserves_remote_error()
         .unwrap();
     assert_eq!(
         host.take_result(&mut buf),
-        Err(Group2Error::Remote {
+        Err(ClientError::Remote {
             general: 0x0c,
             additional: 1
         })
@@ -354,19 +356,19 @@ fn busy_driver_preserves_the_single_frame_and_defers_timeout_until_transmitted()
     let mut host = attach();
     let write = request(0x10, 4, 7, 3, &[99]);
     host.explicit(write).unwrap();
-    assert_eq!(host.explicit(write), Err(Group2Error::Busy));
+    assert_eq!(host.explicit(write), Err(ClientError::Busy));
     let queued = *host.pending_tx().unwrap();
-    host.tx_result(false);
+    host.tx_result(TxOutcome::Retry);
     host.on_time(20_000);
     assert_eq!(host.pending_tx().copied(), Some(queued));
     assert!(host.next_deadline().is_none());
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     assert_eq!(host.next_deadline(), Some(21_000));
     host.on_time(20_999);
     let mut buf = [0u8; 64];
     assert_eq!(host.take_result(&mut buf), Ok(None));
     host.on_time(21_000);
-    assert_eq!(host.take_result(&mut buf), Err(Group2Error::Timeout));
+    assert_eq!(host.take_result(&mut buf), Err(ClientError::Timeout));
     assert!(host.explicit(write).is_err());
     host.on_frame(&frame(0x413, &[queued.data()[0], 0x90]))
         .unwrap();
@@ -418,14 +420,14 @@ fn allocation_retries_once_and_never_allows_poll_on_silence() {
     )
     .unwrap();
     let allocate = host.pending_tx().copied();
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     host.on_time(1_000);
     assert_eq!(host.pending_tx().copied(), allocate);
     let mut buf = [0u8; 64];
     assert_eq!(host.take_result(&mut buf), Ok(None));
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     host.on_time(2_000);
-    assert_eq!(host.take_result(&mut buf), Err(Group2Error::Timeout));
+    assert_eq!(host.take_result(&mut buf), Err(ClientError::Timeout));
     assert_eq!(host.state(), Group2State::Uncertain);
-    assert_eq!(host.poll(&[42]), Err(Group2Error::NotConnected));
+    assert_eq!(host.poll(&[42]), Err(ClientError::NotConnected));
 }

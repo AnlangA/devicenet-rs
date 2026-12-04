@@ -200,7 +200,7 @@ fn extended_dictionary_class_ids_clamps_oversized_extension_count() {
     impl ObjectDictionary for OversizedExt {
         fn class_ids(&self, out: &mut [u16]) -> usize {
             for (idx, slot) in out.iter_mut().enumerate() {
-                *slot = 0x100 + idx as u16;
+                *slot = 0x100 + u16::try_from(idx).unwrap();
             }
             out.len().saturating_add(32)
         }

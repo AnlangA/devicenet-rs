@@ -1,6 +1,6 @@
 #![cfg(feature = "ucmm")]
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request};
+use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
 use devicenet_device::{
     Device, DeviceConfig, DeviceMode, Identity, NetworkState, NoStorage, ReceiveBusy,
 };
@@ -60,9 +60,9 @@ fn online_with_cap<const EXP_CAP: usize>() -> Device<Application, NoStorage, EXP
         .with_mode(DeviceMode::Ucmm),
         Application::default(),
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
     assert_eq!(device.state(), NetworkState::Online);
     device
@@ -80,7 +80,7 @@ fn exchange<const EXP_CAP: usize>(
 ) {
     device.on_frame(&frame(id, request)).unwrap();
     assert_eq!(device.pending_tx(), Some(&reply));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
 }
 
 #[test]
@@ -197,17 +197,17 @@ fn full_tx_mailbox_keeps_pending_reply_and_defers_application_mutation() {
         device.pending_tx(),
         Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_frame(&write).unwrap();
     assert_eq!(device.dictionary().writes, 1);
-    device.tx_result(false);
+    device.tx_result(TxOutcome::Retry);
     let close = frame(OPEN_PORT, &[5, 0x4c, 6, 0]);
     assert_eq!(device.on_frame(&close), Err(ReceiveBusy));
     assert_eq!(
         device.pending_tx(),
         Some(&frame(SERVER_DATA_PORT, &[0, 0x90]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     exchange(
         &mut device,
         CLIENT_DATA_PORT,
@@ -325,9 +325,9 @@ fn port_reset_releases_the_slot_and_preserves_the_identifier_quarantine() {
         frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
     );
     device.reset();
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(3_000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(4_000);
     exchange(
         &mut device,
@@ -395,7 +395,7 @@ fn node_ping_while_tx_is_pending_does_not_replace_open_or_refresh_watchdog() {
         device.pending_tx(),
         Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(11_999);
     exchange(
         &mut device,
@@ -424,7 +424,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         device.pending_tx(),
         Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device
         .on_frame(&frame(CLIENT_DATA_PORT, &[5, 0x0e, 5, 6, 8]))
         .unwrap();
@@ -432,7 +432,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         device.pending_tx(),
         Some(&frame(SERVER_DATA_PORT, &[0, 0x8e, 34, 0]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device
         .on_frame(&frame(CLIENT_DATA_PORT, &[0x45, 0x0e, 0x64, 1, 2]))
         .unwrap();
@@ -440,7 +440,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         device.pending_tx(),
         Some(&frame(SERVER_DATA_PORT, &[0xc0, 0, 0x8e, 1, 2, 3, 4, 5]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device
         .on_frame(&frame(CLIENT_DATA_PORT, &[0x85, 0xc0, 0]))
         .unwrap();
@@ -452,7 +452,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         device.pending_tx(),
         Some(&frame(SERVER_DATA_PORT, &[0xc0, 0x81, 6, 7, 8]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device
         .on_frame(&frame(CLIENT_DATA_PORT, &[0xc5, 0xc1, 0]))
         .unwrap();

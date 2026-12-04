@@ -10,7 +10,6 @@
 //! `{2, 6, 7, 8, 14, 18, 19, 20, 21, 23}`.
 
 use core::mem::MaybeUninit;
-use core::ops::{Deref, DerefMut};
 
 use cip_semiconductor_objects::protocol::assembly;
 pub use cip_semiconductor_objects::protocol::{
@@ -21,15 +20,14 @@ pub use cip_semiconductor_objects::protocol::{
     SensorSubclass, SupervisorAttr, SupervisorDeviceStatus, SupervisorService,
 };
 pub use cip_semiconductor_objects::{
-    ActuatorSnapshot, AssemblyBinding, AssemblySpec, DataType, DeviceCapabilities, EmfcSnapshot,
-    ExceptionDetail, FlowControllerProfile, FlowSnapshot, GasCalibrationSlot, IntInputs,
-    IntUpstream, OutputUpdate, ProcessInputs, ProcessSample, RealInputs, RealOutputUpdate,
+    ActuatorSnapshot, AssemblyBinding, AssemblyLayout, AssemblySpec, DataType, DeviceCapabilities,
+    EmfcSnapshot, ExceptionDetail, FlowControllerProfile, FlowSnapshot, GasCalibrationSlot,
+    IntInputs, IntUpstream, OutputUpdate, ProcessSample, RealInputs, RealOutputUpdate,
     RealUpstream, SemiconductorDevice, SensorCalibrationCommand, SensorCalibrationValue, ShortText,
-    StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
-    encode_gas_calibration_list, gas_calibration_list_value, read_gas_slot_attribute,
-    write_gas_slot_attribute,
+    StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
+    ValveOverride, decode_f32, decode_i16, encode_f32, encode_gas_calibration_list,
+    gas_calibration_list_value, read_gas_slot_attribute, write_gas_slot_attribute,
 };
-use devicenet_core::protocol::can_id;
 pub use devicenet_core::protocol::{
     AckHandlerAttr, AckHandlerService, AssemblyAttr, CipClassAttr, CipClassId, CipDataType,
     CipGeneralStatus, CipInstanceId, CipService, ConnectionAttr, ConnectionInstanceType,
@@ -46,13 +44,12 @@ pub use devicenet_device::{
 };
 
 use devicenet_core::{
-    CanFrame, ExplicitError, Node, ObjectDictionary, ObjectPath, Request, RoutedDictionary,
-    TaggedNode,
+    ExplicitError, IoDirection, ObjectDictionary, ObjectPath, Request, RoutedDictionary,
 };
 
 /// CIP Device Type for Enhanced Mass Flow Controller (`0x27`, Vol. 1 Ed. 3.37 §6-39).
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcDeviceType {
     /// Enhanced Mass Flow Controller (`0x27` = `39`).
     Emfc = 0x27,
@@ -66,7 +63,7 @@ pub const SENSOR_INSTANCES: u16 = 3;
 
 /// S-Analog Sensor (`0x31`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcSensorInstance {
     Flow = 1,
     Pressure = 2,
@@ -75,14 +72,14 @@ pub enum EmfcSensorInstance {
 
 /// S-Analog Actuator (`0x32`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcActuatorInstance {
     Valve = 1,
 }
 
 /// S-Single-Stage Controller (`0x33`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcControllerInstance {
     Flow = 1,
 }
@@ -92,7 +89,7 @@ pub enum EmfcControllerInstance {
 /// Note: Assembly `14` (`0x0E`) is `FP - Status and Flow` (`5B` REAL) and Assembly `21` (`0x15`)
 /// is `Status, Flow, Pressure and Temperature` (`7B` INT).
 #[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcAssembly {
     InputFlow = 1,
     InputStatusFlow = 2,
@@ -205,9 +202,34 @@ pub mod assembly_size {
     pub const SIZE_INPUT_25: usize = 17;
 }
 
+const _: () = {
+    assert!(assembly_size::SIZE_INPUT_1 == assembly::SIZE_INPUT_1);
+    assert!(assembly_size::SIZE_INPUT_2 == assembly::SIZE_INPUT_2);
+    assert!(assembly_size::SIZE_INPUT_3 == assembly::SIZE_INPUT_3);
+    assert!(assembly_size::SIZE_INPUT_4 == assembly::SIZE_INPUT_4);
+    assert!(assembly_size::SIZE_INPUT_5 == assembly::SIZE_INPUT_5);
+    assert!(assembly_size::SIZE_INPUT_6 == assembly::SIZE_INPUT_6);
+    assert!(assembly_size::SIZE_OUTPUT_7 == assembly::SIZE_OUTPUT_7);
+    assert!(assembly_size::SIZE_OUTPUT_8 == assembly::SIZE_OUTPUT_8);
+    assert!(assembly_size::SIZE_INPUT_9 == assembly::SIZE_INPUT_9);
+    assert!(assembly_size::SIZE_INPUT_13 == assembly::SIZE_INPUT_13);
+    assert!(assembly_size::SIZE_INPUT_14 == assembly::SIZE_INPUT_14);
+    assert!(assembly_size::SIZE_INPUT_15 == assembly::SIZE_INPUT_15);
+    assert!(assembly_size::SIZE_INPUT_16 == assembly::SIZE_INPUT_16);
+    assert!(assembly_size::SIZE_INPUT_17 == assembly::SIZE_INPUT_17);
+    assert!(assembly_size::SIZE_INPUT_18 == assembly::SIZE_INPUT_18);
+    assert!(assembly_size::SIZE_OUTPUT_19 == assembly::SIZE_OUTPUT_19);
+    assert!(assembly_size::SIZE_OUTPUT_20 == assembly::SIZE_OUTPUT_20);
+    assert!(assembly_size::SIZE_INPUT_21 == assembly::SIZE_INPUT_21);
+    assert!(assembly_size::SIZE_INPUT_22 == assembly::SIZE_INPUT_22);
+    assert!(assembly_size::SIZE_INPUT_23 == assembly::SIZE_INPUT_23);
+    assert!(assembly_size::SIZE_INPUT_24 == assembly::SIZE_INPUT_24);
+    assert!(assembly_size::SIZE_INPUT_25 == assembly::SIZE_INPUT_25);
+};
+
 /// EMFC Device Exception Detail Byte 0 bitmasks (CIP Vol. 1 §6-39.9.1 Table 6-39.10).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcDeviceException0Bit {
     FlowNotReadingValid = 0x01,
     FlowLow = 0x02,
@@ -219,7 +241,7 @@ pub enum EmfcDeviceException0Bit {
 
 /// EMFC Device Exception Detail Byte 1 bitmasks (CIP Vol. 1 §6-39.9.1 Table 6-39.10).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcDeviceException1Bit {
     PressureLow = 0x01,
     PressureHigh = 0x02,
@@ -235,8 +257,8 @@ pub enum EmfcDeviceException1Bit {
 pub const DEFAULT_POLL: PollConfig = PollConfig {
     input_instance: assembly::INPUT_2,
     output_instance: assembly::OUTPUT_7,
-    input_size: assembly::SIZE_INPUT_2 as u8,
-    output_size: assembly::SIZE_OUTPUT_7 as u8,
+    input_size: assembly::SIZE_INPUT_2_U8,
+    output_size: assembly::SIZE_OUTPUT_7_U8,
 };
 
 /// Constructs an EMFC [`Identity`] with `device_type` set to [`DEVICE_TYPE`] (`0x27`).
@@ -258,18 +280,36 @@ pub const fn identity(
     }
 }
 
-/// Initializes a [`Device<Emfc<A>, S, EXP_CAP, IO_CAP>`] directly in caller-owned
-/// `MaybeUninit` storage without stack temporaries.
+/// [`Device`] specialized for an [`Emfc`] profile application.
+pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> =
+    Device<Emfc<A>, S, EXP_CAP, IO_CAP>;
+
+/// Constructs an [`EmfcDevice`] hosting an [`Emfc<A>`] object dictionary.
+#[must_use]
+pub fn new_device<
+    A: SemiconductorDevice,
+    S: NonvolatileStore,
+    const EXP_CAP: usize,
+    const IO_CAP: usize,
+>(
+    config: DeviceConfig,
+    app: A,
+) -> EmfcDevice<A, S, EXP_CAP, IO_CAP> {
+    Device::new(config, Emfc::new(app))
+}
+
+/// Initializes an [`EmfcDevice`] directly in caller-owned `MaybeUninit` storage without
+/// stack temporaries.
 pub fn init_device_in_place<
     A: SemiconductorDevice,
     S: NonvolatileStore,
     const EXP_CAP: usize,
     const IO_CAP: usize,
 >(
-    slot: &mut MaybeUninit<Device<Emfc<A>, S, EXP_CAP, IO_CAP>>,
+    slot: &mut MaybeUninit<EmfcDevice<A, S, EXP_CAP, IO_CAP>>,
     config: DeviceConfig,
     app: A,
-) -> &mut Device<Emfc<A>, S, EXP_CAP, IO_CAP> {
+) -> &mut EmfcDevice<A, S, EXP_CAP, IO_CAP> {
     Device::init_in_place(slot, config, Emfc::new(app))
 }
 
@@ -277,7 +317,7 @@ pub fn init_device_in_place<
 ///
 /// Delegates Assembly routing, Class `0` attributes, `Data_Type` persistence, and
 /// INT/REAL mutual exclusion to [`FlowControllerProfile<A, 3>`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Emfc<A> {
     profile: FlowControllerProfile<A, SENSOR_INSTANCES>,
 }
@@ -289,6 +329,17 @@ impl<A: SemiconductorDevice> Emfc<A> {
         Self {
             profile: FlowControllerProfile::new(app),
         }
+    }
+
+    /// Initializes an [`Emfc`] directly inside caller-owned `MaybeUninit` storage.
+    pub fn init_in_place(slot: &mut MaybeUninit<Self>, app: A) -> &mut Self {
+        slot.write(Self::new(app))
+    }
+
+    /// Wraps an already-constructed [`FlowControllerProfile<A, 3>`].
+    #[must_use]
+    pub const fn from_profile(profile: FlowControllerProfile<A, SENSOR_INSTANCES>) -> Self {
+        Self { profile }
     }
 
     /// Borrows the underlying application device.
@@ -328,6 +379,10 @@ impl<A: SemiconductorDevice> Emfc<A> {
     }
 
     /// Computes the device-wide coherent numeric representation (`INT` vs `REAL`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error encountered while probing per-instance `Data_Type` slots.
     pub fn active_representation(&mut self) -> Result<DataType, CipError> {
         self.profile.active_representation()
     }
@@ -336,11 +391,14 @@ impl<A: SemiconductorDevice> Emfc<A> {
     ///
     /// Rejects unknown instances, unsupported capabilities, reversed directions, and
     /// mixed `INT`/`REAL` representations.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`CipError::InvalidAttributeValue`] if either assembly is unsupported or
+    ///   the pair mixes `INT` and `REAL`.
+    /// - Returns [`CipError::InvalidParameter`] if either byte length exceeds `u8::MAX`.
     pub fn poll_config(&self, input: u16, output: u16) -> Result<PollConfig, CipError> {
-        let binding = self.profile.poll_binding(Some(input), Some(output))?;
-        let input_size = u8::try_from(binding.input_len).map_err(|_| CipError::InvalidParameter)?;
-        let output_size =
-            u8::try_from(binding.output_len).map_err(|_| CipError::InvalidParameter)?;
+        let (input_size, output_size) = self.profile.poll_sizes_u8(input, output)?;
         Ok(PollConfig {
             input_instance: input,
             output_instance: output,
@@ -352,25 +410,30 @@ impl<A: SemiconductorDevice> Emfc<A> {
     /// Resolves and validates a predefined I/O `(input, output)` Assembly pair.
     ///
     /// An instance ID of `0` denotes an unused direction (input-only or output-only).
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`CipError::InvalidAttributeValue`] if either non-zero assembly is unsupported
+    ///   or the pair mixes `INT` and `REAL`.
+    /// - Returns [`CipError::InvalidParameter`] if the sizes violate `kind` constraints (e.g.
+    ///   Bit-Strobe > 8 input / > 1 output bytes, or non-zero assemblies on Explicit).
     pub fn predefined_config(
         &self,
         kind: PredefinedConnection,
         input: u16,
         output: u16,
     ) -> Result<PollConfig, CipError> {
-        let in_opt = (input != 0).then_some(input);
-        let out_opt = (output != 0).then_some(output);
-        let (output_len, input_len) = self.profile.predefined_binding(in_opt, out_opt)?;
-        let input_size = u8::try_from(input_len).map_err(|_| CipError::InvalidParameter)?;
-        let output_size = u8::try_from(output_len).map_err(|_| CipError::InvalidParameter)?;
-        if kind == PredefinedConnection::BitStrobe
-            && (usize::from(input_size) > can_id::MAX_DLC || output_size > 1)
-        {
-            return Err(CipError::InvalidParameter);
-        }
-        if kind == PredefinedConnection::Explicit && (input != 0 || output != 0) {
-            return Err(CipError::InvalidParameter);
-        }
+        let (input_size, output_size) = match kind {
+            PredefinedConnection::BitStrobe => self.profile.bit_strobe_sizes_u8(input, output)?,
+            PredefinedConnection::Explicit => {
+                let sizes = self.profile.predefined_sizes_u8(input, output)?;
+                if input != 0 || output != 0 {
+                    return Err(CipError::InvalidParameter);
+                }
+                sizes
+            }
+            _ => self.profile.predefined_sizes_u8(input, output)?,
+        };
         Ok(PollConfig {
             input_instance: input,
             output_instance: output,
@@ -400,8 +463,12 @@ impl<A: SemiconductorDevice> ObjectDictionary for Emfc<A> {
         self.profile.supports_io_path_config()
     }
 
-    fn resolve_io_assembly_size(&self, instance: u16, producing: bool) -> Result<usize, CipError> {
-        self.profile.resolve_io_assembly_size(instance, producing)
+    fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        direction: IoDirection,
+    ) -> Result<usize, CipError> {
+        self.profile.resolve_io_assembly_size(instance, direction)
     }
 
     fn validate_io_assemblies(
@@ -463,152 +530,10 @@ impl<A: SemiconductorDevice> RoutedDictionary for Emfc<A> {
     }
 }
 
-/// Static-capacity DeviceNet server wrapping an [`Emfc`] profile dictionary.
-#[repr(transparent)]
-pub struct EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
-    inner: Device<Emfc<A>, S, EXP_CAP, IO_CAP>,
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
-    EmfcDevice<A, S, EXP_CAP, IO_CAP>
-{
-    /// Constructs an [`EmfcDevice`] with compile-time static capacities.
-    #[must_use]
-    pub fn new(config: DeviceConfig, app: A) -> Self {
-        Self {
-            inner: Device::new(config, Emfc::new(app)),
-        }
-    }
-
-    /// Constructs an [`EmfcDevice`] and selects the default EMFC Poll mapping (`2`/`7`).
-    pub fn with_default_poll(config: DeviceConfig, app: A) -> Result<Self, CipError> {
-        let mut dev = Self::new(config, app);
-        dev.inner
-            .select_poll(DEFAULT_POLL.input_instance, DEFAULT_POLL.output_instance)?;
-        Ok(dev)
-    }
-
-    /// Initializes an [`EmfcDevice`] into caller-owned `MaybeUninit` storage.
-    pub fn init_in_place(slot: &mut MaybeUninit<Self>, config: DeviceConfig, app: A) -> &mut Self {
-        slot.write(Self::new(config, app))
-    }
-
-    /// Borrows the underlying generic [`Device`].
-    #[must_use]
-    pub const fn device(&self) -> &Device<Emfc<A>, S, EXP_CAP, IO_CAP> {
-        &self.inner
-    }
-
-    /// Mutably borrows the underlying generic [`Device`].
-    #[must_use]
-    pub fn device_mut(&mut self) -> &mut Device<Emfc<A>, S, EXP_CAP, IO_CAP> {
-        &mut self.inner
-    }
-
-    /// Unwraps and returns the underlying generic [`Device`].
-    #[must_use]
-    pub fn into_inner(self) -> Device<Emfc<A>, S, EXP_CAP, IO_CAP> {
-        self.inner
-    }
-
-    /// Borrows the [`Emfc`] profile dictionary.
-    #[must_use]
-    pub fn profile(&self) -> &Emfc<A> {
-        self.inner.dictionary()
-    }
-
-    /// Mutably borrows the [`Emfc`] profile dictionary.
-    #[must_use]
-    pub fn profile_mut(&mut self) -> &mut Emfc<A> {
-        self.inner.dictionary_mut()
-    }
-
-    /// Borrows the application [`SemiconductorDevice`].
-    #[must_use]
-    pub fn app(&self) -> &A {
-        self.inner.dictionary().app()
-    }
-
-    /// Mutably borrows the application [`SemiconductorDevice`].
-    #[must_use]
-    pub fn app_mut(&mut self) -> &mut A {
-        self.inner.dictionary_mut().app_mut()
-    }
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize> Deref
-    for EmfcDevice<A, S, EXP_CAP, IO_CAP>
-{
-    type Target = Device<Emfc<A>, S, EXP_CAP, IO_CAP>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
-    DerefMut for EmfcDevice<A, S, EXP_CAP, IO_CAP>
-{
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
-    From<Device<Emfc<A>, S, EXP_CAP, IO_CAP>> for EmfcDevice<A, S, EXP_CAP, IO_CAP>
-{
-    fn from(inner: Device<Emfc<A>, S, EXP_CAP, IO_CAP>) -> Self {
-        Self { inner }
-    }
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
-    From<EmfcDevice<A, S, EXP_CAP, IO_CAP>> for Device<Emfc<A>, S, EXP_CAP, IO_CAP>
-{
-    fn from(wrapper: EmfcDevice<A, S, EXP_CAP, IO_CAP>) -> Self {
-        wrapper.inner
-    }
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize> Node
-    for EmfcDevice<A, S, EXP_CAP, IO_CAP>
-{
-    fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
-        self.inner.on_frame(frame)
-    }
-
-    fn on_time(&mut self, now_ms: u64) {
-        self.inner.on_time(now_ms);
-    }
-
-    fn next_deadline(&self) -> Option<u64> {
-        self.inner.next_deadline()
-    }
-
-    fn pending_tx(&self) -> Option<&CanFrame> {
-        self.inner.pending_tx()
-    }
-
-    fn tx_result(&mut self, sent: bool) {
-        self.inner.tx_result(sent);
-    }
-}
-
-impl<A: SemiconductorDevice, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
-    TaggedNode for EmfcDevice<A, S, EXP_CAP, IO_CAP>
-{
-    fn pending_transmission(&self) -> Option<(u32, &CanFrame)> {
-        self.inner.pending_transmission()
-    }
-
-    fn complete_transmission(&mut self, token: u32, sent: bool) -> bool {
-        self.inner.complete_transmission(token, sent)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devicenet_core::{Node, TxOutcome};
 
     struct TestEmfc {
         caps: DeviceCapabilities,
@@ -712,7 +637,7 @@ mod tests {
         }
 
         fn real_inputs(&self) -> Result<RealInputs, CipError> {
-            if !self.caps.real {
+            if !self.caps.supports_real() {
                 return Err(CipError::AttributeNotSupported);
             }
             Ok(RealInputs {
@@ -729,7 +654,7 @@ mod tests {
         }
 
         fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
-            if !self.caps.real {
+            if !self.caps.supports_real() {
                 return Err(CipError::AttributeNotSupported);
             }
             if let Some(sp) = update.setpoint {
@@ -854,7 +779,7 @@ mod tests {
 
     #[test]
     fn all_ten_emfc_assemblies_layouts_and_direction_representation_checks() {
-        let mut emfc = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real(true)));
+        let mut emfc = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real()));
 
         // All valid INT and REAL EMFC Poll pairs: {2, 6, 7, 8, 14, 18, 19, 20, 21, 23}
         for (input, output, in_len, out_len) in [
@@ -1000,13 +925,13 @@ mod tests {
             emfc.dispatch(set(0x04, 19, 3, &4.5f32.to_le_bytes()), &mut []),
             Ok(0)
         );
-        assert_eq!(emfc.app().real_sp, 4.5);
+        assert_eq!(emfc.app().real_sp.to_bits(), 4.5f32.to_bits());
         let mut out20 = [0u8; 5];
         out20[0] = ValveOverride::Open as u8;
         out20[1..5].copy_from_slice(&7.25f32.to_le_bytes());
         assert_eq!(emfc.dispatch(set(0x04, 20, 3, &out20), &mut []), Ok(0));
         assert_eq!(emfc.app().override_mode, ValveOverride::Open);
-        assert_eq!(emfc.app().real_sp, 7.25);
+        assert_eq!(emfc.app().real_sp.to_bits(), 7.25f32.to_bits());
 
         // Input assembly does not support SET (0x10) -> ServiceNotSupported (0x08)
         assert_eq!(
@@ -1020,7 +945,7 @@ mod tests {
         let mut out = [0u8; 8];
 
         // Full EMFC (actuator + real): {2, 6, 7, 8, 14, 18, 19, 20, 21, 23} => max=23, count=10
-        let mut full = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real(true)));
+        let mut full = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real()));
         assert_eq!(full.dispatch(get(0x04, 0, 1), &mut out), Ok(2));
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
         assert_eq!(full.dispatch(get(0x04, 0, 2), &mut out), Ok(2));
@@ -1055,7 +980,7 @@ mod tests {
 
         // Minimal EMFC (no actuator, no real): {2, 7, 21} => max=21, count=3
         let mut minimal = Emfc::new(TestEmfc::new(
-            DeviceCapabilities::mfc(false).with_gas_calibration(true),
+            DeviceCapabilities::mfc().with_gas_calibration(),
         ));
         assert_eq!(minimal.dispatch(get(0x04, 0, 2), &mut out), Ok(2));
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 21);
@@ -1077,7 +1002,7 @@ mod tests {
 
     #[test]
     fn three_sensor_instances_and_gas_calibration_0x4b() {
-        let mut emfc = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real(true)));
+        let mut emfc = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real()));
         let mut out = [0u8; 16];
 
         // Class 0x31 Instance 0: Max Instance = 3, Num Instances = 3
@@ -1155,7 +1080,7 @@ mod tests {
 
     #[test]
     fn int_real_mutual_exclusion_and_reset_kinds() {
-        let mut emfc = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real(true)));
+        let mut emfc = Emfc::new(TestEmfc::new(DeviceCapabilities::emfc().with_real()));
         emfc.app_mut().nv_backed = true;
         let mut out = [0u8; 8];
 
@@ -1201,23 +1126,21 @@ mod tests {
 
     #[test]
     fn emfc_device_group2_poll_and_identity_reset_types() {
-        let cfg = DeviceConfig::new(
+        let cfg = DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
             identity(0x1234, 0x0027, 1, 2, 0xAABB_CCDD),
-        )
-        .with_mode(DeviceMode::Group2Only);
-        let mut dev = EmfcDevice::<_, NoStorage, 64, 16>::with_default_poll(
-            cfg,
-            TestEmfc::new(DeviceCapabilities::emfc().with_real(true)),
-        )
-        .unwrap();
+        );
+        let mut dev: EmfcDevice<_, NoStorage, 64, 16> =
+            new_device(cfg, TestEmfc::new(DeviceCapabilities::emfc().with_real()));
+        dev.select_poll(DEFAULT_POLL.input_instance, DEFAULT_POLL.output_instance)
+            .unwrap();
 
         // Complete Duplicate MAC check -> Online
         assert_eq!(dev.pending_tx().unwrap().id(), 0x417);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(1_000);
         assert_eq!(dev.pending_tx().unwrap().id(), 0x417);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(2_000);
         assert_eq!(dev.state(), NetworkState::Online);
 
@@ -1252,14 +1175,20 @@ mod tests {
         // Type 0 retains DataType
         dev.dispatch(req(0x01, 1, None, 0x05, &[0]), &mut out)
             .unwrap();
-        assert_eq!(dev.app().resets[0], Some(ResetKind::PowerCycle));
+        assert_eq!(
+            dev.dictionary().app().resets[0],
+            Some(ResetKind::PowerCycle)
+        );
         assert_eq!(dev.dispatch(get(0x31, 3, 3), &mut out), Ok(1));
         assert_eq!(out[0], DataType::Real.to_raw());
 
         // Type 1 restores INT default
         dev.dispatch(req(0x01, 1, None, 0x05, &[1]), &mut out)
             .unwrap();
-        assert_eq!(dev.app().resets[1], Some(ResetKind::RestoreDefaults));
+        assert_eq!(
+            dev.dictionary().app().resets[1],
+            Some(ResetKind::RestoreDefaults)
+        );
         assert_eq!(dev.dispatch(get(0x31, 3, 3), &mut out), Ok(1));
         assert_eq!(out[0], DataType::Int.to_raw());
 

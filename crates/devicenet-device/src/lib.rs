@@ -1,9 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Synchronous DeviceNet server. The application supplies its object dictionary and clock.
+//! Synchronous `DeviceNet` server. The application supplies its object dictionary and clock.
 //! Predefined explicit connections use 8/8 addresses. Dynamic UCMM connections
-//! can negotiate any of the four DeviceNet short message-body formats.
+//! can negotiate any of the four `DeviceNet` short message-body formats.
 
 mod capabilities;
 #[cfg(all(
@@ -13,15 +13,26 @@ mod capabilities;
 mod cos_cyclic;
 mod objects;
 mod persistence;
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[cfg(all(
+    any(feature = "group2-only", feature = "ucmm"),
+    any(
+        feature = "poll",
+        feature = "multicast-poll",
+        feature = "cos",
+        feature = "cyclic"
+    )
+))]
 mod poll;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 mod predefined;
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "bit-strobe"))]
 mod predefined_commands;
 mod transport;
 
+use core::fmt;
 use core::mem::MaybeUninit;
+#[cfg(feature = "ucmm")]
+use devicenet_core::MessageBodyFormat;
 use devicenet_core::NetworkAccess as Network;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::protocol::epath;
@@ -39,9 +50,25 @@ use transport::Transport;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use transport::{ExplicitPortState, ReplyRoute};
 
-pub use capabilities::{PredefinedCapability, PredefinedConnection};
-pub use devicenet_core::{BaudRate, Identity, NetworkState, ReceiveBusy, ResetKind};
+pub use capabilities::{InvalidPredefinedConnection, PredefinedCapability, PredefinedConnection};
+pub use devicenet_core::{
+    BaudRate, Identity, IoDirection, NetworkState, ReceiveBusy, ResetKind, TxOutcome,
+};
 pub use persistence::{NoStorage, NonvolatileStore};
+
+pub(crate) const fn assert_exp_cap<const EXP_CAP: usize>() {
+    assert!(
+        EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
+        "EXP_CAP must be between 7 and 65535 bytes"
+    );
+}
+
+pub(crate) const fn assert_io_cap<const IO_CAP: usize>() {
+    assert!(
+        IO_CAP >= 16 && IO_CAP <= 255,
+        "IO_CAP must be between 16 and 255 bytes"
+    );
+}
 
 const DEVICENET_CLASS_REVISION: u16 = 2;
 const MESSAGE_ROUTER_CLASS_REVISION: u16 = 1;
@@ -77,56 +104,70 @@ const LOGICAL_SEGMENT_ATTR_8: u8 = epath::LOGICAL_ATTR_8;
 const LOGICAL_SEGMENT_ATTR_16: u8 = epath::LOGICAL_ATTR_16;
 
 /// Network personality selected per instance from the compiled capabilities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DeviceMode {
-    #[cfg_attr(not(any(feature = "group2-only", feature = "ucmm")), default)]
-    Local,
-    #[cfg(feature = "group2-only")]
+    /// Local object-dictionary dispatch only, with no CAN network transport.
     #[default]
+    Local,
+    /// Group 2 Only Server with predefined Master/Slave connection set.
+    #[cfg(feature = "group2-only")]
     Group2Only,
+    /// UCMM-capable device supporting both dynamic explicit and predefined connections.
     #[cfg(feature = "ucmm")]
-    #[cfg_attr(not(feature = "group2-only"), default)]
     Ucmm,
 }
 
 /// Hardware vs. software (PGM) MAC ID switch configuration at power-up or reset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MacSwitchMode {
     /// Hardware switches supply `raw` (`0..=63` locks MAC; `> 63` triggers `CommunicationFault`).
     Hardware(u8),
     /// Software-settable (PGM) mode; MAC loads from NV `(3,1,1)` or `DeviceConfig::mac`.
-    Software,
+    Software {
+        /// Raw value reported in `0x03/1/8` (`MACID_Switch_Value`).
+        switch_value: u8,
+    },
 }
 
 /// Hardware vs. software (PGM) baud rate switch configuration at power-up or reset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BaudSwitchMode {
     /// Hardware switches supply `raw` (`0..=2` locks baud; `>= 3` triggers `CommunicationFault`).
     Hardware(u8),
     /// Software-settable (PGM) mode; baud loads from NV `(3,1,2)` or `DeviceConfig::baud_rate`.
-    Software,
+    Software {
+        /// Raw value reported in `0x03/1/9` (`BaudRate_Switch_Value`).
+        switch_value: u8,
+    },
 }
 
-/// Switch configuration for DeviceNet (`0x03`) Attributes `1..=2` and `6..=9` (Vol. 3 §5-4.2).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Switch configuration for `DeviceNet` (`0x03`) Attributes `1..=2` and `6..=9` (Vol. 3 §5-4.2).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SwitchConfig {
+    /// Hardware or software (PGM) MAC ID switch selection.
     pub mac_switch: MacSwitchMode,
+    /// Hardware or software (PGM) baud rate switch selection.
     pub baud_switch: BaudSwitchMode,
-    /// Raw value reported in `0x03/1/8` (`MACID_Switch_Value`) when `mac_switch` is `Software`.
-    pub mac_switch_raw: u8,
-    /// Raw value reported in `0x03/1/9` (`BaudRate_Switch_Value`) when `baud_switch` is `Software`.
-    pub baud_switch_raw: u8,
 }
 
 impl SwitchConfig {
+    /// Creates a switch configuration from explicit MAC and baud switch modes.
+    #[must_use]
+    pub const fn new(mac_switch: MacSwitchMode, baud_switch: BaudSwitchMode) -> Self {
+        Self {
+            mac_switch,
+            baud_switch,
+        }
+    }
+
     /// Configures hardware-locked MAC and baud switches.
     #[must_use]
     pub const fn hardware(mac_switch: u8, baud_switch: u8) -> Self {
         Self {
             mac_switch: MacSwitchMode::Hardware(mac_switch),
             baud_switch: BaudSwitchMode::Hardware(baud_switch),
-            mac_switch_raw: mac_switch,
-            baud_switch_raw: baud_switch,
         }
     }
 
@@ -134,20 +175,27 @@ impl SwitchConfig {
     #[must_use]
     pub const fn software(mac_switch_raw: u8, baud_switch_raw: u8) -> Self {
         Self {
-            mac_switch: MacSwitchMode::Software,
-            baud_switch: BaudSwitchMode::Software,
-            mac_switch_raw,
-            baud_switch_raw,
+            mac_switch: MacSwitchMode::Software {
+                switch_value: mac_switch_raw,
+            },
+            baud_switch: BaudSwitchMode::Software {
+                switch_value: baud_switch_raw,
+            },
         }
     }
 }
 
 /// Unified static configuration for constructing a [`Device`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceConfig {
+    /// Default MAC ID used when hardware switches are not overridden or in PGM fallback.
     pub mac: MacId,
+    /// Default CAN bus bit rate.
     pub baud_rate: BaudRate,
+    /// CIP Identity Object (`0x01`) product metadata.
     pub identity: Identity,
+    /// Transport mode compiled into this device instance.
     pub mode: DeviceMode,
     /// Optional power-up switch configuration (`None` = hardware-locked to `mac` and `baud_rate`).
     pub switches: Option<SwitchConfig>,
@@ -158,57 +206,67 @@ pub struct DeviceConfig {
 }
 
 impl DeviceConfig {
+    /// Creates a configuration in [`DeviceMode::Local`] with 125 kbps baud and hardware-locked switches.
+    #[must_use]
     pub const fn new(mac: MacId, identity: Identity) -> Self {
         Self {
             mac,
             baud_rate: BaudRate::Baud125k,
             identity,
-            mode: default_device_mode(),
+            mode: DeviceMode::Local,
             switches: None,
             ucmm_body_formats: DEFAULT_UCMM_BODY_FORMATS,
             cos_sample_period_ms: 1,
         }
     }
 
+    /// Creates a configuration in [`DeviceMode::Group2Only`] with 125 kbps baud and hardware-locked switches.
+    #[cfg(feature = "group2-only")]
+    #[must_use]
+    pub const fn group2_only(mac: MacId, identity: Identity) -> Self {
+        Self::new(mac, identity).with_mode(DeviceMode::Group2Only)
+    }
+
+    /// Creates a configuration in [`DeviceMode::Ucmm`] with 125 kbps baud and hardware-locked switches.
+    #[cfg(feature = "ucmm")]
+    #[must_use]
+    pub const fn ucmm(mac: MacId, identity: Identity) -> Self {
+        Self::new(mac, identity).with_mode(DeviceMode::Ucmm)
+    }
+
+    /// Overrides the transport [`DeviceMode`].
+    #[must_use]
     pub const fn with_mode(mut self, mode: DeviceMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Overrides the default [`BaudRate`].
+    #[must_use]
     pub const fn with_baud_rate(mut self, baud_rate: BaudRate) -> Self {
         self.baud_rate = baud_rate;
         self
     }
 
     /// Configures power-up hardware or software (PGM) switch mode (`0x03/1/6..=9`).
+    #[must_use]
     pub const fn with_switches(mut self, switches: SwitchConfig) -> Self {
         self.switches = Some(switches);
         self
     }
 
+    /// Sets the offered UCMM short message-body format bitmask (bits 0..=3).
+    #[must_use]
     pub const fn with_ucmm_body_formats(mut self, mask: u8) -> Self {
         self.ucmm_body_formats = mask;
         self
     }
 
+    /// Sets the Change-of-State sampling period in milliseconds (`0` disables periodic polling).
+    #[must_use]
     pub const fn with_cos_sample_period_ms(mut self, period_ms: u64) -> Self {
         self.cos_sample_period_ms = period_ms;
         self
-    }
-}
-
-const fn default_device_mode() -> DeviceMode {
-    #[cfg(feature = "group2-only")]
-    {
-        DeviceMode::Group2Only
-    }
-    #[cfg(all(not(feature = "group2-only"), feature = "ucmm"))]
-    {
-        DeviceMode::Ucmm
-    }
-    #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
-    {
-        DeviceMode::Local
     }
 }
 
@@ -218,7 +276,7 @@ enum ExplicitPort {
     Unconnected,
     Predefined,
     #[cfg(feature = "ucmm")]
-    Dynamic(u8),
+    Dynamic(MessageBodyFormat),
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -227,7 +285,7 @@ impl ExplicitPort {
         match self {
             Self::Predefined | Self::Unconnected => 0,
             #[cfg(feature = "ucmm")]
-            Self::Dynamic(format) => format,
+            Self::Dynamic(format) => format.as_u8(),
         }
     }
 }
@@ -250,11 +308,15 @@ enum TxSource {
 
 /// Device-produced input and device-consumed output Assembly instances.
 /// Each direction uses its negotiated size to select raw or fragmented I/O.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PollConfig {
+    /// Assembly instance produced by this device (`0` when `input_size == 0`).
     pub input_instance: u16,
+    /// Assembly instance consumed by this device (`0` when `output_size == 0`).
     pub output_instance: u16,
+    /// Byte length of the produced input Assembly image.
     pub input_size: u8,
+    /// Byte length of the consumed output Assembly image.
     pub output_size: u8,
 }
 
@@ -262,11 +324,22 @@ pub struct PollConfig {
 /// The mapping uses the same layouts as dispatch and does not sample or write
 /// process data. Unknown instances and reversed directions must be rejected.
 pub trait PollAssemblyMap: ObjectDictionary {
+    /// Resolves and validates the Poll input/output Assembly pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if either Assembly instance is unknown or has the wrong direction.
     fn poll_config(
         &self,
         input_instance: u16,
         output_instance: u16,
     ) -> Result<PollConfig, CipError>;
+
+    /// Resolves and validates an Assembly pair for a specific [`PredefinedConnection`] type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the connection kind or Assembly pair is not supported.
     fn predefined_config(
         &self,
         _kind: PredefinedConnection,
@@ -298,18 +371,45 @@ impl<B: PollAssemblyMap + devicenet_core::RoutedDictionary, E: devicenet_core::R
     }
 }
 
+struct HardwareSwitches {
+    mac_mode: MacSwitchMode,
+    baud_mode: BaudSwitchMode,
+    mac_value: u8,
+    baud_value: u8,
+    mac_changed: bool,
+    baud_changed: bool,
+    mismatch_fault: bool,
+}
+
+impl HardwareSwitches {
+    const fn hardware_locked(mac: MacId, baud_rate: BaudRate) -> Self {
+        Self {
+            mac_mode: MacSwitchMode::Hardware(mac.get()),
+            baud_mode: BaudSwitchMode::Hardware(baud_rate.as_u8()),
+            mac_value: mac.get(),
+            baud_value: baud_rate.as_u8(),
+            mac_changed: false,
+            baud_changed: false,
+            mismatch_fault: false,
+        }
+    }
+
+    fn has_invalid_hw_value(&self) -> bool {
+        matches!(self.mac_mode, MacSwitchMode::Hardware(v) if v > can_id::MAX_MAC_ID)
+            || matches!(self.baud_mode, BaudSwitchMode::Hardware(v) if v > MAX_BAUD_RATE_RAW)
+    }
+}
+
+/// Synchronous, zero-heap `DeviceNet` server with compile-time buffer capacities.
+///
+/// `EXP_CAP` sets the maximum explicit message body size (`7..=65535` bytes), and
+/// `IO_CAP` sets the maximum I/O assembly image size (`16..=255` bytes).
 pub struct Device<D, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
     mac: MacId,
     default_mac: MacId,
     baud_rate: BaudRate,
     configured_baud_rate: BaudRate,
-    mac_switch_mode: MacSwitchMode,
-    baud_switch_mode: BaudSwitchMode,
-    mac_switch_value: u8,
-    baud_switch_value: u8,
-    mac_switch_changed: bool,
-    baud_switch_changed: bool,
-    switch_mismatch_fault: bool,
+    switches: HardwareSwitches,
     identity: Identity,
     transport: Transport<EXP_CAP, IO_CAP>,
     dictionary: D,
@@ -324,27 +424,42 @@ pub struct Device<D, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usi
     now: u64,
 }
 
+impl<D: fmt::Debug, S, const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug
+    for Device<D, S, EXP_CAP, IO_CAP>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Device")
+            .field("mac", &self.mac)
+            .field("baud_rate", &self.baud_rate)
+            .field("configured_baud_rate", &self.configured_baud_rate)
+            .field("mode", &self.transport.mode())
+            .field("state", &self.network.state())
+            .field("identity", &self.identity)
+            .field("bus_off_counter", &self.bus_off_counter)
+            .field("has_storage", &self.store.is_some())
+            .field("dictionary", &self.dictionary)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
     Device<D, S, EXP_CAP, IO_CAP>
 {
-    /// Constructs a DeviceNet server with compile-time static capacities.
+    /// Constructs a `DeviceNet` server with compile-time static capacities.
+    ///
+    /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
+    #[must_use]
     pub fn new(config: DeviceConfig, dictionary: D) -> Self {
         const {
-            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
-            assert!(IO_CAP >= 16 && IO_CAP <= 255);
+            assert_exp_cap::<EXP_CAP>();
+            assert_io_cap::<IO_CAP>();
         }
         let mut device = Self {
             mac: config.mac,
             default_mac: config.mac,
             baud_rate: config.baud_rate,
             configured_baud_rate: config.baud_rate,
-            mac_switch_mode: MacSwitchMode::Hardware(config.mac.get()),
-            baud_switch_mode: BaudSwitchMode::Hardware(config.baud_rate.as_u8()),
-            mac_switch_value: config.mac.get(),
-            baud_switch_value: config.baud_rate.as_u8(),
-            mac_switch_changed: false,
-            baud_switch_changed: false,
-            switch_mismatch_fault: false,
+            switches: HardwareSwitches::hardware_locked(config.mac, config.baud_rate),
             identity: config.identity,
             transport: Transport::empty(config.mode),
             dictionary,
@@ -364,27 +479,23 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
     /// Initializes a `Device` directly into caller-owned `MaybeUninit` storage
     /// to avoid large stack temporaries on Cortex-M4 targets.
+    ///
+    /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
     pub fn init_in_place(
         slot: &mut MaybeUninit<Self>,
         config: DeviceConfig,
         dictionary: D,
     ) -> &mut Self {
         const {
-            assert!(EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize);
-            assert!(IO_CAP >= 16 && IO_CAP <= 255);
+            assert_exp_cap::<EXP_CAP>();
+            assert_io_cap::<IO_CAP>();
         }
         let device = slot.write(Self {
             mac: config.mac,
             default_mac: config.mac,
             baud_rate: config.baud_rate,
             configured_baud_rate: config.baud_rate,
-            mac_switch_mode: MacSwitchMode::Hardware(config.mac.get()),
-            baud_switch_mode: BaudSwitchMode::Hardware(config.baud_rate.as_u8()),
-            mac_switch_value: config.mac.get(),
-            baud_switch_value: config.baud_rate.as_u8(),
-            mac_switch_changed: false,
-            baud_switch_changed: false,
-            switch_mismatch_fault: false,
+            switches: HardwareSwitches::hardware_locked(config.mac, config.baud_rate),
             identity: config.identity,
             transport: Transport::empty(config.mode),
             dictionary,
@@ -403,21 +514,20 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     fn has_invalid_hw_switch(&self) -> bool {
-        matches!(self.mac_switch_mode, MacSwitchMode::Hardware(v) if v > can_id::MAX_MAC_ID)
-            || matches!(self.baud_switch_mode, BaudSwitchMode::Hardware(v) if v > MAX_BAUD_RATE_RAW)
+        self.switches.has_invalid_hw_value()
     }
 
     fn finish_init(&mut self, config: DeviceConfig) {
         if let Some(sw) = config.switches {
-            self.mac_switch_mode = sw.mac_switch;
-            self.baud_switch_mode = sw.baud_switch;
-            self.mac_switch_value = match sw.mac_switch {
+            self.switches.mac_mode = sw.mac_switch;
+            self.switches.baud_mode = sw.baud_switch;
+            self.switches.mac_value = match sw.mac_switch {
                 MacSwitchMode::Hardware(v) => v,
-                MacSwitchMode::Software => sw.mac_switch_raw,
+                MacSwitchMode::Software { switch_value } => switch_value,
             };
-            self.baud_switch_value = match sw.baud_switch {
+            self.switches.baud_value = match sw.baud_switch {
                 BaudSwitchMode::Hardware(v) => v,
-                BaudSwitchMode::Software => sw.baud_switch_raw,
+                BaudSwitchMode::Software { switch_value } => switch_value,
             };
             if let MacSwitchMode::Hardware(v) = sw.mac_switch
                 && let Some(hw_mac) = MacId::new(v)
@@ -458,6 +568,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
     /// Activates optional nonvolatile attributes after loading their persisted values.
     /// Must be called at most once before the node reaches `Online` or `CommunicationFault`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ObjectStateConflict`] if storage is already bound or the device
+    /// is already `Online`/`CommunicationFault`, [`CipError::StoreOperationFailure`] if
+    /// persisted bytes are malformed, or any error propagated from [`NonvolatileStore::load`].
     pub fn bind_storage(&mut self, mut store: S) -> Result<(), CipError> {
         if self.store.is_some()
             || matches!(
@@ -484,8 +600,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             _ => return Err(CipError::StoreOperationFailure),
         };
         if let Some(raw_mac) = nv_mac {
-            match self.mac_switch_mode {
-                MacSwitchMode::Software => {
+            match self.switches.mac_mode {
+                MacSwitchMode::Software { .. } => {
                     if let Some(nv_mac) = MacId::new(raw_mac) {
                         self.mac = nv_mac;
                         if self.mode() != DeviceMode::Local {
@@ -497,21 +613,21 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     }
                 }
                 MacSwitchMode::Hardware(sw) if sw <= can_id::MAX_MAC_ID && raw_mac != sw => {
-                    self.mac_switch_changed = true;
+                    self.switches.mac_changed = true;
                 }
                 MacSwitchMode::Hardware(_) => {}
             }
         }
         if let Some(raw_baud) = nv_baud {
-            match self.baud_switch_mode {
-                BaudSwitchMode::Software => {
+            match self.switches.baud_mode {
+                BaudSwitchMode::Software { .. } => {
                     if let Some(nv_baud) = BaudRate::from_u8(raw_baud) {
                         self.baud_rate = nv_baud;
                         self.configured_baud_rate = nv_baud;
                     }
                 }
                 BaudSwitchMode::Hardware(sw) if sw <= MAX_BAUD_RATE_RAW && raw_baud != sw => {
-                    self.baud_switch_changed = true;
+                    self.switches.baud_changed = true;
                 }
                 BaudSwitchMode::Hardware(_) => {}
             }
@@ -528,27 +644,27 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// `BaudRate_Switch_Changed` and assert Identity minor unrecoverable fault (`0x0200`)
     /// until reset.
     pub fn update_hardware_switches(&mut self, mac_switch: u8, baud_switch: u8) {
-        if mac_switch != self.mac_switch_value {
-            self.mac_switch_changed = true;
-            self.mac_switch_value = mac_switch;
+        if mac_switch != self.switches.mac_value {
+            self.switches.mac_changed = true;
+            self.switches.mac_value = mac_switch;
         }
-        if matches!(self.mac_switch_mode, MacSwitchMode::Hardware(_)) {
-            self.mac_switch_mode = MacSwitchMode::Hardware(mac_switch);
+        if matches!(self.switches.mac_mode, MacSwitchMode::Hardware(_)) {
+            self.switches.mac_mode = MacSwitchMode::Hardware(mac_switch);
         }
-        if baud_switch != self.baud_switch_value {
-            self.baud_switch_changed = true;
-            self.baud_switch_value = baud_switch;
+        if baud_switch != self.switches.baud_value {
+            self.switches.baud_changed = true;
+            self.switches.baud_value = baud_switch;
         }
-        if matches!(self.baud_switch_mode, BaudSwitchMode::Hardware(_)) {
-            self.baud_switch_mode = BaudSwitchMode::Hardware(baud_switch);
+        if matches!(self.switches.baud_mode, BaudSwitchMode::Hardware(_)) {
+            self.switches.baud_mode = BaudSwitchMode::Hardware(baud_switch);
         }
         let mac_mismatch =
-            matches!(self.mac_switch_mode, MacSwitchMode::Hardware(sw) if sw != self.mac.get());
+            matches!(self.switches.mac_mode, MacSwitchMode::Hardware(sw) if sw != self.mac.get());
         let baud_mismatch = matches!(
-            self.baud_switch_mode,
+            self.switches.baud_mode,
             BaudSwitchMode::Hardware(sw) if sw != self.baud_rate.as_u8()
         );
-        self.switch_mismatch_fault = mac_mismatch || baud_mismatch;
+        self.switches.mismatch_fault = mac_mismatch || baud_mismatch;
     }
 
     /// Returns the configured baud rate that takes effect on the next reset.
@@ -557,44 +673,66 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.configured_baud_rate
     }
 
+    /// Returns `true` if a [`NonvolatileStore`] has been bound to this device.
+    #[must_use]
     pub fn has_storage(&self) -> bool {
         self.store.is_some()
     }
 
+    /// Returns the active node MAC ID.
+    #[must_use]
     pub fn mac(&self) -> MacId {
         self.mac
     }
 
+    /// Returns the active CAN bus bit rate.
+    #[must_use]
     pub fn baud_rate(&self) -> BaudRate {
         self.baud_rate
     }
 
+    /// Returns the device's CIP Identity Object metadata.
+    #[must_use]
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
 
+    /// Returns the current duplicate-MAC / network access state.
+    #[must_use]
     pub fn state(&self) -> NetworkState {
         self.network.state()
     }
 
+    /// Returns the active [`DeviceMode`].
+    #[must_use]
     pub fn mode(&self) -> DeviceMode {
         self.transport.mode()
     }
 
+    /// Returns the saturating CAN bus-off counter (`0x03/1/4`).
+    #[must_use]
     pub fn bus_off_counter(&self) -> u8 {
         self.bus_off_counter
     }
 
+    /// Returns a shared reference to the application object dictionary.
+    #[must_use]
     pub fn dictionary(&self) -> &D {
         &self.dictionary
     }
 
+    /// Returns a mutable reference to the application object dictionary.
     pub fn dictionary_mut(&mut self) -> &mut D {
         &mut self.dictionary
     }
 
     /// Selects the formats offered for new dynamic UCMM connections (Vol. 3 Table 2-7.4).
     /// Bits 0–3 select 8/8, 8/16, 16/16 and 16/8. Default is bit 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] if this instance is not in [`DeviceMode::Ucmm`],
+    /// or a [`CipError`] from UCMM configuration if `mask` is invalid or a connection is open.
     pub fn set_ucmm_body_formats(&mut self, mask: u8) -> Result<(), CipError> {
         #[cfg(feature = "ucmm")]
         if let Transport::Ucmm(u) = &mut self.transport {
@@ -641,7 +779,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         false
     }
 
-    /// Configure a predefined endpoint before it has been allocated.
+    /// Configures a predefined endpoint before it has been allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] when the transport or feature is disabled,
+    /// [`CipError::ObjectStateConflict`] if the predefined set is already owned, or
+    /// [`CipError::InvalidParameter`] if sizes exceed `IO_CAP` or non-zero sizes use instance `0`.
     pub fn configure_predefined(
         &mut self,
         kind: PredefinedConnection,
@@ -655,6 +799,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         Err(CipError::ServiceNotSupported)
     }
 
+    /// Resolves and configures a predefined connection's Assembly pair via [`PollAssemblyMap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`PollAssemblyMap::predefined_config`],
+    /// [`CipError::InvalidParameter`] if returned instances do not match the requested ones,
+    /// or any error from [`Self::configure_predefined`].
     pub fn select_predefined(
         &mut self,
         kind: PredefinedConnection,
@@ -672,11 +823,21 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     /// Binds manually described Poll Assembly Data endpoints before allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`Self::configure_predefined`].
     pub fn configure_poll(&mut self, config: PollConfig) -> Result<(), CipError> {
         self.configure_predefined(PredefinedConnection::Poll, config)
     }
 
     /// Binds an input/output pair with sizes and directions verified by the dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`PollAssemblyMap::poll_config`],
+    /// [`CipError::InvalidParameter`] if instances mismatch, or any error from
+    /// [`Self::configure_poll`].
     pub fn select_poll(&mut self, input_instance: u16, output_instance: u16) -> Result<(), CipError>
     where
         D: PollAssemblyMap,
@@ -691,6 +852,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     /// Binds optional Assembly images on the two COS/cyclic acknowledgement paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] when COS/cyclic is disabled or the device is
+    /// in [`DeviceMode::Local`], [`CipError::ObjectStateConflict`] if owned, or
+    /// [`CipError::InvalidParameter`] if sizes or instance IDs are invalid.
     pub fn configure_ack(&mut self, mapping: PollConfig) -> Result<(), CipError> {
         #[cfg(all(
             any(feature = "group2-only", feature = "ucmm"),
@@ -703,6 +870,15 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         Err(CipError::ServiceNotSupported)
     }
 
+    /// Resolves and binds optional COS/cyclic ACK Assembly images via [`PollAssemblyMap`].
+    ///
+    /// Passing `(0, 0)` clears any previously configured ACK Assembly mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`PollAssemblyMap::predefined_config`],
+    /// [`CipError::InvalidParameter`] on instance mismatch, or any error from
+    /// [`Self::configure_ack`].
     pub fn select_ack(&mut self, input: u16, output: u16) -> Result<(), CipError>
     where
         D: PollAssemblyMap,
@@ -728,6 +904,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     /// Handles a local request without synthesizing CAN ownership or watchdog activity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the addressed class, instance, attribute, service, or
+    /// payload is unsupported or conflicts with active I/O state, or if `output` is too small.
     pub fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
         self.dispatch_request(request, output, false, D::dispatch)
     }
@@ -787,35 +968,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     fn connection_max_instance(&self) -> u16 {
-        #[allow(unused_mut)]
-        let mut max_id = 0u16;
-        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        if let Some(predefined) = self.transport.predefined() {
-            max_id = predefined.instance_stats().0;
-        }
-        #[cfg(feature = "ucmm")]
-        if let Transport::Ucmm(u) = &self.transport
-            && u.ucmm.is_open()
-        {
-            max_id = max_id.max(devicenet_core::UCMM_INSTANCE);
-        }
-        max_id
+        self.transport.connection_instance_stats().0
     }
 
     fn connection_instance_count(&self) -> u16 {
-        #[allow(unused_mut)]
-        let mut count = 0u16;
-        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        if let Some(predefined) = self.transport.predefined() {
-            count += predefined.instance_stats().1;
-        }
-        #[cfg(feature = "ucmm")]
-        if let Transport::Ucmm(u) = &self.transport
-            && u.ucmm.is_open()
-        {
-            count += 1;
-        }
-        count
+        self.transport.connection_instance_stats().1
     }
 
     fn dispatch_request<E: From<CipError>>(
@@ -831,9 +988,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             && request.path.attribute == Some(attr::assembly::DATA)
             && self
                 .io_bindings()
-                .0
+                .entries()
                 .into_iter()
-                .flatten()
+                .filter_map(|(_, pair)| pair)
                 .any(|(_i, o)| o == Some(request.path.instance))
         {
             return Err(CipError::ObjectStateConflict.into());
@@ -860,13 +1017,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     if on_wire {
                         self.pending_reply_action = Some(PendingReplyAction::Reset(kind));
                     } else {
-                        if kind == ResetKind::RestoreDefaults {
-                            if let Some(store) = &mut self.store {
-                                store.clear_all()?;
-                            }
-                            self.restart_on_bus_off = false;
-                        }
-                        self.reset_with(kind);
+                        self.reset_with(kind)?;
                     }
                     return Ok(0);
                 }
@@ -1047,36 +1198,43 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             class_id::DEVICENET,
             class_id::CONNECTION,
         ]);
-        if self.has_ack_handler() {
-            classes[count] = class_id::ACK_HANDLER;
+        if self.has_ack_handler()
+            && let Some(slot) = classes.get_mut(count)
+        {
+            *slot = class_id::ACK_HANDLER;
             count += 1;
         }
-        let dict_count = self.dictionary.class_ids(&mut classes[count..]);
-        let raw_len = (count + dict_count).min(classes.len());
-        for i in 1..raw_len {
-            let key = classes[i];
-            let mut j = i;
-            while j > 0 && classes[j - 1] > key {
-                classes[j] = classes[j - 1];
-                j -= 1;
-            }
-            classes[j] = key;
-        }
+        let tail = classes.get_mut(count..).unwrap_or(&mut []);
+        let dict_count = self.dictionary.class_ids(tail).min(tail.len());
+        let raw_len = count + dict_count;
+        let active = classes
+            .get_mut(..raw_len)
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        active.sort_unstable();
         let mut unique = 0usize;
-        for i in 0..raw_len {
-            if unique == 0 || classes[i] != classes[unique - 1] {
-                classes[unique] = classes[i];
+        let mut prev = None;
+        for &class_id in active.iter() {
+            if prev != Some(class_id) {
                 unique += 1;
+                prev = Some(class_id);
             }
         }
         let total_bytes = 2 + unique * 2;
         let dest = output
             .get_mut(..total_bytes)
             .ok_or(CipError::ReplyDataTooLarge)?;
-        dest[..2].copy_from_slice(&(unique as u16).to_le_bytes());
-        for (idx, class_id) in classes[..unique].iter().enumerate() {
-            let offset = 2 + idx * 2;
-            dest[offset..offset + 2].copy_from_slice(&class_id.to_le_bytes());
+        let (count_slot, body) = dest.split_at_mut(2);
+        let unique_u16 = u16::try_from(unique).map_err(|_| CipError::ReplyDataTooLarge)?;
+        count_slot.copy_from_slice(&unique_u16.to_le_bytes());
+        let mut prev = None;
+        let mut out_iter = body.as_chunks_mut::<2>().0.iter_mut();
+        for &class_id in active.iter() {
+            if prev != Some(class_id)
+                && let Some(chunk) = out_iter.next()
+            {
+                *chunk = class_id.to_le_bytes();
+                prev = Some(class_id);
+            }
         }
         Ok(total_bytes)
     }
@@ -1105,61 +1263,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             return Err(CipError::ServiceNotSupported);
         }
         if request.path == BUS_OFF_INTERRUPT {
-            if request.service == SET {
-                let value = match request.data {
-                    [] => return Err(CipError::NotEnoughData),
-                    [value @ 0..=1] => *value,
-                    [_] => return Err(CipError::InvalidAttributeValue),
-                    _ => return Err(CipError::TooMuchData),
-                };
-                let Some(store) = &mut self.store else {
-                    return Err(CipError::AttributeNotSettable);
-                };
-                store.save(BUS_OFF_INTERRUPT, &[value])?;
-                self.restart_on_bus_off = value == 1;
-                return Ok((0, None));
-            }
-            read_only(request)?;
-            return Ok((
-                write_value(output, &[u8::from(self.restart_on_bus_off)])?,
-                None,
-            ));
+            return self.device_object_boi(request, output);
         }
         match request.path.attribute {
-            Some(attr::devicenet::MAC_ID) => {
-                if request.service == SET {
-                    if !matches!(self.mac_switch_mode, MacSwitchMode::Software) {
-                        return Err(CipError::AttributeNotSettable);
-                    }
-                    let raw = decode_usint(request.data)?;
-                    let new_mac = MacId::new(raw).ok_or(CipError::InvalidAttributeValue)?;
-                    if let Some(store) = &mut self.store {
-                        store.save(DEVICENET_MAC, &[new_mac.get()])?;
-                    }
-                    return Ok((0, Some(PendingReplyAction::ChangeMac(new_mac))));
-                }
-                read_only(request)?;
-                Ok((write_value(output, &[self.mac.get()])?, None))
-            }
-            Some(attr::devicenet::BAUD_RATE) => {
-                if request.service == SET {
-                    if !matches!(self.baud_switch_mode, BaudSwitchMode::Software) {
-                        return Err(CipError::AttributeNotSettable);
-                    }
-                    let raw = decode_usint(request.data)?;
-                    let new_baud = BaudRate::from_u8(raw).ok_or(CipError::InvalidAttributeValue)?;
-                    if let Some(store) = &mut self.store {
-                        store.save(DEVICENET_BAUD, &[new_baud.as_u8()])?;
-                    }
-                    self.configured_baud_rate = new_baud;
-                    return Ok((0, None));
-                }
-                read_only(request)?;
-                Ok((
-                    write_value(output, &[self.configured_baud_rate.as_u8()])?,
-                    None,
-                ))
-            }
+            Some(attr::devicenet::MAC_ID) => self.device_object_mac(request, output),
+            Some(attr::devicenet::BAUD_RATE) => self.device_object_baud(request, output),
             Some(attr::devicenet::BUS_OFF_COUNTER) => {
                 if request.service == SET {
                     let _ = decode_usint(request.data)?;
@@ -1176,27 +1284,97 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             Some(attr::devicenet::MAC_SWITCH_CHANGED) => {
                 read_only(request)?;
                 Ok((
-                    write_value(output, &[u8::from(self.mac_switch_changed)])?,
+                    write_value(output, &[u8::from(self.switches.mac_changed)])?,
                     None,
                 ))
             }
             Some(attr::devicenet::BAUD_SWITCH_CHANGED) => {
                 read_only(request)?;
                 Ok((
-                    write_value(output, &[u8::from(self.baud_switch_changed)])?,
+                    write_value(output, &[u8::from(self.switches.baud_changed)])?,
                     None,
                 ))
             }
             Some(attr::devicenet::MAC_SWITCH_VALUE) => {
                 read_only(request)?;
-                Ok((write_value(output, &[self.mac_switch_value])?, None))
+                Ok((write_value(output, &[self.switches.mac_value])?, None))
             }
             Some(attr::devicenet::BAUD_SWITCH_VALUE) => {
                 read_only(request)?;
-                Ok((write_value(output, &[self.baud_switch_value])?, None))
+                Ok((write_value(output, &[self.switches.baud_value])?, None))
             }
             _ => Err(CipError::AttributeNotSupported),
         }
+    }
+
+    fn device_object_boi(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<(usize, Option<PendingReplyAction>), CipError> {
+        if request.service == SET {
+            let value = match request.data {
+                [] => return Err(CipError::NotEnoughData),
+                [value @ 0..=1] => *value,
+                [_] => return Err(CipError::InvalidAttributeValue),
+                _ => return Err(CipError::TooMuchData),
+            };
+            let Some(store) = &mut self.store else {
+                return Err(CipError::AttributeNotSettable);
+            };
+            store.save(BUS_OFF_INTERRUPT, &[value])?;
+            self.restart_on_bus_off = value == 1;
+            return Ok((0, None));
+        }
+        read_only(request)?;
+        Ok((
+            write_value(output, &[u8::from(self.restart_on_bus_off)])?,
+            None,
+        ))
+    }
+
+    fn device_object_mac(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<(usize, Option<PendingReplyAction>), CipError> {
+        if request.service == SET {
+            if !matches!(self.switches.mac_mode, MacSwitchMode::Software { .. }) {
+                return Err(CipError::AttributeNotSettable);
+            }
+            let raw = decode_usint(request.data)?;
+            let new_mac = MacId::new(raw).ok_or(CipError::InvalidAttributeValue)?;
+            if let Some(store) = &mut self.store {
+                store.save(DEVICENET_MAC, &[new_mac.get()])?;
+            }
+            return Ok((0, Some(PendingReplyAction::ChangeMac(new_mac))));
+        }
+        read_only(request)?;
+        Ok((write_value(output, &[self.mac.get()])?, None))
+    }
+
+    fn device_object_baud(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<(usize, Option<PendingReplyAction>), CipError> {
+        if request.service == SET {
+            if !matches!(self.switches.baud_mode, BaudSwitchMode::Software { .. }) {
+                return Err(CipError::AttributeNotSettable);
+            }
+            let raw = decode_usint(request.data)?;
+            let new_baud = BaudRate::from_u8(raw).ok_or(CipError::InvalidAttributeValue)?;
+            if let Some(store) = &mut self.store {
+                store.save(DEVICENET_BAUD, &[new_baud.as_u8()])?;
+            }
+            self.configured_baud_rate = new_baud;
+            return Ok((0, None));
+        }
+        read_only(request)?;
+        Ok((
+            write_value(output, &[self.configured_baud_rate.as_u8()])?,
+            None,
+        ))
     }
 
     fn connection_object(
@@ -1255,11 +1433,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             }
             let now = self.now;
             let mac = self.mac;
+            let exp_cap = u16::try_from(EXP_CAP).unwrap_or(u16::MAX);
             return self
                 .transport
                 .predefined_mut()
                 .ok_or(CipError::ObjectDoesNotExist)?
-                .dispatch(mac, EXP_CAP as u16, request, output, now);
+                .dispatch(mac, exp_cap, request, output, now);
         }
 
         #[cfg(feature = "ucmm")]
@@ -1275,7 +1454,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     )
                 )
             {
-                return write_value(output, &(EXP_CAP as u16).to_le_bytes());
+                let exp_cap = u16::try_from(EXP_CAP).unwrap_or(u16::MAX);
+                return write_value(output, &exp_cap.to_le_bytes());
             }
             return Ok(len);
         }
@@ -1313,18 +1493,37 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
     /// Power-cycle reset (Identity Reset Type `0`), retaining NV attributes.
     pub fn reset(&mut self) {
-        self.reset_with(ResetKind::PowerCycle);
+        self.apply_reset_state(ResetKind::PowerCycle);
     }
 
     /// Resets the device according to `kind` (`PowerCycle` or `RestoreDefaults`).
-    pub fn reset_with(&mut self, kind: ResetKind) {
+    ///
+    /// For [`ResetKind::RestoreDefaults`], clears bound nonvolatile storage first and
+    /// resets BOI before reinitializing volatile state.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CipError`] returned by [`NonvolatileStore::clear_all`] during a
+    /// [`ResetKind::RestoreDefaults`] reset without mutating device state.
+    pub fn reset_with(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        if kind == ResetKind::RestoreDefaults {
+            if let Some(store) = &mut self.store {
+                store.clear_all()?;
+            }
+            self.restart_on_bus_off = false;
+        }
+        self.apply_reset_state(kind);
+        Ok(())
+    }
+
+    fn apply_reset_state(&mut self, kind: ResetKind) {
         self.clear_connections();
         self.bus_off_counter = 0;
-        self.mac_switch_changed = false;
-        self.baud_switch_changed = false;
-        self.switch_mismatch_fault = false;
+        self.switches.mac_changed = false;
+        self.switches.baud_changed = false;
+        self.switches.mismatch_fault = false;
 
-        let mac_changed = match self.mac_switch_mode {
+        let mac_changed = match self.switches.mac_mode {
             MacSwitchMode::Hardware(sw) => {
                 if let Some(hw_mac) = MacId::new(sw) {
                     let changed = hw_mac != self.mac;
@@ -1334,7 +1533,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     false
                 }
             }
-            MacSwitchMode::Software => {
+            MacSwitchMode::Software { .. } => {
                 if kind == ResetKind::RestoreDefaults {
                     let changed = self.default_mac != self.mac;
                     self.mac = self.default_mac;
@@ -1344,13 +1543,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 }
             }
         };
-        match self.baud_switch_mode {
+        match self.switches.baud_mode {
             BaudSwitchMode::Hardware(sw) => {
                 if let Some(hw_baud) = BaudRate::from_u8(sw) {
                     self.configured_baud_rate = hw_baud;
                 }
             }
-            BaudSwitchMode::Software => {
+            BaudSwitchMode::Software { .. } => {
                 // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.2: software-settable (PGM) baud defaults to 125 kbps on Type 1 Reset.
                 if kind == ResetKind::RestoreDefaults {
                     self.configured_baud_rate = BaudRate::Baud125k;
@@ -1373,13 +1572,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     fn execute_wire_reset(&mut self, kind: ResetKind) {
-        if kind == ResetKind::RestoreDefaults {
-            if let Some(store) = &mut self.store {
-                let _ = store.clear_all();
+        if self.reset_with(kind).is_err() {
+            if kind == ResetKind::RestoreDefaults {
+                self.restart_on_bus_off = false;
             }
-            self.restart_on_bus_off = false;
+            self.apply_reset_state(kind);
         }
-        self.reset_with(kind);
     }
 
     fn apply_mac_change(&mut self, new_mac: MacId) {
@@ -1397,18 +1595,18 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
     fn identity_word(&self) -> u16 {
         let application = (self.dictionary.identity_status() & identity_status::APPLICATION_MASK)
-            | if self.switch_mismatch_fault {
+            | if self.switches.mismatch_fault {
                 identity_status::MINOR_UNRECOVERABLE_FAULT
             } else {
                 0
             };
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         let (owned, io_extended) = self.transport.predefined().map_or(
-            (false, identity_status::EXT_NO_IO as u8),
+            (false, identity_status::EXT_NO_IO),
             PredefinedSet::io_status,
         );
         #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
-        let (owned, io_extended) = (false, identity_status::EXT_NO_IO as u8);
+        let (owned, io_extended) = (false, identity_status::EXT_NO_IO);
         let major_fault_mask =
             identity_status::MAJOR_RECOVERABLE_FAULT | identity_status::MAJOR_UNRECOVERABLE_FAULT;
         let extended = if application & major_fault_mask != 0
@@ -1416,7 +1614,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         {
             identity_status::EXT_MINOR_FAULT
         } else if self.state() == NetworkState::Online {
-            u16::from(io_extended)
+            io_extended
         } else {
             identity_status::EXT_SELF_TESTING
         };
@@ -1431,11 +1629,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     fn confirmed_reply_action(&mut self, frame: &CanFrame) -> bool {
+        const RESET_REPLY: u8 = service::RESET | service::REPLY_BIT;
+        const SET_REPLY: u8 = service::SET_ATTRIBUTE_SINGLE | service::REPLY_BIT;
         let Some(action) = self.pending_reply_action else {
             return false;
         };
-        const RESET_REPLY: u8 = service::RESET | service::REPLY_BIT;
-        const SET_REPLY: u8 = service::SET_ATTRIBUTE_SINGLE | service::REPLY_BIT;
         match action {
             PendingReplyAction::Reset(kind) if matches!(frame.data(), [header, RESET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0) =>
             {
@@ -1452,16 +1650,17 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     /// Pairs a pending frame with the token for its driver completion.
+    #[must_use]
     pub fn pending_transmission(&self) -> Option<(u32, &CanFrame)> {
         self.pending_tx().map(|frame| (self.tx_generation, frame))
     }
 
     /// Ignores completions for work invalidated by reset, bus-off or a prior TX.
-    pub fn complete_transmission(&mut self, token: u32, sent: bool) -> bool {
+    pub fn complete_transmission(&mut self, token: u32, outcome: TxOutcome) -> bool {
         if token != self.tx_generation || self.pending_tx().is_none() {
             return false;
         }
-        self.tx_result(sent);
+        self.tx_result(outcome);
         true
     }
 
@@ -1543,8 +1742,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
     }
 
-    /// Accepts a received frame, or returns `ReceiveBusy` before dispatching its service.
+    /// Accepts a received frame, or returns [`ReceiveBusy`] before dispatching its service.
     /// Driver loopback of local transmissions must be filtered by the adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReceiveBusy`] when the device already holds a pending transmit frame
+    /// that must be drained before accepting a frame requiring a reply.
     pub fn try_on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
         if self.network.receive_duplicate(frame)? {
             if self.state() == NetworkState::CommunicationFault {
@@ -1651,88 +1855,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let management =
             (can_id::UCMM_REQUEST_BASE..=can_id::UCMM_REQUEST_END).contains(&frame.id());
         if management {
-            if header & can_id::MAC_MASK != self.mac.get()
-                || header & fragment::EXPLICIT_FRAG_BIT != 0
-                || service & service::REPLY_BIT != 0
-            {
-                return Ok(());
-            }
-            if self.pending_tx().is_some() {
-                return Err(ReceiveBusy);
-            }
-            let peer = (frame.id() & u16::from(can_id::MAC_MASK)) as u8;
-            let reply_header = (header & fragment::EXPLICIT_XID_BIT) | peer;
-            let reply_id = can_id::UCMM_RESPONSE_BASE | u16::from(self.mac.get());
-
-            if service == service::UCMM_CLOSE
-                && let [low, high] = *args
-            {
-                let instance = u16::from_le_bytes([low, high]);
-                if (connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL)
-                    .contains(&instance)
-                {
-                    let path = ObjectPath {
-                        class: class_id::CONNECTION,
-                        instance,
-                        attribute: None,
-                    };
-                    let result = self
-                        .dispatch(
-                            Request {
-                                path,
-                                service: service::DELETE,
-                                data: &[],
-                            },
-                            &mut [],
-                        )
-                        .map_err(|e| (e.code(), additional_status::NONE));
-                    self.queue_unconnected_reply(
-                        reply_id,
-                        reply_header,
-                        service,
-                        [0; can_id::MAX_DLC],
-                        result,
-                    );
-                    return Ok(());
-                }
-            }
-
-            let multicast = self
-                .transport
-                .predefined()
-                .and_then(PredefinedSet::multicast_consumed_id)
-                == Some(self.group2(can_id::GROUP2_MSG_MULTICAST_CMD));
-            let mut bytes = [0u8; can_id::MAX_DLC];
-            let result = if service == service::UCMM_OPEN
-                && args.len() == 2
-                && args[1] >> can_id::UCMM_GROUP_SHIFT == devicenet_core::ExplicitGroup::Two as u8
-                && multicast
-            {
-                Err((
-                    CipError::ResourceUnavailable.code(),
-                    additional_status::NO_MORE_IDENTIFIERS,
-                ))
-            } else {
-                let before = self.io_bindings();
-                let Transport::Ucmm(u) = &mut self.transport else {
-                    return Ok(());
-                };
-                let was_open = u.ucmm.is_open();
-                let res = u
-                    .ucmm
-                    .management(peer, service, args, self.now, &mut bytes[2..]);
-                if was_open && !u.ucmm.is_open() {
-                    u.ucmm_port.on_connection_closed();
-                    u.predefined.dynamic_parent_closed();
-                }
-                self.bindings_changed(before);
-                if was_open && !self.ucmm_is_open() {
-                    self.synchronize_io();
-                }
-                res
-            };
-            self.queue_unconnected_reply(reply_id, reply_header, service, bytes, result);
-            return Ok(());
+            return self.receive_ucmm_management(frame.id(), header, service, args);
         }
 
         let Transport::Ucmm(u) = &self.transport else {
@@ -1741,7 +1864,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let Some((tx_id, tx_header)) = u.ucmm.connected_route(self.mac, frame, header) else {
             return Ok(());
         };
-        let format = u.ucmm.body_format();
+        let format = u.ucmm.body_format().unwrap_or_default();
         self.receive_connected_explicit(
             ExplicitPort::Dynamic(format),
             frame,
@@ -1752,6 +1875,99 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         )
     }
 
+    #[cfg(feature = "ucmm")]
+    fn receive_ucmm_management(
+        &mut self,
+        frame_id: u16,
+        header: u8,
+        service: u8,
+        args: &[u8],
+    ) -> Result<(), ReceiveBusy> {
+        if header & can_id::MAC_MASK != self.mac.get()
+            || header & fragment::EXPLICIT_FRAG_BIT != 0
+            || service & service::REPLY_BIT != 0
+        {
+            return Ok(());
+        }
+        if self.pending_tx().is_some() {
+            return Err(ReceiveBusy);
+        }
+        let peer = u8::try_from(frame_id & u16::from(can_id::MAC_MASK)).unwrap_or(0);
+        let reply_header = (header & fragment::EXPLICIT_XID_BIT) | peer;
+        let reply_id = can_id::UCMM_RESPONSE_BASE | u16::from(self.mac.get());
+
+        if service == service::UCMM_CLOSE
+            && let [low, high] = *args
+        {
+            let instance = u16::from_le_bytes([low, high]);
+            if (connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL)
+                .contains(&instance)
+            {
+                let path = ObjectPath {
+                    class: class_id::CONNECTION,
+                    instance,
+                    attribute: None,
+                };
+                let result = self
+                    .dispatch(
+                        Request {
+                            path,
+                            service: service::DELETE,
+                            data: &[],
+                        },
+                        &mut [],
+                    )
+                    .map_err(|e| (e.code(), additional_status::NONE));
+                self.queue_unconnected_reply(
+                    reply_id,
+                    reply_header,
+                    service,
+                    [0; can_id::MAX_DLC],
+                    result,
+                );
+                return Ok(());
+            }
+        }
+
+        let multicast = self
+            .transport
+            .predefined()
+            .and_then(PredefinedSet::multicast_consumed_id)
+            == Some(self.group2(can_id::GROUP2_MSG_MULTICAST_CMD));
+        let mut bytes = [0u8; can_id::MAX_DLC];
+        let result = if service == service::UCMM_OPEN
+            && let [_, group_byte] = *args
+            && group_byte >> can_id::UCMM_GROUP_SHIFT == devicenet_core::ExplicitGroup::Two as u8
+            && multicast
+        {
+            Err((
+                CipError::ResourceUnavailable.code(),
+                additional_status::NO_MORE_IDENTIFIERS,
+            ))
+        } else {
+            let before = self.io_bindings();
+            let Transport::Ucmm(u) = &mut self.transport else {
+                return Ok(());
+            };
+            let was_open = u.ucmm.is_open();
+            let res = u
+                .ucmm
+                .management(peer, service, args, self.now, &mut bytes[2..])
+                .map_err(ExplicitError::codes);
+            if was_open && !u.ucmm.is_open() {
+                u.ucmm_port.on_connection_closed();
+                u.predefined.dynamic_parent_closed();
+            }
+            self.bindings_changed(before);
+            if was_open && !self.ucmm_is_open() {
+                self.synchronize_io();
+            }
+            res
+        };
+        self.queue_unconnected_reply(reply_id, reply_header, service, bytes, result);
+        Ok(())
+    }
+
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
     fn receive_connected_explicit(
         &mut self,
@@ -1760,17 +1976,17 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         route: ReplyRoute,
     ) -> Result<(), ReceiveBusy> {
         let bytes = frame.data();
-        let Some(&first) = bytes.first() else {
+        let Some((&first, after_header)) = bytes.split_first() else {
             return Ok(());
         };
-        let Some(&second) = bytes.get(1) else {
+        let Some((&second, args)) = after_header.split_first() else {
             return Ok(());
         };
         let fragmented = first & fragment::EXPLICIT_FRAG_BIT != 0;
         if (!fragmented && second & service::REPLY_BIT != 0)
             || (fragmented
                 && second == 0
-                && bytes.get(2).is_some_and(|s| s & service::REPLY_BIT != 0))
+                && args.first().is_some_and(|s| s & service::REPLY_BIT != 0))
         {
             return Ok(());
         }
@@ -1780,12 +1996,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             if !is_ack && self.pending_tx().is_some() {
                 return Err(ReceiveBusy);
             }
-            let now = self.now;
             let (complete, activity, drop_gt_7f) = {
                 let port = self.port_mut(port_kind).ok_or(ReceiveBusy)?;
                 let complete = port
                     .engine
-                    .receive_fragment(bytes, route.id, route.header, now)?
+                    .receive_fragment(bytes, route.id, route.header)?
                     .is_some();
                 let drop_gt_7f = !is_ack
                     && port
@@ -1822,7 +2037,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             port.pending_dispatch = None;
         }
         self.touch_explicit_port(port_kind);
-        let (&service, args) = bytes[1..].split_first().unwrap_or((&0, &[]));
+        let service = second;
         let mut resp = [0u8; EXP_CAP];
         let len = Self::encode_explicit_reply(
             self.explicit_service(port_kind, service, args, &mut resp[1..]),
@@ -1831,9 +2046,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         );
         if len != 0
             && let Some(port) = self.port_mut(port_kind)
+            && let (Some(dst), Some(src)) = (
+                port.engine.response_buffer().get_mut(..len),
+                resp.get(..len),
+            )
         {
-            port.engine.response_buffer()[..len].copy_from_slice(&resp[..len]);
-            port.engine.finish_response(len, route.id, route.header);
+            dst.copy_from_slice(src);
+            let _ = port.engine.finish_response(len, route.id, route.header);
         }
         self.reconcile_closed_ports();
         Ok(())
@@ -1876,12 +2095,20 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ) -> usize {
         match result {
             Ok(n) => {
-                reply[0] = service | service::REPLY_BIT;
-                n + 1
+                if n < reply.len()
+                    && let Some(first) = reply.first_mut()
+                {
+                    *first = service | service::REPLY_BIT;
+                    return n + 1;
+                }
+                0
             }
             Err((general, additional)) => {
-                reply[..3].copy_from_slice(&[service::ERROR_RESPONSE, general, additional]);
-                3
+                if let Some(slot) = reply.get_mut(..3) {
+                    slot.copy_from_slice(&[service::ERROR_RESPONSE, general, additional]);
+                    return 3;
+                }
+                0
             }
         }
     }
@@ -1899,14 +2126,16 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let len = match result {
             Ok(count) => {
                 bytes[1] = service | service::REPLY_BIT;
-                2 + count
+                2usize.saturating_add(count)
             }
             Err((general, additional)) => {
                 bytes[1..4].copy_from_slice(&[service::ERROR_RESPONSE, general, additional]);
                 4
             }
         };
-        self.reply = CanFrame::new(id, &bytes[..len]).ok();
+        self.reply = bytes
+            .get(..len)
+            .and_then(|slice| CanFrame::new(id, slice).ok());
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -1975,10 +2204,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.dispatch_request(request, output, true, D::dispatch_explicit)
             .map_err(|error| match error {
                 ExplicitError::Standard(error) => self.object_error(request, error),
-                ExplicitError::Detailed {
-                    general,
-                    additional,
-                } => (general.get(), additional),
+                other => other.codes(),
             })
     }
 
@@ -2004,10 +2230,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         };
         if service == service::ALLOCATE_MASTER_SLAVE {
             predefined.allocation_request(body, now, dynamic)?;
-            if out.is_empty() {
-                return Err((CipError::ReplyDataTooLarge.code(), additional_status::NONE));
-            }
-            out[0] = port.format(); // Vol. 3 §3-5.1.3: format of the requesting port.
+            let first = out
+                .first_mut()
+                .ok_or((CipError::ReplyDataTooLarge.code(), additional_status::NONE))?;
+            *first = port.format(); // Vol. 3 §3-5.1.3: format of the requesting port.
             Ok(1)
         } else {
             predefined.release_request(body)?;
@@ -2025,14 +2251,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
     fn bindings_changed(&mut self, before: Bindings) {
         let after = self.io_bindings();
-        let kinds = [
-            PredefinedConnection::Poll,
-            PredefinedConnection::BitStrobe,
-            PredefinedConnection::ChangeOfState,
-            PredefinedConnection::Cyclic,
-            PredefinedConnection::MulticastPoll,
-        ];
-        for ((old, new), kind) in before.0.into_iter().zip(after.0).zip(kinds) {
+        for ((kind, old), (_, new)) in before.entries().into_iter().zip(after.entries()) {
             if old != new
                 && let Some((input, output)) = old
             {
@@ -2042,7 +2261,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 self.dictionary.io_connection_closed(input, output);
             }
         }
-        for (old, new) in before.0.into_iter().zip(after.0) {
+        for ((_, old), (_, new)) in before.entries().into_iter().zip(after.entries()) {
             if old != new
                 && let Some((input, output)) = new
             {
@@ -2060,14 +2279,21 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         if !predefined.instance_present(CONNECTION_INSTANCE_POLL) {
             return Err(CipError::ObjectDoesNotExist);
         }
+        if !predefined.is_poll_owner() {
+            return Err(CipError::AttributeNotSettable);
+        }
         if !predefined.poll_is_configuring() {
             return Err(CipError::ObjectStateConflict);
         }
         let instance = parse_assembly_epath(request.data)?;
-        let producing = request.path.attribute == Some(ATTR_PRODUCED_CONNECTION_PATH);
+        let direction = if request.path.attribute == Some(ATTR_PRODUCED_CONNECTION_PATH) {
+            IoDirection::Produced
+        } else {
+            IoDirection::Consumed
+        };
         let size = self
             .dictionary
-            .resolve_io_assembly_size(instance, producing)?;
+            .resolve_io_assembly_size(instance, direction)?;
         if size > IO_CAP {
             return Err(CipError::InvalidAttributeValue);
         }
@@ -2075,7 +2301,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.transport
             .predefined_mut()
             .ok_or(CipError::ObjectDoesNotExist)?
-            .update_poll_endpoint(producing, instance, size_u8)?;
+            .update_poll_endpoint(direction, instance, size_u8)?;
         Ok(0)
     }
 
@@ -2090,10 +2316,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             let (input, output) = predefined::assembly_pair(mapping);
             let current = self.io_bindings();
             let active = match req.path.instance {
-                connection::INSTANCE_POLL => current.0[0].is_some(),
-                connection::INSTANCE_BIT_STROBE => current.0[1].is_some(),
-                connection::INSTANCE_COS_CYCLIC => current.0[2].is_some() || current.0[3].is_some(),
-                connection::INSTANCE_MULTICAST_POLL => current.0[4].is_some(),
+                connection::INSTANCE_POLL => current.poll.is_some(),
+                connection::INSTANCE_BIT_STROBE => current.bit_strobe.is_some(),
+                connection::INSTANCE_COS_CYCLIC => {
+                    current.cos.is_some() || current.cyclic.is_some()
+                }
+                connection::INSTANCE_MULTICAST_POLL => current.multicast.is_some(),
                 _ => true,
             };
             if !active {
@@ -2124,7 +2352,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 } else {
                     attr::connection::CONSUMED_CONN_PATH
                 };
-                return (err.code(), path_attr as u8);
+                return (
+                    err.code(),
+                    u8::try_from(path_attr).unwrap_or(additional_status::NONE),
+                );
             }
         }
         (err.code(), additional_status::NONE)
@@ -2152,7 +2383,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    fn complete_explicit_port(&mut self, port_kind: ExplicitPort, sent: bool) {
+    fn complete_explicit_port(&mut self, port_kind: ExplicitPort, outcome: TxOutcome) {
+        let sent = outcome == TxOutcome::Sent;
         if sent
             && let Some(frame) = self
                 .port_mut(port_kind)
@@ -2163,7 +2395,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
         let now = self.now;
         let pending_dispatch = if let Some(port) = self.port_mut(port_kind) {
-            port.engine.tx_result(sent, now);
+            port.engine.tx_result(outcome, now);
             if sent {
                 port.pending_dispatch.take()
             } else {
@@ -2178,33 +2410,43 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             let mut resp_buf = [0u8; EXP_CAP];
             let input_len = if let Some(port) = self.port_mut(port_kind) {
                 let (body, _) = port.engine.buffers();
-                let n = body.len();
-                input_buf[..n].copy_from_slice(body);
-                n
+                let n = body.len().min(EXP_CAP);
+                if let (Some(dst), Some(src)) = (input_buf.get_mut(..n), body.get(..n)) {
+                    dst.copy_from_slice(src);
+                    n
+                } else {
+                    0
+                }
             } else {
                 0
             };
-            match input_buf[..input_len].split_first() {
+            match input_buf.get(..input_len).and_then(<[u8]>::split_first) {
                 Some((&service, args)) if service & service::REPLY_BIT == 0 => {
                     let res = self.explicit_service(port_kind, service, args, &mut resp_buf[1..]);
                     let resp_len = Self::encode_explicit_reply(res, service, &mut resp_buf);
                     if resp_len != 0
                         && let Some(port) = self.port_mut(port_kind)
+                        && let (Some(dst), Some(src)) = (
+                            port.engine.response_buffer().get_mut(..resp_len),
+                            resp_buf.get(..resp_len),
+                        )
                     {
-                        port.engine.response_buffer()[..resp_len]
-                            .copy_from_slice(&resp_buf[..resp_len]);
-                        port.engine
+                        dst.copy_from_slice(src);
+                        let _ = port
+                            .engine
                             .finish_response(resp_len, route.id, route.header);
                     }
                 }
                 None => {
-                    if let Some(port) = self.port_mut(port_kind) {
-                        port.engine.response_buffer()[..3].copy_from_slice(&[
+                    if let Some(port) = self.port_mut(port_kind)
+                        && let Some(dst) = port.engine.response_buffer().get_mut(..3)
+                    {
+                        dst.copy_from_slice(&[
                             service::ERROR_RESPONSE,
                             CipError::NotEnoughData.code(),
                             additional_status::NONE,
                         ]);
-                        port.engine.finish_response(3, route.id, route.header);
+                        let _ = port.engine.finish_response(3, route.id, route.header);
                     }
                 }
                 _ => {}
@@ -2253,10 +2495,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.head_tx.and_then(|src| self.source_frame(src))
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         let Some(head) = self.head_tx else {
             return;
         };
+        let sent = outcome == TxOutcome::Sent;
         if sent
             && head == TxSource::Reply
             && let Some(response) = self.reply
@@ -2280,18 +2523,18 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             }
             TxSource::Predefined => {
                 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-                self.complete_explicit_port(ExplicitPort::Predefined, sent);
+                self.complete_explicit_port(ExplicitPort::Predefined, outcome);
             }
             #[cfg(feature = "ucmm")]
             TxSource::Ucmm => {
                 let format = match &self.transport {
-                    Transport::Ucmm(u) => u.ucmm.body_format(),
-                    _ => 0,
+                    Transport::Ucmm(u) => u.ucmm.body_format().unwrap_or_default(),
+                    _ => MessageBodyFormat::default(),
                 };
-                self.complete_explicit_port(ExplicitPort::Dynamic(format), sent);
+                self.complete_explicit_port(ExplicitPort::Dynamic(format), outcome);
             }
             TxSource::Network => {
-                self.network.tx_result(sent);
+                self.network.tx_result(outcome);
             }
             TxSource::Producer => {
                 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -2299,7 +2542,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     let mac = self.mac;
                     let now = self.now;
                     if let Some(predefined) = self.transport.predefined_mut() {
-                        predefined.producer_sent(sent, now, &mut self.dictionary);
+                        predefined.producer_sent(outcome, now, &mut self.dictionary);
                         predefined.synchronize_io(mac, now, &mut self.dictionary);
                     }
                 }
@@ -2313,15 +2556,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     for Device<D, S, EXP_CAP, IO_CAP>
 {
     fn pending_transmission(&self) -> Option<(u32, &CanFrame)> {
-        self.pending_tx().map(|frame| (self.tx_generation, frame))
+        Self::pending_transmission(self)
     }
 
-    fn complete_transmission(&mut self, token: u32, sent: bool) -> bool {
-        if token != self.tx_generation || self.pending_tx().is_none() {
-            return false;
-        }
-        self.tx_result(sent);
-        true
+    fn complete_transmission(&mut self, token: u32, outcome: TxOutcome) -> bool {
+        Self::complete_transmission(self, token, outcome)
     }
 }
 
@@ -2599,9 +2838,9 @@ mod tests {
         .unwrap();
 
         // Bring online.
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(1_000);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(2_000);
         assert_eq!(dev.state(), NetworkState::Online);
         // bind_storage while Online fails.
@@ -2614,13 +2853,13 @@ mod tests {
         dev.on_frame(&CanFrame::new(0x781, &[0x05, 0x4b, 0x00, 0x30]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x01, 0xcb, 0, 0, 6, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Allocate Predefined Explicit + Poll (0x03) over UCMM Instance 6!
         dev.on_frame(&CanFrame::new(0x601, &[0x05, 0x4b, 0x03, 0x01, 0x03, 0x01]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x01, 0xcb, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Check Class 0x05 Attrs 7/8 report EXP_CAP (64) consistently on-wire & locally.
         let mut out = [0u8; 4];
@@ -2635,29 +2874,29 @@ mod tests {
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0x00, 0x0e, 0x30, 0x01, 0x01]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc0, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Now Port 1 is mid-reception (`receiving() == true`). Send a complete request on Port 6!
         dev.on_frame(&CanFrame::new(0x601, &[0x05, 0x0e, 0x05, 0x06, 0x07]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x01, 0x8e, 64, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Finish Port 1's fragmented request; Port 1 returns fragmented 11-byte response!
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0x81]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc1, 0]); // Final ACK
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(
             dev.pending_tx().unwrap().data(),
             &[0x81, 0x00, 0x8e, 1, 2, 3, 4, 5]
         );
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         // While Port 1 is transmitting (awaiting peer ACK), Port 6 can still start a fragmented request!
         dev.on_frame(&CanFrame::new(0x601, &[0x85, 0x00, 0x0e, 0x02, 0x01, 0x01]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc0, 0]); // ACK 0 on Port 6, NOT 0x02/0xff!
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Complete Port 1 ACK -> sends second fragment of Port 1 response.
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0xc0, 0]).unwrap())
@@ -2666,7 +2905,7 @@ mod tests {
             dev.pending_tx().unwrap().data(),
             &[0x81, 0x81, 6, 7, 8, 9, 10]
         );
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0xc1, 0]).unwrap())
             .unwrap();
 
@@ -2674,22 +2913,22 @@ mod tests {
         dev.on_frame(&CanFrame::new(0x601, &[0x85, 0x81]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc1, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         // Object_list: count + 6 or 7 classes = 14 or 16 bytes -> fragmented!
         assert_eq!(dev.pending_tx().unwrap().data()[1], 0x00);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x601, &[0x85, 0xc0, 0]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         if dev.pending_tx().is_some() {
-            dev.tx_result(true);
+            dev.tx_result(TxOutcome::Sent);
         }
         dev.on_frame(&CanFrame::new(0x601, &[0x85, 0xc1, 0]).unwrap())
             .unwrap();
         if let Some(frame) = dev.pending_tx()
             && frame.data()[1] & 0xc0 == 0x80
         {
-            dev.tx_result(true);
+            dev.tx_result(TxOutcome::Sent);
             dev.on_frame(&CanFrame::new(0x601, &[0x85, 0xc2, 0]).unwrap())
                 .unwrap();
         }
@@ -2698,10 +2937,10 @@ mod tests {
         // Set Poll EPR and verify Vol. 3 §3-11.2 0-byte Poll Idle stays Idle (Extended Status 7)!
         dev.on_frame(&CanFrame::new(0x42c, &[0x01, 0x10, 0x05, 0x02, 0x09, 0x00, 0x00]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x42d, &[]).unwrap()).unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0xaa, 0x55]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(dev.identity_word() & 0x00f0, 0x0070); // Idle (7)
 
         // Identity Reset Type 1 (RestoreDefaults) clears NV after confirmed 0x85 TX!
@@ -2710,7 +2949,7 @@ mod tests {
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x01, 0x85]);
         // Before TX confirmation, still Online and BOI still true.
         assert_eq!(dev.state(), NetworkState::Online);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(dev.state(), NetworkState::Checking);
         assert_eq!(
             dev.dictionary().last_reset,
@@ -2762,26 +3001,26 @@ mod tests {
             },
         )
         .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(1_000);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(2_000);
         assert_eq!(dev.state(), NetworkState::Online);
 
         // Allocate Explicit + Bit-Strobe (0x05) from MAC 1, then set Bit-Strobe EPR = 0.
         dev.on_frame(&CanFrame::new(0x44e, &[1, 0x4b, 3, 1, 5, 1]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x44c, &[1, 0x10, 5, 3, 9, 0, 0]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Trigger valid 8-byte Bit-Strobe run frame -> queues 0x389 reply.
         let run = CanFrame::new(0x408, &[0, 2, 0, 0, 0, 0, 0, 0]).unwrap();
         dev.on_frame(&run).unwrap();
         let expected_reply = CanFrame::new(0x389, &[0xa5, 0xa5]).unwrap();
         assert_eq!(dev.pending_tx(), Some(&expected_reply));
-        dev.tx_result(false);
+        dev.tx_result(TxOutcome::Retry);
 
         // Invalid-length (7-byte) Bit-Strobe frame returns Ok(()) but MUST NOT clobber pending reply!
         dev.on_frame(&CanFrame::new(0x408, &[9; 7]).unwrap())
@@ -2900,13 +3139,14 @@ mod tests {
                         out[..2].copy_from_slice(&[1, 2]);
                         Ok(2)
                     }
-                    (SET, 4, 2, Some(3)) => Err(CipError::AttributeNotSettable),
+                    (SET, 4, 2, Some(3)) | (SET, 4, 7, Some(4)) => {
+                        Err(CipError::AttributeNotSettable)
+                    }
                     (SET, 4, 7, Some(3)) => {
                         self.writes += 1;
                         Ok(0)
                     }
                     (GET, 4, 7, Some(4)) => write_value(out, &2u16.to_le_bytes()),
-                    (SET, 4, 7, Some(4)) => Err(CipError::AttributeNotSettable),
                     (GET | SET, 4, 7, Some(_)) => Err(CipError::AttributeNotSupported),
                     _ => Err(CipError::PathDestinationUnknown),
                 }
@@ -2924,19 +3164,19 @@ mod tests {
             output_size: 2,
         })
         .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(1_000);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(2_000);
         assert_eq!(dev.state(), NetworkState::Online);
 
         // Allocate Poll + Explicit (0x03) from MAC 1, then establish Poll with EPR=100.
         dev.on_frame(&CanFrame::new(0x42e, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x42c, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Active Output Assembly 7 SET attr 3 -> ObjectStateConflict (0x0C),
         // while SET attr 4 -> AttributeNotSettable (0x0E) and SET attr 99 -> AttributeNotSupported (0x14).
@@ -3054,20 +3294,20 @@ mod tests {
         assert_eq!(out[0], 3);
 
         // Bring online on default PGM MAC 63 and allocate Group 2 Explicit from MAC 1.
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(1_000);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(2_000);
         assert_eq!(dev.state(), NetworkState::Online);
         dev.on_frame(&CanFrame::new(0x400 | (63 << 3) | 6, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Invalid MAC > 63 rejected with 0x09.
         dev.on_frame(&CanFrame::new(0x400 | (63 << 3) | 4, &[1, 0x10, 3, 1, 1, 64]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[1, 0x94, 0x09, 0xff]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Valid PGM SET 0x03/1/1 = 12 sends 0x90 on old MAC 63 BEFORE adopting MAC 12 and DupMAC Checking.
         dev.on_frame(&CanFrame::new(0x400 | (63 << 3) | 4, &[1, 0x10, 3, 1, 1, 12]).unwrap())
@@ -3077,31 +3317,31 @@ mod tests {
         assert_eq!(reply.data(), &[1, 0x90]);
         assert_eq!(dev.mac().get(), 63);
         assert_eq!(dev.state(), NetworkState::Online);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(dev.mac().get(), 12);
         assert_eq!(dev.state(), NetworkState::Checking);
         assert_eq!(dev.pending_tx().unwrap().id(), 0x407 | (12 << 3));
 
         // Bring online at MAC 12, allocate, set Baud=500k (2), verify immediate GET and deferred bus baud.
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(3_000);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(4_000);
         assert_eq!(dev.state(), NetworkState::Online);
         dev.on_frame(&CanFrame::new(0x400 | (12 << 3) | 6, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x400 | (12 << 3) | 4, &[1, 0x10, 3, 1, 2, 2]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[1, 0x90]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
         assert_eq!(dev.pending_baud_rate(), BaudRate::Baud500k);
         assert_eq!(dev.dispatch(get_req(3, 1, 2), &mut out), Ok(1));
         assert_eq!(out[0], 2);
 
         // Reset Type 0 applies pending baud rate and retains NV MAC 12.
-        dev.reset_with(ResetKind::PowerCycle);
+        dev.reset_with(ResetKind::PowerCycle).unwrap();
         assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
         assert_eq!(dev.mac().get(), 12);
 
@@ -3113,15 +3353,12 @@ mod tests {
 
         // Even when a PGM-baud device boots with a non-125k fallback baud (e.g. 500k),
         // Reset Type 1 must still restore 125k per Vol. 3 §5-4.2.2.
-        let cfg_500k = DeviceConfig::new(MacId::new(2).unwrap(), test_identity())
-            .with_mode(DeviceMode::Group2Only)
+        let cfg_500k = DeviceConfig::group2_only(MacId::new(2).unwrap(), test_identity())
             .with_baud_rate(BaudRate::Baud500k)
-            .with_switches(SwitchConfig {
-                mac_switch: MacSwitchMode::Hardware(2),
-                baud_switch: BaudSwitchMode::Software,
-                mac_switch_raw: 2,
-                baud_switch_raw: 3,
-            });
+            .with_switches(SwitchConfig::new(
+                MacSwitchMode::Hardware(2),
+                BaudSwitchMode::Software { switch_value: 3 },
+            ));
         let mut dev_500k: Device<_, NoStorage, 64, 16> =
             Device::new(cfg_500k, StaticDictionary::new());
         assert_eq!(dev_500k.baud_rate(), BaudRate::Baud500k);
@@ -3191,22 +3428,22 @@ mod tests {
             test_config(DeviceMode::Group2Only),
             FragApp { last_set: [0; 4] },
         );
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(1_000);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_time(2_000);
         assert_eq!(dev.state(), NetworkState::Online);
 
         // Allocate Group 2 Explicit from MAC 1 (self.mac == 5 -> request 0x42C, alloc 0x42E).
         dev.on_frame(&CanFrame::new(0x42e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
             .unwrap();
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // 2-byte frag 0 ([0x81, 0x00]) -> ACK 0 sent (service byte unknown yet).
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0x00]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc0, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
 
         // Frag 1 carries service 0x80 (> 0x7F): suppress ACK 1, reset engine, emit 0 frames.
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0x41, 0x80, 0x01, 0x01]).unwrap())
@@ -3220,13 +3457,185 @@ mod tests {
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0x00, 0x10, 0x64, 1, 3, 0xa0, 0xa1]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc0, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         dev.on_frame(&CanFrame::new(0x42c, &[0x81, 0x81, 0xa2, 0xa3]).unwrap())
             .unwrap();
         assert_eq!(dev.pending_tx().unwrap().data(), &[0x81, 0xc1, 0]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(dev.pending_tx().unwrap().data(), &[1, 0x90]);
-        dev.tx_result(true);
+        dev.tx_result(TxOutcome::Sent);
         assert_eq!(dev.dictionary().last_set, [0xa0, 0xa1, 0xa2, 0xa3]);
+    }
+
+    #[test]
+    fn write_object_list_clamps_huge_class_ids_count_and_dedups_sorted() {
+        struct HugeClassList;
+        impl ObjectDictionary for HugeClassList {
+            fn class_ids(&self, out: &mut [u16]) -> usize {
+                out.fill(0x01);
+                if out.len() >= 3 {
+                    out[0] = 0x30;
+                    out[1] = 0x04;
+                    out[2] = 0x02;
+                }
+                usize::MAX
+            }
+            fn dispatch(&mut self, _req: Request<'_>, _out: &mut [u8]) -> Result<usize, CipError> {
+                Err(CipError::ObjectDoesNotExist)
+            }
+        }
+
+        let mut dev: Device<_> = Device::new(test_config(DeviceMode::Local), HugeClassList);
+        let mut out = [0u8; 32];
+        let len = dev.dispatch(get_req(2, 1, 1), &mut out).unwrap();
+        let count = usize::from(u16::from_le_bytes([out[0], out[1]]));
+        assert_eq!(len, 2 + count * 2);
+        let expected = [0x01u16, 0x02, 0x03, 0x04, 0x05, 0x30];
+        assert_eq!(count, expected.len());
+        for (idx, &cls) in expected.iter().enumerate() {
+            assert_eq!(
+                u16::from_le_bytes([out[2 + idx * 2], out[3 + idx * 2]]),
+                cls
+            );
+        }
+    }
+
+    #[cfg(all(feature = "group2-only", feature = "poll", feature = "cos"))]
+    #[test]
+    fn set_poll_connection_path_rejected_when_instance2_owned_by_event_companion() {
+        struct PathApp;
+        impl ObjectDictionary for PathApp {
+            fn supports_io_path_config(&self) -> bool {
+                true
+            }
+            fn resolve_io_assembly_size(
+                &self,
+                instance: u16,
+                _direction: IoDirection,
+            ) -> Result<usize, CipError> {
+                if matches!(instance, 2 | 7 | 8) {
+                    Ok(2)
+                } else {
+                    Err(CipError::InvalidAttributeValue)
+                }
+            }
+            fn dispatch(&mut self, _req: Request<'_>, _out: &mut [u8]) -> Result<usize, CipError> {
+                Err(CipError::ObjectDoesNotExist)
+            }
+        }
+
+        let mut dev =
+            Device::<PathApp, NoStorage, 64, 16>::new(test_config(DeviceMode::Group2Only), PathApp);
+        let initial_poll = PollConfig {
+            input_instance: 2,
+            output_instance: 7,
+            input_size: 2,
+            output_size: 2,
+        };
+        dev.configure_poll(initial_poll).unwrap();
+        dev.configure_predefined(PredefinedConnection::ChangeOfState, initial_poll)
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(1_000);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(2_000);
+        assert_eq!(dev.state(), NetworkState::Online);
+
+        // Allocate Explicit + COS (0x11): Instance 2 is created as EventCompanion in Configuring.
+        dev.on_frame(&CanFrame::new(0x42e, &[1, 0x4b, 3, 1, 0x11, 1]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+
+        let epath_inst8 = [0x20, 0x04, 0x24, 0x08, 0x30, 0x03];
+        for attr in [ATTR_PRODUCED_CONNECTION_PATH, ATTR_CONSUMED_CONNECTION_PATH] {
+            let req = Request {
+                service: SET,
+                path: ObjectPath {
+                    class: class_id::CONNECTION,
+                    instance: CONNECTION_INSTANCE_POLL,
+                    attribute: Some(attr),
+                },
+                data: &epath_inst8,
+            };
+            assert_eq!(
+                dev.dispatch(req, &mut []),
+                Err(CipError::AttributeNotSettable)
+            );
+        }
+
+        // Release COS and allocate Poll (0x02): original poll_config (2 / 7) must be intact.
+        dev.on_frame(&CanFrame::new(0x42c, &[1, 0x4c, 3, 1, 0x10]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_frame(&CanFrame::new(0x42c, &[1, 0x4b, 3, 1, 0x02, 1]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        let mut out = [0u8; 8];
+        assert_eq!(dev.dispatch(get_req(5, 2, 14), &mut out), Ok(6));
+        assert_eq!(&out[..6], &[0x20, 0x04, 0x24, 0x02, 0x30, 0x03]);
+        assert_eq!(dev.dispatch(get_req(5, 2, 16), &mut out), Ok(6));
+        assert_eq!(&out[..6], &[0x20, 0x04, 0x24, 0x07, 0x30, 0x03]);
+    }
+
+    #[test]
+    fn reset_with_restore_defaults_clears_nv_and_boi_and_propagates_error() {
+        struct ToggleStore {
+            boi: Option<u8>,
+            clears: u32,
+            fail_clear: bool,
+        }
+        impl NonvolatileStore for ToggleStore {
+            fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+                if key == BUS_OFF_INTERRUPT {
+                    return Ok(self.boi.map(|v| {
+                        out[0] = v;
+                        1
+                    }));
+                }
+                Ok(None)
+            }
+            fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+                if key == BUS_OFF_INTERRUPT {
+                    self.boi = Some(data[0]);
+                }
+                Ok(())
+            }
+            fn clear_all(&mut self) -> Result<(), CipError> {
+                if self.fail_clear {
+                    return Err(CipError::StoreOperationFailure);
+                }
+                self.boi = None;
+                self.clears += 1;
+                Ok(())
+            }
+        }
+
+        let mut dev: Device<_, ToggleStore> =
+            Device::new(test_config(DeviceMode::Local), StaticDictionary::new());
+        dev.bind_storage(ToggleStore {
+            boi: Some(1),
+            clears: 0,
+            fail_clear: true,
+        })
+        .unwrap();
+
+        let mut out = [0u8; 4];
+        assert_eq!(dev.dispatch(get_req(3, 1, 3), &mut out), Ok(1));
+        assert_eq!(out[0], 1);
+
+        // Failing clear_all() propagates error and leaves BOI intact.
+        assert_eq!(
+            dev.reset_with(ResetKind::RestoreDefaults),
+            Err(CipError::StoreOperationFailure)
+        );
+        assert_eq!(dev.dispatch(get_req(3, 1, 3), &mut out), Ok(1));
+        assert_eq!(out[0], 1);
+
+        // Succeeding clear_all() clears NV and resets BOI to 0.
+        dev.store.as_mut().unwrap().fail_clear = false;
+        assert_eq!(dev.reset_with(ResetKind::RestoreDefaults), Ok(()));
+        assert_eq!(dev.store.as_ref().unwrap().clears, 1);
+        assert_eq!(dev.dispatch(get_req(3, 1, 3), &mut out), Ok(1));
+        assert_eq!(out[0], 0);
     }
 }

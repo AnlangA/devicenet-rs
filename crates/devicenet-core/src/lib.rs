@@ -14,9 +14,13 @@ pub mod objects;
 pub mod protocol;
 mod ucmm;
 
-pub use can::{BaudRate, CanFrame, FrameError, MacId, Node, ReceiveBusy, TaggedNode};
+pub use can::{
+    BaudRate, CanFrame, FrameError, InvalidBaudRate, InvalidMacId, MacId, Node, ReceiveBusy,
+    TaggedNode, TxOutcome,
+};
 pub use cip::{
-    CipClass, CipError, ExplicitError, ObjectDictionary, ObjectPath, Request, ResetKind,
+    CipClass, CipError, ExplicitError, InvalidResetKind, IoDirection, ObjectDictionary, ObjectPath,
+    Request, ResetKind,
 };
 pub use dictionary::{
     DeclaredDictionary, DuplicateClass, ExtendedDictionary, RoutedDictionary, StaticDictionary,

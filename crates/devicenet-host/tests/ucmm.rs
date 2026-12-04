@@ -1,4 +1,6 @@
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectPath, Request, StaticDictionary};
+use devicenet_core::{
+    CanFrame, CipError, MacId, Node, ObjectPath, Request, StaticDictionary, TxOutcome,
+};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NetworkState};
 use devicenet_host::{ClientError, ClientResponse, UcmmClient, UcmmState};
 
@@ -27,7 +29,7 @@ fn group_one_and_two_open_use_distinct_identifiers_and_reply_before_reset() {
             StaticDictionary::new(),
         );
         for deadline in [1_000, 2_000] {
-            peer.tx_result(true);
+            peer.tx_result(TxOutcome::Sent);
             peer.on_time(deadline);
         }
         let mut host = UcmmClient::<64>::open_in_group(mac(3), mac(12), group, source).unwrap();
@@ -66,7 +68,7 @@ fn group_one_and_two_open_use_distinct_identifiers_and_reply_before_reset() {
         .unwrap();
         transmit(&mut host, &mut peer);
         assert_eq!(peer.state(), NetworkState::Online);
-        peer.tx_result(false);
+        peer.tx_result(TxOutcome::Retry);
         assert_eq!(peer.pending_tx().unwrap().data()[1], 0x85);
         transmit(&mut peer, &mut host);
         assert_eq!(peer.state(), NetworkState::Checking);
@@ -94,7 +96,7 @@ fn transmit(source: &mut impl Node, receiver: &mut impl Node) -> CanFrame {
     let frame = *source
         .pending_tx()
         .expect("expected a pending CAN transmission");
-    source.tx_result(true);
+    source.tx_result(TxOutcome::Sent);
     receiver.on_frame(&frame).unwrap();
     frame
 }
@@ -118,7 +120,7 @@ fn negotiates_uses_and_closes_the_dynamic_connection_with_a_device() {
         StaticDictionary::new(),
     );
     for deadline in [1_000, 2_000] {
-        peer.tx_result(true);
+        peer.tx_result(TxOutcome::Sent);
         peer.on_time(deadline);
     }
     assert_eq!(peer.state(), NetworkState::Online);
@@ -203,7 +205,7 @@ fn wrong_endpoint_is_ignored_and_a_matched_open_error_is_reported() {
     // DeviceNet Vol. 3 Ed. 1.16 §§2-7.1.1, 2-7.2.7.
     let mut host = UcmmClient::<64>::open(mac(3), mac(12), 3).unwrap();
     let header = 3 | (host.pending_tx().unwrap().data()[0] & 0x40);
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     let mut buf = [0u8; 64];
     for (id, address) in [(0x74d, header), (0x74c, header ^ 0x40), (0x74c, header ^ 1)] {
         host.on_frame(&CanFrame::new(id, &[address, 0x94, 0x02, 0x02]).unwrap())
@@ -227,18 +229,18 @@ fn explicit_response_deadline_starts_after_a_successful_transmission() {
     // DeviceNet Vol. 3 Ed. 1.16 §2-10.1: a failed send is still pending.
     let mut host = UcmmClient::<64>::open(mac(3), mac(12), 2).unwrap();
     let header = 3 | (host.pending_tx().unwrap().data()[0] & 0x40);
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     host.on_frame(&CanFrame::new(0x74c, &[header, 0xcb, 0, 1, 6, 0]).unwrap())
         .unwrap();
     let mut buf = [0u8; 64];
     host.take_result(&mut buf).unwrap().unwrap();
     host.explicit(attribute(0x10, 5, 6, 9, &[0x30, 0])).unwrap();
     let write = host.pending_tx().copied();
-    host.tx_result(false);
+    host.tx_result(TxOutcome::Retry);
     host.on_time(10_000);
     assert_eq!(host.pending_tx().copied(), write);
     assert!(host.next_deadline().is_none());
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     let deadline = host.next_deadline().unwrap();
     assert!(deadline > 10_000);
     host.on_time(deadline);
@@ -252,7 +254,7 @@ fn negotiated_server_source_id_and_body_format_drive_connected_routing() {
     // DeviceNet Vol. 3 Ed. 1.16 §§2-7.2.2 and 2-7.3.1.
     let mut host = UcmmClient::<64>::open(mac(3), mac(12), 2).unwrap();
     let header = 3 | (host.pending_tx().unwrap().data()[0] & 0x40);
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     let opened = CanFrame::new(0x74c, &[header, 0xcb, 2, 4, 0x89, 0x01]).unwrap();
     host.on_frame(&opened).unwrap();
     let mut buf = [0u8; 64];
@@ -272,7 +274,7 @@ fn negotiated_server_source_id_and_body_format_drive_connected_routing() {
     assert_eq!(read.id(), 0x683);
     assert_eq!(read.data()[0] & 0x3f, 12);
     assert_eq!(&read.data()[1..], [0x0e, 0x01, 0x12, 0x01, 0x01, 3]);
-    host.tx_result(true);
+    host.tx_result(TxOutcome::Sent);
     let data = [3 | (read.data()[0] & 0x40), 0x8e, 11];
     host.on_frame(&CanFrame::new(0x60c, &data).unwrap())
         .unwrap();
@@ -321,17 +323,17 @@ fn ucmm_client_exchanges_fragmented_explicit_requests_and_responses_with_device(
         Echo20,
     );
     for deadline in [1_000, 2_000] {
-        peer.tx_result(true);
+        peer.tx_result(TxOutcome::Sent);
         peer.on_time(deadline);
     }
     let mut host = UcmmClient::<64>::open(mac(3), mac(12), 0).unwrap();
     for _ in 0..8 {
         if let Some(f) = host.pending_tx().copied() {
-            host.tx_result(true);
+            host.tx_result(TxOutcome::Sent);
             peer.on_frame(&f).unwrap();
         }
         if let Some(f) = peer.pending_tx().copied() {
-            peer.tx_result(true);
+            peer.tx_result(TxOutcome::Sent);
             host.on_frame(&f).unwrap();
         }
     }
@@ -352,12 +354,12 @@ fn ucmm_client_exchanges_fragmented_explicit_requests_and_responses_with_device(
     for _ in 0..32 {
         let mut progress = false;
         if let Some(f) = host.pending_tx().copied() {
-            host.tx_result(true);
+            host.tx_result(TxOutcome::Sent);
             peer.on_frame(&f).unwrap();
             progress = true;
         }
         if let Some(f) = peer.pending_tx().copied() {
-            peer.tx_result(true);
+            peer.tx_result(TxOutcome::Sent);
             host.on_frame(&f).unwrap();
             progress = true;
         }

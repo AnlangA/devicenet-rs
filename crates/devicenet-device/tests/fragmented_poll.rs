@@ -1,7 +1,9 @@
 #![cfg(all(feature = "poll", feature = "group2-only"))]
 //! DeviceNet Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-11.1/2.
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request};
+use devicenet_core::{
+    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome,
+};
 use devicenet_device::{Device, DeviceConfig, Identity, NoStorage, PollConfig, ReceiveBusy};
 
 #[derive(Default)]
@@ -41,7 +43,7 @@ fn frame(id: u16, data: &[u8]) -> CanFrame {
 
 fn online(input_size: u8, output_size: u8) -> Device<Process> {
     let mut device = Device::new(
-        DeviceConfig::new(
+        DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
             Identity {
                 vendor_id: 1,
@@ -62,9 +64,9 @@ fn online(input_size: u8, output_size: u8) -> Device<Process> {
             output_size,
         })
         .unwrap();
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(1_000);
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_time(2_000);
     exchange(&mut device, 0x416, &[1, 0x4b, 3, 1, 3, 1], &[1, 0xcb, 0]);
     exchange(
@@ -79,7 +81,7 @@ fn online(input_size: u8, output_size: u8) -> Device<Process> {
 fn exchange(device: &mut Device<Process>, id: u16, data: &[u8], expected: &[u8]) {
     device.on_frame(&frame(id, data)).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x413, expected)));
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
 }
 
 #[test]
@@ -105,7 +107,7 @@ fn fragmented_poll_freezes_one_snapshot_and_commits_one_complete_output() {
         [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     );
     device.dictionary_mut().sample = 99;
-    device.tx_result(false);
+    device.tx_result(TxOutcome::Retry);
     assert_eq!(device.on_frame(&last), Err(ReceiveBusy));
     for expect in [
         &[0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa][..],
@@ -113,7 +115,7 @@ fn fragmented_poll_freezes_one_snapshot_and_commits_one_complete_output() {
         &[0x82, 0xaa],
     ] {
         assert_eq!(device.pending_tx(), Some(&frame(0x3c2, expect)));
-        device.tx_result(true);
+        device.tx_result(TxOutcome::Sent);
     }
     device.on_frame(&last).unwrap();
     assert!(device.pending_tx().is_none());
@@ -130,7 +132,7 @@ fn idle_and_short_polls_follow_the_negotiated_image_length() {
     assert!(device.pending_tx().is_none()); // Missing fragment header.
     device.on_frame(&frame(0x415, &[0x3f, 1])).unwrap();
     assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x3f]))); // No valid Poll data.
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     device.on_frame(&frame(0x415, &[0x3f])).unwrap(); // Idle, retain output and sample input.
     assert_eq!(
         device.pending_tx(),
@@ -153,7 +155,7 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
         device.pending_tx(),
         Some(&frame(0x3c2, &[0x55, 0x55, 0x55]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
     assert_eq!(device.dictionary().reads, 1);
 
     let mut status = [0u8; 2];
@@ -178,11 +180,11 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
         device.pending_tx(),
         Some(&frame(0x3c2, &[0x66, 0x66, 0x66]))
     );
-    device.tx_result(true);
+    device.tx_result(TxOutcome::Sent);
 
     // Custom compile-time IO_CAP > 16 works cleanly.
     let mut wide: Device<Process, NoStorage, 64, 32> = Device::new(
-        DeviceConfig::new(
+        DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
             Identity {
                 vendor_id: 1,

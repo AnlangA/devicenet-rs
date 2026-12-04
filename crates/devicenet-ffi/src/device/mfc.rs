@@ -1,8 +1,7 @@
 use super::profiles::{
-    CalibrationHook, DnFlowIntInputs, DnFlowRealInputs, DnIntOutputUpdate, DnRealOutputUpdate,
-    DnSensorCalibration, DnStandardKey, DnStandardValue, IdentityStatusFn, ReadStandardFn,
-    ResetApplicationFn, SupervisorCommandFn, SupervisorIoStateFn, SupervisorStateFn,
-    WriteStandardFn, application_result, supervisor_command_args, supervisor_event_state,
+    ApplyIntOutputsFn, ApplyRealOutputsFn, CalibrationHook, CommonCallbacks, DnFlowIntInputs,
+    DnFlowRealInputs, IdentityStatusFn, ReadStandardFn, ResetApplicationFn, SupervisorCommandFn,
+    SupervisorIoStateFn, SupervisorStateFn, WriteStandardFn, application_result,
 };
 use super::{DnDeviceConfig, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize, valid};
 use crate::DN_INVALID;
@@ -18,12 +17,11 @@ pub type DnMfcIntInputs = DnFlowIntInputs;
 pub type DnMfcRealInputs = DnFlowRealInputs;
 
 type ReadIntInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcIntInputs) -> u8;
-type ApplyIntOutputsFn = unsafe extern "C" fn(*mut c_void, *const DnIntOutputUpdate) -> u8;
 type ReadRealInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcRealInputs) -> u8;
-type ApplyRealOutputsFn = unsafe extern "C" fn(*mut c_void, *const DnRealOutputUpdate) -> u8;
 
+/// Application callback table for MFC (`0x1A`) devices (`dn_mfc_callbacks_t`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct DnMfcCallbacks {
     pub ctx: *mut c_void,
     pub read_int_inputs: Option<ReadIntInputsFn>,
@@ -42,47 +40,79 @@ pub struct DnMfcCallbacks {
 }
 
 pub(crate) struct MfcBackend {
-    callbacks: DnMfcCallbacks,
-    calibration: CalibrationHook,
+    read_int_inputs: ReadIntInputsFn,
+    read_real_inputs: Option<ReadRealInputsFn>,
+    supports_actuator: bool,
+    supports_gas_calibration: bool,
+    common: CommonCallbacks,
 }
 
 impl MfcBackend {
+    /// Validates and copies a C `DnMfcCallbacks` table by value.
+    ///
+    /// # Safety
+    /// If non-null and aligned with `bytes == size_of::<DnMfcCallbacks>()`, `ptr` must point to an
+    /// initialized `DnMfcCallbacks` whose non-null callbacks and `ctx` remain valid until deinit.
     unsafe fn from_ptr(ptr: *const DnMfcCallbacks, bytes: usize) -> Result<Self, i32> {
         if !valid(ptr) || bytes != mem::size_of::<DnMfcCallbacks>() {
             return Err(DN_INVALID);
         }
+        // SAFETY: `ptr` was validated non-null, aligned, and sized for `DnMfcCallbacks`.
         let cb = unsafe { ptr.read() };
-        if cb.read_int_inputs.is_none()
-            || cb.apply_int_outputs.is_none()
-            || (cb.read_real_inputs.is_some() != cb.apply_real_outputs.is_some())
+        let (Some(read_int_inputs), Some(apply_int_outputs)) =
+            (cb.read_int_inputs, cb.apply_int_outputs)
+        else {
+            return Err(DN_INVALID);
+        };
+        if (cb.read_real_inputs.is_some() != cb.apply_real_outputs.is_some())
             || cb.supports_actuator > 1
             || cb.supports_gas_calibration > 1
         {
             return Err(DN_INVALID);
         }
         Ok(Self {
-            callbacks: cb,
-            calibration: CalibrationHook::default(),
+            read_int_inputs,
+            read_real_inputs: cb.read_real_inputs,
+            supports_actuator: cb.supports_actuator != 0,
+            supports_gas_calibration: cb.supports_gas_calibration != 0,
+            common: CommonCallbacks {
+                ctx: cb.ctx,
+                apply_int_outputs,
+                apply_real_outputs: cb.apply_real_outputs,
+                read_standard: cb.read_standard,
+                write_standard: cb.write_standard,
+                supervisor_state: cb.supervisor_state,
+                supervisor_command: cb.supervisor_command,
+                supervisor_io_state: cb.supervisor_io_state,
+                identity_status: cb.identity_status,
+                reset_application: cb.reset_application,
+                calibration: CalibrationHook::default(),
+            },
         })
     }
 }
 
 impl SemiconductorDevice for MfcBackend {
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::mfc(self.callbacks.supports_actuator != 0)
-            .with_real(
-                self.callbacks.read_real_inputs.is_some()
-                    && self.callbacks.apply_real_outputs.is_some(),
-            )
-            .with_gas_calibration(self.callbacks.supports_gas_calibration != 0)
+        let mut caps = if self.supports_actuator {
+            DeviceCapabilities::mfc_with_actuator()
+        } else {
+            DeviceCapabilities::mfc()
+        };
+        if self.read_real_inputs.is_some() && self.common.apply_real_outputs.is_some() {
+            caps = caps.with_real();
+        }
+        if self.supports_gas_calibration {
+            caps = caps.with_gas_calibration();
+        }
+        caps
     }
 
     fn int_inputs(&self) -> IntInputs {
-        let Some(read) = self.callbacks.read_int_inputs else {
-            return IntInputs::default();
-        };
         let mut raw = DnMfcIntInputs::default();
-        if unsafe { read(self.callbacks.ctx, &mut raw) } != 0 {
+        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // `&mut raw` is a valid initialized local struct for the duration of the synchronous call.
+        if unsafe { (self.read_int_inputs)(self.common.ctx, &mut raw) } != 0 {
             return IntInputs::default();
         }
         IntInputs {
@@ -96,21 +126,17 @@ impl SemiconductorDevice for MfcBackend {
     }
 
     fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
-        let apply = self
-            .callbacks
-            .apply_int_outputs
-            .ok_or(CipError::ResourceUnavailable)?;
-        let raw = DnIntOutputUpdate::from(update);
-        application_result(unsafe { apply(self.callbacks.ctx, &raw) })
+        self.common.apply_int_outputs(update)
     }
 
     fn real_inputs(&self) -> Result<RealInputs, CipError> {
         let read = self
-            .callbacks
             .read_real_inputs
             .ok_or(CipError::AttributeNotSupported)?;
         let mut raw = DnMfcRealInputs::default();
-        application_result(unsafe { read(self.callbacks.ctx, &mut raw) })?;
+        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // `&mut raw` is a valid initialized local struct for the duration of the synchronous call.
+        application_result(unsafe { read(self.common.ctx, &mut raw) })?;
         Ok(RealInputs {
             status: raw.status,
             flow: raw.flow,
@@ -122,90 +148,50 @@ impl SemiconductorDevice for MfcBackend {
     }
 
     fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
-        let apply = self
-            .callbacks
-            .apply_real_outputs
-            .ok_or(CipError::AttributeNotSupported)?;
-        let raw = DnRealOutputUpdate::from(update);
-        application_result(unsafe { apply(self.callbacks.ctx, &raw) })
+        self.common.apply_real_outputs(update)
     }
 
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
-        let read = self
-            .callbacks
-            .read_standard
-            .ok_or(CipError::AttributeNotSupported)?;
-        let mut out = DnStandardValue::default();
-        application_result(unsafe { read(self.callbacks.ctx, path.try_into()?, &mut out) })?;
-        out.decode()
+        self.common.read_standard(path)
     }
 
     fn write_standard(&mut self, path: ObjectPath, value: StandardValue) -> Result<(), CipError> {
-        let write = self
-            .callbacks
-            .write_standard
-            .ok_or(CipError::AttributeNotSupported)?;
-        let raw = DnStandardValue::from(value);
-        application_result(unsafe {
-            write(self.callbacks.ctx, DnStandardKey::try_from(path)?, &raw)
-        })
+        self.common.write_standard(path, value)
     }
 
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
-        let read = self
-            .callbacks
-            .supervisor_state
-            .ok_or(CipError::ResourceUnavailable)?;
-        let mut raw = 0u8;
-        application_result(unsafe { read(self.callbacks.ctx, &mut raw) })?;
-        SupervisorState::from_raw(raw)
+        self.common.supervisor_state()
     }
 
     fn supervisor_event(&mut self, event: SupervisorEvent) -> Result<(), CipError> {
-        if let Some(notify) = self.callbacks.supervisor_io_state
-            && let Some(next) = supervisor_event_state(event)
-        {
-            unsafe { notify(self.callbacks.ctx, next) };
-        }
-        Ok(())
+        self.common.supervisor_event(event)
     }
 
     fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
-        let send = self
-            .callbacks
-            .supervisor_command
-            .ok_or(CipError::ServiceNotSupported)?;
-        let (op, test_id, next) = supervisor_command_args(command);
-        application_result(unsafe { send(self.callbacks.ctx, op, test_id, next) })
+        self.common.supervisor_command(command)
     }
 
     fn calibrate_sensor(&mut self, command: SensorCalibrationCommand) -> Result<(), CipError> {
-        let Some(cb) = self.calibration.cb else {
-            return Ok(());
-        };
-        let raw = DnSensorCalibration::from(command);
-        application_result(unsafe { cb(self.calibration.ctx, &raw) })
+        self.common.calibrate_sensor(command)
     }
 
     fn reset_application(&mut self, kind: ResetKind) {
-        if let Some(reset) = self.callbacks.reset_application {
-            unsafe { reset(self.callbacks.ctx, kind.as_u8()) };
-        }
+        self.common.reset_application(kind);
     }
 }
 
 impl MfcBackend {
     pub(crate) fn extra_identity_status(&self) -> u16 {
-        self.callbacks
-            .identity_status
-            .map_or(0, |read| unsafe { read(self.callbacks.ctx) })
+        self.common.extra_identity_status()
     }
 
     pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
-        self.calibration = hook;
+        self.common.set_calibration_hook(hook);
     }
 }
 
+/// Initializes a Mass Flow Controller (`0x1A`) device inside caller-owned static storage.
+///
 /// # Safety
 /// Storage, config, and callbacks must obey `include/devicenet.h` and `include/devicenet_profiles.h`.
 /// `callbacks` is validated (`callbacks_bytes == sizeof(*callbacks)`) and copied by value.
@@ -217,11 +203,13 @@ pub unsafe extern "C" fn dn_mfc_init(
     callbacks: *const DnMfcCallbacks,
     callbacks_bytes: usize,
 ) -> i32 {
+    // SAFETY: Caller upholds the `dn_mfc_callbacks_t` pointer and lifetime contract.
     let backend = match unsafe { MfcBackend::from_ptr(callbacks, callbacks_bytes) } {
         Ok(backend) => backend,
         Err(status) => return status,
     };
     let dictionary = FfiDictionary::new(ProfileDictionary::Mfc(devicenet_mfc::Mfc::new(backend)));
+    // SAFETY: Caller upholds the `dn_mfc_init` storage and config contract.
     unsafe {
         initialize(
             storage,

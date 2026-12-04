@@ -1,5 +1,6 @@
+use core::fmt;
 use devicenet_core::{
-    CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy,
+    CanFrame, ExplicitGroup, MacId, Node, ReceiveBusy, TxOutcome,
     protocol::{
         additional_status, can_id,
         connection::UCMM_BODY_FORMAT_16_16,
@@ -8,25 +9,53 @@ use devicenet_core::{
     },
 };
 
-use crate::{Group2Error, RESPONSE_WAIT_MS, UCMM_REQUEST, UCMM_RESPONSE};
+use crate::{ClientError, RESPONSE_WAIT_MS, UCMM_REQUEST, UCMM_RESPONSE};
 
 /// The target responded on its UCMM port, or its response prevented admission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum AdmissionError {
     /// The Open succeeded and its temporary connection has been closed.
     RemoteUcmm,
     /// A lower-numbered controller attempted to acquire the same server (§3-15.4.2).
     CompetingController,
+    /// The peer rejected the UCMM Open request with a CIP Error Response.
     OpenRejected {
+        /// CIP general status code.
         general: u8,
+        /// DeviceNet additional status code.
         additional: u8,
     },
+    /// The peer sent an unexpected or malformed UCMM reply.
     UnexpectedResponse,
     /// The target opened this connection. Its release was not confirmed.
     CloseUnconfirmed {
+        /// Connection Object instance ID that remains open on the peer.
         instance: u16,
     },
 }
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RemoteUcmm => f.write_str("remote node responded on UCMM"),
+            Self::CompetingController => f.write_str("competing controller with lower MAC ID"),
+            Self::OpenRejected {
+                general,
+                additional,
+            } => write!(
+                f,
+                "UCMM open rejected (general 0x{general:02x}, additional 0x{additional:02x})"
+            ),
+            Self::UnexpectedResponse => f.write_str("unexpected UCMM response"),
+            Self::CloseUnconfirmed { instance } => {
+                write!(f, "UCMM close unconfirmed for instance {instance}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AdmissionError {}
 
 pub(crate) fn management_request(local: MacId, data: [u8; 4]) -> CanFrame {
     CanFrame::new(UCMM_REQUEST | u16::from(local.get()), &data)
@@ -68,7 +97,7 @@ pub(crate) fn parse_open_instance(lo: u8, hi: u8) -> Option<u16> {
     (instance != 0).then_some(instance)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Operation {
     Open,
     Close(u16),
@@ -97,10 +126,33 @@ pub struct Group2Admission {
     late_reply: Option<CanFrame>,
 }
 
+impl fmt::Debug for Group2Admission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let phase = match &self.phase {
+            Phase::Transmit => "Transmit",
+            Phase::Waiting(_) => "Waiting",
+            Phase::Complete(_) => "Complete",
+        };
+        f.debug_struct("Group2Admission")
+            .field("local", &self.local)
+            .field("remote", &self.remote)
+            .field("operation", &self.operation)
+            .field("phase", &phase)
+            .field("retried", &self.retried)
+            .field("contested", &self.contested)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Group2Admission {
-    pub fn new(local: MacId, remote: MacId) -> Result<Self, Group2Error> {
+    /// Start a Group 2 Only UCMM admission handshake targeting `remote`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidAddress`] when `local == remote`.
+    pub fn new(local: MacId, remote: MacId) -> Result<Self, ClientError> {
         if local == remote {
-            return Err(Group2Error::InvalidAddress);
+            return Err(ClientError::InvalidAddress);
         }
         // §2-7.2.1: request body format 16/16, group 3, source message ID 0.
         let frame = open_request(local, remote, ExplicitGroup::Three, 0);
@@ -129,6 +181,7 @@ impl Group2Admission {
 
     /// Opened remote connection whose Close is still in flight. Retain the
     /// instance ID for recovery if the link is lost during this window.
+    #[must_use]
     pub fn pending_close_instance(&self) -> Option<u16> {
         match (&self.operation, &self.phase) {
             (Operation::Close(id), Phase::Transmit | Phase::Waiting(_)) => Some(*id),
@@ -245,13 +298,13 @@ impl Node for Group2Admission {
         matches!(self.phase, Phase::Transmit).then_some(&self.frame)
     }
 
-    fn tx_result(&mut self, sent: bool) {
+    fn tx_result(&mut self, outcome: TxOutcome) {
         if !matches!(self.phase, Phase::Transmit) {
             return;
         }
         if let Some(reply) = self.late_reply.take() {
             self.receive(&reply);
-        } else if sent {
+        } else if outcome == TxOutcome::Sent {
             self.phase = Phase::Waiting(self.now_ms.saturating_add(RESPONSE_WAIT_MS));
         }
     }
@@ -274,17 +327,17 @@ mod tests {
         // Vol. 3 Ed. 1.16 §3-15.1. CT31.4 GT-1000-D.log, records 32/35.
         let mut node = admission();
         let open = CanFrame::new(0x781, &[2, 0x4b, 2, 0x30]).unwrap();
-        node.tx_result(false);
+        node.tx_result(TxOutcome::Retry);
         node.on_time(10_000);
         assert_eq!(node.pending_tx(), Some(&open));
         assert_eq!(node.next_deadline(), None);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         assert_eq!(node.next_deadline(), Some(11_000));
         node.on_time(11_000);
         assert_eq!(node.pending_tx(), Some(&open));
         node.on_time(13_000);
         assert_eq!(node.take_result(), None);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(13_999);
         assert_eq!(node.take_result(), None);
         node.on_time(14_000);
@@ -296,13 +349,13 @@ mod tests {
     fn closes_the_instance_from_a_late_open_response() {
         // Vol. 3 Ed. 1.16 §2-7.2.2, §2-7.2.4 and §2-7.2.5.
         let mut node = admission();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(1_000);
         reply(&mut node, 0x742, &[1, 0xcb, 2, 0, 0x34, 0x12]);
         assert_eq!(node.pending_tx().unwrap().data()[1], 0x4b);
-        node.tx_result(false);
+        node.tx_result(TxOutcome::Retry);
         assert_eq!(node.pending_tx().unwrap().data(), [0x42, 0x4c, 0x34, 0x12]);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         reply(&mut node, 0x742, &[0x41, 0xcc]);
         assert_eq!(node.take_result(), Some(Err(AdmissionError::RemoteUcmm)));
     }
@@ -310,7 +363,7 @@ mod tests {
     #[test]
     fn rejects_correlated_errors_and_filters_unrelated_traffic() {
         let mut node = admission();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         for (id, data) in [
             (0x743, [1, 0x94, 2, 1]),    // different server
             (0x742, [2, 0x94, 2, 1]),    // different destination
@@ -329,7 +382,7 @@ mod tests {
             }))
         );
         let mut node = admission();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         reply(&mut node, 0x742, &[1, 0xcb, 0]);
         assert_eq!(
             node.take_result(),
@@ -340,11 +393,11 @@ mod tests {
     #[test]
     fn lost_close_reports_the_instance_to_recover() {
         let mut node = admission();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         reply(&mut node, 0x742, &[1, 0xcb, 0, 1, 2, 1]);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(1_000);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(2_000);
         assert_eq!(
             node.take_result(),
@@ -357,7 +410,7 @@ mod tests {
         // Vol. 3 Ed. 1.16 §3-15.4.2.
         let mut node =
             Group2Admission::new(MacId::new(5).unwrap(), MacId::new(10).unwrap()).unwrap();
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         // Higher-MAC controller (MAC 6) does not contest.
         reply(&mut node, 0x786, &[10, 0x4b, 2, 0x30]);
         // Lower-MAC controller (MAC 2) to a different target does not contest.
@@ -365,7 +418,7 @@ mod tests {
         // Lower-MAC controller (MAC 2) targeting MAC 10 contests.
         reply(&mut node, 0x782, &[10 | 0x40, 0x4b, 2, 0x30]);
         node.on_time(1_000);
-        node.tx_result(true);
+        node.tx_result(TxOutcome::Sent);
         node.on_time(2_000);
         assert_eq!(
             node.take_result(),

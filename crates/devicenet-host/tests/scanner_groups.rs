@@ -1,4 +1,5 @@
-use devicenet_core::{CanFrame, MacId, Node};
+use devicenet_core::{CanFrame, MacId, Node, TxOutcome};
+use devicenet_host::LinkState;
 use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner};
 
 fn mac(value: u8) -> MacId {
@@ -6,7 +7,7 @@ fn mac(value: u8) -> MacId {
 }
 fn next(node: &mut impl Node) -> CanFrame {
     let frame = *node.pending_tx().unwrap();
-    node.tx_result(true);
+    node.tx_result(TxOutcome::Sent);
     frame
 }
 
@@ -17,7 +18,7 @@ fn discover_uses_distinct_group_one_sources_when_group_three_pool_is_reserved() 
     for peer in 2..15 {
         scanner.add(mac(peer), PeerConfig::default()).unwrap();
     }
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     let mut selected = [0u8; 13];
     for _ in 0..13 {
         let frame = next(&mut scanner);
@@ -36,7 +37,7 @@ fn known_ucmm_target_is_never_allocated_as_group2_only_when_an_alternate_open_ti
     // alternative; silence after this response cannot qualify a Group 2 Only node.
     let mut scanner = Scanner::<1, 0, 16, 0>::new(mac(1));
     scanner.add(mac(2), PeerConfig::default()).unwrap();
-    scanner.set_link_online(true);
+    scanner.set_link_state(LinkState::Online);
     assert_eq!(next(&mut scanner).data()[3], 0x30);
     scanner
         .on_frame(&CanFrame::new(0x742, &[1, 0x94, 2, 1]).unwrap())

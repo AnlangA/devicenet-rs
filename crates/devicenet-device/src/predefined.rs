@@ -1,4 +1,4 @@
-//! Unified predefined Master/Slave connection set (DeviceNet Vol. 3 Ed. 1.16 §§3-5, 3-8..=3-13).
+//! Unified predefined Master/Slave connection set (`DeviceNet` Vol. 3 Ed. 1.16 §§3-5, 3-8..=3-13).
 
 use crate::objects::{GET, SET, write_value as emit};
 use crate::{PollConfig, PredefinedConnection as Kind};
@@ -6,7 +6,10 @@ use core::num::NonZeroU64;
 use devicenet_core::protocol::{
     additional_status, attr, can_id, class_id, connection, epath, identity_status,
 };
-use devicenet_core::{CanFrame, CipError, MacId, ObjectDictionary, Request, encode_padded_epath};
+use devicenet_core::{
+    CanFrame, CipError, IoDirection, MacId, ObjectDictionary, Request, TxOutcome,
+    encode_padded_epath,
+};
 
 const EXPLICIT: u8 = Kind::Explicit as u8;
 const POLL: u8 = Kind::Poll as u8;
@@ -33,14 +36,21 @@ const MULTICAST_ID_MASK: u16 = 0x01F8;
 const MULTICAST_ID_MATCH_MASK: u16 = 0x607;
 #[cfg(feature = "multicast-poll")]
 const MULTICAST_GROUP2_MSG1_BASE: u16 = can_id::GROUP2_BASE | can_id::GROUP2_MSG_MULTICAST_CMD;
-const MAX_BIT_STROBE_INPUT_BYTES: u8 = can_id::MAX_DLC as u8;
+const _: () = {
+    assert!(can_id::MAX_DLC == 8, "DeviceNet CAN MAX_DLC must be 8");
+    assert!(
+        class_id::ACK_HANDLER <= u8::MAX as u16,
+        "Ack Handler class ID must fit in 8-bit logical segment"
+    );
+};
+const MAX_BIT_STROBE_INPUT_BYTES: u8 = 8;
 
 const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
 const PRE_CONSUMPTION_MS: u64 = connection::PRE_CONSUMPTION_MS;
 const WATCHDOG_MULTIPLIER: u64 = connection::WATCHDOG_MULTIPLIER;
 const ACK_HANDLER_PATH: [u8; 4] = [
     epath::LOGICAL_CLASS_8,
-    class_id::ACK_HANDLER as u8,
+    class_id::ACK_HANDLER.to_le_bytes()[0],
     epath::LOGICAL_INSTANCE_8,
     1,
 ];
@@ -53,6 +63,22 @@ const OBJ_ERR_NONE: u8 = additional_status::NONE;
 #[cfg(feature = "multicast-poll")]
 const OBJ_ERR_MULTICAST_NO_CID: u8 = additional_status::MULTICAST_NO_CID;
 const OBJ_ERR_PIT_EXCEEDS_EPR: u8 = additional_status::PIT_EXCEEDS_EPR;
+
+#[derive(Clone, Copy)]
+enum AttrService {
+    Get,
+    Set,
+}
+
+impl AttrService {
+    fn from_code(service: u8) -> Result<Self, CipError> {
+        match service {
+            GET => Ok(Self::Get),
+            SET => Ok(Self::Set),
+            _ => Err(CipError::ServiceNotSupported),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -178,7 +204,7 @@ struct IoSlot<const IO_CAP: usize> {
 impl<const IO_CAP: usize> IoSlot<IO_CAP> {
     const fn new() -> Self {
         const {
-            assert!(IO_CAP >= 16 && IO_CAP <= 255);
+            crate::assert_io_cap::<IO_CAP>();
         }
         Self {
             endpoint: IoEndpoint::new(),
@@ -214,10 +240,30 @@ impl<const IO_CAP: usize> IoSlot<IO_CAP> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Bindings(pub(crate) [Option<(Option<u16>, Option<u16>)>; 5]);
+pub(crate) type AssemblyPair = (Option<u16>, Option<u16>);
 
-pub(crate) fn assembly_pair(map: PollConfig) -> (Option<u16>, Option<u16>) {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Bindings {
+    pub(crate) poll: Option<AssemblyPair>,
+    pub(crate) bit_strobe: Option<AssemblyPair>,
+    pub(crate) cos: Option<AssemblyPair>,
+    pub(crate) cyclic: Option<AssemblyPair>,
+    pub(crate) multicast: Option<AssemblyPair>,
+}
+
+impl Bindings {
+    pub(crate) const fn entries(self) -> [(Kind, Option<AssemblyPair>); 5] {
+        [
+            (Kind::Poll, self.poll),
+            (Kind::BitStrobe, self.bit_strobe),
+            (Kind::ChangeOfState, self.cos),
+            (Kind::Cyclic, self.cyclic),
+            (Kind::MulticastPoll, self.multicast),
+        ]
+    }
+}
+
+pub(crate) fn assembly_pair(map: PollConfig) -> AssemblyPair {
     (
         (map.input_size > 0).then_some(map.input_instance),
         (map.output_size > 0).then_some(map.output_instance),
@@ -261,7 +307,7 @@ pub(crate) struct PredefinedSet<const IO_CAP: usize> {
 impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) const fn new() -> Self {
         const {
-            assert!(IO_CAP >= 16 && IO_CAP <= 255);
+            crate::assert_io_cap::<IO_CAP>();
         }
         Self {
             owner: None,
@@ -412,15 +458,19 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         if let Some(kind) = self.producer_kind
-            && (self.producer_ep.is_present()
-                || (matches!(
-                    self.instance2.owner,
-                    Some(Instance2Owner::EventCompanion { .. })
-                ) && self.instance2.endpoint.is_present()))
+            && (self.producer_ep.is_present() || self.has_event_companion())
         {
             bits |= kind as u8;
         }
         bits
+    }
+
+    #[cfg(any(feature = "cos", feature = "cyclic"))]
+    fn has_event_companion(&self) -> bool {
+        matches!(
+            self.instance2.owner,
+            Some(Instance2Owner::EventCompanion { .. })
+        ) && self.instance2.endpoint.is_present()
     }
 
     pub(crate) fn supported_choices(&self) -> u8 {
@@ -465,7 +515,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                             .flatten()
                             .any(|map| map.output_size != 0)),
             );
-        slots as u16
+        u16::try_from(slots).unwrap_or(u16::MAX)
     }
 
     pub(crate) fn allocation_information(&self) -> [u8; 2] {
@@ -490,18 +540,32 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
         match kind {
             #[cfg(feature = "poll")]
-            Kind::Poll => self.poll_config = Some(mapping),
+            Kind::Poll => {
+                self.poll_config = Some(mapping);
+                Ok(())
+            }
             #[cfg(feature = "bit-strobe")]
-            Kind::BitStrobe => self.strobe_config = Some(mapping),
+            Kind::BitStrobe => {
+                self.strobe_config = Some(mapping);
+                Ok(())
+            }
             #[cfg(feature = "multicast-poll")]
-            Kind::MulticastPoll => self.multicast_config = Some(mapping),
+            Kind::MulticastPoll => {
+                self.multicast_config = Some(mapping);
+                Ok(())
+            }
             #[cfg(feature = "cos")]
-            Kind::ChangeOfState => self.cos_config = Some(mapping),
+            Kind::ChangeOfState => {
+                self.cos_config = Some(mapping);
+                Ok(())
+            }
             #[cfg(feature = "cyclic")]
-            Kind::Cyclic => self.cyclic_config = Some(mapping),
-            _ => return Err(CipError::ServiceNotSupported),
+            Kind::Cyclic => {
+                self.cyclic_config = Some(mapping);
+                Ok(())
+            }
+            _ => Err(CipError::ServiceNotSupported),
         }
-        Ok(())
     }
 
     #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -616,19 +680,27 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         self.effective_mapping(instance)
     }
 
+    pub(crate) fn is_poll_owner(&self) -> bool {
+        self.instance2.owner == Some(Instance2Owner::Poll)
+    }
+
     pub(crate) fn poll_is_configuring(&self) -> bool {
         self.instance_present(INSTANCE_POLL)
+            && self.is_poll_owner()
             && self.instance2.endpoint.connection.state == State::Configuring
     }
 
     pub(crate) fn update_poll_endpoint(
         &mut self,
-        producing: bool,
+        direction: IoDirection,
         instance: u16,
         size: u8,
     ) -> Result<(), CipError> {
         if !self.instance_present(INSTANCE_POLL) {
             return Err(CipError::ObjectDoesNotExist);
+        }
+        if !self.is_poll_owner() {
+            return Err(CipError::AttributeNotSettable);
         }
         if self.instance2.endpoint.connection.state != State::Configuring {
             return Err(CipError::ObjectStateConflict);
@@ -637,22 +709,26 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             return Err(CipError::InvalidAttributeValue);
         }
         #[cfg(feature = "poll")]
-        let Some(cfg) = self.poll_config.as_mut() else {
-            return Err(CipError::ObjectDoesNotExist);
-        };
-        #[cfg(not(feature = "poll"))]
-        return Err(CipError::ObjectDoesNotExist);
-
-        #[cfg(feature = "poll")]
         {
-            if producing {
-                cfg.input_instance = instance;
-                cfg.input_size = size;
-            } else {
-                cfg.output_instance = instance;
-                cfg.output_size = size;
+            let Some(cfg) = self.poll_config.as_mut() else {
+                return Err(CipError::ObjectDoesNotExist);
+            };
+            match direction {
+                IoDirection::Produced => {
+                    cfg.input_instance = instance;
+                    cfg.input_size = size;
+                }
+                IoDirection::Consumed => {
+                    cfg.output_instance = instance;
+                    cfg.output_size = size;
+                }
             }
             Ok(())
+        }
+        #[cfg(not(feature = "poll"))]
+        {
+            let _ = direction;
+            Err(CipError::ObjectDoesNotExist)
         }
     }
 
@@ -667,6 +743,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         };
         let allocator = MacId::new(allocator)
             .ok_or((CipError::InvalidParameter.code(), additional_status::NONE))?;
+        let companion = self.validate_allocation(choice, allocator, dynamic_parent)?;
+        self.commit_allocation(choice, allocator, now, dynamic_parent, companion);
+        Ok(())
+    }
+
+    fn validate_allocation(
+        &self,
+        choice: u8,
+        allocator: MacId,
+        dynamic_parent: bool,
+    ) -> Result<bool, (u8, u8)> {
         if self.owner.is_some_and(|owner| owner != allocator) {
             return Err((
                 CipError::ObjectStateConflict.code(),
@@ -724,6 +811,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         } else {
             false
         };
+        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
+        let companion = false;
 
         if choice & self.allocation() & !SUPPRESS_ACK != 0
             || (choice & EXPLICIT != 0 && self.explicit_available())
@@ -743,8 +832,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 additional_status::INVALID_PORT,
             ));
         }
+        Ok(companion)
+    }
 
-        // Commit all allocations atomically.
+    fn commit_allocation(
+        &mut self,
+        choice: u8,
+        allocator: MacId,
+        now: u64,
+        dynamic_parent: bool,
+        companion: bool,
+    ) {
         self.owner = Some(allocator);
         if choice & EXPLICIT != 0 {
             self.explicit = Endpoint::new(DEFAULT_EPR_MS, connection::WTA_AUTO_DELETE);
@@ -799,8 +897,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 );
             }
         }
-
-        Ok(())
+        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
+        let _ = companion;
     }
 
     pub(crate) fn release_request(&mut self, data: &[u8]) -> Result<(), (u8, u8)> {
@@ -872,11 +970,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             connection::INSTANCE_COS_CYCLIC => {
                 self.producer_ep = IoEndpoint::new();
                 self.producer.reset();
-                if !matches!(
-                    self.instance2.owner,
-                    Some(Instance2Owner::EventCompanion { .. })
-                ) || !self.instance2.endpoint.is_present()
-                {
+                if !self.has_event_companion() {
                     self.producer_kind = None;
                     self.producer_ack_suppressed = false;
                 }
@@ -984,12 +1078,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
             self.producer_ep.connection.expire_io(now);
-            if !self.producer_ep.is_present()
-                && !(matches!(
-                    self.instance2.owner,
-                    Some(Instance2Owner::EventCompanion { .. })
-                ) && self.instance2.endpoint.is_present())
-            {
+            if !self.producer_ep.is_present() && !self.has_event_companion() {
                 self.producer_kind = None;
                 self.producer_ack_suppressed = false;
             }
@@ -1015,27 +1104,31 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if self.instance2.endpoint.is_established()
             && let Some(map) = self.effective_mapping(connection::INSTANCE_POLL)
         {
-            bindings.0[0] = Some(assembly_pair(map));
+            bindings.poll = Some(assembly_pair(map));
         }
         #[cfg(feature = "bit-strobe")]
         if self.strobe.is_established()
             && let Some(map) = self.strobe_config
         {
-            bindings.0[1] = Some(assembly_pair(map));
+            bindings.bit_strobe = Some(assembly_pair(map));
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         if self.producer_ep.is_established()
             && let Some(kind) = self.producer_kind
             && let Some(map) = self.effective_mapping(connection::INSTANCE_COS_CYCLIC)
         {
-            let idx = if kind == Kind::ChangeOfState { 2 } else { 3 };
-            bindings.0[idx] = Some(assembly_pair(map));
+            let pair = Some(assembly_pair(map));
+            if kind == Kind::ChangeOfState {
+                bindings.cos = pair;
+            } else {
+                bindings.cyclic = pair;
+            }
         }
         #[cfg(feature = "multicast-poll")]
         if self.multicast.is_established()
             && let Some(map) = self.multicast_config
         {
-            bindings.0[4] = Some(assembly_pair(map));
+            bindings.multicast = Some(assembly_pair(map));
         }
         bindings
     }
@@ -1048,7 +1141,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
     }
 
-    pub(crate) fn io_status(&self) -> (bool, u8) {
+    pub(crate) fn io_status(&self) -> (bool, u16) {
         let owned = self.owner.is_some();
         let any_timed_out = self.instance2.endpoint.is_timed_out() || {
             #[cfg(feature = "bit-strobe")]
@@ -1066,18 +1159,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             s || m || p
         };
         if any_timed_out {
-            return (owned, identity_status::EXT_IO_FAULT as u8);
+            return (owned, identity_status::EXT_IO_FAULT);
         }
-        let bindings = self.io_bindings();
-        let kinds = [
-            Kind::Poll,
-            Kind::BitStrobe,
-            Kind::ChangeOfState,
-            Kind::Cyclic,
-            Kind::MulticastPoll,
-        ];
         let mut active = 0u8;
-        for (binding, kind) in bindings.0.into_iter().zip(kinds) {
+        for (kind, binding) in self.io_bindings().entries() {
             if binding.is_some() {
                 active |= kind as u8;
             }
@@ -1085,11 +1170,11 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         (
             owned,
             if active == 0 {
-                identity_status::EXT_NO_IO as u8
+                identity_status::EXT_NO_IO
             } else if active & self.run_bits != 0 {
-                identity_status::EXT_IO_RUN as u8
+                identity_status::EXT_IO_RUN
             } else {
-                identity_status::EXT_IO_IDLE as u8
+                identity_status::EXT_IO_IDLE
             },
         )
     }
@@ -1157,7 +1242,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
     }
 
-    pub(crate) fn producer_sent(&mut self, sent: bool, now: u64, dict: &mut impl ObjectDictionary) {
+    pub(crate) fn producer_sent(
+        &mut self,
+        outcome: TxOutcome,
+        now: u64,
+        dict: &mut impl ObjectDictionary,
+    ) {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
             let active = self
@@ -1166,8 +1256,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 .then_some(self.producer_kind)
                 .flatten();
             let run = self.producer.completion_run();
-            self.producer.tx_result(sent, now);
-            if sent && let (Some(kind), Some(run)) = (active, run) {
+            self.producer.tx_result(outcome, now);
+            if outcome == TxOutcome::Sent
+                && let (Some(kind), Some(run)) = (active, run)
+            {
                 self.record_io(kind, run);
                 if run {
                     dict.io_data_received();
@@ -1175,7 +1267,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             }
         }
         #[cfg(not(any(feature = "cos", feature = "cyclic")))]
-        let _ = (sent, now, dict);
+        let _ = (outcome, now, dict);
     }
 
     pub(crate) fn next_io_continuation(&mut self, sent_id: u16, local: MacId) -> Option<CanFrame> {
@@ -1225,7 +1317,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         busy: bool,
         dict: &mut impl ObjectDictionary,
     ) -> Option<Result<Option<CanFrame>, devicenet_core::ReceiveBusy>> {
-        let _owner = self.owner?;
+        let owner = self.owner?;
 
         #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
         if frame.id()
@@ -1262,21 +1354,25 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
 
         #[cfg(feature = "bit-strobe")]
-        if frame.id() == (can_id::GROUP2_BASE | (u16::from(_owner.get()) << can_id::MAC_SHIFT))
+        if frame.id() == (can_id::GROUP2_BASE | (u16::from(owner.get()) << can_id::MAC_SHIFT))
             && self.strobe.is_established()
             && let Some(config) = self.strobe_config
         {
-            if !matches!(frame.data().len(), 0 | can_id::MAX_DLC) {
-                return Some(Ok(None));
-            }
+            let payload = match frame.data() {
+                [] => None,
+                bytes => match <[u8; can_id::MAX_DLC]>::try_from(bytes) {
+                    Ok(arr) => Some(arr),
+                    Err(_) => return Some(Ok(None)),
+                },
+            };
             if busy {
                 return Some(Err(devicenet_core::ReceiveBusy));
             }
             self.strobe.connection.arm(now, false);
             let reply =
-                crate::predefined_commands::strobe_response(dict, config, local, frame.data());
-            self.record_io(Kind::BitStrobe, !frame.data().is_empty());
-            return Some(Ok(Some(reply)));
+                crate::predefined_commands::strobe_response(dict, config, local, payload.as_ref());
+            self.record_io(Kind::BitStrobe, payload.is_some());
+            return Some(Ok(reply));
         }
 
         #[cfg(feature = "multicast-poll")]
@@ -1304,7 +1400,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             return Some(Ok(reply));
         }
 
-        let _ = (local, frame, now, busy, dict);
+        let _ = (owner, local, frame, now, busy, dict);
         None
     }
 
@@ -1353,24 +1449,21 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let mapping = self
             .effective_mapping(req.path.instance)
             .ok_or(CipError::ObjectDoesNotExist)?;
-        if !matches!(req.service, GET | SET) {
-            return Err(CipError::ServiceNotSupported);
-        }
+        let op = AttrService::from_code(req.service)?;
         let attr = req.path.attribute.ok_or(CipError::NotEnoughData)?;
-        match req.service {
-            GET => {
+        match op {
+            AttrService::Get => {
                 if !req.data.is_empty() {
                     return Err(CipError::TooMuchData);
                 }
                 self.get_io_attr(req.path.instance, mapping, mac, attr, out)
             }
-            SET => {
+            AttrService::Set => {
                 if self.object_error(req) != OBJ_ERR_NONE {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 self.set_io_attr(req.path.instance, mapping, attr, req.data, out, now)
             }
-            _ => unreachable!("guarded above"),
         }
     }
 
@@ -1385,12 +1478,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if !self.explicit_available() {
             return Err(CipError::ObjectDoesNotExist);
         }
-        if !matches!(req.service, GET | SET) {
-            return Err(CipError::ServiceNotSupported);
-        }
+        let op = AttrService::from_code(req.service)?;
         let attr = req.path.attribute.ok_or(CipError::NotEnoughData)?;
-        match req.service {
-            GET => {
+        match op {
+            AttrService::Get => {
                 if !req.data.is_empty() {
                     return Err(CipError::TooMuchData);
                 }
@@ -1429,7 +1520,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     _ => Err(CipError::AttributeNotSupported),
                 }
             }
-            SET => match attr {
+            AttrService::Set => match attr {
                 ATTR_EXPECTED_PACKET_RATE => {
                     let [lo, hi] = *req.data else {
                         return Err(length_error(req.data.len(), 2));
@@ -1459,7 +1550,6 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
                 _ => Err(CipError::AttributeNotSupported),
             },
-            _ => Err(CipError::ServiceNotSupported),
         }
     }
 
@@ -1572,38 +1662,49 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             ATTR_EXPECTED_PACKET_RATE => emit(out, &endpoint.connection.rate.to_le_bytes()),
             ATTR_WATCHDOG_TIMEOUT_ACTION => emit(out, &[endpoint.connection.action]),
             attr::connection::PRODUCED_CONN_PATH_LEN..=attr::connection::CONSUMED_CONN_PATH => {
-                let mut buf = [0u8; can_id::MAX_DLC];
-                let producing = attr <= attr::connection::PRODUCED_CONN_PATH;
-                let target_inst = if producing {
-                    mapping.input_instance
-                } else {
-                    mapping.output_instance
-                };
-                let path: &[u8] = if !producing && instance == connection::INSTANCE_COS_CYCLIC {
-                    if inst4_suppressed {
-                        &[]
-                    } else {
-                        &ACK_HANDLER_PATH
-                    }
-                } else if target_inst == 0 {
-                    &[]
-                } else {
-                    let len = encode_padded_epath(
-                        class_id::ASSEMBLY,
-                        target_inst,
-                        Some(attr::assembly::DATA),
-                        &mut buf,
-                    )?;
-                    &buf[..len]
-                };
-                if attr & 1 == 0 {
-                    emit(out, path)
-                } else {
-                    emit(out, &(path.len() as u16).to_le_bytes())
-                }
+                Self::get_io_path_attr(instance, mapping, attr, inst4_suppressed, out)
             }
             ATTR_PRODUCTION_INHIBIT_TIME => emit(out, &endpoint.pit.to_le_bytes()),
             _ => Err(CipError::AttributeNotSupported),
+        }
+    }
+
+    fn get_io_path_attr(
+        instance: u16,
+        mapping: PollConfig,
+        attr: u16,
+        inst4_suppressed: bool,
+        out: &mut [u8],
+    ) -> Result<usize, CipError> {
+        let mut buf = [0u8; can_id::MAX_DLC];
+        let producing = attr <= attr::connection::PRODUCED_CONN_PATH;
+        let target_inst = if producing {
+            mapping.input_instance
+        } else {
+            mapping.output_instance
+        };
+        let path: &[u8] = if !producing && instance == connection::INSTANCE_COS_CYCLIC {
+            if inst4_suppressed {
+                &[]
+            } else {
+                &ACK_HANDLER_PATH
+            }
+        } else if target_inst == 0 {
+            &[]
+        } else {
+            let len = encode_padded_epath(
+                class_id::ASSEMBLY,
+                target_inst,
+                Some(attr::assembly::DATA),
+                &mut buf,
+            )?;
+            buf.get(..len).ok_or(CipError::ReplyDataTooLarge)?
+        };
+        if attr & 1 == 0 {
+            emit(out, path)
+        } else {
+            let len = u16::try_from(path.len()).map_err(|_| CipError::ReplyDataTooLarge)?;
+            emit(out, &len.to_le_bytes())
         }
     }
 
@@ -1721,9 +1822,11 @@ mod tests {
     use super::*;
     use devicenet_core::ObjectPath;
 
+    #[cfg(feature = "poll")]
     const OWNER: u8 = 1;
     const LOCAL: u8 = 2;
     const EXP_CAP: u16 = 64;
+    #[cfg(feature = "poll")]
     const MAP: PollConfig = PollConfig {
         input_instance: 2,
         output_instance: 7,
@@ -1731,27 +1834,24 @@ mod tests {
         output_size: 1,
     };
 
+    #[cfg(feature = "poll")]
     struct Fixture {
         set: PredefinedSet<16>,
     }
 
+    #[cfg(feature = "poll")]
     impl Fixture {
         fn new() -> Self {
             let mut set = PredefinedSet::new();
-            for kind in [
-                #[cfg(feature = "poll")]
-                Kind::Poll,
-                #[cfg(feature = "bit-strobe")]
-                Kind::BitStrobe,
-                #[cfg(feature = "multicast-poll")]
-                Kind::MulticastPoll,
-                #[cfg(feature = "cos")]
-                Kind::ChangeOfState,
-                #[cfg(feature = "cyclic")]
-                Kind::Cyclic,
-            ] {
-                set.configure(kind, MAP).unwrap();
-            }
+            set.configure(Kind::Poll, MAP).unwrap();
+            #[cfg(feature = "bit-strobe")]
+            set.configure(Kind::BitStrobe, MAP).unwrap();
+            #[cfg(feature = "multicast-poll")]
+            set.configure(Kind::MulticastPoll, MAP).unwrap();
+            #[cfg(feature = "cos")]
+            set.configure(Kind::ChangeOfState, MAP).unwrap();
+            #[cfg(feature = "cyclic")]
+            set.configure(Kind::Cyclic, MAP).unwrap();
             Self { set }
         }
 
@@ -2084,11 +2184,11 @@ mod tests {
             f.set_epr(4, 0, 1);
             let bindings = f.set.io_bindings();
             assert_eq!(
-                bindings.0[0],
+                bindings.poll,
                 Some((Some(ack.input_instance), Some(MAP.output_instance)))
             );
             assert_eq!(
-                bindings.0[2],
+                bindings.cos,
                 Some((Some(MAP.input_instance), Some(ack.output_instance)))
             );
             f.release(0x11).unwrap();

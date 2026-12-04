@@ -1,10 +1,13 @@
 //! Device lifecycle and caller-owned static storage for the C11 ABI.
 
-use super::*;
-use core::{ffi::c_void, mem, ptr, str};
+use crate::{
+    DN_BUSY, DN_EMPTY, DN_INVALID, DN_NET_AWAITING_IDENTITY, DN_NET_CHECKING, DN_NET_FAULT,
+    DN_NET_ONLINE, DN_OK, DN_STATE, DnCanFrame, DnRequest, OutputBuffer, read_input_slice, valid,
+};
+use core::{cell::UnsafeCell, ffi::c_void, fmt, mem, ptr, slice, str};
 use devicenet_core::{
-    BaudRate, CipError, ExplicitError, MacId, Node, ObjectDictionary, ObjectPath, Request,
-    ResetKind,
+    BaudRate, CipError, ExplicitError, IoDirection, MacId, Node, ObjectDictionary, ObjectPath,
+    Request, ResetKind,
     protocol::{attr, class_id, identity_status, service},
 };
 use devicenet_device::{
@@ -38,6 +41,7 @@ const IN_CALL: u32 = 0x444e_0002;
 const DEVICE_STORAGE_BYTES: usize = 1536;
 const EXP_CAP: usize = 64;
 const IO_CAP: usize = 16;
+const DISPATCH_STAGE_CAP: usize = 128;
 
 const DN_MODE_DEFAULT: u8 = 0;
 #[cfg(feature = "group2-only")]
@@ -49,13 +53,21 @@ const DN_SWITCH_DEFAULT: u8 = 0;
 const DN_SWITCH_HARDWARE: u8 = 1;
 const DN_SWITCH_SOFTWARE: u8 = 2;
 
+/// Opaque, 8-byte-aligned caller-owned storage for one DeviceNet device (`dn_device_storage_t`).
 #[repr(C, align(8))]
 pub struct DnDeviceStorage {
     bytes: [u8; DEVICE_STORAGE_BYTES],
 }
 
+impl fmt::Debug for DnDeviceStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DnDeviceStorage").finish_non_exhaustive()
+    }
+}
+
+/// MAC ID and baud-rate switch configuration (`dn_switch_config_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DnSwitchConfig {
     pub mac_switch_mode: u8,
     pub baud_switch_mode: u8,
@@ -63,7 +75,9 @@ pub struct DnSwitchConfig {
     pub baud_switch_value: u8,
 }
 
+/// Static configuration passed to `dn_device_init`, `dn_mfc_init`, or `dn_emfc_init`.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct DnDeviceConfig {
     pub serial_number: u32,
     pub vendor_id: u16,
@@ -77,8 +91,9 @@ pub struct DnDeviceConfig {
     pub switches: DnSwitchConfig,
 }
 
+/// Optional Identity status and reset callbacks (`dn_product_callbacks_t`).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct DnProductCallbacks {
     pub context: *mut c_void,
     pub status: Option<unsafe extern "C" fn(*mut c_void) -> u16>,
@@ -106,13 +121,18 @@ impl ProductInfo {
         if !self.has_name {
             return None;
         }
-        // Validated UTF-8 at dn_device_set_product_info.
-        Some(unsafe { str::from_utf8_unchecked(&self.name[..usize::from(self.length)]) })
+        str::from_utf8(&self.name[..usize::from(self.length)]).ok()
     }
 
     fn status(&self) -> u16 {
         self.callbacks
-            .and_then(|cb| cb.status.map(|f| unsafe { f(cb.context) }))
+            .and_then(|cb| {
+                cb.status.map(|f| {
+                    // SAFETY: Callback pointer and `context` remain valid until `dn_device_deinit`
+                    // and do not unwind or `longjmp` through Rust per `devicenet.h`.
+                    unsafe { f(cb.context) }
+                })
+            })
             .unwrap_or(0)
     }
 
@@ -120,6 +140,8 @@ impl ProductInfo {
         if let Some(cb) = self.callbacks
             && let Some(reset) = cb.reset
         {
+            // SAFETY: Callback pointer and `context` remain valid until `dn_device_deinit`
+            // and do not unwind or `longjmp` through Rust per `devicenet.h`.
             unsafe { reset(cb.context, kind.as_u8()) };
         }
     }
@@ -176,11 +198,15 @@ impl ObjectDictionary for FfiDictionary {
             .is_some_and(ObjectDictionary::supports_io_path_config)
     }
 
-    fn resolve_io_assembly_size(&self, instance: u16, producing: bool) -> Result<usize, CipError> {
+    fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        direction: IoDirection,
+    ) -> Result<usize, CipError> {
         self.inner
             .objects()
             .map_or(Err(CipError::AttributeNotSettable), |app| {
-                app.resolve_io_assembly_size(instance, producing)
+                app.resolve_io_assembly_size(instance, direction)
             })
     }
 
@@ -305,36 +331,82 @@ type FfiDevice = Device<FfiDictionary, persistent::CStorage, EXP_CAP, IO_CAP>;
 
 #[repr(C)]
 pub(crate) struct DeviceSlot {
-    state: u32,
+    // Kept behind `UnsafeCell` and never included in `&mut` borrows so reentrant C callbacks
+    // can soundly read `state` and observe `IN_CALL` without Stacked/Tree Borrows aliasing UB.
+    state: UnsafeCell<u32>,
     boi_accessed: bool,
     device: mem::MaybeUninit<FfiDevice>,
 }
 
+pub(crate) struct DeviceRef<'a> {
+    pub(crate) boi_accessed: &'a mut bool,
+    pub(crate) device: &'a mut FfiDevice,
+}
+
+struct CallGuard {
+    state: *mut u32,
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.state` points to the `UnsafeCell<u32>` tag of a live, pinned `DeviceSlot`,
+        // disjoint from the `DeviceRef` borrows that have already ended before this guard drops.
+        unsafe { self.state.write(LIVE) };
+    }
+}
+
 const _: () = assert!(mem::size_of::<DeviceSlot>() <= mem::size_of::<DnDeviceStorage>());
 const _: () = assert!(mem::align_of::<DeviceSlot>() <= mem::align_of::<DnDeviceStorage>());
+const _: () = assert!(!mem::needs_drop::<FfiDevice>());
 
-unsafe fn run_slot(
+/// Enters a live device slot exclusively, blocking reentrant calls with `DN_BUSY`.
+///
+/// # Safety
+/// If non-null and aligned, `storage` must point to caller-owned `DnDeviceStorage` that was
+/// zero-initialized before first use and is accessed serially per `devicenet.h`.
+pub(crate) unsafe fn run_slot(
     storage: *mut DnDeviceStorage,
-    operation: impl FnOnce(&mut DeviceSlot) -> i32,
+    operation: impl FnOnce(DeviceRef<'_>) -> i32,
 ) -> i32 {
     if !valid(storage) {
         return DN_INVALID;
     }
     let slot = storage.cast::<DeviceSlot>();
-    let tag = unsafe { &raw mut (*slot).state };
+    // SAFETY: `storage` is non-null, aligned, and points to a `DnDeviceStorage` large and aligned
+    // enough for `DeviceSlot`; projecting `&raw const (*slot).state` forms no reference.
+    let tag = UnsafeCell::raw_get(unsafe { &raw const (*slot).state });
+    // SAFETY: The storage contract guarantees `state` is initialized (zeroed or set by this crate)
+    // and never borrowed by any `&mut` reference during an active call.
     match unsafe { tag.read() } {
         LIVE => {}
         IN_CALL => return DN_BUSY,
         _ => return DN_STATE,
     }
+    // SAFETY: Serialized access guarantees exclusive write access to `state` here.
     unsafe { tag.write(IN_CALL) };
-    let result = operation(unsafe { &mut *slot });
-    unsafe { tag.write(LIVE) };
-    result
+    let _guard = CallGuard { state: tag };
+    // SAFETY: `tag` was `LIVE`, so `boi_accessed` and `device` were initialized by `initialize`
+    // and not yet deinitialized. Projecting each field through raw pointer `slot` leaves `state`
+    // unborrowed so any reentrant C callback can soundly read `state` and observe `IN_CALL`.
+    let boi_accessed = unsafe { &mut (*slot).boi_accessed };
+    // SAFETY: Same as above; `device` is initialized while `state` transitioned from `LIVE`.
+    let device = unsafe { (*slot).device.assume_init_mut() };
+    operation(DeviceRef {
+        boi_accessed,
+        device,
+    })
 }
 
-unsafe fn run(storage: *mut DnDeviceStorage, operation: impl FnOnce(&mut FfiDevice) -> i32) -> i32 {
-    unsafe { run_slot(storage, |slot| operation(slot.device.assume_init_mut())) }
+/// Runs `operation` on a live [`FfiDevice`] inside `storage`.
+///
+/// # Safety
+/// Same storage contract as [`run_slot`].
+pub(crate) unsafe fn run(
+    storage: *mut DnDeviceStorage,
+    operation: impl FnOnce(&mut FfiDevice) -> i32,
+) -> i32 {
+    // SAFETY: Caller upholds the `run_slot` storage contract.
+    unsafe { run_slot(storage, |slot| operation(slot.device)) }
 }
 
 #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll"))]
@@ -354,6 +426,11 @@ fn bind_profile_default(device: &mut FfiDevice) -> Result<(), CipError> {
     }
 }
 
+/// Validates configuration and initializes a `DeviceSlot` in place inside caller storage.
+///
+/// # Safety
+/// `storage` must point to zero-initialized, aligned, caller-owned `DnDeviceStorage` of at least
+/// `storage_bytes` bytes; `config` must point to a valid `DnDeviceConfig` disjoint from `storage`.
 pub(crate) unsafe fn initialize(
     storage: *mut DnDeviceStorage,
     storage_bytes: usize,
@@ -364,7 +441,8 @@ pub(crate) unsafe fn initialize(
     if !valid(storage) || storage_bytes < mem::size_of::<DnDeviceStorage>() || !valid(config) {
         return DN_INVALID;
     }
-    let config = unsafe { &*config };
+    // SAFETY: `config` was validated non-null and aligned and points to an initialized `DnDeviceConfig`.
+    let config = unsafe { config.read() };
     let sw = config.switches;
     if sw.mac_switch_mode > DN_SWITCH_SOFTWARE
         || sw.baud_switch_mode > DN_SWITCH_SOFTWARE
@@ -405,56 +483,63 @@ pub(crate) unsafe fn initialize(
         minor_revision: config.minor_revision,
         serial_number: config.serial_number,
     };
-    let (mac_switch, mac_switch_raw) = match sw.mac_switch_mode {
-        DN_SWITCH_DEFAULT => (MacSwitchMode::Hardware(config.mac_id), config.mac_id),
-        DN_SWITCH_HARDWARE => (
-            MacSwitchMode::Hardware(sw.mac_switch_value),
-            sw.mac_switch_value,
-        ),
-        DN_SWITCH_SOFTWARE => (MacSwitchMode::Software, sw.mac_switch_value),
+    let mac_switch = match sw.mac_switch_mode {
+        DN_SWITCH_DEFAULT => MacSwitchMode::Hardware(config.mac_id),
+        DN_SWITCH_HARDWARE => MacSwitchMode::Hardware(sw.mac_switch_value),
+        DN_SWITCH_SOFTWARE => MacSwitchMode::Software {
+            switch_value: sw.mac_switch_value,
+        },
         _ => return DN_INVALID,
     };
-    let (baud_switch, baud_switch_raw) = match sw.baud_switch_mode {
-        DN_SWITCH_DEFAULT => (BaudSwitchMode::Hardware(config.baud_rate), config.baud_rate),
-        DN_SWITCH_HARDWARE => (
-            BaudSwitchMode::Hardware(sw.baud_switch_value),
-            sw.baud_switch_value,
-        ),
-        DN_SWITCH_SOFTWARE => (BaudSwitchMode::Software, sw.baud_switch_value),
+    let baud_switch = match sw.baud_switch_mode {
+        DN_SWITCH_DEFAULT => BaudSwitchMode::Hardware(config.baud_rate),
+        DN_SWITCH_HARDWARE => BaudSwitchMode::Hardware(sw.baud_switch_value),
+        DN_SWITCH_SOFTWARE => BaudSwitchMode::Software {
+            switch_value: sw.baud_switch_value,
+        },
         _ => return DN_INVALID,
     };
     let dev_cfg = DeviceConfig::new(mac, identity)
         .with_baud_rate(baud_rate)
         .with_mode(mode)
         .with_cos_sample_period_ms(cos_period)
-        .with_switches(SwitchConfig {
-            mac_switch,
-            baud_switch,
-            mac_switch_raw,
-            baud_switch_raw,
-        });
+        .with_switches(SwitchConfig::new(mac_switch, baud_switch));
     let slot = storage.cast::<DeviceSlot>();
-    let tag = unsafe { &raw mut (*slot).state };
+    // SAFETY: `storage` is valid and aligned for `DeviceSlot`; projecting `&raw const` forms no reference.
+    let tag = UnsafeCell::raw_get(unsafe { &raw const (*slot).state });
+    // SAFETY: `state` is initialized (zeroed before first use or maintained by this crate).
     match unsafe { tag.read() } {
         STORAGE_UNINITIALIZED => {}
         IN_CALL => return DN_BUSY,
         _ => return DN_STATE,
     }
 
+    // SAFETY: `state` was `STORAGE_UNINITIALIZED` and access is serialized; mark `IN_CALL` during init.
+    unsafe { tag.write(IN_CALL) };
+    // SAFETY: `boi_accessed` lies inside valid, aligned, exclusively-owned `DeviceSlot`.
     unsafe { (&raw mut (*slot).boi_accessed).write(false) };
-    let device = Device::init_in_place(unsafe { &mut (*slot).device }, dev_cfg, dictionary);
+    // SAFETY: `device` is disjoint from `state` and `boi_accessed` within caller-owned storage.
+    let device_slot = unsafe { &mut (*slot).device };
+    let device = Device::init_in_place(device_slot, dev_cfg, dictionary);
     #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll"))]
     if mode != DeviceMode::Local
         && let Err(status) = bind_profile_default(device)
     {
-        unsafe { (*slot).device.assume_init_drop() };
+        let _ = device;
+        // SAFETY: `Device::init_in_place` just initialized `device_slot`.
+        unsafe { device_slot.assume_init_drop() };
+        // SAFETY: `device_slot` borrow has ended; restore uninitialized tag on init failure.
+        unsafe { tag.write(STORAGE_UNINITIALIZED) };
         return i32::from(status.code());
     }
     let _ = device;
+    // SAFETY: `device` and `boi_accessed` are fully initialized and their borrows have ended.
     unsafe { tag.write(LIVE) };
     DN_OK
 }
 
+/// Initializes a generic DeviceNet device inside caller-owned static storage.
+///
 /// # Safety
 /// Pass zeroed, aligned, caller-owned storage and a valid config as specified in `devicenet.h`.
 #[unsafe(no_mangle)]
@@ -464,6 +549,7 @@ pub unsafe extern "C" fn dn_device_init(
     config: *const DnDeviceConfig,
     device_type: u16,
 ) -> i32 {
+    // SAFETY: Caller upholds the `dn_device_init` storage and config contract.
     unsafe {
         initialize(
             storage,
@@ -475,6 +561,8 @@ pub unsafe extern "C" fn dn_device_init(
     }
 }
 
+/// Deinitializes a live device instance and marks its storage reusable.
+///
 /// # Safety
 /// Storage must follow the initialization, lifetime and serialization contract in `devicenet.h`.
 #[unsafe(no_mangle)]
@@ -483,12 +571,16 @@ pub unsafe extern "C" fn dn_device_deinit(storage: *mut DnDeviceStorage) -> i32 
         return DN_INVALID;
     }
     let slot = storage.cast::<DeviceSlot>();
-    let tag = unsafe { &raw mut (*slot).state };
+    // SAFETY: `storage` is non-null, aligned, and valid for `DeviceSlot`.
+    let tag = UnsafeCell::raw_get(unsafe { &raw const (*slot).state });
+    // SAFETY: `state` is initialized and never borrowed by any `&mut` reference.
     match unsafe { tag.read() } {
         LIVE => {}
         IN_CALL => return DN_BUSY,
         _ => return DN_STATE,
     }
+    // SAFETY: `state` was `LIVE` and access is serialized; `device` was initialized by `initialize`
+    // and is projected disjointly from `state` so drop/cleanup cannot alias `state`.
     unsafe {
         tag.write(IN_CALL);
         (*slot).device.assume_init_drop();
@@ -498,6 +590,8 @@ pub unsafe extern "C" fn dn_device_deinit(storage: *mut DnDeviceStorage) -> i32 
     DN_OK
 }
 
+/// Configures the CIP Identity product name and optional status/reset callbacks before Online.
+///
 /// # Safety
 /// Supply live device storage before `Online`/`CommunicationFault`, valid UTF-8 `name` (`1..=32` bytes),
 /// and either `(NULL, 0)` or valid `callbacks` with `callbacks_bytes == sizeof(*callbacks)`.
@@ -521,14 +615,17 @@ pub unsafe extern "C" fn dn_device_set_product_info(
         if !valid(callbacks) || callbacks_bytes != mem::size_of::<DnProductCallbacks>() {
             return DN_INVALID;
         }
+        // SAFETY: `callbacks` is non-null, aligned, and points to a valid `DnProductCallbacks`.
         Some(unsafe { callbacks.read() })
     };
+    // SAFETY: `name` is non-null, `length` is in `1..=32`, and caller guarantees `length` readable bytes.
     let data = unsafe { slice::from_raw_parts(name, length) };
     if str::from_utf8(data).is_err() {
         return DN_INVALID;
     }
     let mut text = [0u8; identity_status::MAX_PRODUCT_NAME_LEN];
     text[..length].copy_from_slice(data);
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |device| {
             if matches!(
@@ -547,6 +644,8 @@ pub unsafe extern "C" fn dn_device_set_product_info(
     }
 }
 
+/// Selects the allowed UCMM short message body formats while no dynamic UCMM connection is open.
+///
 /// # Safety
 /// Supply a live, serialized device handle as specified in `devicenet.h`.
 #[unsafe(no_mangle)]
@@ -554,6 +653,7 @@ pub unsafe extern "C" fn dn_device_set_ucmm_body_formats(
     storage: *mut DnDeviceStorage,
     mask: u8,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |device| {
             device
@@ -563,6 +663,8 @@ pub unsafe extern "C" fn dn_device_set_ucmm_body_formats(
     }
 }
 
+/// Configures the Change-of-State sampling period in milliseconds (`0` = notify-only).
+///
 /// # Safety
 /// Supply a live, serialized device handle as specified in `devicenet.h`.
 #[unsafe(no_mangle)]
@@ -570,6 +672,7 @@ pub unsafe extern "C" fn dn_device_set_cos_sample_period_ms(
     storage: *mut DnDeviceStorage,
     period_ms: u64,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |device| {
             if !cfg!(any(feature = "cos", feature = "cyclic")) || device.mode() == DeviceMode::Local
@@ -582,10 +685,13 @@ pub unsafe extern "C" fn dn_device_set_cos_sample_period_ms(
     }
 }
 
+/// Marks Change-of-State input data dirty so the device checks for a new transmission.
+///
 /// # Safety
 /// Supply a live, serialized device handle as specified in `devicenet.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_notify_cos_dirty(storage: *mut DnDeviceStorage) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |device| {
             if !cfg!(any(feature = "cos", feature = "cyclic")) || device.mode() == DeviceMode::Local
@@ -598,6 +704,8 @@ pub unsafe extern "C" fn dn_device_notify_cos_dirty(storage: *mut DnDeviceStorag
     }
 }
 
+/// Reads and clears the latched COS/Cyclic acknowledgement retry-limit-reached flag.
+///
 /// # Safety
 /// The device and writable event byte must be live and disjoint.
 #[unsafe(no_mangle)]
@@ -608,18 +716,22 @@ pub unsafe extern "C" fn dn_device_take_retry_limit_reached(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |device| {
             if !cfg!(any(feature = "cos", feature = "cyclic")) || device.mode() == DeviceMode::Local
             {
                 return i32::from(CipError::ServiceNotSupported.code());
             }
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(u8::from(device.take_retry_limit_reached()));
             DN_OK
         })
     }
 }
 
+/// Binds input and output Assembly instances to a predefined connection choice.
+///
 /// # Safety
 /// The device is live and caller access is serialized.
 #[unsafe(no_mangle)]
@@ -632,6 +744,7 @@ pub unsafe extern "C" fn dn_device_select_predefined(
     let Some(kind) = PredefinedConnection::from_choice(choice) else {
         return DN_INVALID;
     };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |device| {
             if !capabilities::selected(kind) {
@@ -644,6 +757,8 @@ pub unsafe extern "C" fn dn_device_select_predefined(
     }
 }
 
+/// Selects the Assembly instances carried with COS/Cyclic acknowledgement data.
+///
 /// # Safety
 /// The caller serializes access to a live device instance.
 #[unsafe(no_mangle)]
@@ -652,6 +767,7 @@ pub unsafe extern "C" fn dn_device_select_ack(
     input_instance: u16,
     output_instance: u16,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |device| {
             if !cfg!(any(feature = "cos", feature = "cyclic")) {
@@ -664,6 +780,8 @@ pub unsafe extern "C" fn dn_device_select_ack(
     }
 }
 
+/// Delivers one received classic CAN frame to the device state machine.
+///
 /// # Safety
 /// Storage and the readable input frame must be live, disjoint and serialized.
 #[unsafe(no_mangle)]
@@ -671,10 +789,12 @@ pub unsafe extern "C" fn dn_device_on_frame(
     storage: *mut DnDeviceStorage,
     frame: *const DnCanFrame,
 ) -> i32 {
+    // SAFETY: Caller guarantees `frame` is readable for `id`, `len`, and `data[..len]` if non-null.
     let frame = match unsafe { DnCanFrame::read_from(frame) } {
         Ok(frame) => frame,
         Err(error) => return error,
     };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |dev| match dev.try_on_frame(&frame) {
             Ok(()) => DN_OK,
@@ -683,10 +803,13 @@ pub unsafe extern "C" fn dn_device_on_frame(
     }
 }
 
+/// Advances device timers to the caller-supplied monotonic millisecond timestamp.
+///
 /// # Safety
 /// Storage must follow the live instance contract. Supply monotonic time in milliseconds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_on_time(storage: *mut DnDeviceStorage, now_ms: u64) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |dev| {
             dev.on_time(now_ms);
@@ -695,10 +818,13 @@ pub unsafe extern "C" fn dn_device_on_time(storage: *mut DnDeviceStorage, now_ms
     }
 }
 
+/// Notifies the device that the local CAN controller entered bus-off.
+///
 /// # Safety
 /// Storage must follow the live instance contract in `devicenet.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_bus_off(storage: *mut DnDeviceStorage) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |dev| {
             dev.bus_off();
@@ -707,6 +833,8 @@ pub unsafe extern "C" fn dn_device_bus_off(storage: *mut DnDeviceStorage) -> i32
     }
 }
 
+/// Executes a local CIP Identity Reset (`0` = power cycle, `1` = restore out-of-box defaults).
+///
 /// # Safety
 /// Storage must follow the live instance contract in `devicenet.h`.
 #[unsafe(no_mangle)]
@@ -714,6 +842,7 @@ pub unsafe extern "C" fn dn_device_reset(storage: *mut DnDeviceStorage, reset_ty
     if ResetKind::from_u8(reset_type).is_none() {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |dev| {
             let req = Request {
@@ -733,6 +862,8 @@ pub unsafe extern "C" fn dn_device_reset(storage: *mut DnDeviceStorage, reset_ty
     }
 }
 
+/// Queries the current DeviceNet network-access state (`DN_NET_*`).
+///
 /// # Safety
 /// Output and live storage must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -743,8 +874,10 @@ pub unsafe extern "C" fn dn_device_network_state(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |dev| {
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(match dev.state() {
                 NetworkState::AwaitingIdentity => DN_NET_AWAITING_IDENTITY,
                 NetworkState::Checking => DN_NET_CHECKING,
@@ -756,6 +889,8 @@ pub unsafe extern "C" fn dn_device_network_state(
     }
 }
 
+/// Updates live hardware MAC ID and baud-rate rotary/DIP switch readings.
+///
 /// # Safety
 /// Storage must follow the live instance contract in `devicenet.h`.
 #[unsafe(no_mangle)]
@@ -764,6 +899,7 @@ pub unsafe extern "C" fn dn_device_update_hardware_switches(
     mac_switch: u8,
     baud_switch: u8,
 ) -> i32 {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |dev| {
             dev.update_hardware_switches(mac_switch, baud_switch);
@@ -772,6 +908,8 @@ pub unsafe extern "C" fn dn_device_update_hardware_switches(
     }
 }
 
+/// Queries the active DeviceNet MAC ID (`0..=63`).
+///
 /// # Safety
 /// Output and live storage must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -779,14 +917,18 @@ pub unsafe extern "C" fn dn_device_mac_id(storage: *mut DnDeviceStorage, out: *m
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |dev| {
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(dev.mac().get());
             DN_OK
         })
     }
 }
 
+/// Queries the active DeviceNet baud rate (`DN_BAUD_*`).
+///
 /// # Safety
 /// Output and live storage must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -794,14 +936,18 @@ pub unsafe extern "C" fn dn_device_baud_rate(storage: *mut DnDeviceStorage, out:
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |dev| {
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(dev.baud_rate().as_u8());
             DN_OK
         })
     }
 }
 
+/// Queries the pending DeviceNet baud rate that will take effect after reset (`DN_BAUD_*`).
+///
 /// # Safety
 /// Output and live storage must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -812,14 +958,18 @@ pub unsafe extern "C" fn dn_device_pending_baud_rate(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |dev| {
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(dev.pending_baud_rate().as_u8());
             DN_OK
         })
     }
 }
 
+/// Queries the next monotonic millisecond deadline at which `dn_device_on_time` should run.
+///
 /// # Safety
 /// The writable deadline and live storage must be valid and disjoint.
 #[unsafe(no_mangle)]
@@ -830,20 +980,24 @@ pub unsafe extern "C" fn dn_device_next_deadline(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |dev| {
             let Some(deadline) = dev.next_deadline() else {
                 return DN_EMPTY;
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(deadline);
             DN_OK
         })
     }
 }
 
+/// Dispatches a local CIP explicit request against the device's object dictionary.
+///
 /// # Safety
 /// All pointers must satisfy `devicenet.h`'s lifetime, alignment and disjointness requirements.
-/// Input and output may be null for zero length; written must always be writable.
+/// Input and output may be null for zero length; `written` must always be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_dispatch(
     storage: *mut DnDeviceStorage,
@@ -854,34 +1008,35 @@ pub unsafe extern "C" fn dn_device_dispatch(
     output_capacity: usize,
     written: *mut usize,
 ) -> i32 {
-    if !valid(written) {
+    if !valid(written) || !valid(req) {
         return DN_INVALID;
     }
-    unsafe { written.write(0) };
-    if !valid(req) {
-        return DN_INVALID;
-    }
+    // SAFETY: Caller guarantees `input` is valid for `input_len` readable bytes when `input_len > 0`.
     let data = match unsafe { read_input_slice(input, input_len) } {
         Ok(slice) => slice,
         Err(err) => return err,
     };
-    let out_buf = match unsafe { write_output_slice(output, output_capacity) } {
-        Ok(slice) => slice,
+    let out_buf = match OutputBuffer::new(output, output_capacity) {
+        Ok(buf) => buf,
         Err(err) => return err,
     };
+    // SAFETY: `req` was validated non-null and aligned and points to an initialized `DnRequest`.
+    let req = unsafe { req.read() };
+    let attribute = match req.has_attribute {
+        0 => None,
+        1 => Some(req.attribute_id),
+        _ => return DN_INVALID,
+    };
+    // SAFETY: Caller upholds the live, serialized `storage` and disjoint output pointer contracts.
     unsafe {
         run_slot(storage, |slot| {
-            let req = &*req;
-            let attribute = match req.has_attribute {
-                0 => None,
-                1 => Some(req.attribute_id),
-                _ => return DN_INVALID,
-            };
+            // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `storage`.
+            written.write(0);
             if req.class_id == class_id::DEVICENET
                 && req.instance_id == 1
                 && attribute == Some(attr::devicenet::BOI)
             {
-                slot.boi_accessed = true;
+                *slot.boi_accessed = true;
             }
             let request = Request {
                 service: req.service,
@@ -892,9 +1047,23 @@ pub unsafe extern "C" fn dn_device_dispatch(
                 },
                 data,
             };
-            let dev = slot.device.assume_init_mut();
-            match dev.dispatch(request, out_buf) {
+            let mut stage = [0u8; DISPATCH_STAGE_CAP];
+            let result = if out_buf.len() <= stage.len() {
+                slot.device
+                    .dispatch(request, &mut stage[..out_buf.len()])
+                    .inspect(|&len| {
+                        // SAFETY: `len <= out_buf.len()` and `out_buf` is valid and disjoint from `stage`.
+                        let _ = out_buf.write_from(&stage[..len]);
+                    })
+            } else {
+                // SAFETY: `out_buf` is valid for `out_buf.len()` writable bytes and disjoint from
+                // `storage` and `data`; `zero_and_as_mut_slice` initializes all bytes first.
+                let slice = out_buf.zero_and_as_mut_slice();
+                slot.device.dispatch(request, slice)
+            };
+            match result {
                 Ok(len) => {
+                    // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `storage`.
                     ptr::write(written, len);
                     DN_OK
                 }
@@ -930,6 +1099,7 @@ mod tests {
             cap: usize,
             written: *mut usize,
         ) -> i32 {
+            // SAFETY: Test binds `ctx` to stack-owned `NvCtx` for the lifetime of the device.
             let nv = unsafe { &mut *(ctx.cast::<NvCtx>()) };
             if cap < 1 {
                 return 2;
@@ -939,6 +1109,7 @@ mod tests {
                 && key.attribute_id == 3
                 && let Some(v) = nv.boi
             {
+                // SAFETY: `dest` has capacity >= 1 and `written` is valid and writable by FFI contract.
                 unsafe {
                     dest.write(v);
                     written.write(1);
@@ -953,14 +1124,17 @@ mod tests {
             data: *const u8,
             len: usize,
         ) -> i32 {
+            // SAFETY: Test binds `ctx` to stack-owned `NvCtx` for the lifetime of the device.
             let nv = unsafe { &mut *(ctx.cast::<NvCtx>()) };
             if key.class_id == 3 && key.instance_id == 1 && key.attribute_id == 3 && len == 1 {
+                // SAFETY: `len == 1` guarantees `data` points to 1 initialized byte.
                 nv.boi = Some(unsafe { data.read() });
                 return 0;
             }
             2
         }
         unsafe extern "C" fn nv_clear(ctx: *mut c_void) -> i32 {
+            // SAFETY: Test binds `ctx` to stack-owned `NvCtx` for the lifetime of the device.
             let nv = unsafe { &mut *(ctx.cast::<NvCtx>()) };
             nv.boi = None;
             nv.clears += 1;
@@ -976,6 +1150,7 @@ mod tests {
             0x0104
         }
         unsafe extern "C" fn prod_reset(ctx: *mut c_void, kind: u8) {
+            // SAFETY: Test binds `ctx` to stack-owned `ProdCtx` for the lifetime of the device.
             let p = unsafe { &mut *(ctx.cast::<ProdCtx>()) };
             p.last_reset = Some(kind);
             p.resets += 1;
@@ -1013,6 +1188,7 @@ mod tests {
             reset: Some(prod_reset),
         };
 
+        // SAFETY: All storage, config, callback, and buffer pointers are stack-owned and disjoint.
         unsafe {
             assert_eq!(
                 dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &cfg, 0x1a),
@@ -1158,7 +1334,9 @@ mod tests {
         }
 
         unsafe extern "C" fn read_mfc_int(ctx: *mut c_void, out: *mut mfc::DnMfcIntInputs) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `AppCtx`.
             let app = unsafe { &*(ctx.cast::<AppCtx>()) };
+            // SAFETY: `out` is a valid local struct pointer supplied by `MfcBackend`.
             unsafe {
                 out.write(mfc::DnMfcIntInputs {
                     status: 1,
@@ -1174,7 +1352,9 @@ mod tests {
             ctx: *mut c_void,
             out: *mut emfc::DnEmfcIntInputs,
         ) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `AppCtx`.
             let app = unsafe { &*(ctx.cast::<AppCtx>()) };
+            // SAFETY: `out` is a valid local struct pointer supplied by `EmfcBackend`.
             unsafe {
                 out.write(emfc::DnEmfcIntInputs {
                     base: profiles::DnFlowIntInputs {
@@ -1194,7 +1374,9 @@ mod tests {
             ctx: *mut c_void,
             upd: *const profiles::DnIntOutputUpdate,
         ) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `AppCtx` and `upd` is a valid callback arg.
             let app = unsafe { &mut *(ctx.cast::<AppCtx>()) };
+            // SAFETY: `upd` is a valid initialized struct pointer supplied by `CommonCallbacks`.
             let upd = unsafe { &*upd };
             if upd.fields & 1 != 0 {
                 app.setpoint = upd.setpoint;
@@ -1202,6 +1384,7 @@ mod tests {
             0
         }
         unsafe extern "C" fn on_reset(ctx: *mut c_void, kind: u8) {
+            // SAFETY: Test binds `ctx` to stack-owned `AppCtx`.
             let app = unsafe { &mut *(ctx.cast::<AppCtx>()) };
             app.resets += 1;
             app.last_reset = Some(kind);
@@ -1274,6 +1457,7 @@ mod tests {
             ..mfc_cfg
         };
 
+        // SAFETY: All storage, config, callback, and buffer pointers are stack-owned and disjoint.
         unsafe {
             assert_eq!(
                 dn_mfc_init(
@@ -1388,6 +1572,7 @@ mod tests {
             cap: usize,
             written: *mut usize,
         ) -> i32 {
+            // SAFETY: Test binds `ctx` to stack-owned `SwitchNv`.
             let nv = unsafe { &*(ctx.cast::<SwitchNv>()) };
             if key.class_id == 3 && key.instance_id == 1 && cap >= 1 {
                 let slot = match key.attribute_id {
@@ -1397,6 +1582,7 @@ mod tests {
                     _ => return 2,
                 };
                 if let Some(v) = slot {
+                    // SAFETY: `cap >= 1` and `dest`/`written` are valid writable pointers.
                     unsafe {
                         dest.write(v);
                         written.write(1);
@@ -1414,8 +1600,10 @@ mod tests {
             data: *const u8,
             len: usize,
         ) -> i32 {
+            // SAFETY: Test binds `ctx` to stack-owned `SwitchNv`.
             let nv = unsafe { &mut *(ctx.cast::<SwitchNv>()) };
             if key.class_id == 3 && key.instance_id == 1 && len == 1 {
+                // SAFETY: `len == 1` guarantees `data` points to 1 readable byte.
                 let v = unsafe { data.read() };
                 match key.attribute_id {
                     1 => nv.mac = Some(v),
@@ -1429,6 +1617,7 @@ mod tests {
         }
 
         unsafe extern "C" fn nv_clear(ctx: *mut c_void) -> i32 {
+            // SAFETY: Test binds `ctx` to stack-owned `SwitchNv`.
             let nv = unsafe { &mut *(ctx.cast::<SwitchNv>()) };
             nv.boi = None;
             nv.mac = None;
@@ -1475,6 +1664,7 @@ mod tests {
             switches: bad_mode,
             ..base_cfg
         };
+        // SAFETY: Stack-owned storage and config pointers; null config tested for `DN_INVALID`.
         unsafe {
             assert_eq!(
                 dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, ptr::null(), 0x27),
@@ -1505,6 +1695,7 @@ mod tests {
             switches: fault_hw,
             ..base_cfg
         };
+        // SAFETY: Stack-owned storage and config pointers are valid and disjoint.
         unsafe {
             assert_eq!(
                 dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &fault_hw_cfg, 0x27),
@@ -1527,6 +1718,7 @@ mod tests {
             switches: hw_cfg,
             ..base_cfg
         };
+        // SAFETY: Stack-owned storage, config, and output pointers are valid and disjoint.
         unsafe {
             assert_eq!(
                 dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &hw_dev_cfg, 0x27),
@@ -1670,6 +1862,7 @@ mod tests {
             switches: sw_cfg,
             ..base_cfg
         };
+        // SAFETY: Stack-owned storage, config, callback, and output pointers are valid and disjoint.
         unsafe {
             assert_eq!(
                 dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &sw_dev_cfg, 0x27),
@@ -1774,6 +1967,7 @@ mod tests {
             _ctx: *mut c_void,
             out: *mut emfc::DnEmfcIntInputs,
         ) -> u8 {
+            // SAFETY: `out` is a valid local struct pointer supplied by `EmfcBackend`.
             unsafe {
                 out.write(emfc::DnEmfcIntInputs {
                     base: profiles::DnFlowIntInputs {
@@ -1802,6 +1996,7 @@ mod tests {
             key: profiles::DnStandardKey,
             out: *mut profiles::DnStandardValue,
         ) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `CalPlant`.
             let plant = unsafe { &*(ctx.cast::<CalPlant>()) };
             let val = match (key.class_id, key.instance_id, key.attribute_id) {
                 (0x30, 1, 13) => profiles::StandardValue::ExceptionDetail(
@@ -1825,17 +2020,21 @@ mod tests {
                 }
                 _ => return 0x80 | CipError::AttributeNotSupported.code(),
             };
+            // SAFETY: `out` is a valid local struct pointer supplied by `CommonCallbacks`.
             unsafe { out.write(profiles::DnStandardValue::from(val)) };
             0
         }
 
         unsafe extern "C" fn sup_state(ctx: *mut c_void, out: *mut u8) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `CalPlant`.
             let plant = unsafe { &*(ctx.cast::<CalPlant>()) };
+            // SAFETY: `out` is a valid local byte pointer supplied by `CommonCallbacks`.
             unsafe { out.write(plant.sup_state) };
             0
         }
 
         unsafe extern "C" fn sup_cmd(ctx: *mut c_void, _op: u8, _id: u8, next: u8) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `CalPlant`.
             let plant = unsafe { &mut *(ctx.cast::<CalPlant>()) };
             plant.sup_state = next;
             0
@@ -1845,8 +2044,10 @@ mod tests {
             ctx: *mut c_void,
             cmd: *const profiles::DnSensorCalibration,
         ) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `CalPlant`.
             let plant = unsafe { &mut *(ctx.cast::<CalPlant>()) };
             plant.cal_calls += 1;
+            // SAFETY: `cmd` is a valid initialized struct pointer supplied by `CommonCallbacks`.
             plant.last_cal = Some(unsafe { cmd.read() });
             0
         }
@@ -1897,6 +2098,7 @@ mod tests {
             supports_gas_calibration: 1,
         };
 
+        // SAFETY: Stack-owned storage, config, callback, and buffer pointers are valid and disjoint.
         unsafe {
             // Generic device rejects calibration callback with DN_STATE.
             assert_eq!(
@@ -2109,6 +2311,221 @@ mod tests {
             }
 
             assert_eq!(dn_device_deinit(&mut emfc), DN_OK);
+        }
+    }
+
+    #[test]
+    fn reentrant_callbacks_return_busy_without_aliasing_state_or_touching_outputs() {
+        struct ReentryCtx {
+            storage: *mut DnDeviceStorage,
+            state_rc: i32,
+            time_rc: i32,
+            deinit_rc: i32,
+            dispatch_rc: i32,
+            sentinel_written: usize,
+        }
+
+        unsafe extern "C" fn status_with_reentry(ctx: *mut c_void) -> u16 {
+            // SAFETY: Test binds `ctx` to stack-owned `ReentryCtx` for the duration of the test.
+            let c = unsafe { &mut *(ctx.cast::<ReentryCtx>()) };
+            let mut net_state = 0xaa;
+            let req = DnRequest {
+                class_id: 1,
+                instance_id: 1,
+                attribute_id: 1,
+                service: 0x0e,
+                has_attribute: 1,
+            };
+            let mut uninit_out = mem::MaybeUninit::<[u8; 16]>::uninit();
+            // SAFETY: Reentrant calls on active `storage` must soundly observe `IN_CALL` and
+            // return `DN_BUSY` without creating overlapping `&mut` borrows or touching outputs.
+            unsafe {
+                c.state_rc = dn_device_network_state(c.storage, &mut net_state);
+                c.time_rc = dn_device_on_time(c.storage, 42);
+                c.deinit_rc = dn_device_deinit(c.storage);
+                c.dispatch_rc = dn_device_dispatch(
+                    c.storage,
+                    &req,
+                    ptr::null(),
+                    0,
+                    uninit_out.as_mut_ptr().cast(),
+                    16,
+                    &mut c.sentinel_written,
+                );
+            }
+            assert_eq!(net_state, 0xaa);
+            0x0100
+        }
+
+        let mut storage = DnDeviceStorage {
+            bytes: [0; DEVICE_STORAGE_BYTES],
+        };
+        let cfg = DnDeviceConfig {
+            serial_number: 1,
+            vendor_id: 2,
+            product_code: 3,
+            cos_sample_period_ms: 0,
+            major_revision: 1,
+            minor_revision: 0,
+            mac_id: 4,
+            baud_rate: 0,
+            mode: 0,
+            switches: DnSwitchConfig::default(),
+        };
+        let mut ctx = ReentryCtx {
+            storage: &raw mut storage,
+            state_rc: 0,
+            time_rc: 0,
+            deinit_rc: 0,
+            dispatch_rc: 0,
+            sentinel_written: 0xbeef,
+        };
+        let prod_cb = DnProductCallbacks {
+            context: (&raw mut ctx).cast(),
+            status: Some(status_with_reentry),
+            reset: None,
+        };
+        let name = b"Reentry-DUT";
+        let req_status = DnRequest {
+            class_id: 1,
+            instance_id: 1,
+            attribute_id: 5,
+            service: 0x0e,
+            has_attribute: 1,
+        };
+        let mut out = mem::MaybeUninit::<[u8; 8]>::uninit();
+        let mut written = 0usize;
+        // SAFETY: Stack-owned storage, config, callback, and uninit output pointers are valid and disjoint.
+        unsafe {
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &cfg, 0x1a),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_set_product_info(
+                    &mut storage,
+                    name.as_ptr(),
+                    name.len(),
+                    &prod_cb,
+                    mem::size_of::<DnProductCallbacks>(),
+                ),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_status,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr().cast(),
+                    8,
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(written, 2);
+            let status_bytes = [
+                out.as_ptr().cast::<u8>().read(),
+                out.as_ptr().cast::<u8>().add(1).read(),
+            ];
+            assert_eq!(u16::from_le_bytes(status_bytes) & 0x0100, 0x0100);
+            assert_eq!(dn_device_deinit(&mut storage), DN_OK);
+        }
+        assert_eq!(ctx.state_rc, DN_BUSY);
+        assert_eq!(ctx.time_rc, DN_BUSY);
+        assert_eq!(ctx.deinit_rc, DN_BUSY);
+        assert_eq!(ctx.dispatch_rc, DN_BUSY);
+        assert_eq!(ctx.sentinel_written, 0xbeef);
+    }
+
+    #[test]
+    fn uninitialized_dispatch_output_buffers_handle_small_large_and_inactive_storage() {
+        let mut storage = DnDeviceStorage {
+            bytes: [0; DEVICE_STORAGE_BYTES],
+        };
+        let req_vendor = DnRequest {
+            class_id: 1,
+            instance_id: 1,
+            attribute_id: 1,
+            service: 0x0e,
+            has_attribute: 1,
+        };
+        let mut small_uninit = mem::MaybeUninit::<[u8; 16]>::uninit();
+        let mut large_uninit = mem::MaybeUninit::<[u8; 256]>::uninit();
+        let mut written = 0xdeadusize;
+        // SAFETY: Uninitialized storage must return `DN_STATE` without writing `written`.
+        unsafe {
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_vendor,
+                    ptr::null(),
+                    0,
+                    small_uninit.as_mut_ptr().cast(),
+                    16,
+                    &mut written,
+                ),
+                DN_STATE
+            );
+        }
+        assert_eq!(written, 0xdeadusize);
+
+        let cfg = DnDeviceConfig {
+            serial_number: 1,
+            vendor_id: 0x1234,
+            product_code: 3,
+            cos_sample_period_ms: 0,
+            major_revision: 1,
+            minor_revision: 0,
+            mac_id: 4,
+            baud_rate: 0,
+            mode: 0,
+            switches: DnSwitchConfig::default(),
+        };
+        // SAFETY: Stack-owned storage, config, and uninit output buffers are valid and disjoint.
+        unsafe {
+            assert_eq!(
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &cfg, 0x1a),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_vendor,
+                    ptr::null(),
+                    0,
+                    small_uninit.as_mut_ptr().cast(),
+                    16,
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(written, 2);
+            let small_ptr = small_uninit.as_ptr().cast::<u8>();
+            assert_eq!(
+                u16::from_le_bytes([small_ptr.read(), small_ptr.add(1).read()]),
+                0x1234
+            );
+
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req_vendor,
+                    ptr::null(),
+                    0,
+                    large_uninit.as_mut_ptr().cast(),
+                    256,
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(written, 2);
+            let large_ptr = large_uninit.as_ptr().cast::<u8>();
+            assert_eq!(
+                u16::from_le_bytes([large_ptr.read(), large_ptr.add(1).read()]),
+                0x1234
+            );
+            assert_eq!(dn_device_deinit(&mut storage), DN_OK);
         }
     }
 }

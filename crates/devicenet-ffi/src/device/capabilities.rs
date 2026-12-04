@@ -14,6 +14,8 @@ pub(super) fn selected(connection: PredefinedConnection) -> bool {
     }
 }
 
+/// Reports the compiled and configured capability of a predefined connection choice.
+///
 /// # Safety
 /// Supply live device storage and a writable, disjoint capability byte.
 #[unsafe(no_mangle)]
@@ -28,6 +30,7 @@ pub unsafe extern "C" fn dn_device_predefined_capability(
     if !valid(out) {
         return DN_INVALID;
     }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
     unsafe {
         run(storage, |device| {
             let capability = if selected(connection) {
@@ -35,6 +38,7 @@ pub unsafe extern "C" fn dn_device_predefined_capability(
             } else {
                 PredefinedCapability::Disabled
             };
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
             out.write(capability as u8);
             DN_OK
         })

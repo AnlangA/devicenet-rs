@@ -1,5 +1,6 @@
 use devicenet_core::{
-    CanFrame, CipError, MacId, ObjectPath, Request, UCMM_INSTANCE, UcmmResponder,
+    CanFrame, CipError, ExplicitError, MacId, MessageBodyFormat, ObjectPath, Request,
+    UCMM_INSTANCE, UcmmResponder,
 };
 
 #[test]
@@ -9,10 +10,13 @@ fn scanner_reserves_producer_four_and_protects_it_during_the_watchdog_reuse_dela
     let mut server = UcmmResponder::for_scanner();
     let local = MacId::new(7).unwrap();
     let mut reply = [0; 4];
+    assert_eq!(server.body_format(), None);
     server.set_body_formats(0x0f).unwrap();
     for (selection, error) in [(0x00, (2, 1)), (0x10, (2, 1)), (0xf0, (0x20, 1))] {
         assert_eq!(
-            server.management(3, 0x4b, &[2, selection], 100, &mut reply),
+            server
+                .management(3, 0x4b, &[2, selection], 100, &mut reply)
+                .map_err(ExplicitError::codes),
             Err(error)
         );
     }
@@ -20,8 +24,12 @@ fn scanner_reserves_producer_four_and_protects_it_during_the_watchdog_reuse_dela
         server.management(3, 0x4b, &[2, 0x32], 100, &mut reply),
         Ok(4)
     );
-    assert_eq!(reply, [2, 4, UCMM_INSTANCE as u8, 0]);
-    assert_eq!(server.body_format(), 2);
+    let [inst_lo, inst_hi] = UCMM_INSTANCE.to_le_bytes();
+    assert_eq!(reply, [2, 4, inst_lo, inst_hi]);
+    assert_eq!(
+        server.body_format(),
+        Some(MessageBodyFormat::SixteenSixteen)
+    );
     let frame = CanFrame::new(0x683, &[0x47, 0x0e]).unwrap();
     assert_eq!(
         server.connected_route(local, &frame, 0x47),
@@ -33,8 +41,11 @@ fn scanner_reserves_producer_four_and_protects_it_during_the_watchdog_reuse_dela
         Err(CipError::ObjectStateConflict)
     );
     server.close(200);
+    assert_eq!(server.body_format(), None);
     assert_eq!(
-        server.management(4, 0x4b, &[0, 0x31], 10_199, &mut reply),
+        server
+            .management(4, 0x4b, &[0, 0x31], 10_199, &mut reply)
+            .map_err(ExplicitError::codes),
         Err((2, 3))
     );
     assert_eq!(
@@ -50,11 +61,15 @@ fn verifies_public_inputs_before_allocating_or_committing_an_object_write() {
     let mut server = UcmmResponder::new();
     let mut reply = [0xee; 4];
     assert_eq!(
-        server.management(64, 0x4b, &[0, 0x30], 0, &mut reply),
+        server
+            .management(64, 0x4b, &[0, 0x30], 0, &mut reply)
+            .map_err(ExplicitError::codes),
         Err((0x20, 0xff))
     );
     assert_eq!(
-        server.management(1, 0x4b, &[0, 0x30], 0, &mut reply[..3]),
+        server
+            .management(1, 0x4b, &[0, 0x30], 0, &mut reply[..3])
+            .map_err(ExplicitError::codes),
         Err((0x11, 0xff))
     );
     assert_eq!(reply, [0xee; 4]);

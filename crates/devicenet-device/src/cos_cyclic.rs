@@ -1,12 +1,12 @@
 //! The device-to-controller half of predefined COS/cyclic I/O (connection 4).
-//! Controller output uses connection 2. See DeviceNet Vol. 3 Ed. 1.16 §3-13.
+//! Controller output uses connection 2. See `DeviceNet` Vol. 3 Ed. 1.16 §3-13.
 
 use crate::objects::{GET, SET, read_only, write_value};
 use crate::{PollConfig, PredefinedConnection};
 use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment};
 use devicenet_core::{
     CanFrame, CipError, IoFragmenter, IoReassembly, MacId, ObjectDictionary, ObjectPath, Request,
-    encode_padded_epath,
+    TxOutcome, encode_padded_epath,
 };
 
 const DEFAULT_COS_SAMPLE_MS: u64 = 1;
@@ -55,9 +55,12 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
         };
         if let Ok(len) = application.dispatch(request, buffer)
             && len <= buffer.len()
+            && let Ok(len_u8) = u8::try_from(len)
         {
-            image.len = len as u8;
-            image.bytes[len..].fill(0);
+            image.len = len_u8;
+            if let Some(tail) = image.bytes.get_mut(len..) {
+                tail.fill(0);
+            }
             return image;
         }
         // An empty image on a nonempty connection signifies no valid data (§3-13.4).
@@ -65,7 +68,27 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
     }
 
     fn data(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+struct SamplingState<const IO_CAP: usize> {
+    sampled: Image<IO_CAP>,
+    changed: bool,
+    dirty: bool,
+    period_ms: u64,
+    next_at: Option<u64>,
+}
+
+impl<const IO_CAP: usize> SamplingState<IO_CAP> {
+    const fn new() -> Self {
+        Self {
+            sampled: Image::EMPTY,
+            changed: false,
+            dirty: false,
+            period_ms: DEFAULT_COS_SAMPLE_MS,
+            next_at: None,
+        }
     }
 }
 
@@ -73,11 +96,7 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
 pub(crate) struct CosCyclic<const IO_CAP: usize> {
     active: Option<Production>,
     sent: Image<IO_CAP>,
-    sampled: Image<IO_CAP>,
-    changed: bool,
-    dirty: bool,
-    sample_period_ms: u64,
-    sample_at: Option<u64>,
+    sampling: SamplingState<IO_CAP>,
     last_production: u64,
     last_new: u64,
     heartbeat_at: Option<u64>,
@@ -100,16 +119,12 @@ pub(crate) struct CosCyclic<const IO_CAP: usize> {
 impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     pub(crate) const fn new() -> Self {
         const {
-            assert!(IO_CAP >= 16 && IO_CAP <= 255);
+            crate::assert_io_cap::<IO_CAP>();
         }
         Self {
             active: None,
             sent: Image::EMPTY,
-            sampled: Image::EMPTY,
-            changed: false,
-            dirty: false,
-            sample_period_ms: DEFAULT_COS_SAMPLE_MS,
-            sample_at: None,
+            sampling: SamplingState::new(),
             last_production: 0,
             last_new: 0,
             heartbeat_at: None,
@@ -132,49 +147,46 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
 
     pub(crate) fn reset(&mut self) {
         let mapping = (self.ack_output_instance, self.ack_output_size);
-        let sample_period_ms = self.sample_period_ms;
+        let sample_period_ms = self.sampling.period_ms;
         let generation = self
             .generation
             .wrapping_add(u32::from(self.pending.is_some()));
         *self = Self::new();
         self.generation = generation;
-        self.sample_period_ms = sample_period_ms;
+        self.sampling.period_ms = sample_period_ms;
         (self.ack_output_instance, self.ack_output_size) = mapping;
     }
 
     /// The outer device validates both sizes and binds connection 2's return path.
     /// Connection 4 forwards controller ACK data to this fixed output Assembly.
     pub(crate) fn configure_ack(&mut self, config: Option<PollConfig>) {
-        match config {
-            Some(config) => {
-                self.ack_output_size = config.output_size;
-                self.ack_output_instance = config.output_instance;
-            }
-            None => {
-                self.ack_output_size = 0;
-                self.ack_output_instance = 0;
-            }
+        if let Some(config) = config {
+            self.ack_output_size = config.output_size;
+            self.ack_output_instance = config.output_instance;
+        } else {
+            self.ack_output_size = 0;
+            self.ack_output_instance = 0;
         }
         self.ack_rx.reset();
     }
 
     pub(crate) fn set_sample_period_ms(&mut self, period_ms: u64, now: u64) {
-        self.sample_period_ms = period_ms;
+        self.sampling.period_ms = period_ms;
         if self
             .active
             .is_some_and(|a| a.kind == PredefinedConnection::ChangeOfState)
         {
-            self.sample_at = if period_ms == 0 {
+            self.sampling.next_at = if period_ms == 0 {
                 None
             } else {
                 let next = now.saturating_add(period_ms);
-                Some(self.sample_at.map_or(next, |at| at.min(next)))
+                Some(self.sampling.next_at.map_or(next, |at| at.min(next)))
             };
         }
     }
 
     pub(crate) fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.sampling.dirty = true;
     }
 
     pub(crate) fn take_retry_limit_reached(&mut self) -> bool {
@@ -225,14 +237,15 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let cos = config.kind == PredefinedConnection::ChangeOfState;
         let heartbeat = self.heartbeat_at.is_some_and(|at| now >= at);
         let ack_expired = self.ack_at.is_some_and(|at| now >= at);
-        let cos_sample_due = cos && (self.dirty || self.sample_at.is_some_and(|at| now >= at));
+        let cos_sample_due =
+            cos && (self.sampling.dirty || self.sampling.next_at.is_some_and(|at| now >= at));
         if initial || cos_sample_due || (!cos && heartbeat) {
             let next = Image::sample(config.mapping, application);
-            self.changed |= next != self.sampled;
-            self.sampled = next;
-            self.dirty = false;
-            self.sample_at = if cos && self.sample_period_ms > 0 {
-                Some(now.saturating_add(self.sample_period_ms))
+            self.sampling.changed |= next != self.sampling.sampled;
+            self.sampling.sampled = next;
+            self.sampling.dirty = false;
+            self.sampling.next_at = if cos && self.sampling.period_ms > 0 {
+                Some(now.saturating_add(self.sampling.period_ms))
             } else {
                 None
             };
@@ -241,14 +254,14 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             self.ack_at = None;
         }
         let new_allowed = self.ack_at.is_none() && now >= self.inhibit_until;
-        let new_event = cos && self.changed && new_allowed;
+        let new_event = cos && self.sampling.changed && new_allowed;
         let id = can_id::GROUP1_COS_CYCLIC_BASE | u16::from(local.get());
         if initial || new_event || heartbeat {
             // A transmission-trigger expiry while inhibited or awaiting acknowledgment
             // repeats the frozen production (Vol. 1 Ed. 3.37 §§3-4.6.1, 5A-31.6.3).
             if initial || new_allowed {
-                self.sent = self.sampled;
-                self.changed = false;
+                self.sent = self.sampling.sampled;
+                self.sampling.changed = false;
             }
             self.last_production = now;
             self.heartbeat_at = deadline(now, config.epr);
@@ -272,7 +285,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         self.ack_seen = false;
         self.cursor = IoFragmenter::new();
         self.pending = if usize::from(config.mapping.input_size) > can_id::MAX_DLC {
-            self.cursor.next_frame(id, self.sent.data())
+            self.cursor.next_frame(id, self.sent.data()).ok().flatten()
         } else {
             CanFrame::new(id, self.sent.data()).ok()
         };
@@ -294,15 +307,19 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         last.then_some(self.sent.len != 0)
     }
 
-    pub(crate) fn tx_result(&mut self, sent: bool, now: u64) {
-        if !sent {
+    pub(crate) fn tx_result(&mut self, outcome: TxOutcome, now: u64) {
+        if outcome != TxOutcome::Sent {
             return;
         }
         let (Some(frame), Some(config)) = (self.pending.take(), self.active) else {
             return;
         };
         if usize::from(config.mapping.input_size) > can_id::MAX_DLC {
-            self.pending = self.cursor.next_frame(frame.id(), self.sent.data());
+            self.pending = self
+                .cursor
+                .next_frame(frame.id(), self.sent.data())
+                .ok()
+                .flatten();
         }
         // Start the remote ACK wait only after the final local CAN completion.
         if self.pending.is_none() && !config.ack_suppressed && !self.ack_seen {
@@ -368,7 +385,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             return None;
         }
         let sample = (config.kind == PredefinedConnection::ChangeOfState)
-            .then_some(self.sample_at)
+            .then_some(self.sampling.next_at)
             .flatten();
         [sample, self.ack_at, self.heartbeat_at]
             .into_iter()
@@ -376,7 +393,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             .min()
     }
 
-    /// Vol. 1 Ed. 3.37 §5A-31.3; DeviceNet §3-13 fixes the producing instance at 4.
+    /// Vol. 1 Ed. 3.37 §5A-31.3; `DeviceNet` §3-13 fixes the producing instance at 4.
     pub(crate) fn ack_object(
         &mut self,
         req: Request<'_>,
@@ -468,8 +485,12 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             Some(attr::assembly::DATA),
             &mut buf[4..],
         )?;
-        buf[3] = (path_len / 2) as u8;
-        write_value(out, &buf[..4 + path_len])
+        buf[3] = u8::try_from(path_len / 2).map_err(|_| CipError::ReplyDataTooLarge)?;
+        let total = 4usize
+            .checked_add(path_len)
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        let slice = buf.get(..total).ok_or(CipError::ReplyDataTooLarge)?;
+        write_value(out, slice)
     }
 }
 
@@ -546,16 +567,16 @@ mod tests {
         cfg.pit = 40;
         producer.update(Some(cfg), local(), 0, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
-        producer.tx_result(true, 0);
+        producer.tx_result(TxOutcome::Sent, 0);
         data.bytes[0] = 3;
         producer.update(Some(cfg), local(), 10, &mut data);
         assert!(producer.pending_tx().is_none());
         producer.update(Some(cfg), local(), 16, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
-        producer.tx_result(false, 18);
+        producer.tx_result(TxOutcome::Retry, 18);
         producer.update(Some(cfg), local(), 20, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
-        producer.tx_result(true, 20);
+        producer.tx_result(TxOutcome::Sent, 20);
         assert!(!producer.consume_ack(local(), &frame(0x44b, &[]), &mut data));
         assert!(!producer.consume_ack(local(), &frame(0x44a, &[0]), &mut data));
         assert!(producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
@@ -575,7 +596,7 @@ mod tests {
         let cfg = config(PredefinedConnection::ChangeOfState, 2);
         producer.update(Some(cfg), local(), 0, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
-        producer.tx_result(true, 0);
+        producer.tx_result(TxOutcome::Sent, 0);
         assert!(producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
         // With sample_period_ms == 0, next_deadline is only the EPR heartbeat (100), not 1 ms!
         assert_eq!(producer.next_deadline(), Some(100));
@@ -606,12 +627,12 @@ mod tests {
         );
         data.bytes.fill(0xff);
         producer.update(Some(cfg), local(), 5, &mut data);
-        producer.tx_result(true, 5);
+        producer.tx_result(TxOutcome::Sent, 5);
         assert_eq!(
             producer.pending_tx(),
             Some(&frame(0x349, &[0x81, 7, 8, 9, 10, 11]))
         );
-        producer.tx_result(true, 7);
+        producer.tx_result(TxOutcome::Sent, 7);
         assert_eq!(producer.next_deadline(), Some(100));
         assert!(!producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
         producer.update(Some(cfg), local(), 99, &mut data);
@@ -635,17 +656,17 @@ mod tests {
         let mut data = Source::new();
         let cfg = config(PredefinedConnection::Cyclic, 1);
         producer.update(Some(cfg), local(), 0, &mut data);
-        producer.tx_result(true, 0);
+        producer.tx_result(TxOutcome::Sent, 0);
         assert_eq!(producer.next_deadline(), Some(16));
         producer.update(Some(cfg), local(), 16, &mut data);
         assert!(producer.pending_tx().is_some());
-        producer.tx_result(true, 16);
+        producer.tx_result(TxOutcome::Sent, 16);
         producer.update(Some(cfg), local(), 32, &mut data);
         assert!(producer.pending_tx().is_none());
         assert_eq!(producer.next_deadline(), Some(100));
         producer.update(Some(cfg), local(), 100, &mut data);
         assert!(producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
-        producer.tx_result(true, 100);
+        producer.tx_result(TxOutcome::Sent, 100);
         assert_eq!(producer.next_deadline(), Some(200));
         assert_eq!(data.reads, 2);
     }
