@@ -2637,39 +2637,33 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
         assert_eq!(bus.get_attr(&mut client, 0x03, 1, 9), Ok(vec![2]));
     }
 
-    // Out-of-range hardware switches (64, 0) and (2, 3) fault immediately
-    for (bad_mac, bad_baud) in [(64u8, 0u8), (2, 3)] {
-        let cfg = DeviceConfig::new(mac(2), default_emfc_identity())
+    // Hardware switch >= 64 (MAC) or >= 3 (Baud) enters PGM/Software mode cleanly (Vol. 3 §5-4.2.1/.2)
+    for (pgm_mac, pgm_baud, expected_mac, expected_baud) in [
+        (64u8, 0u8, 63u8, BaudRate::Baud125k),
+        (2, 3, 2, BaudRate::Baud500k),
+    ] {
+        let cfg = DeviceConfig::new(mac(63), default_emfc_identity())
+            .with_baud_rate(BaudRate::Baud500k)
             .with_mode(DeviceMode::Group2Only)
-            .with_switches(SwitchConfig::hardware(bad_mac, bad_baud));
+            .with_switches(SwitchConfig::hardware(pgm_mac, pgm_baud));
         let mut bus = CatalogBus::with_config(
             cfg,
             DeviceCapabilities::emfc().with_real(),
             CatalogNvStore::new(),
         );
-        assert_eq!(bus.dut.state(), NetworkState::CommunicationFault);
-        assert!(bus.pop_tx().is_none(), "faulted node must emit 0 frames");
-        let mut out = [0u8; 4];
-        let len = bus
-            .dut
-            .dispatch(
-                Request {
-                    service: 0x0e,
-                    path: ObjectPath {
-                        class: 0x01,
-                        instance: 1,
-                        attribute: Some(5),
-                    },
-                    data: &[],
-                },
-                &mut out,
-            )
-            .expect("0x01/1/5");
-        assert_eq!(len, 2);
-        assert_ne!(u16::from_le_bytes([out[0], out[1]]) & 0x0400, 0);
+        assert_eq!(bus.dut.state(), NetworkState::Checking);
+        assert_eq!(bus.dut.mac().get(), expected_mac);
+        assert_eq!(bus.dut.baud_rate(), expected_baud);
+        bus.bring_online();
+        let mut client = harness::connect_client(&mut bus, MASTER_MAC);
+        assert_eq!(bus.get_attr(&mut client, 0x03, 1, 6), Ok(vec![0]));
+        assert_eq!(bus.get_attr(&mut client, 0x03, 1, 7), Ok(vec![0]));
+        assert_eq!(bus.get_attr(&mut client, 0x03, 1, 8), Ok(vec![pgm_mac]));
+        assert_eq!(bus.get_attr(&mut client, 0x03, 1, 9), Ok(vec![pgm_baud]));
     }
 
-    // Runtime hardware switch movement latches Attrs 6/7=1, sets 0x01/1/5 bit 0x0200, clears on Reset
+    // Runtime hardware switch movement latches Attrs 6/7=1, sets 0x01/1/5 Bit 8 (0x0100),
+    // clears Bit 8 immediately on dial-back, and Baud -> PGM (3) is ignored at runtime.
     let mut hw_bus = CatalogBus::with_config(
         DeviceConfig::new(mac(2), default_emfc_identity())
             .with_mode(DeviceMode::Group2Only)
@@ -2679,14 +2673,27 @@ fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
     );
     hw_bus.bring_online();
     let mut client = harness::connect_client(&mut hw_bus, MASTER_MAC);
+    hw_bus.dut.update_hardware_switches(2, 3);
+    assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 7), Ok(vec![0]));
+    assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 9), Ok(vec![3]));
+    let st_pgm = hw_bus.get_attr(&mut client, 0x01, 1, 5).expect("0x01/1/5");
+    assert_eq!(u16::from_le_bytes([st_pgm[0], st_pgm[1]]) & 0x0100, 0);
+
     hw_bus.dut.update_hardware_switches(21, 1);
     assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 6), Ok(vec![1]));
     assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 7), Ok(vec![1]));
     assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 8), Ok(vec![21]));
     assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 9), Ok(vec![1]));
     let st = hw_bus.get_attr(&mut client, 0x01, 1, 5).expect("0x01/1/5");
-    assert_ne!(u16::from_le_bytes([st[0], st[1]]) & 0x0200, 0);
+    let st_word = u16::from_le_bytes([st[0], st[1]]);
+    assert_eq!(st_word & 0x0100, 0x0100);
+    assert_eq!(st_word & 0x0200, 0);
 
+    hw_bus.dut.update_hardware_switches(2, 2);
+    let st_back = hw_bus.get_attr(&mut client, 0x01, 1, 5).expect("0x01/1/5");
+    assert_eq!(u16::from_le_bytes([st_back[0], st_back[1]]) & 0x0100, 0);
+
+    hw_bus.dut.update_hardware_switches(21, 1);
     hw_bus.dut.reset();
     assert_eq!(hw_bus.dut.mac().get(), 21);
     assert_eq!(hw_bus.dut.pending_baud_rate(), BaudRate::Baud250k);
@@ -3985,28 +3992,29 @@ fn ct31_4_cfg_01_five_run_matrix_mac63_and_cli_cfg_keys() {
         );
     }
 
-    // 500K3 Switch Test: {0, 21, 42, 63} online cleanly with MASTER_MAC=10 (not in {0,21,42,63}), >63 faults
+    // 500K3 Switch Test (DNetCT.exe 7.1): {0, 21, 63, 42} sync to NV, then >63 (PGM) reboots at 42
     let master_500k3 = 10u8;
-    for sw_mac in [0u8, 21, 42, 63] {
-        let cfg = DeviceConfig::new(mac(sw_mac), default_emfc_identity())
+    let nv_71 = CatalogNvStore::new();
+    for sw_mac in [0u8, 21, 63, 42] {
+        let cfg = DeviceConfig::new(mac(63), default_emfc_identity())
             .with_mode(DeviceMode::Group2Only)
             .with_switches(SwitchConfig::hardware(sw_mac, 2));
-        let mut bus = CatalogBus::with_config(
-            cfg,
-            DeviceCapabilities::emfc().with_real(),
-            CatalogNvStore::new(),
-        );
+        let mut bus =
+            CatalogBus::with_config(cfg, DeviceCapabilities::emfc().with_real(), nv_71.clone());
         bus.bring_online();
         let mut client = harness::connect_client(&mut bus, master_500k3);
+        assert_eq!(bus.get_attr(&mut client, 0x03, 1, 6), Ok(vec![0]));
         assert_eq!(bus.get_attr(&mut client, 0x03, 1, 8), Ok(vec![sw_mac]));
     }
-    let fault_cfg = DeviceConfig::new(mac(2), default_emfc_identity())
+    let pgm_cfg = DeviceConfig::new(mac(63), default_emfc_identity())
         .with_mode(DeviceMode::Group2Only)
         .with_switches(SwitchConfig::hardware(64, 2));
-    let fault_bus = CatalogBus::with_config(
-        fault_cfg,
-        DeviceCapabilities::emfc().with_real(),
-        CatalogNvStore::new(),
-    );
-    assert_eq!(fault_bus.dut.state(), NetworkState::CommunicationFault);
+    let mut pgm_bus =
+        CatalogBus::with_config(pgm_cfg, DeviceCapabilities::emfc().with_real(), nv_71);
+    assert_eq!(pgm_bus.dut.state(), NetworkState::Checking);
+    assert_eq!(pgm_bus.dut.mac().get(), 42);
+    pgm_bus.bring_online();
+    let mut pgm_client = harness::connect_client(&mut pgm_bus, master_500k3);
+    assert_eq!(pgm_bus.get_attr(&mut pgm_client, 0x03, 1, 6), Ok(vec![0]));
+    assert_eq!(pgm_bus.get_attr(&mut pgm_client, 0x03, 1, 8), Ok(vec![64]));
 }

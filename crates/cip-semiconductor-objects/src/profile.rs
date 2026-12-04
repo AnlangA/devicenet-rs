@@ -1189,7 +1189,9 @@ mod tests {
             ) -> Result<usize, CipError> {
                 match instance {
                     0x64 => {
-                        for (idx, chunk) in output[..32].chunks_exact_mut(4).enumerate() {
+                        for (idx, chunk) in
+                            output[..32].as_chunks_mut::<4>().0.iter_mut().enumerate()
+                        {
                             chunk.copy_from_slice(&((idx as f32) + 1.5).to_le_bytes());
                         }
                         Ok(32)
@@ -1200,7 +1202,9 @@ mod tests {
                         Ok(5)
                     }
                     0x66 => {
-                        for (idx, chunk) in output[..20].chunks_exact_mut(4).enumerate() {
+                        for (idx, chunk) in
+                            output[..20].as_chunks_mut::<4>().0.iter_mut().enumerate()
+                        {
                             chunk.copy_from_slice(&((idx as f32) + 10.25).to_le_bytes());
                         }
                         Ok(20)
@@ -1279,9 +1283,18 @@ mod tests {
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 13);
 
         // Explicit Size & Data readback
-        assert_eq!(emfc.resolve_io_assembly_size(0x64, IoDirection::Produced), Ok(32));
-        assert_eq!(emfc.resolve_io_assembly_size(0x65, IoDirection::Consumed), Ok(5));
-        assert_eq!(emfc.resolve_io_assembly_size(0x66, IoDirection::Produced), Ok(20));
+        assert_eq!(
+            emfc.resolve_io_assembly_size(0x64, IoDirection::Produced),
+            Ok(32)
+        );
+        assert_eq!(
+            emfc.resolve_io_assembly_size(0x65, IoDirection::Consumed),
+            Ok(5)
+        );
+        assert_eq!(
+            emfc.resolve_io_assembly_size(0x66, IoDirection::Produced),
+            Ok(20)
+        );
         assert_eq!(
             emfc.dispatch(
                 Request {
@@ -1306,7 +1319,10 @@ mod tests {
             Ok(32)
         );
         assert_eq!(f32::from_le_bytes([out[0], out[1], out[2], out[3]]), 1.5);
-        assert_eq!(f32::from_le_bytes([out[28], out[29], out[30], out[31]]), 8.5);
+        assert_eq!(
+            f32::from_le_bytes([out[28], out[29], out[30], out[31]]),
+            8.5
+        );
 
         // SET on Input 0x64 fails; SET on Output 0x65 writes mode + setpoint.
         assert_eq!(
@@ -1345,7 +1361,10 @@ mod tests {
         emfc.on_io_close();
 
         let mixed = emfc.poll_binding(Some(0x64), Some(19)).unwrap();
-        assert_eq!((mixed.format, mixed.input_len, mixed.output_len), (DataType::Real, 32, 4));
+        assert_eq!(
+            (mixed.format, mixed.input_len, mixed.output_len),
+            (DataType::Real, 32, 4)
+        );
         emfc.on_io_open(Some(0x64), Some(19)).unwrap();
         assert!(emfc.device().nv_datatype_writes > 0);
         emfc.on_io_close();

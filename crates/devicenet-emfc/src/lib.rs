@@ -25,8 +25,9 @@ pub use cip_semiconductor_objects::{
     IntInputs, IntUpstream, OutputUpdate, ProcessSample, RealInputs, RealOutputUpdate,
     RealUpstream, SemiconductorDevice, SensorCalibrationCommand, SensorCalibrationValue, ShortText,
     StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
-    ValveOverride, VendorAssemblySpec, decode_f32, decode_i16, encode_f32, encode_gas_calibration_list,
-    gas_calibration_list_value, read_gas_slot_attribute, write_gas_slot_attribute,
+    ValveOverride, VendorAssemblySpec, decode_f32, decode_i16, encode_f32,
+    encode_gas_calibration_list, gas_calibration_list_value, read_gas_slot_attribute,
+    write_gas_slot_attribute,
 };
 #[cfg(feature = "host-codec")]
 pub use cip_semiconductor_objects::{

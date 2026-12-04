@@ -116,12 +116,14 @@ fn tier3_f11_f05_reset_type1_tx_confirm_dupmac_nv_restore() {
 
 #[test]
 fn tier3_f11_f05_switch_change_reset_dupmac_new_mac() {
-    // Pairwise: 0x03 Attr 6..=9 switch change -> 0x01 Reset -> DupMAC on new MAC.
+    // Pairwise (Vol. 3 Ed. 1.16 §5-4.2.1): boot at HW MAC 9 (Attr 6 == 0) -> runtime dial to 11
+    // (Attr 6 == 1, Attr 8 == 11) -> 0x01 Reset(0) -> DupMAC on new MAC 11 with Attr 6 == 0.
     let store = TestNvStore::new();
     store.preseed(3, 1, Some(1), &[2]);
-    let mut bus = CanBus::with_baud_and_store(
+    let mut bus = CanBus::with_baud_switches_and_store(
         9,
         devicenet_core::BaudRate::Baud125k,
+        Some(devicenet_device::SwitchConfig::hardware(9, 0)),
         DeviceCapabilities::emfc(),
         store,
     );
@@ -129,14 +131,18 @@ fn tier3_f11_f05_switch_change_reset_dupmac_new_mac() {
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, 9);
 
-    assert_eq!(bus.get_attr(0x03, 1, 6), Ok(vec![1]));
+    assert_eq!(bus.get_attr(0x03, 1, 6), Ok(vec![0]));
     assert_eq!(bus.get_attr(0x03, 1, 8), Ok(vec![9]));
+    bus.dut.update_hardware_switches(11, 0);
+    assert_eq!(bus.get_attr(0x03, 1, 6), Ok(vec![1]));
+    assert_eq!(bus.get_attr(0x03, 1, 8), Ok(vec![11]));
     assert_eq!(bus.explicit(0x05, 0x01, 1, None, &[0]), Ok((0x85, vec![])));
     bus.bring_dut_online();
+    assert_eq!(bus.dut.mac().get(), 11);
     assert!(
         bus.wire
             .iter()
-            .any(|(src, f)| *src == 0 && f.id() == (0x407 | (9 << 3)))
+            .any(|(src, f)| *src == 0 && f.id() == (0x407 | (11 << 3)))
     );
 }
 

@@ -135,15 +135,19 @@ fn tier1_f11_reset_type_1_out_of_box_factory_restore() {
 
 #[test]
 fn tier1_f11_hw_switch_mismatch_flags_0x03_attrs_6_to_9() {
-    // DeviceNet Vol. 3 §5-4.2: Attrs 6..=9 report switch changes & values vs NV.
+    // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.1/.2 & DNetCT.exe 7.1:
+    // After power-up/reset, valid HW switches sync into NV and Attrs 6/7 start at 0;
+    // runtime movement latches Attrs 6/7=1, sets 0x01/1/5 Bit 8 (0x0100), and dialing
+    // back clears Bit 8 immediately while Attrs 6/7 stay latched until Reset.
     let store = TestNvStore::new();
     store.preseed(3, 1, Some(1), &[9]);
     store.preseed(3, 1, Some(2), &[2]);
-    let mut bus = CanBus::with_baud_and_store(
+    let mut bus = CanBus::with_baud_switches_and_store(
         DUT_MAC,
         BaudRate::Baud125k,
+        Some(devicenet_device::SwitchConfig::hardware(DUT_MAC, 0)),
         DeviceCapabilities::emfc(),
-        store,
+        store.clone(),
     );
     bus.bind_store().unwrap();
     bus.bring_dut_online();
@@ -151,13 +155,13 @@ fn tier1_f11_hw_switch_mismatch_flags_0x03_attrs_6_to_9() {
 
     assert_eq!(
         bus.get_attr(0x03, 1, 6),
-        Ok(vec![1]),
-        "MACID_Switch_Changed expected 1"
+        Ok(vec![0]),
+        "MACID_Switch_Changed must be 0 right after boot/reset"
     );
     assert_eq!(
         bus.get_attr(0x03, 1, 7),
-        Ok(vec![1]),
-        "BaudRate_Switch_Changed expected 1"
+        Ok(vec![0]),
+        "BaudRate_Switch_Changed must be 0 right after boot/reset"
     );
     assert_eq!(
         bus.get_attr(0x03, 1, 8),
@@ -169,6 +173,24 @@ fn tier1_f11_hw_switch_mismatch_flags_0x03_attrs_6_to_9() {
         Ok(vec![0]),
         "BaudRate_Switch_Value"
     );
+
+    // Runtime switch movement latches Attrs 6/7 = 1 and sets Identity Bit 8 (0x0100).
+    bus.dut.update_hardware_switches(9, 2);
+    assert_eq!(bus.get_attr(0x03, 1, 6), Ok(vec![1]));
+    assert_eq!(bus.get_attr(0x03, 1, 7), Ok(vec![1]));
+    assert_eq!(bus.get_attr(0x03, 1, 8), Ok(vec![9]));
+    assert_eq!(bus.get_attr(0x03, 1, 9), Ok(vec![2]));
+    let st = bus.get_attr(0x01, 1, 5).expect("0x01/1/5");
+    let word = u16::from_le_bytes([st[0], st[1]]);
+    assert_eq!(word & 0x0100, 0x0100);
+    assert_eq!(word & 0x0200, 0);
+
+    // Dialing back immediately clears Identity Bit 8 while Attr 6/7 stay latched.
+    bus.dut.update_hardware_switches(DUT_MAC, 0);
+    let st2 = bus.get_attr(0x01, 1, 5).expect("0x01/1/5");
+    assert_eq!(u16::from_le_bytes([st2[0], st2[1]]) & 0x0100, 0);
+    assert_eq!(bus.get_attr(0x03, 1, 6), Ok(vec![1]));
+    assert_eq!(bus.get_attr(0x03, 1, 7), Ok(vec![1]));
 }
 
 #[test]
