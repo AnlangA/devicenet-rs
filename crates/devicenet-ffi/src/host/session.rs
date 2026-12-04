@@ -19,8 +19,8 @@ use devicenet_host::{
 };
 
 const SESSION_EXPLICIT_CAP: usize = 64;
-const SESSION_IO_CAP: usize = 16;
-const GROUP2_STORAGE_BYTES: usize = 512;
+const SESSION_IO_CAP: usize = 255;
+const GROUP2_STORAGE_BYTES: usize = 1024;
 const UCMM_STORAGE_BYTES: usize = 512;
 const GROUP2_MARKER: u32 = u32::from_le_bytes(*b"DNG2");
 const UCMM_MARKER: u32 = u32::from_le_bytes(*b"DNUE");

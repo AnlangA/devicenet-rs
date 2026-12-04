@@ -281,7 +281,7 @@ pub const fn identity(
 }
 
 /// [`Device`] specialized for an [`Emfc`] profile application.
-pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> =
+pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 255> =
     Device<Emfc<A>, S, EXP_CAP, IO_CAP>;
 
 /// Constructs an [`EmfcDevice`] hosting an [`Emfc<A>`] object dictionary.

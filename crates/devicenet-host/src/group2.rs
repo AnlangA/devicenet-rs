@@ -68,7 +68,7 @@ enum ResultData {
 /// Supports both single-frame and fragmented explicit messages up to `EXP_CAP`
 /// bytes (including service byte) and Poll I/O up to `IO_CAP` bytes.
 /// The caller schedules Polls according to the endpoint's expected packet rate.
-pub struct Group2Client<const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
+pub struct Group2Client<const EXP_CAP: usize = 64, const IO_CAP: usize = 255> {
     local: MacId,
     remote: MacId,
     format: MessageBodyFormat,

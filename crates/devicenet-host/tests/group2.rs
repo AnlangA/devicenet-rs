@@ -69,7 +69,7 @@ fn request(service: u8, class: u16, instance: u16, attribute: u16, data: &[u8]) 
 }
 
 fn attach() -> Group2Client {
-    Group2Client::<64, 16>::attach(
+    Group2Client::attach(
         MacId::new(1).unwrap(),
         MacId::new(2).unwrap(),
         MessageBodyFormat::EightEight,

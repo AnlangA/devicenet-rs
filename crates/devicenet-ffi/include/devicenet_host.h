@@ -68,8 +68,8 @@ enum {
 
 /* ---- Standalone Group 2 Only & UCMM Client Sessions ---- */
 #define DN_SESSION_EXPLICIT_CAP 64u
-#define DN_SESSION_IO_CAP 16u
-#define DN_GROUP2_STORAGE_BYTES 512u
+#define DN_SESSION_IO_CAP 255u
+#define DN_GROUP2_STORAGE_BYTES 1024u
 #define DN_UCMM_STORAGE_BYTES 512u
 
 typedef struct {

@@ -1,7 +1,7 @@
 /* Freestanding C11 tests for switch, baud, bus-off, and 0x31 calibration APIs. */
 #include "devicenet.h"
 
-_Static_assert(DN_DEVICE_STORAGE_BYTES == 1536u, "DN_DEVICE_STORAGE_BYTES must remain 1536");
+_Static_assert(DN_DEVICE_STORAGE_BYTES == 4096u, "DN_DEVICE_STORAGE_BYTES must remain 4096");
 _Static_assert(sizeof(dn_device_storage_t) == DN_DEVICE_STORAGE_BYTES, "storage size mismatch");
 _Static_assert(_Alignof(dn_device_storage_t) == 8u, "storage alignment mismatch");
 _Static_assert(sizeof(dn_device_config_t) == 20u, "dn_device_config_t size mismatch");

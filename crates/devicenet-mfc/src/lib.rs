@@ -236,7 +236,7 @@ pub struct Mfc<A> {
 }
 
 /// [`Device`] specialized for an [`Mfc`] profile application.
-pub type MfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> =
+pub type MfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 255> =
     Device<Mfc<A>, S, EXP_CAP, IO_CAP>;
 
 impl<A: SemiconductorDevice> Mfc<A> {

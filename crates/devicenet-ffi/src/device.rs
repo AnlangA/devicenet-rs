@@ -38,10 +38,10 @@ pub use transmit::{dn_device_pending_tx, dn_device_tx_complete};
 const STORAGE_UNINITIALIZED: u32 = 0;
 const LIVE: u32 = 0x444e_0001;
 const IN_CALL: u32 = 0x444e_0002;
-const DEVICE_STORAGE_BYTES: usize = 1536;
+const DEVICE_STORAGE_BYTES: usize = 4096;
 const EXP_CAP: usize = 64;
-const IO_CAP: usize = 16;
-const DISPATCH_STAGE_CAP: usize = 128;
+const IO_CAP: usize = 255;
+const DISPATCH_STAGE_CAP: usize = 256;
 
 const DN_MODE_DEFAULT: u8 = 0;
 #[cfg(feature = "group2-only")]

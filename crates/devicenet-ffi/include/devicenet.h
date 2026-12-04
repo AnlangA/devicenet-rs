@@ -92,8 +92,8 @@ size_t dn_stack_version_len(void);
 #ifndef DN_HOST_ONLY
 
 #define DN_EXPLICIT_CAPACITY 64u
-#define DN_IO_CAPACITY 16u
-#define DN_DEVICE_STORAGE_BYTES 1536u
+#define DN_IO_CAPACITY 255u
+#define DN_DEVICE_STORAGE_BYTES 4096u
 
 typedef struct {
     DN_ALIGNAS(8) uint8_t bytes[DN_DEVICE_STORAGE_BYTES];
