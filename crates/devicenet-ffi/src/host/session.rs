@@ -39,6 +39,10 @@ const DN_UCMM_UNCERTAIN: u8 = 3;
 const DN_UCMM_CLOSED: u8 = 4;
 
 /// Opaque, 8-byte-aligned caller-owned storage for one Group 2 session (`dn_group2_storage_t`).
+///
+/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `size_of::<DnGroup2Storage>()` to
+/// [`dn_group2_init`], keep at a fixed address while live, and serialize all calls until
+/// [`dn_group2_deinit`] returns [`DN_OK`].
 #[repr(C, align(8))]
 pub struct DnGroup2Storage {
     bytes: [u8; GROUP2_STORAGE_BYTES],
@@ -51,6 +55,10 @@ impl fmt::Debug for DnGroup2Storage {
 }
 
 /// Opaque, 8-byte-aligned caller-owned storage for one UCMM session (`dn_ucmm_storage_t`).
+///
+/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `size_of::<DnUcmmStorage>()` to
+/// [`dn_ucmm_init`], keep at a fixed address while live, and serialize all calls until
+/// [`dn_ucmm_deinit`] returns [`DN_OK`].
 #[repr(C, align(8))]
 pub struct DnUcmmStorage {
     bytes: [u8; UCMM_STORAGE_BYTES],
@@ -62,15 +70,21 @@ impl fmt::Debug for DnUcmmStorage {
     }
 }
 
-/// Result metadata returned by `dn_group2_take_result` and `dn_ucmm_take_result`.
+/// Result metadata returned by [`dn_group2_take_result`] and [`dn_ucmm_take_result`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnSessionResult {
+    /// Operation status code ([`DN_OK`] or a negative `DN_*` protocol error).
     pub status: i32,
+    /// Payload bytes written into `data` on success, or required length on [`DN_TOO_SMALL`].
     pub length: u16,
+    /// Connection instance ID (`1` for Group 2 explicit, or dynamically assigned UCMM instance).
     pub connection_instance: u16,
+    /// CIP reply service code (for example `0x8E`, `0xCB`, `0xCC`, or `0` for Poll).
     pub service: u8,
+    /// CIP General Status byte on [`DN_GROUP2_OPEN_REJECTED`] or [`DN_REMOTE_ERROR`].
     pub general: u8,
+    /// First CIP Additional Status byte on [`DN_GROUP2_OPEN_REJECTED`] or [`DN_REMOTE_ERROR`].
     pub additional: u8,
 }
 
@@ -308,8 +322,17 @@ unsafe fn parse_request<'a>(
 
 /// Initializes a standalone Group 2 Only originator session inside caller-owned storage.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned,
+/// `storage_bytes < size_of::<DnGroup2Storage>()`, `local`/`remote > 63`, or `local == remote`,
+/// or [`DN_STATE`] if `storage` is already initialized.
+///
 /// # Safety
-/// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnGroup2Storage`] of at
+///   least `storage_bytes` bytes that was zero-initialized before first use (or previously
+///   released via [`dn_group2_deinit`]).
+/// - Once initialized, `storage` must stay at a fixed address and all calls targeting it must be
+///   externally serialized (including ISR access) until [`dn_group2_deinit`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_init(
     storage: *mut DnGroup2Storage,
@@ -349,8 +372,16 @@ pub unsafe extern "C" fn dn_group2_init(
 
 /// Deinitializes a live Group 2 session and marks its storage reusable.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` does not hold a live Group 2 session.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnGroup2Storage`] whose
+///   lifecycle marker is initialized (zeroed before first use or managed by this crate).
+/// - Access to `storage` must be externally serialized (no concurrent calls across threads/ISRs).
+/// - Pending CAN driver transmit completions must be retired before deinitializing or reusing
+///   `storage`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_deinit(storage: *mut DnGroup2Storage) -> i32 {
     if !valid(storage) {
@@ -373,8 +404,15 @@ pub unsafe extern "C" fn dn_group2_deinit(storage: *mut DnGroup2Storage) -> i32 
 
 /// Queries the current Group 2 session state (`DN_GROUP2_*`).
 ///
+/// Writes `0` (Admitting) through `5` (Closed) to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if
+/// `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_state(storage: *mut DnGroup2Storage, out: *mut u8) -> i32 {
     if !valid(out) {
@@ -404,8 +442,13 @@ pub unsafe extern "C" fn dn_group2_state(storage: *mut DnGroup2Storage, out: *mu
 
 /// Advances Group 2 session timers to the monotonic millisecond timestamp `now_ms`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_on_time(storage: *mut DnGroup2Storage, now_ms: u64) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -421,10 +464,17 @@ pub unsafe extern "C" fn dn_group2_on_time(storage: *mut DnGroup2Storage, now_ms
     }
 }
 
-/// Queries the next monotonic millisecond deadline at which `dn_group2_on_time` should run.
+/// Queries the next monotonic millisecond deadline at which [`dn_group2_on_time`] should run.
+///
+/// Writes the deadline to `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no timer is pending,
+/// [`DN_INVALID`] if `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is inactive.
 ///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u64` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_next_deadline(
     storage: *mut DnGroup2Storage,
@@ -449,8 +499,17 @@ pub unsafe extern "C" fn dn_group2_next_deadline(
 
 /// Delivers one received classic CAN frame to the Group 2 session.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` or `frame` is null/misaligned or
+/// `frame` has an invalid ID (`> 0x7FF`) or length (`> 8`), [`DN_STATE`] if `storage` is inactive,
+/// or [`DN_BUSY`] if the frame could not be accepted right now.
+///
 /// # Safety
-/// Storage and `frame` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `frame` must point to a readable [`DnCanFrame`] disjoint from
+///   `storage` whose `id`, `len`, and `data[..len.min(8)]` fields are initialized for the
+///   duration of the call (unused tail bytes need not be initialized).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_on_frame(
     storage: *mut DnGroup2Storage,
@@ -477,8 +536,16 @@ pub unsafe extern "C" fn dn_group2_on_frame(
 
 /// Peeks the next pending outbound CAN frame from the Group 2 session.
 ///
+/// Writes the frame into `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no outbound frame is
+/// pending, [`DN_INVALID`] if `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is
+/// inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
+///   on entry) disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_pending_tx(
     storage: *mut DnGroup2Storage,
@@ -503,8 +570,13 @@ pub unsafe extern "C" fn dn_group2_pending_tx(
 
 /// Reports whether the pending outbound CAN frame was transmitted (`1`) or cancelled (`0`).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `sent` is not `0`/`1` or `storage` is
+/// null/misaligned, or [`DN_STATE`] if `storage` is inactive, stopped, or has no frame pending.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_tx_result(storage: *mut DnGroup2Storage, sent: u8) -> i32 {
     let outcome = match sent {
@@ -531,8 +603,13 @@ pub unsafe extern "C" fn dn_group2_tx_result(storage: *mut DnGroup2Storage, sent
 
 /// Notifies the Group 2 session that local CAN link admission was lost.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -564,8 +641,19 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> i
 
 /// Starts a connected explicit request over the Group 2 predefined explicit connection.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`/`request` is null/misaligned,
+/// `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`, [`DN_TOO_LARGE`] if
+/// the encoded request exceeds the 64-byte session buffer, [`DN_STATE`] if `storage` is inactive
+/// or not connected, or [`DN_BUSY`] if another transaction is in flight.
+///
 /// # Safety
-/// Storage and request pointers must be valid and disjoint; `data` may be NULL if `len == 0`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `request` must point to an initialized [`DnRequest`] disjoint from
+///   `storage` for the duration of the call.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes disjoint from
+///   `storage` for the duration of the call (`data` may be null only when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_explicit(
     storage: *mut DnGroup2Storage,
@@ -584,8 +672,13 @@ pub unsafe extern "C" fn dn_group2_explicit(
 
 /// Configures the Poll connection Expected Packet Rate (`0x05/2/9`) on the remote device.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, [`DN_STATE`] if
+/// `storage` is inactive or not connected, or [`DN_BUSY`] if another transaction is in flight.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_configure_poll(
     storage: *mut DnGroup2Storage,
@@ -597,8 +690,13 @@ pub unsafe extern "C" fn dn_group2_configure_poll(
 
 /// Sets negotiated Poll produced/consumed sizes so fragmented Poll frames are packed accurately.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, [`DN_TOO_LARGE`]
+/// if sizes exceed the 255-byte I/O capacity, or [`DN_STATE`]/[`DN_BUSY`] if not ready.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_set_poll_sizes(
     storage: *mut DnGroup2Storage,
@@ -615,8 +713,17 @@ pub unsafe extern "C" fn dn_group2_set_poll_sizes(
 
 /// Starts one Poll command/response transaction with output payload `data[..len]`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned or `data` is null
+/// with `len > 0`, [`DN_TOO_LARGE`] if `len > 255`, [`DN_POLL_NOT_CONFIGURED`] if Poll has not
+/// been configured yet, [`DN_STATE`] if inactive or not connected, or [`DN_BUSY`] if another
+/// transaction is in flight.
+///
 /// # Safety
-/// Storage must be live and serialized; `data` may be NULL if `len == 0`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes disjoint from
+///   `storage` for the duration of the call (`data` may be null only when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_poll(
     storage: *mut DnGroup2Storage,
@@ -637,8 +744,13 @@ pub unsafe extern "C" fn dn_group2_poll(
 
 /// Releases the Group 2 Master/Slave predefined connection set on the remote device.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, [`DN_STATE`] if
+/// inactive or not connected, or [`DN_BUSY`] if another transaction is in flight.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_release(storage: *mut DnGroup2Storage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -647,8 +759,16 @@ pub unsafe extern "C" fn dn_group2_release(storage: *mut DnGroup2Storage) -> i32
 
 /// Peeks the payload byte length of a completed Group 2 response without consuming it.
 ///
+/// Writes the payload length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] when no payload
+/// result is ready, [`DN_INVALID`] if `storage`/`out_len` is null/misaligned, or [`DN_STATE`] if
+/// `storage` is inactive.
+///
 /// # Safety
-/// Storage and `out_len` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `out_len` must point to a writable `u16` (may be uninitialized on
+///   entry) disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_peek_result_len(
     storage: *mut DnGroup2Storage,
@@ -676,8 +796,22 @@ pub unsafe extern "C" fn dn_group2_peek_result_len(
 
 /// Consumes a completed Group 2 session result into `data` and `out`.
 ///
+/// Returns [`DN_OK`] when a result (success or protocol error, reported in `out.status`) is
+/// consumed, [`DN_EMPTY`] when no result is ready, [`DN_TOO_SMALL`] with `out.status == DN_TOO_SMALL`
+/// and `out.length` set to the required byte count without consuming the pending result,
+/// [`DN_INVALID`] if `storage`/`out` is null/misaligned or `data` is null with `capacity > 0`, or
+/// [`DN_STATE`] if `storage` is inactive (without modifying `*out` or `data`).
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint; `data` may be NULL if `capacity == 0`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnSessionResult`] (may be
+///   uninitialized on entry).
+/// - When `capacity > 0`, `data` must point to `capacity` writable bytes (`data` may be null only
+///   when `capacity == 0`; bytes may be uninitialized on entry, and only `data[..out.length]` is
+///   guaranteed initialized when `out.status == DN_OK`).
+/// - `storage`, `data`, and `out` must be pairwise disjoint for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_group2_take_result(
     storage: *mut DnGroup2Storage,
@@ -753,8 +887,18 @@ pub unsafe extern "C" fn dn_group2_take_result(
 
 /// Initializes a standalone dynamic UCMM originator session inside caller-owned storage.
 ///
+/// `group_select` uses wire values `0` (Group 1), `1` (Group 2, with `source_id = 0`), or `3`
+/// (Group 3). Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned,
+/// `storage_bytes < size_of::<DnUcmmStorage>()`, `group_select` / `source_id` / MAC IDs are
+/// invalid, or `local == remote`, or [`DN_STATE`] if `storage` is already initialized.
+///
 /// # Safety
-/// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnUcmmStorage`] of at least
+///   `storage_bytes` bytes that was zero-initialized before first use (or previously released via
+///   [`dn_ucmm_deinit`]).
+/// - Once initialized, `storage` must stay at a fixed address and all calls targeting it must be
+///   externally serialized (including ISR access) until [`dn_ucmm_deinit`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_init(
     storage: *mut DnUcmmStorage,
@@ -794,8 +938,16 @@ pub unsafe extern "C" fn dn_ucmm_init(
 
 /// Deinitializes a live UCMM session and marks its storage reusable.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` does not hold a live UCMM session.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnUcmmStorage`] whose
+///   lifecycle marker is initialized (zeroed before first use or managed by this crate).
+/// - Access to `storage` must be externally serialized (no concurrent calls across threads/ISRs).
+/// - Pending CAN driver transmit completions must be retired before deinitializing or reusing
+///   `storage`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_deinit(storage: *mut DnUcmmStorage) -> i32 {
     if !valid(storage) {
@@ -818,8 +970,15 @@ pub unsafe extern "C" fn dn_ucmm_deinit(storage: *mut DnUcmmStorage) -> i32 {
 
 /// Queries the current UCMM session state (`DN_UCMM_*`).
 ///
+/// Writes `0` (Opening) through `4` (Closed) to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if
+/// `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_state(storage: *mut DnUcmmStorage, out: *mut u8) -> i32 {
     if !valid(out) {
@@ -843,8 +1002,16 @@ pub unsafe extern "C" fn dn_ucmm_state(storage: *mut DnUcmmStorage, out: *mut u8
 
 /// Queries the dynamically assigned remote Connection instance ID, if open.
 ///
+/// Writes the remote instance ID to `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no dynamic
+/// instance is currently assigned, [`DN_INVALID`] if `storage`/`out` is null/misaligned, or
+/// [`DN_STATE`] if `storage` is inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u16` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_instance(storage: *mut DnUcmmStorage, out: *mut u16) -> i32 {
     if !valid(out) {
@@ -865,8 +1032,13 @@ pub unsafe extern "C" fn dn_ucmm_instance(storage: *mut DnUcmmStorage, out: *mut
 
 /// Advances UCMM session timers to the monotonic millisecond timestamp `now_ms`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_on_time(storage: *mut DnUcmmStorage, now_ms: u64) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -879,10 +1051,17 @@ pub unsafe extern "C" fn dn_ucmm_on_time(storage: *mut DnUcmmStorage, now_ms: u6
     }
 }
 
-/// Queries the next monotonic millisecond deadline at which `dn_ucmm_on_time` should run.
+/// Queries the next monotonic millisecond deadline at which [`dn_ucmm_on_time`] should run.
+///
+/// Writes the deadline to `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no timer is pending,
+/// [`DN_INVALID`] if `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is inactive.
 ///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u64` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_next_deadline(storage: *mut DnUcmmStorage, out: *mut u64) -> i32 {
     if !valid(out) {
@@ -903,8 +1082,17 @@ pub unsafe extern "C" fn dn_ucmm_next_deadline(storage: *mut DnUcmmStorage, out:
 
 /// Delivers one received classic CAN frame to the UCMM session.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` or `frame` is null/misaligned or
+/// `frame` has an invalid ID (`> 0x7FF`) or length (`> 8`), [`DN_STATE`] if `storage` is inactive,
+/// or [`DN_BUSY`] if the frame could not be accepted right now.
+///
 /// # Safety
-/// Storage and `frame` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `frame` must point to a readable [`DnCanFrame`] disjoint from
+///   `storage` whose `id`, `len`, and `data[..len.min(8)]` fields are initialized for the
+///   duration of the call (unused tail bytes need not be initialized).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_on_frame(
     storage: *mut DnUcmmStorage,
@@ -928,8 +1116,16 @@ pub unsafe extern "C" fn dn_ucmm_on_frame(
 
 /// Peeks the next pending outbound CAN frame from the UCMM session.
 ///
+/// Writes the frame into `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no outbound frame is
+/// pending, [`DN_INVALID`] if `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is
+/// inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
+///   on entry) disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_pending_tx(
     storage: *mut DnUcmmStorage,
@@ -953,8 +1149,13 @@ pub unsafe extern "C" fn dn_ucmm_pending_tx(
 
 /// Reports whether the pending outbound CAN frame was transmitted (`1`) or cancelled (`0`).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `sent` is not `0`/`1` or `storage` is
+/// null/misaligned, or [`DN_STATE`] if `storage` is inactive or no outbound frame is pending.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_tx_result(storage: *mut DnUcmmStorage, sent: u8) -> i32 {
     let outcome = match sent {
@@ -976,8 +1177,13 @@ pub unsafe extern "C" fn dn_ucmm_tx_result(storage: *mut DnUcmmStorage, sent: u8
 
 /// Notifies the UCMM session that local CAN link admission was lost.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_link_lost(storage: *mut DnUcmmStorage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -991,8 +1197,19 @@ pub unsafe extern "C" fn dn_ucmm_link_lost(storage: *mut DnUcmmStorage) -> i32 {
 
 /// Starts a connected explicit request over the open dynamic UCMM connection.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`/`request` is null/misaligned,
+/// `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`, [`DN_TOO_LARGE`] if
+/// the encoded request exceeds the 64-byte session buffer, [`DN_STATE`] if `storage` is inactive
+/// or not open, or [`DN_BUSY`] if another transaction is in flight.
+///
 /// # Safety
-/// Storage and request pointers must be valid and disjoint; `data` may be NULL if `len == 0`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `request` must point to an initialized [`DnRequest`] disjoint from
+///   `storage` for the duration of the call.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes disjoint from
+///   `storage` for the duration of the call (`data` may be null only when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_explicit(
     storage: *mut DnUcmmStorage,
@@ -1017,8 +1234,13 @@ pub unsafe extern "C" fn dn_ucmm_explicit(
 
 /// Sends a UCMM Close request to release the dynamic explicit connection.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, [`DN_STATE`] if
+/// `storage` is inactive or not closeable, or [`DN_BUSY`] if another transaction is in flight.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_close(storage: *mut DnUcmmStorage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -1033,8 +1255,16 @@ pub unsafe extern "C" fn dn_ucmm_close(storage: *mut DnUcmmStorage) -> i32 {
 
 /// Peeks the payload byte length of a completed UCMM response without consuming it.
 ///
+/// Writes the payload length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] when no payload
+/// result is ready, [`DN_INVALID`] if `storage`/`out_len` is null/misaligned, or [`DN_STATE`] if
+/// `storage` is inactive.
+///
 /// # Safety
-/// Storage and `out_len` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `out_len` must point to a writable `u16` (may be uninitialized on
+///   entry) disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_peek_result_len(
     storage: *mut DnUcmmStorage,
@@ -1058,8 +1288,22 @@ pub unsafe extern "C" fn dn_ucmm_peek_result_len(
 
 /// Consumes a completed UCMM session result into `data` and `out`.
 ///
+/// Returns [`DN_OK`] when a result (success or protocol error, reported in `out.status`) is
+/// consumed, [`DN_EMPTY`] when no result is ready, [`DN_TOO_SMALL`] with `out.status == DN_TOO_SMALL`
+/// and `out.length` set to the required byte count without consuming the pending result,
+/// [`DN_INVALID`] if `storage`/`out` is null/misaligned or `data` is null with `capacity > 0`, or
+/// [`DN_STATE`] if `storage` is inactive (without modifying `*out` or `data`).
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint; `data` may be NULL if `capacity == 0`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnSessionResult`] (may be
+///   uninitialized on entry).
+/// - When `capacity > 0`, `data` must point to `capacity` writable bytes (`data` may be null only
+///   when `capacity == 0`; bytes may be uninitialized on entry, and only `data[..out.length]` is
+///   guaranteed initialized when `out.status == DN_OK`).
+/// - `storage`, `data`, and `out` must be pairwise disjoint for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_ucmm_take_result(
     storage: *mut DnUcmmStorage,

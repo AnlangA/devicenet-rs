@@ -18,10 +18,15 @@ pub(crate) use shared::{
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnFlowIntInputs {
+    /// Device exception status byte (`S-Device Supervisor` attribute 12).
     pub status: u8,
+    /// Active valve override mode (`0` normal, `1` closed/zero, `2` open/max, `3` hold, `4` safe).
     pub override_mode: u8,
+    /// Measured mass flow reading (`INT`).
     pub flow: i16,
+    /// Active flow setpoint (`INT`).
     pub setpoint: i16,
+    /// Valve position / drive reading (`INT`).
     pub valve: i16,
 }
 
@@ -29,15 +34,23 @@ pub struct DnFlowIntInputs {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnFlowRealInputs {
+    /// Device exception status byte (`S-Device Supervisor` attribute 12).
     pub status: u8,
+    /// Active valve override mode (`0` normal, `1` closed/zero, `2` open/max, `3` hold, `4` safe).
     pub override_mode: u8,
+    /// Measured mass flow reading (`REAL`).
     pub flow: f32,
+    /// Active flow setpoint (`REAL`).
     pub setpoint: f32,
+    /// Valve position / drive reading (`REAL`).
     pub valve: f32,
 }
 
+/// Output update bitmask flag indicating that `setpoint` is present (`1`).
 pub const DN_OUTPUT_SETPOINT: u8 = 1;
+/// Output update bitmask flag indicating that `override_mode` is present (`2`).
 pub const DN_OUTPUT_OVERRIDE: u8 = 2;
+/// Output update bitmask flag indicating that `valve` is present (`4`).
 pub const DN_OUTPUT_VALVE: u8 = 4;
 
 const DN_STANDARD_UNSET: u8 = 0;
@@ -63,9 +76,13 @@ const DN_CAL_TARGET_REAL: u8 = 2;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnIntOutputUpdate {
+    /// Bitmask of valid fields (`DN_OUTPUT_SETPOINT | DN_OUTPUT_OVERRIDE | DN_OUTPUT_VALVE`).
     pub fields: u8,
+    /// Requested valve override mode when `DN_OUTPUT_OVERRIDE` is set in `fields`.
     pub override_mode: u8,
+    /// Requested `INT` flow setpoint when `DN_OUTPUT_SETPOINT` is set in `fields`.
     pub setpoint: i16,
+    /// Requested `INT` valve actuator value when `DN_OUTPUT_VALVE` is set in `fields`.
     pub valve: i16,
 }
 
@@ -94,9 +111,13 @@ impl From<OutputUpdate> for DnIntOutputUpdate {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnRealOutputUpdate {
+    /// Bitmask of valid fields (`DN_OUTPUT_SETPOINT | DN_OUTPUT_OVERRIDE | DN_OUTPUT_VALVE`).
     pub fields: u8,
+    /// Requested valve override mode when `DN_OUTPUT_OVERRIDE` is set in `fields`.
     pub override_mode: u8,
+    /// Requested `REAL` flow setpoint when `DN_OUTPUT_SETPOINT` is set in `fields`.
     pub setpoint: f32,
+    /// Requested `REAL` valve actuator value when `DN_OUTPUT_VALVE` is set in `fields`.
     pub valve: f32,
 }
 
@@ -125,8 +146,11 @@ impl From<RealOutputUpdate> for DnRealOutputUpdate {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnStandardKey {
+    /// Target CIP Object Class ID (`0x30..=0x34`).
     pub class_id: u16,
+    /// Target CIP Instance ID (`0` for class attributes or `>= 1` for instance attributes).
     pub instance_id: u16,
+    /// Target CIP Attribute ID or class service selector (e.g. `0x4B` for `0x34/0` gas list).
     pub attribute_id: u16,
 }
 
@@ -146,12 +170,19 @@ impl TryFrom<ObjectPath> for DnStandardKey {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnStandardValue {
+    /// Value variant discriminator (`DN_STANDARD_*` tag from `devicenet_profiles.h`).
     pub kind: u8,
+    /// Valid byte length in `bytes` for `TEXT`, `EXCEPTION_DETAIL` (`5`), or `BYTES` values.
     pub len: u8,
+    /// Unsigned 16-bit payload used for `BOOL` (`0`/`1`), `USINT` (`0..=255`), and `UINT`.
     pub number: u16,
+    /// Signed 32-bit payload used for `INT` and `DINT`.
     pub signed_val: i32,
+    /// Unsigned 32-bit payload used for `UDINT`.
     pub unsigned_val: u32,
+    /// Finite IEEE-754 single-precision float payload used for `REAL`.
     pub real_val: f32,
+    /// Byte storage for `TEXT` (`SHORT_STRING`), `EXCEPTION_DETAIL`, and raw `BYTES` payloads.
     pub bytes: [u8; 64],
 }
 
@@ -309,8 +340,11 @@ const VENDOR_ASSEMBLY_MAX_INSTANCE: u16 = 199;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnVendorAssemblySpec {
+    /// Vendor-specific CIP Assembly (`0x04`) instance ID (`100..=199`).
     pub instance: u16,
+    /// Assembly direction (`0` = input produced by device, `1` = output consumed by device).
     pub is_output: u8,
+    /// Exact payload length in bytes (must be `>= 1`).
     pub byte_len: u8,
 }
 
@@ -343,11 +377,17 @@ impl Default for VendorAssemblyTable {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnSensorCalibration {
+    /// Target S-Analog Sensor (`0x31`) instance ID.
     pub instance_id: u16,
+    /// Calibration command (`0` = `Zero_Adjust` `0x4B`, `1` = `Gain_Adjust` `0x4C`).
     pub command: u8,
+    /// Target value encoding (`0` = none, `1` = `INT` in `int_val`, `2` = `REAL` in `real_val`).
     pub target_kind: u8,
+    /// `INT` calibration target when `target_kind` is `1`; `0` otherwise.
     pub int_val: i16,
+    /// Explicit padding bytes for C ABI alignment (always `0`).
     pub reserved: u16,
+    /// `REAL` calibration target when `target_kind` is `2`; `0.0` otherwise.
     pub real_val: f32,
 }
 
@@ -583,10 +623,26 @@ impl CommonCallbacks {
 
 /// Registers or clears vendor-specific Assembly (`0x04`, instances `100..=199`) callbacks.
 ///
+/// Pass `spec_count = 0` to clear all registered vendor assemblies. Returns [`DN_OK`] on success,
+/// [`DN_INVALID`] if `storage` is null/misaligned, `spec_count > 8` (`DN_MAX_VENDOR_ASSEMBLIES`),
+/// or (when `spec_count > 0`) `specs` is null/misaligned, `read_cb` is `None`, any instance is
+/// outside `100..=199` or duplicated, any `is_output > 1`, any `byte_len == 0`, or an output
+/// assembly is declared without `write_cb`, [`DN_STATE`] if `storage` is inactive or holds a
+/// generic (non-MFC/EMFC) device, or [`DN_BUSY`](crate::DN_BUSY) on reentrant calls.
+///
 /// # Safety
-/// Storage must hold a live MFC or EMFC device initialized via `dn_mfc_init` or `dn_emfc_init`.
-/// When `spec_count > 0`, `specs` must point to `spec_count` initialized `DnVendorAssemblySpec`
-/// entries and `ctx` must remain valid until cleared or `dn_device_deinit`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract initialized via `dn_mfc_init` or `dn_emfc_init`.
+/// - When `spec_count > 0` and `specs` is non-null and aligned, `specs` must point to
+///   `spec_count` initialized, readable [`DnVendorAssemblySpec`] elements disjoint from `storage`
+///   for the duration of the call (entries are copied by value).
+/// - When `spec_count > 0`, `read_cb`, optional `write_cb`, and `ctx` must remain valid until
+///   replaced, cleared (`spec_count == 0`), or [`dn_device_deinit`](crate::dn_device_deinit)
+///   completes.
+/// - Callbacks execute synchronously during CIP/I/O dispatch, must not unwind or `longjmp` across
+///   FFI, must not write past the supplied capacity or report `*out_len > cap`, and any reentrant
+///   call on `storage` returns [`DN_BUSY`](crate::DN_BUSY).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_set_vendor_assemblies(
     storage: *mut DnDeviceStorage,
@@ -656,8 +712,20 @@ pub unsafe extern "C" fn dn_device_set_vendor_assemblies(
 
 /// Registers or clears the optional S-Analog Sensor (`0x31`) Zero/Gain calibration callback.
 ///
+/// Pass `cb = None` to clear the callback (calibration services then succeed as a no-op). Returns
+/// [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, [`DN_STATE`] if `storage`
+/// is inactive or holds a generic (non-MFC/EMFC) device, or [`DN_BUSY`](crate::DN_BUSY) on
+/// reentrant calls.
+///
 /// # Safety
-/// Storage must hold a live MFC or EMFC device initialized via `dn_mfc_init` or `dn_emfc_init`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract initialized via `dn_mfc_init` or `dn_emfc_init`.
+/// - When `cb` is `Some`, the callback pointer and `ctx` must remain valid until replaced,
+///   cleared (`cb = None`), or [`dn_device_deinit`](crate::dn_device_deinit) completes.
+/// - The callback executes synchronously during `0x31` `Zero_Adjust`/`Gain_Adjust` dispatch, must
+///   not unwind or `longjmp` across FFI, and any reentrant call on `storage` returns
+///   [`DN_BUSY`](crate::DN_BUSY).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_set_sensor_calibration_callback(
     storage: *mut DnDeviceStorage,
@@ -688,8 +756,11 @@ pub unsafe extern "C" fn dn_device_set_sensor_calibration_callback(
     }
 }
 
+/// Application callback return code indicating success (`0`).
 pub const DN_APP_OK: u8 = 0;
+/// Application callback return code mapped to CIP `ResourceUnavailable` (`1`).
 pub const DN_APP_UNAVAILABLE: u8 = 1;
+/// Application callback return code mapped to CIP `InvalidAttributeValue` (`2`).
 pub const DN_APP_INVALID_VALUE: u8 = 2;
 const DN_APP_CIP_STATUS_FLAG: u8 = 0x80;
 const DN_APP_CIP_STATUS_MASK: u8 = 0x7f;

@@ -9,8 +9,11 @@ use devicenet_device::NonvolatileStore;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnNvKey {
+    /// Target CIP Object Class ID (for example `0x03` DeviceNet).
     pub class_id: u16,
+    /// Target CIP Instance ID (for example `1`).
     pub instance_id: u16,
+    /// Target CIP Attribute ID (for example `1` MAC ID, `2` Baud Rate, `3` BOI).
     pub attribute_id: u16,
 }
 
@@ -22,9 +25,13 @@ type ClearAll = unsafe extern "C" fn(*mut c_void) -> i32;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnNvCallbacks {
+    /// Opaque caller-owned context pointer forwarded unchanged to every callback.
     pub ctx: *mut c_void,
+    /// Required callback that loads an attribute value into `dest[..capacity]` and sets `*written`.
     pub load: Option<Load>,
+    /// Required callback that persists `data[..len]` under the given attribute key.
     pub save: Option<Save>,
+    /// Optional callback that erases all persisted attributes on Type 1 Reset (`RestoreDefaults`).
     pub clear_all: Option<ClearAll>,
 }
 
@@ -39,7 +46,9 @@ fn key(path: ObjectPath) -> Result<DnNvKey, CipError> {
     })
 }
 
+/// Non-volatile callback status indicating success (`0`).
 pub const DN_NV_OK: i32 = 0;
+/// Non-volatile callback status indicating that the requested key is not stored (`1`).
 pub const DN_NV_NOT_FOUND: i32 = 1;
 
 impl NonvolatileStore for CStorage {
@@ -88,9 +97,26 @@ impl NonvolatileStore for CStorage {
 
 /// Binds application-owned non-volatile storage callbacks to a device before it goes online.
 ///
+/// Must be called at most once while the device is in `AwaitingIdentity` or `Checking` and before
+/// any `0x03/1/3` (BOI) access. Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` or
+/// `callbacks` is null/misaligned, `callbacks_bytes != size_of::<DnNvCallbacks>()`, or `load`/
+/// `save` is null, [`DN_STATE`] if `storage` is inactive, storage was already bound, BOI was
+/// already accessed, or the device already left `Checking`, [`DN_BUSY`](crate::DN_BUSY) on
+/// reentrant invocation, or a positive CIP General Status code (`0x01..=0xFF`) if initial loading
+/// fails.
+///
 /// # Safety
-/// Storage must be initialized and in `AwaitingIdentity` or `Checking` before any
-/// `0x03/1/3` access. `callbacks` is copied by value after validating `callbacks_bytes == sizeof(*callbacks)`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract (zero-initialized before first use or initialized via `dn_*_init`).
+/// - If non-null, aligned, and `callbacks_bytes == size_of::<DnNvCallbacks>()`, `callbacks` must
+///   point to an initialized `DnNvCallbacks` disjoint from `storage` for the duration of the call
+///   (the table is copied by value into device storage).
+/// - All non-null function pointers (`load`, `save`, optional `clear_all`) and `ctx` must remain
+///   valid until [`dn_device_deinit`](crate::dn_device_deinit) completes.
+/// - Callbacks execute synchronously (including `load` during this call), must not unwind or
+///   `longjmp` across FFI, must not write past the supplied `capacity` or set `*written > capacity`,
+///   and any reentrant call on `storage` returns [`DN_BUSY`](crate::DN_BUSY).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_bind_storage(
     storage: *mut DnDeviceStorage,

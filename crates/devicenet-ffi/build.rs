@@ -1,3 +1,10 @@
+//! Build script that embeds the compiled DeviceNet stack version string.
+//!
+//! Populates the `DEVICENET_STACK_VERSION` compile-time environment variable exposed by
+//! `dn_stack_version()` from an explicit `DEVICENET_STACK_VERSION` override, or otherwise from
+//! `CARGO_PKG_VERSION`, Git HEAD revision/dirty status, and enabled Cargo features, while emitting
+//! `cargo:rerun-if-*` hints.
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

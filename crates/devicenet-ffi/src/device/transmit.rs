@@ -4,9 +4,21 @@ use devicenet_core::TxOutcome;
 
 /// Peeks the next pending outbound CAN frame and its transmission completion token.
 ///
+/// On [`DN_OK`], writes the pending frame to `*out` and, when `token` is non-null, writes its
+/// matching completion token to `*token`. Returns [`DN_EMPTY`] when no outbound frame is pending,
+/// [`DN_INVALID`] if `storage` or `out` is null/misaligned or `token` is non-null and misaligned,
+/// or [`DN_STATE`]/[`DN_BUSY`](crate::DN_BUSY) on storage lifecycle or reentrancy errors.
+///
 /// # Safety
-/// Output pointers must be valid, writable and disjoint from each other and live storage.
-/// `token` may be NULL if the caller does not track transmission completion tokens.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
+///   on entry).
+/// - If non-null and aligned, `token` must point to a writable `u32` (may be uninitialized on
+///   entry); pass null if completion tokens are not tracked.
+/// - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
+///   the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_pending_tx(
     storage: *mut DnDeviceStorage,
@@ -35,8 +47,17 @@ pub unsafe extern "C" fn dn_device_pending_tx(
 
 /// Reports completion or cancellation of the pending transmission identified by `token`.
 ///
+/// Pass `sent = 1` when the CAN controller transmitted the frame, or `sent = 0` when transmission
+/// was cancelled and should be retried. Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`
+/// is null/misaligned or `sent` is not `0`/`1`, [`DN_STATE`] if `storage` is inactive or `token`
+/// does not match the currently pending frame, or [`DN_BUSY`](crate::DN_BUSY) on reentrant calls.
+///
 /// # Safety
-/// Use the token from a pending frame of this same live instance.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - Any registered C callbacks triggered synchronously on completion must not unwind or
+///   `longjmp` across FFI; reentrant calls on `storage` return [`DN_BUSY`](crate::DN_BUSY).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_tx_complete(
     storage: *mut DnDeviceStorage,

@@ -46,6 +46,10 @@ const DN_HOST_UCMM_RESPONDED: u8 = 3;
 const DN_HOST_NO_RESPONSE: u8 = 4;
 
 /// Opaque, 8-byte-aligned caller-owned storage for `HostPing` (`dn_host_storage_t`).
+///
+/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `size_of::<DnHostStorage>()` to
+/// [`dn_host_init`], keep at a fixed address while live, and serialize all calls until
+/// [`dn_host_deinit`] returns [`DN_OK`].
 #[repr(C, align(8))]
 pub struct DnHostStorage {
     bytes: [u8; STORAGE_SIZE],
@@ -113,8 +117,17 @@ fn scan_error(error: ScanError) -> i32 {
 
 /// Initializes a `HostPing` scanner inside caller-owned static storage.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned,
+/// `storage_bytes < size_of::<DnHostStorage>()`, or `mac_id > 63`, or [`DN_STATE`] if `storage`
+/// is already initialized.
+///
 /// # Safety
-/// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnHostStorage`] of at least
+///   `storage_bytes` bytes that was zero-initialized before first use (or previously released via
+///   [`dn_host_deinit`]).
+/// - Once initialized, `storage` must stay at a fixed address and all calls targeting it must be
+///   externally serialized (including ISR access) until [`dn_host_deinit`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_init(
     storage: *mut DnHostStorage,
@@ -147,8 +160,16 @@ pub unsafe extern "C" fn dn_host_init(
 
 /// Deinitializes a live `HostPing` instance and marks its storage reusable.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` does not hold a live `HostPing` instance.
+///
 /// # Safety
-/// Storage must be live and serialized per `include/devicenet_host.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnHostStorage`] whose
+///   lifecycle marker is initialized (zeroed before first use or managed by this crate).
+/// - Access to `storage` must be externally serialized (no concurrent calls across threads/ISRs).
+/// - Pending CAN driver transmit completions must be retired before deinitializing or reusing
+///   `storage`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_deinit(storage: *mut DnHostStorage) -> i32 {
     let instance = match address(storage) {
@@ -171,8 +192,13 @@ pub unsafe extern "C" fn dn_host_deinit(storage: *mut DnHostStorage) -> i32 {
 
 /// Sets whether the local CAN link is admitted online (`1`) or offline (`0`).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `online` is not `0`/`1` or `storage` is
+/// null/misaligned, or [`DN_STATE`] if `storage` is not live.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_set_link_online(storage: *mut DnHostStorage, online: u8) -> i32 {
     let state = match online {
@@ -211,8 +237,14 @@ unsafe fn change_entry(
 
 /// Adds a remote MAC ID to the Node Ping scan list.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `mac_id > 63`, equals the local MAC ID, or
+/// `storage` is null/misaligned, [`DN_STATE`] if `storage` is inactive, [`DN_HOST_DUPLICATE`] if
+/// already present, or [`DN_HOST_FULL`] if the 8-peer table is full.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_add(storage: *mut DnHostStorage, mac_id: u8) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -221,8 +253,14 @@ pub unsafe extern "C" fn dn_host_add(storage: *mut DnHostStorage, mac_id: u8) ->
 
 /// Removes an idle remote MAC ID from the Node Ping scan list.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `mac_id > 63` or `storage` is null/misaligned,
+/// [`DN_STATE`] if `storage` is inactive, [`DN_HOST_UNKNOWN`] if `mac_id` is not registered, or
+/// [`DN_BUSY`] if a probe for `mac_id` is currently in progress.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_remove(storage: *mut DnHostStorage, mac_id: u8) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -231,8 +269,14 @@ pub unsafe extern "C" fn dn_host_remove(storage: *mut DnHostStorage, mac_id: u8)
 
 /// Requeues an idle remote MAC ID for another Node Ping probe.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `mac_id > 63` or `storage` is null/misaligned,
+/// [`DN_STATE`] if `storage` is inactive, [`DN_HOST_UNKNOWN`] if `mac_id` is not registered, or
+/// [`DN_BUSY`] if a probe for `mac_id` is currently in progress.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_rescan(storage: *mut DnHostStorage, mac_id: u8) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -241,8 +285,17 @@ pub unsafe extern "C" fn dn_host_rescan(storage: *mut DnHostStorage, mac_id: u8)
 
 /// Queries the current scan state (`DN_HOST_*`) for `mac_id`.
 ///
+/// On [`DN_OK`], writes `0` (Queued), `1` (Sending), `2` (Waiting), `3` (UCMM responded), or `4`
+/// (No response) to `*out`. Returns [`DN_INVALID`] if `mac_id > 63` or `storage`/`out` is
+/// null/misaligned, [`DN_STATE`] if `storage` is inactive, or [`DN_HOST_UNKNOWN`] if `mac_id` is
+/// not registered.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_status(
     storage: *mut DnHostStorage,
@@ -276,8 +329,13 @@ pub unsafe extern "C" fn dn_host_status(
 
 /// Advances Node Ping timers to the monotonic millisecond timestamp `now_ms`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null/misaligned, or [`DN_STATE`]
+/// if `storage` is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_on_time(storage: *mut DnHostStorage, now_ms: u64) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -289,10 +347,17 @@ pub unsafe extern "C" fn dn_host_on_time(storage: *mut DnHostStorage, now_ms: u6
     }
 }
 
-/// Queries the next monotonic millisecond deadline at which `dn_host_on_time` should run.
+/// Queries the next monotonic millisecond deadline at which [`dn_host_on_time`] should run.
+///
+/// Writes the deadline to `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no timer is pending,
+/// [`DN_INVALID`] if `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is inactive.
 ///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u64` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_next_deadline(storage: *mut DnHostStorage, out: *mut u64) -> i32 {
     if !valid(out) {
@@ -313,8 +378,17 @@ pub unsafe extern "C" fn dn_host_next_deadline(storage: *mut DnHostStorage, out:
 
 /// Delivers one received classic CAN frame to the `HostPing` scanner.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` or `frame` is null/misaligned or
+/// `frame` has an invalid ID (`> 0x7FF`) or length (`> 8`), [`DN_STATE`] if `storage` is inactive,
+/// or [`DN_BUSY`] if the frame could not be accepted yet.
+///
 /// # Safety
-/// Storage and `frame` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
+/// - If non-null and aligned, `frame` must point to a readable [`DnCanFrame`] disjoint from
+///   `storage` whose `id`, `len`, and `data[..len.min(8)]` fields are initialized for the
+///   duration of the call (unused tail bytes need not be initialized).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_on_frame(
     storage: *mut DnHostStorage,
@@ -335,8 +409,16 @@ pub unsafe extern "C" fn dn_host_on_frame(
 
 /// Peeks the next pending outbound CAN frame from `HostPing`.
 ///
+/// Writes the frame into `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no outbound frame is
+/// pending, [`DN_INVALID`] if `storage`/`out` is null/misaligned, or [`DN_STATE`] if `storage` is
+/// inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
+///   on entry) disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_pending_tx(
     storage: *mut DnHostStorage,
@@ -360,8 +442,13 @@ pub unsafe extern "C" fn dn_host_pending_tx(
 
 /// Reports whether the pending outbound CAN frame was transmitted (`1`) or cancelled (`0`).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `sent` is not `0`/`1` or `storage` is
+/// null/misaligned, or [`DN_STATE`] if `storage` is inactive or no outbound frame is pending.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_host_tx_result(storage: *mut DnHostStorage, sent: u8) -> i32 {
     let outcome = match sent {

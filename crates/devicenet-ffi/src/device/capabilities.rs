@@ -16,8 +16,18 @@ pub(super) fn selected(connection: PredefinedConnection) -> bool {
 
 /// Reports the compiled and configured capability of a predefined connection choice.
 ///
+/// `choice` is a single `DN_CONNECTION_*` bit (Vol. 3 Table 3-5.2). On [`DN_OK`], writes `0`
+/// (disabled by Cargo feature), `2` (unavailable for the current mode/assembly configuration), or
+/// `3` (allocatable) to `*out`. Returns [`DN_INVALID`] if `choice` is unknown or `storage`/`out`
+/// is null or misaligned, or [`DN_STATE`](crate::DN_STATE)/[`DN_BUSY`](crate::DN_BUSY) on
+/// storage lifecycle or reentrancy errors.
+///
 /// # Safety
-/// Supply live device storage and a writable, disjoint capability byte.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract (zero-initialized before first use or initialized via `dn_*_init`).
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_predefined_capability(
     storage: *mut DnDeviceStorage,

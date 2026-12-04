@@ -23,6 +23,10 @@ const CAPACITY: usize = 10240;
 const LIVE: u32 = u32::from_le_bytes(*b"DNSC");
 
 /// Opaque, 8-byte-aligned caller-owned storage for the multi-peer `Scanner` (`dn_scanner_storage_t`).
+///
+/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `size_of::<DnScannerStorage>()` to
+/// [`dn_scanner_init`], keep at a fixed address while live, and serialize all calls until
+/// [`dn_scanner_deinit`] returns [`DN_OK`].
 #[repr(C, align(8))]
 pub struct DnScannerStorage {
     bytes: [u8; CAPACITY],
@@ -50,16 +54,27 @@ const _: () = assert!(
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnIoConfig {
+    /// Scheduled Poll/Cyclic production interval in milliseconds.
     pub interval_ms: u32,
+    /// Minimum inhibit interval between Change-of-State productions in milliseconds.
     pub inhibit_ms: u32,
+    /// Timeout waiting for a Poll, Bit-Strobe, or COS/Cyclic acknowledgement reply in milliseconds.
     pub reply_timeout_ms: u32,
+    /// Consumed input watchdog timeout in milliseconds (`0` disables watchdog monitoring).
     pub input_watchdog_ms: u32,
+    /// Consumed input payload size in bytes (remote device to scanner).
     pub input_size: u16,
+    /// Produced output payload size in bytes (scanner to remote device).
     pub output_size: u16,
+    /// Target remote peer MAC ID (`0..=63`).
     pub remote: u8,
+    /// I/O mode bit (`2` Poll, `4` Bit-Strobe, `8` Multicast Poll, `16` COS, `32` Cyclic).
     pub mode: u8,
+    /// Optional COS/Cyclic bitmask (`1` = acknowledged, `2` = scanner produces; unused bits must be `0`).
     pub flags: u8,
+    /// Multicast Poll group MAC ID (`0..=63`); used when `mode` is Multicast Poll (`8`).
     pub multicast_group: u8,
+    /// Maximum retransmission retries for acknowledged COS/Cyclic productions.
     pub ack_retries: u8,
 }
 
@@ -137,8 +152,11 @@ impl DnIoConfig {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnScannerResult {
+    /// Payload bytes copied on [`DN_OK`], or required byte count on [`DN_TOO_SMALL`].
     pub length: u16,
+    /// CIP General Status byte when the remote returned a CIP Error Response (`DN_REMOTE_ERROR`).
     pub general: u8,
+    /// First CIP Additional Status byte on `DN_REMOTE_ERROR` (`0` if absent).
     pub additional: u8,
 }
 
@@ -198,8 +216,17 @@ unsafe fn input<'a>(p: *const u8, len: u16) -> Result<&'a [u8], i32> {
 
 /// Initializes a multi-peer `Scanner` in place inside caller-owned static storage.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned,
+/// `bytes < size_of::<DnScannerStorage>()`, or `local > 63`, or [`DN_STATE`] if `s` is already
+/// initialized.
+///
 /// # Safety
-/// Zero-initialized aligned storage and serialized access per `include/devicenet_host.h`.
+///
+/// - If non-null and aligned, `s` must point to caller-owned [`DnScannerStorage`] of at least
+///   `bytes` bytes that was zero-initialized before first use (or previously released via
+///   [`dn_scanner_deinit`]).
+/// - Once initialized, `s` must stay at a fixed address and all calls targeting it must be
+///   externally serialized (including ISR access) until [`dn_scanner_deinit`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_init(s: *mut DnScannerStorage, bytes: usize, local: u8) -> i32 {
     if !valid(s) || bytes < mem::size_of::<DnScannerStorage>() {
@@ -224,8 +251,15 @@ pub unsafe extern "C" fn dn_scanner_init(s: *mut DnScannerStorage, bytes: usize,
 
 /// Deinitializes a live `Scanner` instance and marks its storage reusable.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// does not hold a live scanner.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - If non-null and aligned, `s` must point to caller-owned [`DnScannerStorage`] whose lifecycle
+///   marker is initialized (zeroed before first use or managed by this crate).
+/// - Access to `s` must be externally serialized (no concurrent calls across threads/ISRs).
+/// - Pending CAN driver transmit completions must be retired before deinitializing or reusing `s`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_deinit(s: *mut DnScannerStorage) -> i32 {
     if !valid(s) {
@@ -248,8 +282,13 @@ pub unsafe extern "C" fn dn_scanner_deinit(s: *mut DnScannerStorage) -> i32 {
 
 /// Sets whether the scanner's local CAN link is admitted online (`1`) or offline (`0`).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `online` is not `0`/`1` or `s` is
+/// null/misaligned, or [`DN_STATE`] if `s` is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_link(s: *mut DnScannerStorage, online: u8) -> i32 {
     let state = match online {
@@ -268,8 +307,14 @@ pub unsafe extern "C" fn dn_scanner_link(s: *mut DnScannerStorage, online: u8) -
 
 /// Adds a remote peer to the scanner's managed scan list.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `remote > 63`, equals local MAC, or `s` is
+/// null/misaligned, [`DN_STATE`] if `s` is inactive, [`DN_HOST_DUPLICATE`] if `remote` is already
+/// present, or [`DN_HOST_FULL`] if the 4-peer scan list is full.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_add(
     s: *mut DnScannerStorage,
@@ -294,8 +339,13 @@ pub unsafe extern "C" fn dn_scanner_add(
 
 /// Schedules graceful removal of `remote` from the scanner's scan list.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `remote > 63` or `s` is null/misaligned,
+/// [`DN_STATE`] if `s` is inactive, or [`DN_HOST_UNKNOWN`] if `remote` is not registered.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_remove(s: *mut DnScannerStorage, remote: u8) -> i32 {
     // SAFETY: Caller upholds the live, serialized `s` contract.
@@ -304,8 +354,16 @@ pub unsafe extern "C" fn dn_scanner_remove(s: *mut DnScannerStorage, remote: u8)
 
 /// Queries the lifecycle status (`DN_PEER_*`) of managed peer `remote`.
 ///
+/// Writes `0` (Offline) through `7` (Removing) to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if
+/// `remote > 63` or `s`/`out` is null/misaligned, [`DN_STATE`] if `s` is inactive, or
+/// [`DN_HOST_UNKNOWN`] if `remote` is not registered.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_status(
     s: *mut DnScannerStorage,
@@ -336,8 +394,17 @@ pub unsafe extern "C" fn dn_scanner_status(
 
 /// Configures a scheduled I/O channel (`Poll`, `Bit-Strobe`, `Multicast Poll`, `COS`, or `Cyclic`).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`cfg` is null/misaligned or any config
+/// field is out of range, [`DN_STATE`] if `s` is inactive, [`DN_HOST_UNKNOWN`] if `cfg.remote` is
+/// not managed, [`DN_HOST_FULL`] if the 8-channel table is full, [`DN_CONFLICT`] on conflicting
+/// channel configuration, or [`DN_BUSY`] if the channel cannot be reconfigured right now.
+///
 /// # Safety
-/// Storage and `cfg` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `cfg` must point to an initialized [`DnIoConfig`] disjoint from `s`
+///   for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_configure_io(
     s: *mut DnScannerStorage,
@@ -354,8 +421,16 @@ pub unsafe extern "C" fn dn_scanner_configure_io(
 
 /// Queries the status (`DN_IO_*`) of an I/O channel for `remote` and `mode`.
 ///
+/// Writes `0` (Active), `1` (Suspended), `2` (InputTimeout), or `3` (ResponseTimeout) to `*out`
+/// on [`DN_OK`]. Returns [`DN_INVALID`] if `s`/`out` is null/misaligned or `remote`/`mode` is
+/// invalid, [`DN_STATE`] if `s` is inactive, or [`DN_HOST_UNKNOWN`] if no matching channel exists.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_io_status(
     s: *mut DnScannerStorage,
@@ -388,8 +463,17 @@ pub unsafe extern "C" fn dn_scanner_io_status(
 
 /// Updates the produced I/O output image for `remote` and `mode`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, `remote`/`mode` is
+/// invalid, `data` is null with `len > 0`, or `len` does not match the configured output size,
+/// [`DN_STATE`] if `s` is inactive, [`DN_HOST_UNKNOWN`] if no matching channel exists, or
+/// [`DN_BUSY`] if the channel cannot accept an update right now.
+///
 /// # Safety
-/// Storage must be live; `data` may be NULL if `len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes disjoint from `s` for
+///   the duration of the call (`data` may be null only when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_write_output(
     s: *mut DnScannerStorage,
@@ -409,8 +493,22 @@ pub unsafe extern "C" fn dn_scanner_write_output(
 
 /// Copies the latest consumed I/O input image for `remote` and `mode` into `data`.
 ///
+/// On [`DN_OK`], copies the input image into `data[..*written]` and sets `*written`. Returns
+/// [`DN_EMPTY`] if no input image is available, [`DN_TOO_SMALL`] if `len` is smaller than the
+/// input image, [`DN_INVALID`] if `s`/`written` is null/misaligned, `remote`/`mode` is invalid,
+/// or `data` is null with `len > 0`, or [`DN_STATE`] if `s` is inactive (without modifying
+/// `*written` or `data`).
+///
 /// # Safety
-/// Storage and `written` must be valid and disjoint; `data` may be NULL if `len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `written` must point to a writable `u16` (may be uninitialized on
+///   entry).
+/// - When `len > 0`, `data` must point to `len` writable bytes (`data` may be null only when
+///   `len == 0`; bytes may be uninitialized on entry, and only `data[..*written]` is guaranteed
+///   initialized on [`DN_OK`]).
+/// - `s`, `data`, and `written` must be pairwise disjoint for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_read_input(
     s: *mut DnScannerStorage,
@@ -444,8 +542,20 @@ pub unsafe extern "C" fn dn_scanner_read_input(
 
 /// Queues a connected explicit request to managed peer `remote`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`request` is null/misaligned,
+/// `remote > 63`, `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`,
+/// [`DN_STATE`] if `s` is inactive or `remote` is offline, [`DN_HOST_UNKNOWN`] if `remote` is not
+/// managed, [`DN_BUSY`] if an explicit transaction is already in flight for `remote`, or a
+/// `DN_*` client error (such as [`DN_TOO_LARGE`](crate::DN_TOO_LARGE)).
+///
 /// # Safety
-/// Storage and `request` must be valid and disjoint; `data` may be NULL if `len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `request` must point to an initialized [`DnRequest`] disjoint from
+///   `s` for the duration of the call.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes disjoint from `s` for
+///   the duration of the call (`data` may be null only when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_explicit(
     s: *mut DnScannerStorage,
@@ -483,8 +593,16 @@ pub unsafe extern "C" fn dn_scanner_explicit(
 
 /// Peeks the payload byte length of a completed explicit response for `remote`.
 ///
+/// Writes the byte length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] if no successful
+/// explicit payload is ready, [`DN_HOST_UNKNOWN`] if `remote` is not managed, [`DN_INVALID`] if
+/// `s`/`out_len` is null/misaligned or `remote > 63`, or [`DN_STATE`] if `s` is inactive.
+///
 /// # Safety
-/// Storage and `out_len` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out_len` must point to a writable `u16` (may be uninitialized on
+///   entry) disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_peek_response_len(
     s: *mut DnScannerStorage,
@@ -511,8 +629,23 @@ pub unsafe extern "C" fn dn_scanner_peek_response_len(
 
 /// Consumes a completed explicit response for `remote` into `data` and `out`.
 ///
+/// Returns [`DN_OK`] on success with `data[..out.length]` populated, [`DN_EMPTY`] if no response
+/// is ready, [`DN_TOO_SMALL`] with `out.length` set to the required size without consuming the
+/// response, [`DN_INVALID`] if `s`/`out` is null/misaligned, `remote > 63`, or `data` is null
+/// with `len > 0`, [`DN_STATE`] if `s` is inactive (without modifying `*out` or `data`),
+/// [`DN_HOST_UNKNOWN`] if `remote` is not managed, or a negative `DN_*` protocol error (populating
+/// `out.general` and `out.additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR)).
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint; `data` may be NULL if `len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnScannerResult`] (may be
+///   uninitialized on entry).
+/// - When `len > 0`, `data` must point to `len` writable bytes (`data` may be null only when
+///   `len == 0`; bytes may be uninitialized on entry, and only `data[..out.length]` is guaranteed
+///   initialized on [`DN_OK`]).
+/// - `s`, `data`, and `out` must be pairwise disjoint for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_take_response(
     s: *mut DnScannerStorage,
@@ -578,8 +711,17 @@ pub unsafe extern "C" fn dn_scanner_take_response(
 
 /// Delivers one received classic CAN frame to the scanner.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` or `frame` is null/misaligned or `frame`
+/// has an invalid ID (`> 0x7FF`) or length (`> 8`), [`DN_STATE`] if `s` is inactive, or
+/// [`DN_BUSY`] if the scanner could not accept the frame right now.
+///
 /// # Safety
-/// Storage and `frame` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `frame` must point to a readable [`DnCanFrame`] disjoint from `s`
+///   whose `id`, `len`, and `data[..len.min(8)]` fields are initialized for the duration of the
+///   call (unused tail bytes need not be initialized).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_on_frame(
     s: *mut DnScannerStorage,
@@ -596,8 +738,13 @@ pub unsafe extern "C" fn dn_scanner_on_frame(
 
 /// Advances scanner timers to the monotonic millisecond timestamp `now`.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_on_time(s: *mut DnScannerStorage, now: u64) -> i32 {
     // SAFETY: Caller upholds the live, serialized `s` contract.
@@ -609,10 +756,17 @@ pub unsafe extern "C" fn dn_scanner_on_time(s: *mut DnScannerStorage, now: u64) 
     }
 }
 
-/// Queries the next monotonic millisecond deadline at which `dn_scanner_on_time` should run.
+/// Queries the next monotonic millisecond deadline at which [`dn_scanner_on_time`] should run.
+///
+/// Writes the deadline to `*out` on [`DN_OK`], or returns [`DN_EMPTY`] when no timer is pending,
+/// [`DN_INVALID`] if `s`/`out` is null/misaligned, or [`DN_STATE`] if `s` is inactive.
 ///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u64` (may be uninitialized on entry)
+///   disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_next_deadline(s: *mut DnScannerStorage, out: *mut u64) -> i32 {
     if !valid(out) {
@@ -630,8 +784,17 @@ pub unsafe extern "C" fn dn_scanner_next_deadline(s: *mut DnScannerStorage, out:
 
 /// Queries the last protocol error recorded for managed peer `remote`.
 ///
+/// Returns [`DN_EMPTY`] when no error is recorded for `remote`, [`DN_HOST_UNKNOWN`] if `remote`
+/// is not managed, [`DN_INVALID`] if `s`/`out` is null/misaligned or `remote > 63`, [`DN_STATE`]
+/// if `s` is inactive (without touching `*out`), or the negative `DN_*` protocol error code
+/// (populating `out.general` and `out.additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR)).
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnScannerResult`] (may be
+///   uninitialized on entry) disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_last_error(
     s: *mut DnScannerStorage,
@@ -670,8 +833,13 @@ pub unsafe extern "C" fn dn_scanner_last_error(
 
 /// Starts the scanner's built-in Duplicate MAC ID network-access state machine.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_start_network(
     s: *mut DnScannerStorage,
@@ -689,8 +857,17 @@ pub unsafe extern "C" fn dn_scanner_start_network(
 
 /// Queries the scanner's network-access state (`DN_NET_*`).
 ///
+/// Writes `0` (`AwaitingIdentity`), `1` (`Checking`), `2` (`Online`), or `3`
+/// (`CommunicationFault`) to `*out` on [`DN_OK`]. Returns [`DN_EMPTY`] if the built-in network
+/// state machine has not been started via [`dn_scanner_start_network`], [`DN_INVALID`] if
+/// `s`/`out` is null/misaligned, or [`DN_STATE`] if `s` is inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_network_state(s: *mut DnScannerStorage, out: *mut u8) -> i32 {
     use devicenet_core::NetworkState;
@@ -714,8 +891,13 @@ pub unsafe extern "C" fn dn_scanner_network_state(s: *mut DnScannerStorage, out:
 
 /// Notifies the scanner that its local CAN controller entered bus-off.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_bus_off(s: *mut DnScannerStorage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `s` contract.
@@ -729,8 +911,13 @@ pub unsafe extern "C" fn dn_scanner_bus_off(s: *mut DnScannerStorage) -> i32 {
 
 /// Resets the scanner's network-access state machine and retires in-flight transmissions.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// is inactive.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_reset_network(s: *mut DnScannerStorage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `s` contract.
@@ -744,8 +931,14 @@ pub unsafe extern "C" fn dn_scanner_reset_network(s: *mut DnScannerStorage) -> i
 
 /// Configures produced and consumed acknowledgement payload sizes for COS/Cyclic I/O.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, `remote`/`mode` is
+/// invalid, or sizes exceed capacity, [`DN_STATE`] if `s` is inactive, [`DN_HOST_UNKNOWN`] if no
+/// matching channel exists, or [`DN_CONFLICT`]/[`DN_BUSY`] on channel conflict.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_configure_ack(
     s: *mut DnScannerStorage,
@@ -765,8 +958,17 @@ pub unsafe extern "C" fn dn_scanner_configure_ack(
 
 /// Updates the produced acknowledgement payload sent with COS/Cyclic acknowledgements.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, `remote`/`mode` is
+/// invalid, `data` is null with `len > 0`, or `len` does not match the configured ack size,
+/// [`DN_STATE`] if `s` is inactive, [`DN_HOST_UNKNOWN`] if no matching channel exists, or
+/// [`DN_BUSY`] if the channel cannot accept an update right now.
+///
 /// # Safety
-/// Storage must be live; `data` may be NULL if `len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - When `len > 0`, `data` must point to `len` initialized, readable bytes disjoint from `s` for
+///   the duration of the call (`data` may be null only when `len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_write_ack(
     s: *mut DnScannerStorage,
@@ -786,8 +988,22 @@ pub unsafe extern "C" fn dn_scanner_write_ack(
 
 /// Copies the latest received acknowledgement payload for `remote` and `mode` into `data`.
 ///
+/// On [`DN_OK`], copies the acknowledgement payload into `data[..*written]` and sets `*written`.
+/// Returns [`DN_EMPTY`] if no acknowledgement payload has arrived, [`DN_TOO_SMALL`] if `len` is
+/// too small, [`DN_INVALID`] if `s`/`written` is null/misaligned, `remote`/`mode` is invalid, or
+/// `data` is null with `len > 0`, or [`DN_STATE`] if `s` is inactive (without modifying `*written`
+/// or `data`).
+///
 /// # Safety
-/// Storage and `written` must be valid and disjoint; `data` may be NULL if `len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `written` must point to a writable `u16` (may be uninitialized on
+///   entry).
+/// - When `len > 0`, `data` must point to `len` writable bytes (`data` may be null only when
+///   `len == 0`; bytes may be uninitialized on entry, and only `data[..*written]` is guaranteed
+///   initialized on [`DN_OK`]).
+/// - `s`, `data`, and `written` must be pairwise disjoint for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_read_ack(
     s: *mut DnScannerStorage,
@@ -821,9 +1037,21 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
 
 /// Peeks the next pending outbound CAN frame and transmission completion token.
 ///
+/// On [`DN_OK`], writes the frame to `*out` and, when `token` is non-null, writes its completion
+/// token to `*token`. Returns [`DN_EMPTY`] when no outbound frame is pending, [`DN_INVALID`] if
+/// `s`/`out` is null/misaligned or `token` is non-null and misaligned, or [`DN_STATE`] if `s` is
+/// inactive.
+///
 /// # Safety
-/// Storage and `out` must be valid and disjoint; `token` may be NULL if the caller does not
-/// track transmission completion tokens.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
+///   on entry).
+/// - If non-null and aligned, `token` must point to a writable `u32` (may be uninitialized on
+///   entry); pass null if completion tokens are not tracked.
+/// - `s`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of the
+///   call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_pending_tx(
     s: *mut DnScannerStorage,
@@ -850,8 +1078,14 @@ pub unsafe extern "C" fn dn_scanner_pending_tx(
 
 /// Reports completion or cancellation of the pending scanner transmission identified by `token`.
 ///
+/// Pass `sent = 1` when transmitted or `sent = 0` when cancelled for retry. Returns [`DN_OK`] on
+/// success, [`DN_INVALID`] if `sent` is not `0`/`1` or `s` is null/misaligned, or [`DN_STATE`] if
+/// `s` is inactive or `token` does not match the currently pending frame.
+///
 /// # Safety
-/// Storage must be live and serialized.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_tx_complete(
     s: *mut DnScannerStorage,
@@ -879,18 +1113,34 @@ pub unsafe extern "C" fn dn_scanner_tx_complete(
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnScannerIdentity {
+    /// Scanner CIP Identity Serial Number (`0x01/1/6`).
     pub serial_number: u32,
+    /// ODVA CIP Vendor ID (`0x01/1/1`).
     pub vendor_id: u16,
+    /// CIP Device Type (`0x01/1/2`).
     pub device_type: u16,
+    /// Vendor-assigned CIP Product Code (`0x01/1/3`).
     pub product_code: u16,
+    /// CIP Identity Major Revision (`0x01/1/4` byte 0).
     pub major_revision: u8,
+    /// CIP Identity Minor Revision (`0x01/1/4` byte 1).
     pub minor_revision: u8,
 }
 
 /// Configures the scanner's local CIP Identity attributes for configuration-tool access.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`identity` is null/misaligned,
+/// `name_len > 32`, `name` is null with `name_len > 0`, or `name[..name_len]` is not valid UTF-8,
+/// or [`DN_STATE`] if `s` is inactive.
+///
 /// # Safety
-/// Storage and `identity` must be valid and disjoint; `name` may be NULL if `name_len == 0`.
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `identity` must point to an initialized [`DnScannerIdentity`]
+///   disjoint from `s` for the duration of the call.
+/// - When `name_len > 0`, `name` must point to `name_len` initialized, readable bytes disjoint
+///   from `s` for the duration of the call (`name` may be null only when `name_len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_set_identity(
     s: *mut DnScannerStorage,

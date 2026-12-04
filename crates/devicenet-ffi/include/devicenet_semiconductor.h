@@ -22,16 +22,28 @@
 #define DN_SEMI_DEFAULT_CLASS_REVISION 1
 
 /**
- * Standard S-Device Supervisor (`0x30`) `Perform_Diagnostics` (`0x4E`) Test ID bounds (Table 5A-35.10).
+ * Standard S-Device Supervisor (`0x30`) `Perform_Diagnostics` (`0x4E`) test ID (`0`, Table 5A-35.10).
  */
 #define DN_SEMI_DIAG_TEST_STANDARD 0
 
+/**
+ * Lowest device-profile `Perform_Diagnostics` (`0x4E`) test ID (`64`, Table 5A-35.10).
+ */
 #define DN_SEMI_DIAG_TEST_DEVICE_MIN 64
 
+/**
+ * Highest device-profile `Perform_Diagnostics` (`0x4E`) test ID (`127`, Table 5A-35.10).
+ */
 #define DN_SEMI_DIAG_TEST_DEVICE_MAX 127
 
+/**
+ * Lowest manufacturer-specific `Perform_Diagnostics` (`0x4E`) test ID (`128`, Table 5A-35.10).
+ */
 #define DN_SEMI_DIAG_TEST_MFG_MIN 128
 
+/**
+ * Highest manufacturer-specific `Perform_Diagnostics` (`0x4E`) test ID (`255`, Table 5A-35.10).
+ */
 #define DN_SEMI_DIAG_TEST_MFG_MAX 255
 
 /**
@@ -91,7 +103,13 @@ enum DN_SEMI_DATA_TYPE
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Signed 16-bit integer (`INT`, `0xC3`, 2 bytes little-endian).
+   */
   DN_SEMI_DATA_TYPE_INT = 195,
+  /**
+   * IEEE-754 single-precision float (`REAL`, `0xCA`, 4 bytes little-endian).
+   */
   DN_SEMI_DATA_TYPE_REAL = 202
 };
 #ifndef __cplusplus
@@ -110,11 +128,29 @@ enum DN_SEMI_SUP_SVC
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * `Reset` (`0x05`): resets the supervisor to its power-up self-test or idle state.
+   */
   DN_SEMI_SUP_SVC_RESET = 5,
+  /**
+   * `Start` (`0x06`): transitions the device from `Idle` into `Executing`.
+   */
   DN_SEMI_SUP_SVC_START = 6,
+  /**
+   * `Stop` (`0x07`): halts normal execution and returns from `Executing` to `Idle`.
+   */
   DN_SEMI_SUP_SVC_STOP = 7,
+  /**
+   * `Abort` (`0x4B`): immediately aborts operation and enters the `Abort` state.
+   */
   DN_SEMI_SUP_SVC_ABORT = 75,
+  /**
+   * `Recover` (`0x4C`): clears `Abort`, `SelfTesting`, or `SelfTestException` to `Idle`.
+   */
   DN_SEMI_SUP_SVC_RECOVER = 76,
+  /**
+   * `Perform_Diagnostics` (`0x4E`): executes the requested diagnostic test ID.
+   */
   DN_SEMI_SUP_SVC_PERFORM_DIAGNOSTICS = 78
 };
 #ifndef __cplusplus
@@ -133,31 +169,109 @@ enum DN_SEMI_SUP_ATTR
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Attribute `1` (`Number of Attributes`): count of implemented instance attributes.
+   */
   DN_SEMI_SUP_ATTR_NUM_ATTRIBUTES = 1,
+  /**
+   * Attribute `2` (`Attribute List`): list of supported instance attribute IDs.
+   */
   DN_SEMI_SUP_ATTR_ATTRIBUTE_LIST = 2,
+  /**
+   * Attribute `3` (`Device_Type`, `SHORT_STRING`): human-readable semiconductor device type name.
+   */
   DN_SEMI_SUP_ATTR_DEVICE_TYPE = 3,
+  /**
+   * Attribute `4` (`SEMI_Standard_Revision`, `SHORT_STRING`): implemented SEMI standard revision.
+   */
   DN_SEMI_SUP_ATTR_SEMI_STD_REV = 4,
+  /**
+   * Attribute `5` (`Manufacturer_Name`, `SHORT_STRING`): device manufacturer name.
+   */
   DN_SEMI_SUP_ATTR_MFG_NAME = 5,
+  /**
+   * Attribute `6` (`Manufacturer_Model_Number`, `SHORT_STRING`): manufacturer model designation.
+   */
   DN_SEMI_SUP_ATTR_MFG_MODEL_NUMBER = 6,
+  /**
+   * Attribute `7` (`Software_Revision_Level`, `SHORT_STRING`): firmware or software revision string.
+   */
   DN_SEMI_SUP_ATTR_SW_REV_LEVEL = 7,
+  /**
+   * Attribute `8` (`Hardware_Revision_Level`, `SHORT_STRING`): hardware revision string.
+   */
   DN_SEMI_SUP_ATTR_HW_REV_LEVEL = 8,
+  /**
+   * Attribute `9` (`Manufacturer_Serial_Number`, `SHORT_STRING`): unique factory serial number.
+   */
   DN_SEMI_SUP_ATTR_MFG_SERIAL_NUMBER = 9,
+  /**
+   * Attribute `10` (`Device_Configuration`, `SHORT_STRING`): vendor-defined configuration string.
+   */
   DN_SEMI_SUP_ATTR_DEVICE_CONFIG = 10,
+  /**
+   * Attribute `11` (`Device_Status`, `USINT`): current supervisor state (`1..=6`).
+   */
   DN_SEMI_SUP_ATTR_DEVICE_STATUS = 11,
+  /**
+   * Attribute `12` (`Exception_Status`, `BYTE`): summary bitmask of active alarms and warnings.
+   */
   DN_SEMI_SUP_ATTR_EXCEPTION_STATUS = 12,
+  /**
+   * Attribute `13` (`Exception_Detail_Alarm`): counted common, device, and vendor alarm bytes.
+   */
   DN_SEMI_SUP_ATTR_EXCEPTION_DETAIL_ALARM = 13,
+  /**
+   * Attribute `14` (`Exception_Detail_Warning`): counted common, device, and vendor warning bytes.
+   */
   DN_SEMI_SUP_ATTR_EXCEPTION_DETAIL_WARNING = 14,
+  /**
+   * Attribute `15` (`Alarm_Enable`, `BOOL`): globally enables or disables alarm reporting.
+   */
   DN_SEMI_SUP_ATTR_ALARM_ENABLE = 15,
+  /**
+   * Attribute `16` (`Warning_Enable`, `BOOL`): globally enables or disables warning reporting.
+   */
   DN_SEMI_SUP_ATTR_WARNING_ENABLE = 16,
+  /**
+   * Attribute `17` (`Time`): device clock or elapsed time value.
+   */
   DN_SEMI_SUP_ATTR_TIME = 17,
+  /**
+   * Attribute `18` (`Clock_Power_Cycle`): elapsed time since the last power cycle.
+   */
   DN_SEMI_SUP_ATTR_CLOCK_POWER_CYCLE = 18,
+  /**
+   * Attribute `19` (`Last_Maintenance_Date`): recorded date of the most recent maintenance.
+   */
   DN_SEMI_SUP_ATTR_LAST_MAINT_DATE = 19,
+  /**
+   * Attribute `20` (`Next_Maintenance_Date`): scheduled date for the next maintenance event.
+   */
   DN_SEMI_SUP_ATTR_NEXT_MAINT_DATE = 20,
+  /**
+   * Attribute `21` (`Maintenance_Expiration_Timer`): remaining time until maintenance is due.
+   */
   DN_SEMI_SUP_ATTR_MAINT_EXPIRATION_TIMER = 21,
+  /**
+   * Attribute `22` (`Maintenance_Expiration_Warning_Enable`): enables maintenance-due warnings.
+   */
   DN_SEMI_SUP_ATTR_MAINT_EXPIRATION_WARN_EN = 22,
+  /**
+   * Attribute `23` (`Run_Hours`): cumulative operating hours of the device.
+   */
   DN_SEMI_SUP_ATTR_RUN_HOURS = 23,
+  /**
+   * Attribute `24` (`Endpoint`): process endpoint indication attribute.
+   */
   DN_SEMI_SUP_ATTR_ENDPOINT = 24,
+  /**
+   * Attribute `25` (`Recipe`): active process recipe identifier.
+   */
   DN_SEMI_SUP_ATTR_RECIPE = 25,
+  /**
+   * Attribute `99` (`Subclass`, `UINT`): optional S-Device Supervisor subclass identifier.
+   */
   DN_SEMI_SUP_ATTR_SUBCLASS = 99
 };
 #ifndef __cplusplus
@@ -176,12 +290,33 @@ enum DN_SEMI_DEV_STATUS
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Undefined or uninitialized supervisor state (`0`).
+   */
   DN_SEMI_DEV_STATUS_UNDEFINED = 0,
+  /**
+   * Power-up or diagnostic self-test in progress (`1`).
+   */
   DN_SEMI_DEV_STATUS_SELF_TESTING = 1,
+  /**
+   * Ready and idle; accepts configuration and `Start` (`2`).
+   */
   DN_SEMI_DEV_STATUS_IDLE = 2,
+  /**
+   * Recoverable failure detected during self-test (`3`).
+   */
   DN_SEMI_DEV_STATUS_SELF_TEST_EXCEPTION = 3,
+  /**
+   * Normal active process execution (`4`).
+   */
   DN_SEMI_DEV_STATUS_EXECUTING = 4,
+  /**
+   * Operation aborted; outputs inhibited until `Recover` or `Reset` (`5`).
+   */
   DN_SEMI_DEV_STATUS_ABORT = 5,
+  /**
+   * Unrecoverable critical fault (`6`).
+   */
   DN_SEMI_DEV_STATUS_CRITICAL_FAULT = 6
 };
 #ifndef __cplusplus
@@ -200,12 +335,33 @@ enum DN_SEMI_EXC_STATUS
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit `0` (`0x01`): one or more common exception alarms are active.
+   */
   DN_SEMI_EXC_STATUS_ALARM_COMMON = 1,
+  /**
+   * Bit `1` (`0x02`): one or more device-profile exception alarms are active.
+   */
   DN_SEMI_EXC_STATUS_ALARM_DEVICE = 2,
+  /**
+   * Bit `2` (`0x04`): one or more manufacturer-specific alarms are active.
+   */
   DN_SEMI_EXC_STATUS_ALARM_MFG = 4,
+  /**
+   * Bit `4` (`0x10`): one or more common exception warnings are active.
+   */
   DN_SEMI_EXC_STATUS_WARNING_COMMON = 16,
+  /**
+   * Bit `5` (`0x20`): one or more device-profile exception warnings are active.
+   */
   DN_SEMI_EXC_STATUS_WARNING_DEVICE = 32,
+  /**
+   * Bit `6` (`0x40`): one or more manufacturer-specific warnings are active.
+   */
   DN_SEMI_EXC_STATUS_WARNING_MFG = 64,
+  /**
+   * Bit `7` (`0x80`): expanded exception detail attributes (`13`/`14`) are populated.
+   */
   DN_SEMI_EXC_STATUS_EXPANDED = 128
 };
 #ifndef __cplusplus
@@ -224,11 +380,29 @@ enum DN_SEMI_COMMON_EXC0
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit `0` (`0x01`): internal diagnostic check failed.
+   */
   DN_SEMI_COMMON_EXC0_DIAGNOSTIC = 1,
+  /**
+   * Bit `1` (`0x02`): microprocessor fault detected.
+   */
   DN_SEMI_COMMON_EXC0_MICROPROCESSOR = 2,
+  /**
+   * Bit `2` (`0x04`): program EPROM/flash integrity fault.
+   */
   DN_SEMI_COMMON_EXC0_EPROM = 4,
+  /**
+   * Bit `3` (`0x08`): non-volatile EEPROM read or write failure.
+   */
   DN_SEMI_COMMON_EXC0_EEPROM = 8,
+  /**
+   * Bit `4` (`0x10`): RAM integrity test failure.
+   */
   DN_SEMI_COMMON_EXC0_RAM = 16,
+  /**
+   * Bit `6` (`0x40`): real-time execution deadline or clock fault.
+   */
   DN_SEMI_COMMON_EXC0_REAL_TIME = 64
 };
 #ifndef __cplusplus
@@ -247,11 +421,29 @@ enum DN_SEMI_COMMON_EXC1
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit `0` (`0x01`): power supply over-current condition.
+   */
   DN_SEMI_COMMON_EXC1_PS_OVERCURRENT = 1,
+  /**
+   * Bit `2` (`0x04`): internal power supply output voltage out of range.
+   */
   DN_SEMI_COMMON_EXC1_PS_OUTPUT_VOLTAGE = 4,
+  /**
+   * Bit `3` (`0x08`): external power supply input voltage out of range.
+   */
   DN_SEMI_COMMON_EXC1_PS_INPUT_VOLTAGE = 8,
+  /**
+   * Bit `4` (`0x10`): scheduled device maintenance is due.
+   */
   DN_SEMI_COMMON_EXC1_MAINT_DUE = 16,
+  /**
+   * Bit `5` (`0x20`): non-specific condition requiring manufacturer service.
+   */
   DN_SEMI_COMMON_EXC1_NOTIFY_MFG = 32,
+  /**
+   * Bit `6` (`0x40`): unexpected device reset occurred.
+   */
   DN_SEMI_COMMON_EXC1_RESET = 64
 };
 #ifndef __cplusplus
@@ -270,7 +462,13 @@ enum DN_SEMI_SENSOR_SVC
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * `Zero_Adjust` (`0x4B`): adjusts sensor zero offset with an optional reference value.
+   */
   DN_SEMI_SENSOR_SVC_ZERO_ADJUST = 75,
+  /**
+   * `Gain_Adjust` (`0x4C`): adjusts sensor gain against a required reference value.
+   */
   DN_SEMI_SENSOR_SVC_GAIN_ADJUST = 76
 };
 #ifndef __cplusplus
@@ -289,45 +487,165 @@ enum DN_SEMI_SENSOR_ATTR
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Attribute `1` (`Number of Attributes`): count of implemented sensor instance attributes.
+   */
   DN_SEMI_SENSOR_ATTR_NUM_ATTRIBUTES = 1,
+  /**
+   * Attribute `2` (`Attribute List`): list of supported sensor instance attribute IDs.
+   */
   DN_SEMI_SENSOR_ATTR_ATTRIBUTE_LIST = 2,
+  /**
+   * Attribute `3` (`Data_Type`, `USINT`): numeric format (`0xC3` `INT` or `0xCA` `REAL`).
+   */
   DN_SEMI_SENSOR_ATTR_DATA_TYPE = 3,
+  /**
+   * Attribute `4` (`Data_Units`, `ENGUNIT`/`UINT`): CIP engineering unit code for `Value`.
+   */
   DN_SEMI_SENSOR_ATTR_DATA_UNITS = 4,
+  /**
+   * Attribute `5` (`Reading_Valid`, `BOOL`): indicates whether `Value` is currently valid.
+   */
   DN_SEMI_SENSOR_ATTR_READING_VALID = 5,
+  /**
+   * Attribute `6` (`Value`, `INT`/`REAL`): live sensor measurement encoded per `Data_Type`.
+   */
   DN_SEMI_SENSOR_ATTR_VALUE = 6,
+  /**
+   * Attribute `7` (`Status`, `BYTE`): active high/low alarm and warning bitmask.
+   */
   DN_SEMI_SENSOR_ATTR_STATUS = 7,
+  /**
+   * Attribute `8` (`Alarm_Enable`, `BOOL`): enables or disables sensor trip alarms.
+   */
   DN_SEMI_SENSOR_ATTR_ALARM_ENABLE = 8,
+  /**
+   * Attribute `9` (`Warning_Enable`, `BOOL`): enables or disables sensor trip warnings.
+   */
   DN_SEMI_SENSOR_ATTR_WARNING_ENABLE = 9,
+  /**
+   * Attribute `10` (`Full_Scale`): calibrated full-scale range of the sensor.
+   */
   DN_SEMI_SENSOR_ATTR_FULL_SCALE = 10,
+  /**
+   * Attribute `11` (`Offset_A_Data_Type`): CIP data type of `Offset_A`.
+   */
   DN_SEMI_SENSOR_ATTR_OFFSET_A_DATA_TYPE = 11,
+  /**
+   * Attribute `12` (`Offset_A`): primary zero-point calibration offset.
+   */
   DN_SEMI_SENSOR_ATTR_OFFSET_A = 12,
+  /**
+   * Attribute `13` (`Gain_Data_Type`): CIP data type of `Gain`.
+   */
   DN_SEMI_SENSOR_ATTR_GAIN_DATA_TYPE = 13,
+  /**
+   * Attribute `14` (`Gain`): multiplicative calibration gain factor.
+   */
   DN_SEMI_SENSOR_ATTR_GAIN = 14,
+  /**
+   * Attribute `15` (`Unity_Gain_Reference`): raw count representing unity gain (`1.0`).
+   */
   DN_SEMI_SENSOR_ATTR_UNITY_GAIN_REF = 15,
+  /**
+   * Attribute `16` (`Offset_B`): secondary post-gain calibration offset.
+   */
   DN_SEMI_SENSOR_ATTR_OFFSET_B = 16,
+  /**
+   * Attribute `17` (`Alarm_Trip_Point_High`): upper threshold triggering a high alarm.
+   */
   DN_SEMI_SENSOR_ATTR_ALARM_TRIP_HIGH = 17,
+  /**
+   * Attribute `18` (`Alarm_Trip_Point_Low`): lower threshold triggering a low alarm.
+   */
   DN_SEMI_SENSOR_ATTR_ALARM_TRIP_LOW = 18,
+  /**
+   * Attribute `19` (`Alarm_Hysteresis`): deadband required to clear an active alarm.
+   */
   DN_SEMI_SENSOR_ATTR_ALARM_HYSTERESIS = 19,
+  /**
+   * Attribute `20` (`Alarm_Settling_Time`): debounce duration before asserting an alarm.
+   */
   DN_SEMI_SENSOR_ATTR_ALARM_SETTLING_TIME = 20,
+  /**
+   * Attribute `21` (`Warning_Trip_Point_High`): upper threshold triggering a high warning.
+   */
   DN_SEMI_SENSOR_ATTR_WARNING_TRIP_HIGH = 21,
+  /**
+   * Attribute `22` (`Warning_Trip_Point_Low`): lower threshold triggering a low warning.
+   */
   DN_SEMI_SENSOR_ATTR_WARNING_TRIP_LOW = 22,
+  /**
+   * Attribute `23` (`Warning_Hysteresis`): deadband required to clear an active warning.
+   */
   DN_SEMI_SENSOR_ATTR_WARNING_HYSTERESIS = 23,
+  /**
+   * Attribute `24` (`Warning_Settling_Time`): debounce duration before asserting a warning.
+   */
   DN_SEMI_SENSOR_ATTR_WARNING_SETTLING_TIME = 24,
+  /**
+   * Attribute `25` (`Safe_State`, `USINT`): output behavior selected during a fault.
+   */
   DN_SEMI_SENSOR_ATTR_SAFE_STATE = 25,
+  /**
+   * Attribute `26` (`Safe_Value`): substituted reading when `Safe_State` is `UseSafeValue`.
+   */
   DN_SEMI_SENSOR_ATTR_SAFE_VALUE = 26,
+  /**
+   * Attribute `27` (`Autozero_Enable`, `BOOL`): enables automatic zero-drift correction.
+   */
   DN_SEMI_SENSOR_ATTR_AUTOZERO_ENABLE = 27,
+  /**
+   * Attribute `28` (`Autozero_Status`): status of the active or last autozero cycle.
+   */
   DN_SEMI_SENSOR_ATTR_AUTOZERO_STATUS = 28,
+  /**
+   * Attribute `29` (`Autorange_Enable`, `BOOL`): enables automatic range switching.
+   */
   DN_SEMI_SENSOR_ATTR_AUTORANGE_ENABLE = 29,
+  /**
+   * Attribute `30` (`Range_Multiplier`): active range scaling multiplier.
+   */
   DN_SEMI_SENSOR_ATTR_RANGE_MULTIPLIER = 30,
+  /**
+   * Attribute `31` (`Averaging_Time`): smoothing window duration applied to readings.
+   */
   DN_SEMI_SENSOR_ATTR_AVERAGING_TIME = 31,
+  /**
+   * Attribute `32` (`Overrange`): indicates reading exceeds the upper measurable limit.
+   */
   DN_SEMI_SENSOR_ATTR_OVERRANGE = 32,
+  /**
+   * Attribute `33` (`Underrange`): indicates reading falls below the lower measurable limit.
+   */
   DN_SEMI_SENSOR_ATTR_UNDERRANGE = 33,
+  /**
+   * Attribute `34` (`Produce_Trigger_Delta`): minimum change triggering COS production.
+   */
   DN_SEMI_SENSOR_ATTR_PRODUCE_TRIGGER_DELTA = 34,
+  /**
+   * Attribute `35` (`Active_Gas_Calibration_Instance`, `UINT`): selected `0x34` instance (`0` = none).
+   */
   DN_SEMI_SENSOR_ATTR_CALIBRATION_INSTANCE = 35,
+  /**
+   * Attribute `36` (`Produce_Trigger_Delta_Type`): selects absolute or percentage COS delta.
+   */
   DN_SEMI_SENSOR_ATTR_PRODUCE_TRIGGER_DELTA_TYPE = 36,
+  /**
+   * Attribute `37` (`Value_Descriptor`): describes the physical measurement semantics of `Value`.
+   */
   DN_SEMI_SENSOR_ATTR_VALUE_DESCRIPTOR = 37,
+  /**
+   * Attribute `95` (`Flow_Totalizer`): cumulative totalized mass flow (`FlowDiagnostics` subclass).
+   */
   DN_SEMI_SENSOR_ATTR_FLOW_TOTALIZER = 95,
+  /**
+   * Attribute `96` (`Flow_Hours`): cumulative hours with active gas flow (`FlowDiagnostics` subclass).
+   */
   DN_SEMI_SENSOR_ATTR_FLOW_HOURS = 96,
+  /**
+   * Attribute `99` (`Subclass`, `UINT`): sensor subclass ID (`1` = `FlowDiagnostics` on instance `1`).
+   */
   DN_SEMI_SENSOR_ATTR_SUBCLASS = 99
 };
 #ifndef __cplusplus
@@ -346,9 +664,21 @@ enum DN_SEMI_SENSOR_STATUS
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit `0` (`0x01`): sensor reading exceeds the high alarm trip point.
+   */
   DN_SEMI_SENSOR_STATUS_HIGH_ALARM = 1,
+  /**
+   * Bit `1` (`0x02`): sensor reading falls below the low alarm trip point.
+   */
   DN_SEMI_SENSOR_STATUS_LOW_ALARM = 2,
+  /**
+   * Bit `2` (`0x04`): sensor reading exceeds the high warning trip point.
+   */
   DN_SEMI_SENSOR_STATUS_HIGH_WARNING = 4,
+  /**
+   * Bit `3` (`0x08`): sensor reading falls below the low warning trip point.
+   */
   DN_SEMI_SENSOR_STATUS_LOW_WARNING = 8
 };
 #ifndef __cplusplus
@@ -367,10 +697,25 @@ enum DN_SEMI_SENSOR_SAFE_STATE
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Report zero (`0`) while in safe state.
+   */
   DN_SEMI_SENSOR_SAFE_STATE_ZERO = 0,
+  /**
+   * Report full scale (`1`) while in safe state.
+   */
   DN_SEMI_SENSOR_SAFE_STATE_FULL_SCALE = 1,
+  /**
+   * Hold the last valid reading (`2`) while in safe state.
+   */
   DN_SEMI_SENSOR_SAFE_STATE_HOLD_LAST_VALUE = 2,
+  /**
+   * Report the configured `Safe_Value` attribute (`3`).
+   */
   DN_SEMI_SENSOR_SAFE_STATE_USE_SAFE_VALUE = 3,
+  /**
+   * Continue reporting live sensor readings (`4`).
+   */
   DN_SEMI_SENSOR_SAFE_STATE_CONTINUE_SENSING = 4
 };
 #ifndef __cplusplus
@@ -389,7 +734,13 @@ enum DN_SEMI_SENSOR_SUBCLASS
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * No sensor subclass extensions (`0`).
+   */
   DN_SEMI_SENSOR_SUBCLASS_NONE = 0,
+  /**
+   * Flow Diagnostics subclass (`1`), adding flow totalizer and flow hours attributes.
+   */
   DN_SEMI_SENSOR_SUBCLASS_FLOW_DIAGNOSTICS = 1
 };
 #ifndef __cplusplus
@@ -408,28 +759,97 @@ enum DN_SEMI_ACTUATOR_ATTR
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Attribute `1` (`Number of Attributes`): count of implemented actuator instance attributes.
+   */
   DN_SEMI_ACTUATOR_ATTR_NUM_ATTRIBUTES = 1,
+  /**
+   * Attribute `2` (`Attribute List`): list of supported actuator instance attribute IDs.
+   */
   DN_SEMI_ACTUATOR_ATTR_ATTRIBUTE_LIST = 2,
+  /**
+   * Attribute `3` (`Data_Type`, `USINT`): numeric format (`0xC3` `INT` or `0xCA` `REAL`).
+   */
   DN_SEMI_ACTUATOR_ATTR_DATA_TYPE = 3,
+  /**
+   * Attribute `4` (`Data_Units`, `ENGUNIT`/`UINT`): CIP engineering unit code for `Value`.
+   */
   DN_SEMI_ACTUATOR_ATTR_DATA_UNITS = 4,
+  /**
+   * Attribute `5` (`Override`, `USINT`): manual valve override mode (`0..=4`).
+   */
   DN_SEMI_ACTUATOR_ATTR_OVERRIDE = 5,
+  /**
+   * Attribute `6` (`Value`, `INT`/`REAL`): commanded or measured actuator position per `Data_Type`.
+   */
   DN_SEMI_ACTUATOR_ATTR_VALUE = 6,
+  /**
+   * Attribute `7` (`Status`, `BYTE`): active high/low alarm and warning bitmask.
+   */
   DN_SEMI_ACTUATOR_ATTR_STATUS = 7,
+  /**
+   * Attribute `8` (`Alarm_Enable`, `BOOL`): enables or disables actuator trip alarms.
+   */
   DN_SEMI_ACTUATOR_ATTR_ALARM_ENABLE = 8,
+  /**
+   * Attribute `9` (`Warning_Enable`, `BOOL`): enables or disables actuator trip warnings.
+   */
   DN_SEMI_ACTUATOR_ATTR_WARNING_ENABLE = 9,
+  /**
+   * Attribute `10` (`Offset`): zero-point calibration offset for actuator position.
+   */
   DN_SEMI_ACTUATOR_ATTR_OFFSET = 10,
+  /**
+   * Attribute `11` (`Bias`): constant additive bias applied to actuator output.
+   */
   DN_SEMI_ACTUATOR_ATTR_BIAS = 11,
+  /**
+   * Attribute `12` (`Gain_Data_Type`): CIP data type of `Gain`.
+   */
   DN_SEMI_ACTUATOR_ATTR_GAIN_DATA_TYPE = 12,
+  /**
+   * Attribute `13` (`Gain`): multiplicative calibration gain factor.
+   */
   DN_SEMI_ACTUATOR_ATTR_GAIN = 13,
+  /**
+   * Attribute `14` (`Unity_Gain_Reference`): raw count representing unity gain (`1.0`).
+   */
   DN_SEMI_ACTUATOR_ATTR_UNITY_GAIN_REF = 14,
+  /**
+   * Attribute `15` (`Alarm_Trip_Point_High`): upper threshold triggering a high alarm.
+   */
   DN_SEMI_ACTUATOR_ATTR_ALARM_TRIP_HIGH = 15,
+  /**
+   * Attribute `16` (`Alarm_Trip_Point_Low`): lower threshold triggering a low alarm.
+   */
   DN_SEMI_ACTUATOR_ATTR_ALARM_TRIP_LOW = 16,
+  /**
+   * Attribute `17` (`Alarm_Hysteresis`): deadband required to clear an active alarm.
+   */
   DN_SEMI_ACTUATOR_ATTR_ALARM_HYSTERESIS = 17,
+  /**
+   * Attribute `18` (`Warning_Trip_Point_High`): upper threshold triggering a high warning.
+   */
   DN_SEMI_ACTUATOR_ATTR_WARNING_TRIP_HIGH = 18,
+  /**
+   * Attribute `19` (`Warning_Trip_Point_Low`): lower threshold triggering a low warning.
+   */
   DN_SEMI_ACTUATOR_ATTR_WARNING_TRIP_LOW = 19,
+  /**
+   * Attribute `20` (`Warning_Hysteresis`): deadband required to clear an active warning.
+   */
   DN_SEMI_ACTUATOR_ATTR_WARNING_HYSTERESIS = 20,
+  /**
+   * Attribute `21` (`Safe_State`, `USINT`): actuator action selected during a fault (`0..=3`).
+   */
   DN_SEMI_ACTUATOR_ATTR_SAFE_STATE = 21,
+  /**
+   * Attribute `22` (`Safe_Value`): actuator position driven when `Safe_State` is `UseSafeValue`.
+   */
   DN_SEMI_ACTUATOR_ATTR_SAFE_VALUE = 22,
+  /**
+   * Attribute `99` (`Subclass`, `UINT`): optional actuator subclass identifier.
+   */
   DN_SEMI_ACTUATOR_ATTR_SUBCLASS = 99
 };
 #ifndef __cplusplus
@@ -448,9 +868,21 @@ enum DN_SEMI_ACTUATOR_STATUS
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit `0` (`0x01`): actuator value exceeds the high alarm trip point.
+   */
   DN_SEMI_ACTUATOR_STATUS_HIGH_ALARM = 1,
+  /**
+   * Bit `1` (`0x02`): actuator value falls below the low alarm trip point.
+   */
   DN_SEMI_ACTUATOR_STATUS_LOW_ALARM = 2,
+  /**
+   * Bit `2` (`0x04`): actuator value exceeds the high warning trip point.
+   */
   DN_SEMI_ACTUATOR_STATUS_HIGH_WARNING = 4,
+  /**
+   * Bit `3` (`0x08`): actuator value falls below the low warning trip point.
+   */
   DN_SEMI_ACTUATOR_STATUS_LOW_WARNING = 8
 };
 #ifndef __cplusplus
@@ -469,10 +901,25 @@ enum DN_SEMI_ACTUATOR_OVERRIDE
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Normal closed-loop controller operation (`0`).
+   */
   DN_SEMI_ACTUATOR_OVERRIDE_NORMAL = 0,
+  /**
+   * Force actuator to zero / valve closed (`1`).
+   */
   DN_SEMI_ACTUATOR_OVERRIDE_ZERO = 1,
+  /**
+   * Force actuator to maximum / valve fully open (`2`).
+   */
   DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM = 2,
+  /**
+   * Hold the current actuator position (`3`).
+   */
   DN_SEMI_ACTUATOR_OVERRIDE_HOLD = 3,
+  /**
+   * Drive actuator according to the configured `Safe_State` (`4`).
+   */
   DN_SEMI_ACTUATOR_OVERRIDE_SAFE_STATE = 4
 };
 #ifndef __cplusplus
@@ -491,9 +938,21 @@ enum DN_SEMI_ACTUATOR_SAFE_STATE
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Drive actuator to zero / valve closed (`0`).
+   */
   DN_SEMI_ACTUATOR_SAFE_STATE_ZERO = 0,
+  /**
+   * Drive actuator to maximum / valve fully open (`1`).
+   */
   DN_SEMI_ACTUATOR_SAFE_STATE_MAXIMUM = 1,
+  /**
+   * Hold the last commanded actuator position (`2`).
+   */
   DN_SEMI_ACTUATOR_SAFE_STATE_HOLD_LAST_VALUE = 2,
+  /**
+   * Drive actuator to the configured `Safe_Value` attribute (`3`).
+   */
   DN_SEMI_ACTUATOR_SAFE_STATE_USE_SAFE_VALUE = 3
 };
 #ifndef __cplusplus
@@ -512,25 +971,85 @@ enum DN_SEMI_CONTROLLER_ATTR
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Attribute `1` (`Number of Attributes`): count of implemented controller instance attributes.
+   */
   DN_SEMI_CONTROLLER_ATTR_NUM_ATTRIBUTES = 1,
+  /**
+   * Attribute `2` (`Attribute List`): list of supported controller instance attribute IDs.
+   */
   DN_SEMI_CONTROLLER_ATTR_ATTRIBUTE_LIST = 2,
+  /**
+   * Attribute `3` (`Data_Type`, `USINT`): numeric format (`0xC3` `INT` or `0xCA` `REAL`).
+   */
   DN_SEMI_CONTROLLER_ATTR_DATA_TYPE = 3,
+  /**
+   * Attribute `4` (`Data_Units`, `ENGUNIT`/`UINT`): CIP engineering unit code for setpoint and PV.
+   */
   DN_SEMI_CONTROLLER_ATTR_DATA_UNITS = 4,
+  /**
+   * Attribute `5` (`Control_Mode`, `USINT`): controller operating mode (`0..=4`).
+   */
   DN_SEMI_CONTROLLER_ATTR_CONTROL_MODE = 5,
+  /**
+   * Attribute `6` (`Setpoint`, `INT`/`REAL`): commanded flow setpoint encoded per `Data_Type`.
+   */
   DN_SEMI_CONTROLLER_ATTR_SETPOINT = 6,
+  /**
+   * Attribute `7` (`Process_Variable`, `INT`/`REAL`): measured process variable readback.
+   */
   DN_SEMI_CONTROLLER_ATTR_PROCESS_VARIABLE = 7,
+  /**
+   * Attribute `8` (`Control_Variable_Data_Type`, `USINT`): numeric format of `Control_Variable`.
+   */
   DN_SEMI_CONTROLLER_ATTR_CV_DATA_TYPE = 8,
+  /**
+   * Attribute `9` (`Control_Variable`): controller output driving the actuator.
+   */
   DN_SEMI_CONTROLLER_ATTR_CONTROL_VARIABLE = 9,
+  /**
+   * Attribute `10` (`Status`, `BYTE`): active controller alarm and warning bitmask.
+   */
   DN_SEMI_CONTROLLER_ATTR_STATUS = 10,
+  /**
+   * Attribute `11` (`Alarm_Enable`, `BOOL`): enables or disables setpoint-tracking alarms.
+   */
   DN_SEMI_CONTROLLER_ATTR_ALARM_ENABLE = 11,
+  /**
+   * Attribute `12` (`Warning_Enable`, `BOOL`): enables or disables setpoint-tracking warnings.
+   */
   DN_SEMI_CONTROLLER_ATTR_WARNING_ENABLE = 12,
+  /**
+   * Attribute `13` (`Alarm_Settling_Time`): settling window before asserting a tracking alarm.
+   */
   DN_SEMI_CONTROLLER_ATTR_ALARM_SETTLING_TIME = 13,
+  /**
+   * Attribute `14` (`Alarm_Error_Band`): maximum PV-to-setpoint error before alarming.
+   */
   DN_SEMI_CONTROLLER_ATTR_ALARM_ERROR_BAND = 14,
+  /**
+   * Attribute `15` (`Warning_Settling_Time`): settling window before asserting a tracking warning.
+   */
   DN_SEMI_CONTROLLER_ATTR_WARNING_SETTLING_TIME = 15,
+  /**
+   * Attribute `16` (`Warning_Error_Band`): maximum PV-to-setpoint error before warning.
+   */
   DN_SEMI_CONTROLLER_ATTR_WARNING_ERROR_BAND = 16,
+  /**
+   * Attribute `17` (`Safe_State`, `USINT`): controller action selected during a fault (`0..=3`).
+   */
   DN_SEMI_CONTROLLER_ATTR_SAFE_STATE = 17,
+  /**
+   * Attribute `18` (`Safe_Value`): setpoint applied when `Safe_State` is `UseSafeValue`.
+   */
   DN_SEMI_CONTROLLER_ATTR_SAFE_VALUE = 18,
+  /**
+   * Attribute `19` (`Ramp_Rate`): slew-rate limit applied to setpoint transitions.
+   */
   DN_SEMI_CONTROLLER_ATTR_RAMP_RATE = 19,
+  /**
+   * Attribute `99` (`Subclass`, `UINT`): optional controller subclass identifier.
+   */
   DN_SEMI_CONTROLLER_ATTR_SUBCLASS = 99
 };
 #ifndef __cplusplus
@@ -549,7 +1068,13 @@ enum DN_SEMI_CONTROLLER_STATUS
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit `0` (`0x01`): setpoint-tracking alarm exception is active.
+   */
   DN_SEMI_CONTROLLER_STATUS_ALARM_EXCEPTION = 1,
+  /**
+   * Bit `1` (`0x02`): setpoint-tracking warning exception is active.
+   */
   DN_SEMI_CONTROLLER_STATUS_WARNING_EXCEPTION = 2
 };
 #ifndef __cplusplus
@@ -568,10 +1093,25 @@ enum DN_SEMI_CONTROLLER_MODE
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Normal closed-loop control tracking `Setpoint` (`0`).
+   */
   DN_SEMI_CONTROLLER_MODE_NORMAL = 0,
+  /**
+   * Force controller output to zero (`1`).
+   */
   DN_SEMI_CONTROLLER_MODE_ZERO = 1,
+  /**
+   * Force controller output to full scale (`2`).
+   */
   DN_SEMI_CONTROLLER_MODE_FULL = 2,
+  /**
+   * Freeze controller output at its current value (`3`).
+   */
   DN_SEMI_CONTROLLER_MODE_HOLD = 3,
+  /**
+   * Apply the controller's configured `Safe_State` action (`4`).
+   */
   DN_SEMI_CONTROLLER_MODE_SAFE_STATE = 4
 };
 #ifndef __cplusplus
@@ -590,9 +1130,21 @@ enum DN_SEMI_CONTROLLER_SAFE_STATE
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Drive controller target to zero (`0`).
+   */
   DN_SEMI_CONTROLLER_SAFE_STATE_ZERO = 0,
+  /**
+   * Drive controller target to full scale (`1`).
+   */
   DN_SEMI_CONTROLLER_SAFE_STATE_FULL_SCALE = 1,
+  /**
+   * Hold the last active setpoint (`2`).
+   */
   DN_SEMI_CONTROLLER_SAFE_STATE_HOLD_LAST_VALUE = 2,
+  /**
+   * Apply the configured `Safe_Value` attribute (`3`).
+   */
   DN_SEMI_CONTROLLER_SAFE_STATE_USE_SAFE_VALUE = 3
 };
 #ifndef __cplusplus
@@ -611,6 +1163,9 @@ enum DN_SEMI_GAS_CAL_SVC
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * `Get_All_Instances` (`0x4B`): lists `[count: UINT]` plus 6-byte `(instance, gas_std, sensor)` entries.
+   */
   DN_SEMI_GAS_CAL_SVC_GET_ALL_INSTANCES = 75
 };
 #ifndef __cplusplus
@@ -629,18 +1184,57 @@ enum DN_SEMI_GAS_CAL_ATTR
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Attribute `1` (`Number of Attributes`): count of implemented calibration instance attributes.
+   */
   DN_SEMI_GAS_CAL_ATTR_NUM_ATTRIBUTES = 1,
+  /**
+   * Attribute `2` (`Attribute List`): list of supported calibration instance attribute IDs.
+   */
   DN_SEMI_GAS_CAL_ATTR_ATTRIBUTE_LIST = 2,
+  /**
+   * Attribute `3` (`Gas_Standard_Number`, `UINT`): SEMI E52 standard gas code.
+   */
   DN_SEMI_GAS_CAL_ATTR_GAS_STD_NUMBER = 3,
+  /**
+   * Attribute `4` (`Valid_Sensor_Instance`, `UINT`): S-Analog Sensor instance calibrated by this slot.
+   */
   DN_SEMI_GAS_CAL_ATTR_VALID_SENSOR_INSTANCE = 4,
+  /**
+   * Attribute `5` (`Gas_Symbol`, `SHORT_STRING`): chemical formula or gas symbol (e.g. `"N2"`).
+   */
   DN_SEMI_GAS_CAL_ATTR_GAS_SYMBOL = 5,
+  /**
+   * Attribute `6` (`Full_Scale`, `REAL` + `ENGUNIT`): 6-byte full-scale magnitude and unit code.
+   */
   DN_SEMI_GAS_CAL_ATTR_FULL_SCALE = 6,
+  /**
+   * Attribute `7` (`Additional_Scaler`, `REAL`): user-writable gas scaling factor.
+   */
   DN_SEMI_GAS_CAL_ATTR_ADDITIONAL_SCALER = 7,
+  /**
+   * Attribute `8` (`Calibration_Date`, `UINT`): factory calibration date code.
+   */
   DN_SEMI_GAS_CAL_ATTR_CALIBRATION_DATE = 8,
+  /**
+   * Attribute `9` (`Calibration_Gas_Number`, `UINT`): surrogate gas ID used during calibration.
+   */
   DN_SEMI_GAS_CAL_ATTR_CALIBRATION_GAS_NUMBER = 9,
+  /**
+   * Attribute `10` (`Gas_Correction_Factor`, `REAL`): relative gas conversion factor.
+   */
   DN_SEMI_GAS_CAL_ATTR_GAS_CORRECTION_FACTOR = 10,
+  /**
+   * Attribute `95` (`Calibration_Pressure`, `REAL`): reference pressure (`StdTp` subclass).
+   */
   DN_SEMI_GAS_CAL_ATTR_CALIBRATION_PRESSURE = 95,
+  /**
+   * Attribute `96` (`Calibration_Temperature`, `REAL`): reference temperature (`StdTp` subclass).
+   */
   DN_SEMI_GAS_CAL_ATTR_CALIBRATION_TEMPERATURE = 96,
+  /**
+   * Attribute `99` (`Subclass`, `UINT`): calibration subclass (`1` = `StdTp`).
+   */
   DN_SEMI_GAS_CAL_ATTR_SUBCLASS = 99
 };
 #ifndef __cplusplus
@@ -659,7 +1253,13 @@ enum DN_SEMI_GAS_CAL_SUBCLASS
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * No gas calibration subclass extensions (`0`).
+   */
   DN_SEMI_GAS_CAL_SUBCLASS_NONE = 0,
+  /**
+   * Standard Temperature and Pressure subclass (`1`), enabling attributes `95` and `96`.
+   */
   DN_SEMI_GAS_CAL_SUBCLASS_STD_TP = 1
 };
 #ifndef __cplusplus
@@ -678,12 +1278,33 @@ enum DN_SEMI_ENGUNIT_GROUP
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * General dimensionless, count, and ratio units (`0x10xx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_GENERAL = 16,
+  /**
+   * Time duration units (`0x11xx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_TIME = 17,
+  /**
+   * Temperature units (`0x12xx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_TEMPERATURE = 18,
+  /**
+   * Pressure units (`0x13xx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_PRESSURE = 19,
+  /**
+   * Volumetric and mass flow units (`0x14xx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_FLOW = 20,
+  /**
+   * Electrical current units (`0x1Cxx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_CURRENT = 28,
+  /**
+   * Electrical voltage units (`0x2Dxx`).
+   */
   DN_SEMI_ENGUNIT_GROUP_VOLTAGE = 45
 };
 #ifndef __cplusplus

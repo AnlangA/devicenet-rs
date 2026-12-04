@@ -57,6 +57,10 @@ const DN_SWITCH_HARDWARE: u8 = 1;
 const DN_SWITCH_SOFTWARE: u8 = 2;
 
 /// Opaque, 8-byte-aligned caller-owned storage for one DeviceNet device (`dn_device_storage_t`).
+///
+/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `size_of::<DnDeviceStorage>()` to
+/// [`dn_device_init`] (or `dn_mfc_init` / `dn_emfc_init`), keep at a fixed address while live,
+/// and serialize all calls until [`dn_device_deinit`] returns [`DN_OK`].
 #[repr(C, align(8))]
 pub struct DnDeviceStorage {
     bytes: [u8; DEVICE_STORAGE_BYTES],
@@ -72,39 +76,61 @@ impl fmt::Debug for DnDeviceStorage {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnIndicatorStatus {
+    /// Current DeviceNet network-access state (`0` = AwaitingIdentity, `1` = Checking, `2` = Online, `3` = CommunicationFault).
     pub net_state: u8,
+    /// `true` when at least one explicit or I/O connection is currently established.
     pub has_established_conn: bool,
+    /// `true` when one or more established I/O connections have timed out.
     pub has_io_timed_out: bool,
+    /// `true` when a minor recoverable module fault (Identity Status bit 8) is active.
     pub mod_minor_recoverable: bool,
+    /// `true` when a major recoverable module fault (Identity Status bit 10) is active.
     pub mod_major_recoverable: bool,
+    /// `true` when a minor or major unrecoverable module fault (Identity Status bits 9 or 11) is active.
     pub mod_unrecoverable: bool,
+    /// `true` when the live hardware MAC ID switch differs from the active MAC ID.
     pub mac_switch_mismatch: bool,
+    /// `true` when the live hardware baud-rate switch differs from the active baud rate.
     pub baud_switch_mismatch: bool,
 }
 
-/// MAC ID and baud-rate switch configuration (`dn_switch_config_t`).
+/// MAC ID and baud-rate switch configuration (`dn_switch_config_t`, Vol. 3 Ed. 1.16 §5-4.2).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DnSwitchConfig {
+    /// MAC ID switch mode (`0` = default locked, `1` = hardware switch, `2` = software PGM).
     pub mac_switch_mode: u8,
+    /// Baud-rate switch mode (`0` = default locked, `1` = hardware switch, `2` = software PGM).
     pub baud_switch_mode: u8,
+    /// Raw MAC ID switch value (`0..=63` hardware lock, `>= 64` PGM; must be `0` when mode is `0`).
     pub mac_switch_value: u8,
+    /// Raw baud-rate switch value (`0..=2` hardware lock, `>= 3` PGM; must be `0` when mode is `0`).
     pub baud_switch_value: u8,
 }
 
-/// Static configuration passed to `dn_device_init`, `dn_mfc_init`, or `dn_emfc_init`.
+/// Static configuration passed to [`dn_device_init`], `dn_mfc_init`, or `dn_emfc_init`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnDeviceConfig {
+    /// CIP Identity Serial Number (`0x01/1/6`).
     pub serial_number: u32,
+    /// ODVA CIP Vendor ID (`0x01/1/1`).
     pub vendor_id: u16,
+    /// Vendor-assigned CIP Product Code (`0x01/1/3`).
     pub product_code: u16,
+    /// Initial Change-of-State sampling period in milliseconds (`0` selects the `1` ms default).
     pub cos_sample_period_ms: u16,
+    /// CIP Identity Major Revision (`0x01/1/4` byte 0).
     pub major_revision: u8,
+    /// CIP Identity Minor Revision (`0x01/1/4` byte 1).
     pub minor_revision: u8,
+    /// Initial DeviceNet MAC ID (`0..=63`).
     pub mac_id: u8,
+    /// Initial DeviceNet baud rate (`0` = 125 kbps, `1` = 250 kbps, `2` = 500 kbps).
     pub baud_rate: u8,
+    /// Connection mode (`0` = default compiled mode, `1` = Group 2 Only, `2` = UCMM).
     pub mode: u8,
+    /// Hardware/software MAC ID and baud-rate switch configuration.
     pub switches: DnSwitchConfig,
 }
 
@@ -112,8 +138,11 @@ pub struct DnDeviceConfig {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnProductCallbacks {
+    /// Opaque caller-owned context pointer forwarded unchanged to `status` and `reset`.
     pub context: *mut c_void,
+    /// Optional callback returning application Identity Status bits (masked to bits 2 and 8..=11).
     pub status: Option<unsafe extern "C" fn(*mut c_void) -> u16>,
+    /// Optional callback invoked on CIP Identity Reset (`0` = power cycle, `1` = restore defaults).
     pub reset: Option<unsafe extern "C" fn(*mut c_void, u8)>,
 }
 
@@ -557,10 +586,22 @@ pub(crate) unsafe fn initialize(
     DN_OK
 }
 
-/// Initializes a generic DeviceNet device inside caller-owned static storage.
+/// Initializes a generic DeviceNet device in place inside caller-owned static storage.
+///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` or `config` is null/misaligned,
+/// `storage_bytes` is smaller than `size_of::<DnDeviceStorage>()`, or any configuration field is
+/// out of range or disabled by Cargo features, [`DN_BUSY`] on reentrant invocation, or
+/// [`DN_STATE`] if `storage` is already initialized.
 ///
 /// # Safety
-/// Pass zeroed, aligned, caller-owned storage and a valid config as specified in `devicenet.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnDeviceStorage`] of at
+///   least `storage_bytes` bytes that was zero-initialized before first use (or previously
+///   released by [`dn_device_deinit`]).
+/// - If non-null and aligned, `config` must point to an initialized [`DnDeviceConfig`] disjoint
+///   from `storage` for the duration of the call.
+/// - Once initialized, `storage` must stay at a fixed address and all calls targeting it must be
+///   externally serialized (including ISR access) until [`dn_device_deinit`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_init(
     storage: *mut DnDeviceStorage,
@@ -582,8 +623,18 @@ pub unsafe extern "C" fn dn_device_init(
 
 /// Deinitializes a live device instance and marks its storage reusable.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage` is null or misaligned, [`DN_BUSY`]
+/// if invoked reentrantly from a callback running inside `storage`, or [`DN_STATE`] if `storage`
+/// does not hold a live device.
+///
 /// # Safety
-/// Storage must follow the initialization, lifetime and serialization contract in `devicenet.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnDeviceStorage`] whose
+///   lifecycle state tag is initialized (zeroed before first use or managed by this crate).
+/// - Access to `storage` must be externally serialized (no concurrent calls from other threads or
+///   ISRs).
+/// - Any pending CAN driver transmit completions for this instance must be retired before
+///   deinitializing or reusing `storage`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_deinit(storage: *mut DnDeviceStorage) -> i32 {
     if !valid(storage) {
@@ -609,11 +660,26 @@ pub unsafe extern "C" fn dn_device_deinit(storage: *mut DnDeviceStorage) -> i32 
     DN_OK
 }
 
-/// Configures the CIP Identity product name and optional status/reset callbacks before Online.
+/// Configures the CIP Identity product name and optional status/reset callbacks before `Online`.
+///
+/// Pass `callbacks = NULL` and `callbacks_bytes = 0` to update only the product name. Returns
+/// [`DN_OK`] on success, [`DN_INVALID`] if any pointer is null/misaligned, `length` is outside
+/// `1..=32`, `name` is not valid UTF-8, or `callbacks_bytes` does not match, [`DN_STATE`] if
+/// `storage` is not live or has already reached `Online`/`CommunicationFault`, or [`DN_BUSY`] on
+/// reentrant invocation.
 ///
 /// # Safety
-/// Supply live device storage before `Online`/`CommunicationFault`, valid UTF-8 `name` (`1..=32` bytes),
-/// and either `(NULL, 0)` or valid `callbacks` with `callbacks_bytes == sizeof(*callbacks)`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract (zero-initialized before first use or initialized via `dn_*_init`).
+/// - When `name` is non-null and `length` is in `1..=32`, `name` must point to `length`
+///   initialized, readable bytes disjoint from `storage` for the duration of the call.
+/// - When `callbacks` is non-null, aligned, and `callbacks_bytes == size_of::<DnProductCallbacks>()`,
+///   `callbacks` must point to an initialized [`DnProductCallbacks`] disjoint from `storage`
+///   (copied by value).
+/// - Any non-null callback pointers in `*callbacks` and their `context` pointer must remain valid
+///   until replaced or [`dn_device_deinit`] completes; callbacks run synchronously, must not
+///   unwind or `longjmp` across FFI, and any reentrant call on `storage` returns [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_set_product_info(
     storage: *mut DnDeviceStorage,
@@ -665,8 +731,17 @@ pub unsafe extern "C" fn dn_device_set_product_info(
 
 /// Selects the allowed UCMM short message body formats while no dynamic UCMM connection is open.
 ///
+/// `mask` is a bitwise OR of `DN_UCMM_ENABLE_*` format bits (Vol. 3 Ed. 1.16 Table 2-7.4).
+/// Returns [`DN_OK`] on success, [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage errors, or a
+/// positive CIP General Status code (`0x01..=0xFF`) if UCMM is unsupported, `mask` is invalid, or
+/// a dynamic UCMM connection is currently open.
+///
 /// # Safety
-/// Supply a live, serialized device handle as specified in `devicenet.h`.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnDeviceStorage`] whose
+///   lifecycle state tag is initialized (zeroed before first use or managed by this crate).
+/// - `storage` must remain at a fixed address with externally serialized access (no concurrent
+///   calls from other threads or ISRs).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_set_ucmm_body_formats(
     storage: *mut DnDeviceStorage,
@@ -684,8 +759,14 @@ pub unsafe extern "C" fn dn_device_set_ucmm_body_formats(
 
 /// Configures the Change-of-State sampling period in milliseconds (`0` = notify-only).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage errors, or
+/// CIP status `0x08` (`ServiceNotSupported`) when neither `cos` nor `cyclic` is enabled or the
+/// device runs in local-only mode.
+///
 /// # Safety
-/// Supply a live, serialized device handle as specified in `devicenet.h`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract (zero-initialized before first use or initialized via `dn_*_init`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_set_cos_sample_period_ms(
     storage: *mut DnDeviceStorage,
@@ -706,8 +787,14 @@ pub unsafe extern "C" fn dn_device_set_cos_sample_period_ms(
 
 /// Marks Change-of-State input data dirty so the device checks for a new transmission.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage errors, or
+/// CIP status `0x08` (`ServiceNotSupported`) when COS/Cyclic is disabled or the device is in
+/// local-only mode.
+///
 /// # Safety
-/// Supply a live, serialized device handle as specified in `devicenet.h`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract (zero-initialized before first use or initialized via `dn_*_init`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_notify_cos_dirty(storage: *mut DnDeviceStorage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -725,8 +812,16 @@ pub unsafe extern "C" fn dn_device_notify_cos_dirty(storage: *mut DnDeviceStorag
 
 /// Reads and clears the latched COS/Cyclic acknowledgement retry-limit-reached flag.
 ///
+/// Writes `0` or `1` to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage` or `out` is
+/// null/misaligned, [`DN_STATE`]/[`DN_BUSY`] on storage lifecycle/reentrancy errors, or CIP
+/// status `0x08` (`ServiceNotSupported`) when COS/Cyclic is disabled or the device is local-only.
+///
 /// # Safety
-/// The device and writable event byte must be live and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_take_retry_limit_reached(
     storage: *mut DnDeviceStorage,
@@ -751,8 +846,15 @@ pub unsafe extern "C" fn dn_device_take_retry_limit_reached(
 
 /// Binds input and output Assembly instances to a predefined connection choice.
 ///
+/// `choice` is a single `DN_CONNECTION_*` bit (Vol. 3 Table 3-5.2). Returns [`DN_OK`] on success,
+/// [`DN_INVALID`] if `choice` is unknown or `storage` is null/misaligned, [`DN_STATE`]/[`DN_BUSY`]
+/// on storage errors, or a positive CIP General Status code (`0x01..=0xFF`) if the connection's
+/// Cargo feature is disabled, the connection is open, or the Assembly pair is invalid.
+///
 /// # Safety
-/// The device is live and caller access is serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_select_predefined(
     storage: *mut DnDeviceStorage,
@@ -778,8 +880,14 @@ pub unsafe extern "C" fn dn_device_select_predefined(
 
 /// Selects the Assembly instances carried with COS/Cyclic acknowledgement data.
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage errors, or a
+/// positive CIP General Status code (`0x01..=0xFF`) if COS/Cyclic is disabled, the connection is
+/// active, or the Assembly instances are rejected.
+///
 /// # Safety
-/// The caller serializes access to a live device instance.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_select_ack(
     storage: *mut DnDeviceStorage,
@@ -801,8 +909,21 @@ pub unsafe extern "C" fn dn_device_select_ack(
 
 /// Delivers one received classic CAN frame to the device state machine.
 ///
+/// Returns [`DN_OK`] if the frame was accepted, [`DN_INVALID`] if `storage` or `frame` is
+/// null/misaligned or the CAN ID (`> 0x7FF`) / length (`> 8`) is invalid, [`DN_STATE`] if
+/// `storage` is not live, or [`DN_BUSY`] if the device could not buffer the frame (or was called
+/// reentrantly) and the caller should retry.
+///
 /// # Safety
-/// Storage and the readable input frame must be live, disjoint and serialized.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `frame` must point to a readable [`DnCanFrame`] disjoint from
+///   `storage` whose `id`, `len`, and `data[..len.min(8)]` fields are initialized for the
+///   duration of the call (unused tail bytes `data[len..]` may remain uninitialized).
+/// - Registered C application, product, and non-volatile callbacks may execute synchronously
+///   during frame processing; they must not unwind or `longjmp` across FFI, and any reentrant
+///   call back into `storage` returns [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_on_frame(
     storage: *mut DnDeviceStorage,
@@ -824,8 +945,16 @@ pub unsafe extern "C" fn dn_device_on_frame(
 
 /// Advances device timers to the caller-supplied monotonic millisecond timestamp.
 ///
+/// Returns [`DN_OK`] on success, or [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage or
+/// reentrancy errors.
+///
 /// # Safety
-/// Storage must follow the live instance contract. Supply monotonic time in milliseconds.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - Registered C callbacks (such as process-input readers for COS/Cyclic sampling) may execute
+///   synchronously; they must not unwind or `longjmp` across FFI, and any reentrant call on
+///   `storage` returns [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_on_time(storage: *mut DnDeviceStorage, now_ms: u64) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -839,8 +968,15 @@ pub unsafe extern "C" fn dn_device_on_time(storage: *mut DnDeviceStorage, now_ms
 
 /// Notifies the device that the local CAN controller entered bus-off.
 ///
+/// Returns [`DN_OK`] on success, or [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage or
+/// reentrancy errors.
+///
 /// # Safety
-/// Storage must follow the live instance contract in `devicenet.h`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - Registered C callbacks invoked synchronously on bus-off/connection close must not unwind or
+///   `longjmp` across FFI; reentrant calls on `storage` return [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_bus_off(storage: *mut DnDeviceStorage) -> i32 {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -854,8 +990,16 @@ pub unsafe extern "C" fn dn_device_bus_off(storage: *mut DnDeviceStorage) -> i32
 
 /// Executes a local CIP Identity Reset (`0` = power cycle, `1` = restore out-of-box defaults).
 ///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `reset_type` is not `0` or `1` or `storage` is
+/// null/misaligned, [`DN_STATE`]/[`DN_BUSY`] on storage/reentrancy errors, or a positive CIP
+/// General Status code (`0x01..=0xFF`, e.g. `0x19` Store Operation Failure if NV clear fails).
+///
 /// # Safety
-/// Storage must follow the live instance contract in `devicenet.h`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - Registered product, application, and non-volatile `clear_all` callbacks execute synchronously
+///   and must not unwind or `longjmp` across FFI; reentrant calls on `storage` return [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_reset(storage: *mut DnDeviceStorage, reset_type: u8) -> i32 {
     if ResetKind::from_u8(reset_type).is_none() {
@@ -883,8 +1027,16 @@ pub unsafe extern "C" fn dn_device_reset(storage: *mut DnDeviceStorage, reset_ty
 
 /// Queries the current DeviceNet network-access state (`DN_NET_*`).
 ///
+/// Writes `0` (`AwaitingIdentity`), `1` (`Checking`), `2` (`Online`), or `3`
+/// (`CommunicationFault`) to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage` or `out` is
+/// null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on storage/reentrancy errors.
+///
 /// # Safety
-/// Output and live storage must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_network_state(
     storage: *mut DnDeviceStorage,
@@ -910,8 +1062,17 @@ pub unsafe extern "C" fn dn_device_network_state(
 
 /// Queries aggregated Module/Network status indicator inputs (Vol. 3 Ed. 1.16 Ch. 9).
 ///
+/// Writes the snapshot into `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage` or `out` is
+/// null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on storage/reentrancy errors.
+///
 /// # Safety
-/// Output and live storage must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnIndicatorStatus`] (may be
+///   uninitialized on entry) disjoint from `storage` for the duration of the call.
+/// - Registered Identity status callbacks execute synchronously and must not unwind or `longjmp`
+///   across FFI; reentrant calls on `storage` return [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_indicator_status(
     storage: *mut DnDeviceStorage,
@@ -947,8 +1108,13 @@ pub unsafe extern "C" fn dn_device_indicator_status(
 
 /// Updates live hardware MAC ID and baud-rate rotary/DIP switch readings.
 ///
+/// Returns [`DN_OK`] on success, or [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage or
+/// reentrancy errors.
+///
 /// # Safety
-/// Storage must follow the live instance contract in `devicenet.h`.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_update_hardware_switches(
     storage: *mut DnDeviceStorage,
@@ -966,8 +1132,15 @@ pub unsafe extern "C" fn dn_device_update_hardware_switches(
 
 /// Queries the active DeviceNet MAC ID (`0..=63`).
 ///
+/// Writes the active MAC ID to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage` or `out`
+/// is null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on storage/reentrancy errors.
+///
 /// # Safety
-/// Output and live storage must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_mac_id(storage: *mut DnDeviceStorage, out: *mut u8) -> i32 {
     if !valid(out) {
@@ -983,10 +1156,17 @@ pub unsafe extern "C" fn dn_device_mac_id(storage: *mut DnDeviceStorage, out: *m
     }
 }
 
-/// Queries the active DeviceNet baud rate (`DN_BAUD_*`).
+/// Queries the active DeviceNet baud rate (`0` = 125 kbps, `1` = 250 kbps, `2` = 500 kbps).
+///
+/// Writes the active baud rate code to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage`
+/// or `out` is null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on storage/reentrancy errors.
 ///
 /// # Safety
-/// Output and live storage must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_baud_rate(storage: *mut DnDeviceStorage, out: *mut u8) -> i32 {
     if !valid(out) {
@@ -1002,10 +1182,17 @@ pub unsafe extern "C" fn dn_device_baud_rate(storage: *mut DnDeviceStorage, out:
     }
 }
 
-/// Queries the pending DeviceNet baud rate that will take effect after reset (`DN_BAUD_*`).
+/// Queries the pending DeviceNet baud rate that will take effect after reset (`0..=2`).
+///
+/// Writes the pending baud rate code to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage`
+/// or `out` is null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on storage/reentrancy errors.
 ///
 /// # Safety
-/// Output and live storage must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_pending_baud_rate(
     storage: *mut DnDeviceStorage,
@@ -1024,10 +1211,18 @@ pub unsafe extern "C" fn dn_device_pending_baud_rate(
     }
 }
 
-/// Queries the next monotonic millisecond deadline at which `dn_device_on_time` should run.
+/// Queries the next monotonic millisecond deadline at which [`dn_device_on_time`] should run.
+///
+/// Writes the deadline to `*out` on [`DN_OK`], or returns [`DN_EMPTY`] if no timer is armed,
+/// [`DN_INVALID`] if `storage` or `out` is null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on
+/// storage/reentrancy errors.
 ///
 /// # Safety
-/// The writable deadline and live storage must be valid and disjoint.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable `u64` (may be uninitialized on entry)
+///   disjoint from `storage` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_next_deadline(
     storage: *mut DnDeviceStorage,
@@ -1051,9 +1246,28 @@ pub unsafe extern "C" fn dn_device_next_deadline(
 
 /// Dispatches a local CIP explicit request against the device's object dictionary.
 ///
+/// Returns [`DN_OK`] on success with `*written` set to the number of bytes written into
+/// `output[..*written]`. Returns [`DN_INVALID`] if `storage`, `req`, or `written` is
+/// null/misaligned, `req.has_attribute` is not `0`/`1`, or a non-zero buffer has a null pointer
+/// or length exceeding `isize::MAX`; [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or
+/// `output` if `storage` is inactive or busy; or a positive CIP General Status code
+/// (`0x01..=0xFF`, setting `*written = 0`).
+///
 /// # Safety
-/// All pointers must satisfy `devicenet.h`'s lifetime, alignment and disjointness requirements.
-/// Input and output may be null for zero length; `written` must always be writable.
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `req` must point to an initialized [`DnRequest`] and `written` must
+///   point to a writable `usize` for the duration of the call.
+/// - When `input_len > 0`, `input` must point to `input_len` initialized, readable bytes (`input`
+///   may be null only when `input_len == 0`).
+/// - When `output_capacity > 0`, `output` must point to `output_capacity` writable bytes (`output`
+///   may be null only when `output_capacity == 0`; bytes may be uninitialized on entry, and only
+///   `output[..*written]` is guaranteed initialized on [`DN_OK`]).
+/// - All writable locations (`storage`, `output`, `written`) must be pairwise disjoint and must
+///   not alias `req` or `input`.
+/// - Registered C callbacks may execute synchronously during dispatch and must not unwind or
+///   `longjmp` across FFI; reentrant calls on `storage` return [`DN_BUSY`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_dispatch(
     storage: *mut DnDeviceStorage,
@@ -2661,6 +2875,7 @@ mod tests {
             cap: usize,
             out_len: *mut usize,
         ) -> u8 {
+            // SAFETY: Test binds `ctx` to stack-owned `State` for the lifetime of the device.
             let st = unsafe { &mut *ctx.cast::<State>() };
             st.last_read_inst = inst;
             let need = match inst {
@@ -2672,10 +2887,11 @@ mod tests {
             if cap < need {
                 return 1;
             }
+            // SAFETY: `out` points to `cap >= need` writable bytes supplied by `CommonCallbacks`.
             let buf = unsafe { slice::from_raw_parts_mut(out, need) };
             match inst {
                 0x64 => {
-                    for (i, ch) in buf.chunks_exact_mut(4).enumerate() {
+                    for (i, ch) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         ch.copy_from_slice(&(1.0f32 + i as f32).to_le_bytes());
                     }
                 }
@@ -2684,12 +2900,13 @@ mod tests {
                     buf[1..5].copy_from_slice(&st.sp.to_le_bytes());
                 }
                 0x66 => {
-                    for (i, ch) in buf.chunks_exact_mut(4).enumerate() {
+                    for (i, ch) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         ch.copy_from_slice(&(10.0f32 + i as f32).to_le_bytes());
                     }
                 }
                 _ => unreachable!(),
             }
+            // SAFETY: `out_len` is a valid local `usize` pointer supplied by `CommonCallbacks`.
             unsafe { *out_len = need };
             0
         }
@@ -2702,11 +2919,13 @@ mod tests {
             if inst != 0x65 || len != 5 {
                 return 2;
             }
+            // SAFETY: `len == 5` guarantees `data` points to 5 initialized readable bytes.
             let bytes = unsafe { slice::from_raw_parts(data, 5) };
             let sp = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
             if !sp.is_finite() {
                 return 2;
             }
+            // SAFETY: Test binds `ctx` to stack-owned `State` for the lifetime of the device.
             let st = unsafe { &mut *ctx.cast::<State>() };
             st.mode = bytes[0];
             st.sp = sp;
@@ -2715,6 +2934,7 @@ mod tests {
 
         // Verify -DP-6000-test suffix is baked into dn_stack_version().
         let ver_ptr = dn_stack_version();
+        // SAFETY: `dn_stack_version()` returns a static NUL-terminated string of `dn_stack_version_len()` bytes.
         let ver_bytes =
             unsafe { slice::from_raw_parts(ver_ptr.cast::<u8>(), dn_stack_version_len()) };
         let ver_str = core::str::from_utf8(ver_bytes).unwrap();
@@ -2774,6 +2994,7 @@ mod tests {
             },
         ];
 
+        // SAFETY: All storage, config, callback, spec, and output pointers are stack-owned and disjoint.
         unsafe {
             assert_eq!(
                 dn_emfc_init(

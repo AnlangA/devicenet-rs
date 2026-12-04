@@ -15,7 +15,9 @@ use devicenet_mfc::{
     VendorAssemblySpec,
 };
 
+/// `INT` process inputs for MFC (`0x1A`) devices (`dn_mfc_int_inputs_t`).
 pub type DnMfcIntInputs = DnFlowIntInputs;
+/// `REAL` process inputs for MFC (`0x1A`) devices (`dn_mfc_real_inputs_t`).
 pub type DnMfcRealInputs = DnFlowRealInputs;
 
 type ReadIntInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcIntInputs) -> u8;
@@ -25,19 +27,33 @@ type ReadRealInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcRealInputs) 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnMfcCallbacks {
+    /// Opaque caller-owned context pointer forwarded unchanged to every callback.
     pub ctx: *mut c_void,
+    /// Required callback that reads current `INT` flow process inputs.
     pub read_int_inputs: Option<ReadIntInputsFn>,
+    /// Required callback that applies `INT` controller/actuator output updates.
     pub apply_int_outputs: Option<ApplyIntOutputsFn>,
+    /// Optional callback that reads `REAL` process inputs (must pair with `apply_real_outputs`).
     pub read_real_inputs: Option<ReadRealInputsFn>,
+    /// Optional callback that applies `REAL` output updates (must pair with `read_real_inputs`).
     pub apply_real_outputs: Option<ApplyRealOutputsFn>,
+    /// Optional callback that reads standard S-series (`0x30..=0x34`) attributes.
     pub read_standard: Option<ReadStandardFn>,
+    /// Optional callback that writes standard S-series (`0x30..=0x34`) attributes.
     pub write_standard: Option<WriteStandardFn>,
+    /// Optional callback returning the current S-Device Supervisor (`0x30`) state.
     pub supervisor_state: Option<SupervisorStateFn>,
+    /// Optional callback handling S-Device Supervisor (`0x30`) state-transition commands.
     pub supervisor_command: Option<SupervisorCommandFn>,
+    /// Optional callback notified when I/O connection open/close changes supervisor state.
     pub supervisor_io_state: Option<SupervisorIoStateFn>,
+    /// Optional callback returning extra CIP Identity Status bits (masked to application bits).
     pub identity_status: Option<IdentityStatusFn>,
+    /// Optional callback invoked on CIP Identity Reset (`0` = power cycle, `1` = restore defaults).
     pub reset_application: Option<ResetApplicationFn>,
+    /// Whether S-Analog Actuator (`0x32`) support is advertised (`0` or `1`).
     pub supports_actuator: u8,
+    /// Whether S-Gas Calibration (`0x34`) support is advertised (`0` or `1`).
     pub supports_gas_calibration: u8,
 }
 
@@ -209,11 +225,30 @@ impl MfcBackend {
     }
 }
 
-/// Initializes a Mass Flow Controller (`0x1A`) device inside caller-owned static storage.
+/// Initializes a Mass Flow Controller (`0x1A`) device in place inside caller-owned static storage.
+///
+/// Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any pointer is null/misaligned,
+/// `storage_bytes < size_of::<DnDeviceStorage>()`, `callbacks_bytes != size_of::<DnMfcCallbacks>()`,
+/// required `INT` callbacks are null, only one `REAL` callback is set, capability flags exceed `1`,
+/// or `config` fields are invalid, [`DN_BUSY`](crate::DN_BUSY) on reentrant calls,
+/// [`DN_STATE`](crate::DN_STATE) if `storage` is already live, or a positive CIP General Status
+/// code (`0x01..=0xFF`) if binding the default Poll assembly fails.
 ///
 /// # Safety
-/// Storage, config, and callbacks must obey `include/devicenet.h` and `include/devicenet_profiles.h`.
-/// `callbacks` is validated (`callbacks_bytes == sizeof(*callbacks)`) and copied by value.
+///
+/// - If non-null and aligned, `storage` must point to caller-owned [`DnDeviceStorage`] of at
+///   least `storage_bytes` bytes that was zero-initialized before first use (or previously
+///   released via [`dn_device_deinit`](crate::dn_device_deinit)).
+/// - If non-null and aligned, `config` must point to an initialized [`DnDeviceConfig`] and
+///   `callbacks` (with `callbacks_bytes == size_of::<DnMfcCallbacks>()`) must point to an
+///   initialized `DnMfcCallbacks`, both disjoint from `storage` for the duration of the call
+///   (`callbacks` is copied by value).
+/// - Every non-null callback pointer in `*callbacks` and `callbacks.ctx` must remain valid until
+///   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously, must
+///   not unwind or `longjmp` across FFI, and any reentrant call on `storage` returns
+///   [`DN_BUSY`](crate::DN_BUSY).
+/// - Once initialized, `storage` must stay at a fixed address with externally serialized access
+///   (including ISR access) until [`dn_device_deinit`](crate::dn_device_deinit) succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_mfc_init(
     storage: *mut DnDeviceStorage,

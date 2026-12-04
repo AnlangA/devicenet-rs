@@ -16,44 +16,104 @@
  */
 #define DN_MFC_SENSOR_COUNT 1
 
+/**
+ * Byte length of [`MfcAssembly::InputFlow`](super::MfcAssembly::InputFlow) (`2`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_1 2
 
+/**
+ * Byte length of [`MfcAssembly::InputStatusFlow`](super::MfcAssembly::InputStatusFlow) (`3`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_2 3
 
+/**
+ * Byte length of [`MfcAssembly::InputStatusFlowValve`](super::MfcAssembly::InputStatusFlowValve) (`5`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_3 5
 
+/**
+ * Byte length of [`MfcAssembly::InputStatusFlowSp`](super::MfcAssembly::InputStatusFlowSp) (`5`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_4 5
 
+/**
+ * Byte length of [`MfcAssembly::InputStatusFlowSpValve`](super::MfcAssembly::InputStatusFlowSpValve) (`7`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_5 7
 
+/**
+ * Byte length of [`MfcAssembly::InputExtended`](super::MfcAssembly::InputExtended) (`8`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_6 8
 
+/**
+ * Byte length of [`MfcAssembly::OutputSetpoint`](super::MfcAssembly::OutputSetpoint) (`2`).
+ */
 #define DN_MFC_ASM_SIZE_OUTPUT_7 2
 
+/**
+ * Byte length of [`MfcAssembly::OutputOverrideSetpoint`](super::MfcAssembly::OutputOverrideSetpoint) (`3`).
+ */
 #define DN_MFC_ASM_SIZE_OUTPUT_8 3
 
+/**
+ * Byte length of [`MfcAssembly::InputStatus`](super::MfcAssembly::InputStatus) (`1`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_9 1
 
+/**
+ * Byte length of [`MfcAssembly::InputExcAlarm`](super::MfcAssembly::InputExcAlarm) (`8`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_10 8
 
+/**
+ * Byte length of [`MfcAssembly::InputExcWarning`](super::MfcAssembly::InputExcWarning) (`8`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_11 8
 
+/**
+ * Byte length of [`MfcAssembly::InputExcAlarmWarning`](super::MfcAssembly::InputExcAlarmWarning) (`15`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_12 15
 
+/**
+ * Byte length of [`MfcAssembly::InputRealFlow`](super::MfcAssembly::InputRealFlow) (`4`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_13 4
 
+/**
+ * Byte length of [`MfcAssembly::InputRealStatusFlow`](super::MfcAssembly::InputRealStatusFlow) (`5`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_14 5
 
+/**
+ * Byte length of [`MfcAssembly::InputRealStatusFlowValve`](super::MfcAssembly::InputRealStatusFlowValve) (`9`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_15 9
 
+/**
+ * Byte length of [`MfcAssembly::InputRealStatusFlowSp`](super::MfcAssembly::InputRealStatusFlowSp) (`9`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_16 9
 
+/**
+ * Byte length of [`MfcAssembly::InputRealStatusFlowSpValve`](super::MfcAssembly::InputRealStatusFlowSpValve) (`13`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_17 13
 
+/**
+ * Byte length of [`MfcAssembly::InputRealExtended`](super::MfcAssembly::InputRealExtended) (`14`).
+ */
 #define DN_MFC_ASM_SIZE_INPUT_18 14
 
+/**
+ * Byte length of [`MfcAssembly::OutputRealSetpoint`](super::MfcAssembly::OutputRealSetpoint) (`4`).
+ */
 #define DN_MFC_ASM_SIZE_OUTPUT_19 4
 
+/**
+ * Byte length of [`MfcAssembly::OutputRealOverrideSetpoint`](super::MfcAssembly::OutputRealOverrideSetpoint) (`5`).
+ */
 #define DN_MFC_ASM_SIZE_OUTPUT_20 5
 
 /**
@@ -85,6 +145,9 @@ enum DN_MFC_SENSOR_INSTANCE
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Primary mass flow sensor (Instance `1`).
+   */
   DN_MFC_SENSOR_INSTANCE_FLOW = 1
 };
 #ifndef __cplusplus
@@ -103,6 +166,9 @@ enum DN_MFC_ACTUATOR_INSTANCE
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Control valve actuator (Instance `1`).
+   */
   DN_MFC_ACTUATOR_INSTANCE_VALVE = 1
 };
 #ifndef __cplusplus
@@ -121,6 +187,9 @@ enum DN_MFC_CONTROLLER_INSTANCE
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Mass flow closed-loop controller (Instance `1`).
+   */
   DN_MFC_CONTROLLER_INSTANCE_FLOW = 1
 };
 #ifndef __cplusplus
@@ -139,25 +208,85 @@ enum DN_MFC_ASM
   : uint16_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Input Assembly `1`: Flow (`INT`, 2 bytes).
+   */
   DN_MFC_ASM_INPUT_FLOW = 1,
+  /**
+   * Input Assembly `2` (default): Exception Status and Flow (`INT`, 3 bytes).
+   */
   DN_MFC_ASM_INPUT_STATUS_FLOW = 2,
+  /**
+   * Input Assembly `3`: Exception Status, Flow, and Valve (`INT`, 5 bytes).
+   */
   DN_MFC_ASM_INPUT_STATUS_FLOW_VALVE = 3,
+  /**
+   * Input Assembly `4`: Exception Status, Flow, and Setpoint (`INT`, 5 bytes).
+   */
   DN_MFC_ASM_INPUT_STATUS_FLOW_SP = 4,
+  /**
+   * Input Assembly `5`: Exception Status, Flow, Setpoint, and Valve (`INT`, 7 bytes).
+   */
   DN_MFC_ASM_INPUT_STATUS_FLOW_SP_VALVE = 5,
+  /**
+   * Input Assembly `6`: Exception Status, Flow, Setpoint, Valve, and Override (`INT`, 8 bytes).
+   */
   DN_MFC_ASM_INPUT_EXTENDED = 6,
+  /**
+   * Output Assembly `7` (default): Setpoint (`INT`, 2 bytes).
+   */
   DN_MFC_ASM_OUTPUT_SETPOINT = 7,
+  /**
+   * Output Assembly `8`: Valve Override and Setpoint (`INT`, 3 bytes).
+   */
   DN_MFC_ASM_OUTPUT_OVERRIDE_SETPOINT = 8,
+  /**
+   * Input Assembly `9`: Exception Status only (1 byte).
+   */
   DN_MFC_ASM_INPUT_STATUS = 9,
+  /**
+   * Input Assembly `10`: Exception Detail Alarm (8 bytes).
+   */
   DN_MFC_ASM_INPUT_EXC_ALARM = 10,
+  /**
+   * Input Assembly `11`: Exception Detail Warning (8 bytes).
+   */
   DN_MFC_ASM_INPUT_EXC_WARNING = 11,
+  /**
+   * Input Assembly `12`: Exception Detail Alarm and Warning (15 bytes).
+   */
   DN_MFC_ASM_INPUT_EXC_ALARM_WARNING = 12,
+  /**
+   * Input Assembly `13`: Floating-point Flow (`REAL`, 4 bytes).
+   */
   DN_MFC_ASM_INPUT_REAL_FLOW = 13,
+  /**
+   * Input Assembly `14`: Floating-point Exception Status and Flow (`REAL`, 5 bytes).
+   */
   DN_MFC_ASM_INPUT_REAL_STATUS_FLOW = 14,
+  /**
+   * Input Assembly `15`: Floating-point Exception Status, Flow, and Valve (`REAL`, 9 bytes).
+   */
   DN_MFC_ASM_INPUT_REAL_STATUS_FLOW_VALVE = 15,
+  /**
+   * Input Assembly `16`: Floating-point Exception Status, Flow, and Setpoint (`REAL`, 9 bytes).
+   */
   DN_MFC_ASM_INPUT_REAL_STATUS_FLOW_SP = 16,
+  /**
+   * Input Assembly `17`: Floating-point Exception Status, Flow, Setpoint, and Valve (`REAL`, 13 bytes).
+   */
   DN_MFC_ASM_INPUT_REAL_STATUS_FLOW_SP_VALVE = 17,
+  /**
+   * Input Assembly `18`: Floating-point Exception Status, Flow, Setpoint, Valve, and Override (`REAL`, 14 bytes).
+   */
   DN_MFC_ASM_INPUT_REAL_EXTENDED = 18,
+  /**
+   * Output Assembly `19`: Floating-point Setpoint (`REAL`, 4 bytes).
+   */
   DN_MFC_ASM_OUTPUT_REAL_SETPOINT = 19,
+  /**
+   * Output Assembly `20`: Valve Override and floating-point Setpoint (`REAL`, 5 bytes).
+   */
   DN_MFC_ASM_OUTPUT_REAL_OVERRIDE_SETPOINT = 20
 };
 #ifndef __cplusplus
@@ -176,11 +305,29 @@ enum DN_MFC_DEV_EXC
   : uint8_t
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
+  /**
+   * Bit 0 (`0x01`): S-Analog Sensor reading not valid (Warning Detail only; always `0` in Alarm).
+   */
   DN_MFC_DEV_EXC_READING_VALID = 1,
+  /**
+   * Bit 1 (`0x02`): S-Analog Sensor flow below low threshold.
+   */
   DN_MFC_DEV_EXC_FLOW_LOW = 2,
+  /**
+   * Bit 2 (`0x04`): S-Analog Sensor flow above high threshold.
+   */
   DN_MFC_DEV_EXC_FLOW_HIGH = 4,
+  /**
+   * Bit 3 (`0x08`): S-Single-Stage Controller flow control error band exceeded.
+   */
   DN_MFC_DEV_EXC_FLOW_CONTROL = 8,
+  /**
+   * Bit 4 (`0x10`): S-Analog Actuator valve position below low threshold.
+   */
   DN_MFC_DEV_EXC_VALVE_LOW = 16,
+  /**
+   * Bit 5 (`0x20`): S-Analog Actuator valve position above high threshold.
+   */
   DN_MFC_DEV_EXC_VALVE_HIGH = 32
 };
 #ifndef __cplusplus
