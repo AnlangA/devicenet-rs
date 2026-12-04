@@ -24,6 +24,11 @@ pub use cip_semiconductor_objects::{
     StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
     ValveOverride, decode_f32, decode_i16, encode_f32,
 };
+#[cfg(feature = "host-codec")]
+pub use cip_semiconductor_objects::{
+    decode_int_input_assembly, decode_real_input_assembly, encode_int_output_assembly,
+    encode_real_output_assembly,
+};
 pub use devicenet_core::ResetKind;
 pub use devicenet_core::protocol::{
     AckHandlerAttr, AckHandlerService, AssemblyAttr, CipClassAttr, CipClassId, CipDataType,

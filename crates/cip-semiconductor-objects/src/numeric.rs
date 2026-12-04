@@ -353,6 +353,75 @@ pub fn decode_real_output_assembly(
     }
 }
 
+/// Decodes a `REAL` input assembly (`14`, `18`, or `23`) produced by a device.
+///
+/// # Errors
+///
+/// - Returns [`CipError::NotEnoughData`] if `data` is shorter than `layout.byte_len()`.
+/// - Returns [`CipError::TooMuchData`] if `data` is longer than `layout.byte_len()`.
+/// - Returns [`CipError::InvalidAttributeValue`] if any `f32` field is non-finite or `Input18` carries an invalid [`ValveOverride`] byte.
+/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not a `REAL` input layout.
+#[cfg(feature = "host-codec")]
+pub fn decode_real_input_assembly(
+    layout: AssemblyLayout,
+    data: &[u8],
+) -> Result<RealInputs, CipError> {
+    crate::check_exact_len(data.len(), layout.byte_len())?;
+    match layout {
+        AssemblyLayout::Input14 => Ok(RealInputs {
+            status: data[0],
+            flow: decode_f32(&data[1..5])?,
+            ..RealInputs::default()
+        }),
+        AssemblyLayout::Input18 => Ok(RealInputs {
+            status: data[0],
+            flow: decode_f32(&data[1..5])?,
+            setpoint: decode_f32(&data[5..9])?,
+            valve: decode_f32(&data[9..13])?,
+            override_mode: ValveOverride::from_raw(data[13])?,
+            upstream: None,
+        }),
+        AssemblyLayout::Input23 => Ok(RealInputs {
+            status: data[0],
+            flow: decode_f32(&data[1..5])?,
+            upstream: Some(RealUpstream {
+                pressure: decode_f32(&data[5..9])?,
+                temperature: decode_f32(&data[9..13])?,
+            }),
+            ..RealInputs::default()
+        }),
+        _ => Err(CipError::AttributeNotSupported),
+    }
+}
+
+/// Encodes a `REAL` output assembly (`19` or `20`) sent by a host/scanner.
+///
+/// # Errors
+///
+/// - Returns [`CipError::InvalidAttributeValue`] if `update.setpoint` is `NaN` or infinite.
+/// - Returns [`CipError::ReplyDataTooLarge`] if `output` is shorter than `layout.byte_len()`.
+/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not a `REAL` output layout.
+#[cfg(feature = "host-codec")]
+pub fn encode_real_output_assembly(
+    layout: AssemblyLayout,
+    update: &RealOutputUpdate,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    let setpoint = update.setpoint.unwrap_or(0.0);
+    if !setpoint.is_finite() {
+        return Err(CipError::InvalidAttributeValue);
+    }
+    match layout {
+        AssemblyLayout::Output19 => encode_f32(setpoint, output),
+        AssemblyLayout::Output20 => {
+            let ovr = u8::from(update.override_mode.unwrap_or_default());
+            let [s0, s1, s2, s3] = setpoint.to_le_bytes();
+            write_slice(output, &[ovr, s0, s1, s2, s3])
+        }
+        _ => Err(CipError::AttributeNotSupported),
+    }
+}
+
 /// Owns per-instance `Data_Type` (`0x31..=0x33` Attr `3`) state, optional NV synchronization,
 /// and active I/O format mutual exclusion across INT and REAL representations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1711,5 +1780,108 @@ mod tests {
         );
         assert_eq!(u8::from(DataType::Int), 0xC3);
         assert_eq!(u8::from(DataType::Real), 0xCA);
+    }
+
+    #[cfg(feature = "host-codec")]
+    #[test]
+    fn real_host_codecs_round_trip_and_validate() {
+        let mut buf = [0u8; 16];
+        let in14 = RealInputs {
+            status: 0x11,
+            flow: 12.5,
+            ..RealInputs::default()
+        };
+        let n14 = encode_real_input_assembly(AssemblyLayout::Input14, &in14, &mut buf).unwrap();
+        assert_eq!(n14, 5);
+        assert_eq!(
+            decode_real_input_assembly(AssemblyLayout::Input14, &buf[..n14]),
+            Ok(in14)
+        );
+
+        let in18 = RealInputs {
+            status: 0x07,
+            flow: 45.25,
+            setpoint: 50.0,
+            valve: 61.5,
+            override_mode: ValveOverride::Closed,
+            upstream: None,
+        };
+        let n18 = encode_real_input_assembly(AssemblyLayout::Input18, &in18, &mut buf).unwrap();
+        assert_eq!(n18, 14);
+        assert_eq!(
+            decode_real_input_assembly(AssemblyLayout::Input18, &buf[..n18]),
+            Ok(in18)
+        );
+
+        let in23 = RealInputs {
+            status: 0x03,
+            flow: 99.5,
+            upstream: Some(RealUpstream {
+                pressure: 101.325,
+                temperature: 23.75,
+            }),
+            ..RealInputs::default()
+        };
+        let n23 = encode_real_input_assembly(AssemblyLayout::Input23, &in23, &mut buf).unwrap();
+        assert_eq!(n23, 13);
+        assert_eq!(
+            decode_real_input_assembly(AssemblyLayout::Input23, &buf[..n23]),
+            Ok(in23)
+        );
+
+        let out19 = RealOutputUpdate {
+            setpoint: Some(33.25),
+            override_mode: None,
+            valve: None,
+        };
+        let o19 = encode_real_output_assembly(AssemblyLayout::Output19, &out19, &mut buf).unwrap();
+        assert_eq!(o19, 4);
+        assert_eq!(
+            decode_real_output_assembly(AssemblyLayout::Output19, &buf[..o19]),
+            Ok(out19)
+        );
+
+        let out20 = RealOutputUpdate {
+            setpoint: Some(77.5),
+            override_mode: Some(ValveOverride::Safe),
+            valve: None,
+        };
+        let o20 = encode_real_output_assembly(AssemblyLayout::Output20, &out20, &mut buf).unwrap();
+        assert_eq!(o20, 5);
+        assert_eq!(
+            decode_real_output_assembly(AssemblyLayout::Output20, &buf[..o20]),
+            Ok(out20)
+        );
+
+        assert_eq!(
+            encode_real_output_assembly(
+                AssemblyLayout::Output19,
+                &RealOutputUpdate {
+                    setpoint: Some(f32::NAN),
+                    ..RealOutputUpdate::default()
+                },
+                &mut buf
+            ),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            decode_real_input_assembly(AssemblyLayout::Input14, &[0x01, 0x02, 0x03, 0x04]),
+            Err(CipError::NotEnoughData)
+        );
+        assert_eq!(
+            decode_real_input_assembly(
+                AssemblyLayout::Input14,
+                &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+            ),
+            Err(CipError::TooMuchData)
+        );
+        assert_eq!(
+            decode_real_input_assembly(AssemblyLayout::Output19, &[0x00; 4]),
+            Err(CipError::AttributeNotSupported)
+        );
+        assert_eq!(
+            encode_real_output_assembly(AssemblyLayout::Input14, &out19, &mut buf),
+            Err(CipError::AttributeNotSupported)
+        );
     }
 }

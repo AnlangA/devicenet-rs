@@ -23,6 +23,8 @@ pub use numeric::{
     AssemblyBinding, DataType, NumericState, RealInputs, RealOutputUpdate, RealUpstream,
     assembly_binding, decode_f32, decode_i16, encode_f32,
 };
+#[cfg(feature = "host-codec")]
+pub use numeric::{decode_real_input_assembly, encode_real_output_assembly};
 pub use profile::{AssemblySpec, FlowControllerProfile};
 pub use standard::{
     ExceptionDetail, GasCalibrationSlot, ProfileKind, ShortText, StandardBytes, StandardValue,
@@ -649,13 +651,7 @@ pub fn decode_int_output_assembly(
     layout: AssemblyLayout,
     data: &[u8],
 ) -> Result<OutputUpdate, CipError> {
-    let expected = layout.byte_len();
-    if data.len() < expected {
-        return Err(CipError::NotEnoughData);
-    }
-    if data.len() > expected {
-        return Err(CipError::TooMuchData);
-    }
+    check_exact_len(data.len(), layout.byte_len())?;
     match layout {
         AssemblyLayout::Output7 => {
             let bytes = <[u8; 2]>::try_from(data).map_err(|_| CipError::NotEnoughData)?;
@@ -673,6 +669,81 @@ pub fn decode_int_output_assembly(
                 setpoint: Some(i16::from_le_bytes([sp0, sp1])),
                 valve: None,
             })
+        }
+        _ => Err(CipError::AttributeNotSupported),
+    }
+}
+
+pub(crate) const fn check_exact_len(data_len: usize, expected: usize) -> Result<(), CipError> {
+    if data_len < expected {
+        return Err(CipError::NotEnoughData);
+    }
+    if data_len > expected {
+        return Err(CipError::TooMuchData);
+    }
+    Ok(())
+}
+
+/// Decodes an `INT` input assembly (`2`, `6`, or `21`) produced by a device.
+///
+/// # Errors
+///
+/// - Returns [`CipError::NotEnoughData`] if `data` is shorter than `layout.byte_len()`.
+/// - Returns [`CipError::TooMuchData`] if `data` is longer than `layout.byte_len()`.
+/// - Returns [`CipError::InvalidAttributeValue`] if `Input6` carries an invalid [`ValveOverride`] byte.
+/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not an `INT` input layout.
+#[cfg(feature = "host-codec")]
+pub fn decode_int_input_assembly(
+    layout: AssemblyLayout,
+    data: &[u8],
+) -> Result<IntInputs, CipError> {
+    check_exact_len(data.len(), layout.byte_len())?;
+    match layout {
+        AssemblyLayout::Input2 => Ok(IntInputs {
+            status: data[0],
+            flow: i16::from_le_bytes([data[1], data[2]]),
+            ..IntInputs::default()
+        }),
+        AssemblyLayout::Input6 => Ok(IntInputs {
+            status: data[0],
+            flow: i16::from_le_bytes([data[1], data[2]]),
+            setpoint: i16::from_le_bytes([data[3], data[4]]),
+            valve: i16::from_le_bytes([data[5], data[6]]),
+            override_mode: ValveOverride::from_raw(data[7])?,
+            upstream: None,
+        }),
+        AssemblyLayout::Input21 => Ok(IntInputs {
+            status: data[0],
+            flow: i16::from_le_bytes([data[1], data[2]]),
+            upstream: Some(IntUpstream {
+                pressure: i16::from_le_bytes([data[3], data[4]]),
+                temperature: i16::from_le_bytes([data[5], data[6]]),
+            }),
+            ..IntInputs::default()
+        }),
+        _ => Err(CipError::AttributeNotSupported),
+    }
+}
+
+/// Encodes an `INT` output assembly (`7` or `8`) sent by a host/scanner.
+///
+/// # Errors
+///
+/// - Returns [`CipError::ReplyDataTooLarge`] if `output` is shorter than `layout.byte_len()`.
+/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not an `INT` output layout.
+#[cfg(feature = "host-codec")]
+pub fn encode_int_output_assembly(
+    layout: AssemblyLayout,
+    update: &OutputUpdate,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    let setpoint = update.setpoint.unwrap_or(0);
+    match layout {
+        AssemblyLayout::Output7 => write_slice(output, &setpoint.to_le_bytes()),
+        AssemblyLayout::Output8 => {
+            let ovr = u8::from(update.override_mode.unwrap_or_default());
+            let [s0, s1] = setpoint.to_le_bytes();
+            write_slice(output, &[ovr, s0, s1])
         }
         _ => Err(CipError::AttributeNotSupported),
     }
@@ -726,6 +797,95 @@ mod tests {
         assert_eq!(
             ValveOverride::try_from(5),
             Err(CipError::InvalidAttributeValue)
+        );
+    }
+
+    #[cfg(feature = "host-codec")]
+    #[test]
+    fn int_host_codecs_round_trip_and_validate() {
+        let mut buf = [0u8; 16];
+        let in2 = IntInputs {
+            status: 0x05,
+            flow: -1234,
+            ..IntInputs::default()
+        };
+        let n2 = encode_int_input_assembly(AssemblyLayout::Input2, &in2, &mut buf).unwrap();
+        assert_eq!(n2, 3);
+        assert_eq!(
+            decode_int_input_assembly(AssemblyLayout::Input2, &buf[..n2]),
+            Ok(in2)
+        );
+
+        let in6 = IntInputs {
+            status: 0x81,
+            flow: 1000,
+            setpoint: 1200,
+            valve: 550,
+            override_mode: ValveOverride::Hold,
+            upstream: None,
+        };
+        let n6 = encode_int_input_assembly(AssemblyLayout::Input6, &in6, &mut buf).unwrap();
+        assert_eq!(n6, 8);
+        assert_eq!(
+            decode_int_input_assembly(AssemblyLayout::Input6, &buf[..n6]),
+            Ok(in6)
+        );
+
+        let in21 = IntInputs {
+            status: 0x02,
+            flow: 345,
+            upstream: Some(IntUpstream {
+                pressure: 760,
+                temperature: 250,
+            }),
+            ..IntInputs::default()
+        };
+        let n21 = encode_int_input_assembly(AssemblyLayout::Input21, &in21, &mut buf).unwrap();
+        assert_eq!(n21, 7);
+        assert_eq!(
+            decode_int_input_assembly(AssemblyLayout::Input21, &buf[..n21]),
+            Ok(in21)
+        );
+
+        let out7 = OutputUpdate {
+            setpoint: Some(-42),
+            override_mode: None,
+            valve: None,
+        };
+        let o7 = encode_int_output_assembly(AssemblyLayout::Output7, &out7, &mut buf).unwrap();
+        assert_eq!(o7, 2);
+        assert_eq!(
+            decode_int_output_assembly(AssemblyLayout::Output7, &buf[..o7]),
+            Ok(out7)
+        );
+
+        let out8 = OutputUpdate {
+            setpoint: Some(3210),
+            override_mode: Some(ValveOverride::Open),
+            valve: None,
+        };
+        let o8 = encode_int_output_assembly(AssemblyLayout::Output8, &out8, &mut buf).unwrap();
+        assert_eq!(o8, 3);
+        assert_eq!(
+            decode_int_output_assembly(AssemblyLayout::Output8, &buf[..o8]),
+            Ok(out8)
+        );
+
+        assert_eq!(
+            decode_int_input_assembly(AssemblyLayout::Input2, &[0x01, 0x02]),
+            Err(CipError::NotEnoughData)
+        );
+        assert_eq!(
+            decode_int_input_assembly(AssemblyLayout::Input2, &[0x01, 0x02, 0x03, 0x04]),
+            Err(CipError::TooMuchData)
+        );
+        assert_eq!(
+            decode_int_input_assembly(AssemblyLayout::Output7, &[0x00, 0x01]),
+            Err(CipError::AttributeNotSupported)
+        );
+        assert_eq!(
+            encode_int_output_assembly(AssemblyLayout::Input2, &out7, &mut buf),
+            Err(CipError::AttributeNotSupported)
         );
     }
 }

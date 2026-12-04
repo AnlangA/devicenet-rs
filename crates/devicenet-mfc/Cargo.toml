@@ -3,6 +3,10 @@ name = "devicenet-mfc"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+host-codec = ["cip-semiconductor-objects/host-codec"]
+
 [dependencies]
 cip-semiconductor-objects.workspace = true
 devicenet-core.workspace = true

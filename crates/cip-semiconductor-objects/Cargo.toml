@@ -3,6 +3,10 @@ name = "cip-semiconductor-objects"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+host-codec = []
+
 [dependencies]
 devicenet-core.workspace = true
 

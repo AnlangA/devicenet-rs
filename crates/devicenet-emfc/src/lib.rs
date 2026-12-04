@@ -28,6 +28,11 @@ pub use cip_semiconductor_objects::{
     ValveOverride, decode_f32, decode_i16, encode_f32, encode_gas_calibration_list,
     gas_calibration_list_value, read_gas_slot_attribute, write_gas_slot_attribute,
 };
+#[cfg(feature = "host-codec")]
+pub use cip_semiconductor_objects::{
+    decode_int_input_assembly, decode_real_input_assembly, encode_int_output_assembly,
+    encode_real_output_assembly,
+};
 pub use devicenet_core::protocol::{
     AckHandlerAttr, AckHandlerService, AssemblyAttr, CipClassAttr, CipClassId, CipDataType,
     CipGeneralStatus, CipInstanceId, CipService, ConnectionAttr, ConnectionInstanceType,
