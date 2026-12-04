@@ -1,6 +1,7 @@
 #ifndef DEVICENET_H
 #define DEVICENET_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "devicenet_cip.h"
@@ -46,12 +47,25 @@ typedef struct {
     uint8_t has_attribute; /* 0 or 1 */
 } dn_request_t;
 
+typedef uint8_t dn_net_state_t;
 enum {
     DN_NET_AWAITING_IDENTITY = 0,
     DN_NET_CHECKING = 1,
     DN_NET_ONLINE = 2,
     DN_NET_FAULT = 3
 };
+
+/* Aggregated Module/Network status indicator inputs (Vol. 3 Ed. 1.16 Ch. 9). */
+typedef struct {
+    dn_net_state_t net_state;
+    bool has_established_conn;
+    bool has_io_timed_out;
+    bool mod_minor_recoverable;
+    bool mod_major_recoverable;
+    bool mod_unrecoverable;
+    bool mac_switch_mismatch;
+    bool baud_switch_mismatch;
+} dn_indicator_status_t;
 
 typedef uint8_t dn_baud_rate_t;
 enum {
@@ -105,10 +119,10 @@ enum {
     DN_MODE_UCMM = 2
 };
 
-/* DeviceNet (0x03) MAC / Baud switch mode at power-up or reset (Vol. 3 §5-4.2). */
+/* DeviceNet (0x03) MAC / Baud switch mode at power-up or reset (Vol. 3 Ed. 1.16 §5-4.2). */
 enum {
-    DN_SWITCH_DEFAULT = 0,  /* Locked to config.mac_id / config.baud_rate */
-    DN_SWITCH_HARDWARE = 1, /* Hardware switches: mac_switch_value, baud_switch_value */
+    DN_SWITCH_DEFAULT = 0,  /* Locked to config.mac_id / config.baud_rate (no NV switch sync) */
+    DN_SWITCH_HARDWARE = 1, /* Hardware switches: MAC 0..=63 / Baud 0..=2 lock & sync NV; MAC >=64 / Baud >=3 enter PGM Software mode */
     DN_SWITCH_SOFTWARE = 2  /* Software PGM mode: NV (3,1,1)/(3,1,2) or defaults; *_switch_value reported in 0x03/1/8..=9 */
 };
 
@@ -229,6 +243,8 @@ int32_t dn_device_select_ack(dn_device_storage_t *device,
                              uint16_t input_assembly, uint16_t output_assembly);
 
 int32_t dn_device_network_state(dn_device_storage_t *storage, uint8_t *state);
+dn_status_t dn_device_indicator_status(dn_device_storage_t *storage,
+                                       dn_indicator_status_t *out);
 int32_t dn_device_update_hardware_switches(dn_device_storage_t *storage,
                                            uint8_t mac_switch, uint8_t baud_switch);
 int32_t dn_device_mac_id(dn_device_storage_t *storage, uint8_t *mac_id);

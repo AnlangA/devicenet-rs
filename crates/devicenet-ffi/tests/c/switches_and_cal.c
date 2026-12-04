@@ -128,11 +128,17 @@ static int test_hardware_switches_and_bus_off(void) {
     cfg.switches = bad_mode;
     CHECK(dn_device_init(&dev, sizeof dev, &cfg, 0x27) == DN_INVALID);
 
-    /* Out-of-range HW switch at init enters DN_NET_FAULT */
+    /* HW switch >= 64 (MAC) / >= 3 (Baud) normalizes cleanly into PGM/Software mode */
     cfg.switches = fault_hw;
     CHECK(dn_device_init(&dev, sizeof dev, &cfg, 0x27) == DN_OK);
     uint8_t state = 0xffu;
-    CHECK(dn_device_network_state(&dev, &state) == DN_OK && state == DN_NET_FAULT);
+    dn_indicator_status_t ind = {0};
+    CHECK(dn_device_network_state(&dev, &state) == DN_OK && state == DN_NET_CHECKING);
+    CHECK(dn_device_indicator_status(&dev, NULL) == DN_INVALID);
+    CHECK(dn_device_indicator_status(&dev, &ind) == DN_OK);
+    CHECK(ind.net_state == DN_NET_CHECKING && !ind.has_established_conn && !ind.has_io_timed_out);
+    CHECK(!ind.mod_minor_recoverable && !ind.mod_major_recoverable && !ind.mod_unrecoverable);
+    CHECK(!ind.mac_switch_mismatch && !ind.baud_switch_mismatch);
     CHECK(dn_device_deinit(&dev) == DN_OK);
 
     /* Valid HW switch overrides cfg.mac_id / cfg.baud_rate */
@@ -143,10 +149,18 @@ static int test_hardware_switches_and_bus_off(void) {
     CHECK(dn_device_baud_rate(&dev, &baud) == DN_OK && baud == DN_BAUD_250K);
     CHECK(dn_device_pending_baud_rate(&dev, &pending) == DN_OK && pending == DN_BAUD_250K);
 
-    /* Runtime update_hardware_switches latches 0x03/1/6..=9 and 0x01/1/5 bit 0x0200 */
-    CHECK(dn_device_update_hardware_switches(&dev, 22, DN_BAUD_500K) == DN_OK);
+    /* Runtime Baud -> PGM (3) raises no fault, no Attr 7, and no baud_switch_mismatch */
+    CHECK(dn_device_update_hardware_switches(&dev, 14, 3) == DN_OK);
     uint8_t buf[8];
     size_t written = 0;
+    const dn_request_t sw7_check = {3, 1, 7, 0x0e, 1};
+    const dn_request_t sw9_check = {3, 1, 9, 0x0e, 1};
+    CHECK(dn_device_dispatch(&dev, &sw7_check, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 0);
+    CHECK(dn_device_dispatch(&dev, &sw9_check, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 3);
+    CHECK(dn_device_indicator_status(&dev, &ind) == DN_OK && !ind.baud_switch_mismatch && !ind.mod_minor_recoverable);
+
+    /* Runtime update_hardware_switches latches 0x03/1/6..=9 and 0x01/1/5 Bit 8 (0x0100) */
+    CHECK(dn_device_update_hardware_switches(&dev, 22, DN_BAUD_500K) == DN_OK);
     const uint8_t expected_attrs[4] = {1u, 1u, 22u, DN_BAUD_500K};
     for (uint16_t i = 0; i < 4; ++i) {
         const dn_request_t req = {3, 1, (uint16_t)(6u + i), 0x0e, 1};
@@ -155,9 +169,22 @@ static int test_hardware_switches_and_bus_off(void) {
     }
     const dn_request_t id_status = {1, 1, 5, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &id_status, NULL, 0, buf, sizeof buf, &written) == DN_OK);
-    CHECK(written == 2 && (((uint16_t)buf[0] | ((uint16_t)buf[1] << 8)) & 0x0200u) == 0x0200u);
+    uint16_t status_word = (uint16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+    CHECK(written == 2 && (status_word & 0x0100u) == 0x0100u && (status_word & 0x0200u) == 0u);
+    CHECK((status_word & 0xF00Au) == 0u);
+    CHECK(dn_device_indicator_status(&dev, &ind) == DN_OK);
+    CHECK(ind.mac_switch_mismatch && ind.baud_switch_mismatch && ind.mod_minor_recoverable);
 
-    /* Reset applies new HW switch values and clears 0x03/1/6..=7 */
+    /* Dialing back clears Bit 8 (0x0100) and mismatch immediately while Attr 6/7 remain 1 */
+    CHECK(dn_device_update_hardware_switches(&dev, 14, DN_BAUD_250K) == DN_OK);
+    CHECK(dn_device_dispatch(&dev, &id_status, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    status_word = (uint16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+    CHECK(written == 2 && (status_word & 0x0100u) == 0u);
+    CHECK(dn_device_indicator_status(&dev, &ind) == DN_OK);
+    CHECK(!ind.mac_switch_mismatch && !ind.baud_switch_mismatch && !ind.mod_minor_recoverable);
+
+    /* Move again, then Reset applies new HW switch values and clears 0x03/1/6..=7 */
+    CHECK(dn_device_update_hardware_switches(&dev, 22, DN_BAUD_500K) == DN_OK);
     CHECK(dn_device_reset(&dev, DN_RESET_POWER_CYCLE) == DN_OK);
     CHECK(dn_device_mac_id(&dev, &mac) == DN_OK && mac == 22);
     CHECK(dn_device_baud_rate(&dev, &baud) == DN_OK && baud == DN_BAUD_500K);
@@ -166,8 +193,10 @@ static int test_hardware_switches_and_bus_off(void) {
     CHECK(dn_device_dispatch(&dev, &sw6, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 0);
     CHECK(dn_device_dispatch(&dev, &sw7, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 0);
 
-    /* 0x03/1/4 bus_off_counter reset-to-0 */
+    /* 0x03/1/4 bus_off_counter reset-to-0; Bus-Off must NOT set mod_major_recoverable */
     CHECK(dn_device_bus_off(&dev) == DN_OK);
+    CHECK(dn_device_indicator_status(&dev, &ind) == DN_OK);
+    CHECK(ind.net_state == DN_NET_FAULT && !ind.mod_major_recoverable);
     const dn_request_t bo_get = {3, 1, 4, 0x0e, 1};
     const dn_request_t bo_set = {3, 1, 4, 0x10, 1};
     CHECK(dn_device_dispatch(&dev, &bo_get, NULL, 0, buf, sizeof buf, &written) == DN_OK);

@@ -68,6 +68,20 @@ impl fmt::Debug for DnDeviceStorage {
     }
 }
 
+/// Aggregated Module/Network status indicator inputs (`dn_indicator_status_t`, Vol. 3 Ed. 1.16 Ch. 9).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DnIndicatorStatus {
+    pub net_state: u8,
+    pub has_established_conn: bool,
+    pub has_io_timed_out: bool,
+    pub mod_minor_recoverable: bool,
+    pub mod_major_recoverable: bool,
+    pub mod_unrecoverable: bool,
+    pub mac_switch_mismatch: bool,
+    pub baud_switch_mismatch: bool,
+}
+
 /// MAC ID and baud-rate switch configuration (`dn_switch_config_t`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -486,27 +500,29 @@ pub(crate) unsafe fn initialize(
         minor_revision: config.minor_revision,
         serial_number: config.serial_number,
     };
-    let mac_switch = match sw.mac_switch_mode {
-        DN_SWITCH_DEFAULT => MacSwitchMode::Hardware(config.mac_id),
-        DN_SWITCH_HARDWARE => MacSwitchMode::Hardware(sw.mac_switch_value),
-        DN_SWITCH_SOFTWARE => MacSwitchMode::Software {
-            switch_value: sw.mac_switch_value,
-        },
-        _ => return DN_INVALID,
-    };
-    let baud_switch = match sw.baud_switch_mode {
-        DN_SWITCH_DEFAULT => BaudSwitchMode::Hardware(config.baud_rate),
-        DN_SWITCH_HARDWARE => BaudSwitchMode::Hardware(sw.baud_switch_value),
-        DN_SWITCH_SOFTWARE => BaudSwitchMode::Software {
-            switch_value: sw.baud_switch_value,
-        },
-        _ => return DN_INVALID,
-    };
-    let dev_cfg = DeviceConfig::new(mac, identity)
+    let mut dev_cfg = DeviceConfig::new(mac, identity)
         .with_baud_rate(baud_rate)
         .with_mode(mode)
-        .with_cos_sample_period_ms(cos_period)
-        .with_switches(SwitchConfig::new(mac_switch, baud_switch));
+        .with_cos_sample_period_ms(cos_period);
+    if sw.mac_switch_mode != DN_SWITCH_DEFAULT || sw.baud_switch_mode != DN_SWITCH_DEFAULT {
+        let mac_switch = match sw.mac_switch_mode {
+            DN_SWITCH_DEFAULT => MacSwitchMode::Hardware(config.mac_id),
+            DN_SWITCH_HARDWARE => MacSwitchMode::Hardware(sw.mac_switch_value),
+            DN_SWITCH_SOFTWARE => MacSwitchMode::Software {
+                switch_value: sw.mac_switch_value,
+            },
+            _ => return DN_INVALID,
+        };
+        let baud_switch = match sw.baud_switch_mode {
+            DN_SWITCH_DEFAULT => BaudSwitchMode::Hardware(config.baud_rate),
+            DN_SWITCH_HARDWARE => BaudSwitchMode::Hardware(sw.baud_switch_value),
+            DN_SWITCH_SOFTWARE => BaudSwitchMode::Software {
+                switch_value: sw.baud_switch_value,
+            },
+            _ => return DN_INVALID,
+        };
+        dev_cfg = dev_cfg.with_switches(SwitchConfig::new(mac_switch, baud_switch));
+    }
     let slot = storage.cast::<DeviceSlot>();
     // SAFETY: `storage` is valid and aligned for `DeviceSlot`; projecting `&raw const` forms no reference.
     let tag = UnsafeCell::raw_get(unsafe { &raw const (*slot).state });
@@ -886,6 +902,43 @@ pub unsafe extern "C" fn dn_device_network_state(
                 NetworkState::Checking => DN_NET_CHECKING,
                 NetworkState::Online => DN_NET_ONLINE,
                 NetworkState::CommunicationFault => DN_NET_FAULT,
+            });
+            DN_OK
+        })
+    }
+}
+
+/// Queries aggregated Module/Network status indicator inputs (Vol. 3 Ed. 1.16 Ch. 9).
+///
+/// # Safety
+/// Output and live storage must be valid and disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_indicator_status(
+    storage: *mut DnDeviceStorage,
+    out: *mut DnIndicatorStatus,
+) -> i32 {
+    if !valid(out) {
+        return DN_INVALID;
+    }
+    // SAFETY: Caller upholds the live, serialized `storage` and writable, disjoint `out` contract.
+    unsafe {
+        run(storage, |dev| {
+            let st = dev.indicator_status();
+            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
+            out.write(DnIndicatorStatus {
+                net_state: match st.net_state {
+                    NetworkState::AwaitingIdentity => DN_NET_AWAITING_IDENTITY,
+                    NetworkState::Checking => DN_NET_CHECKING,
+                    NetworkState::Online => DN_NET_ONLINE,
+                    NetworkState::CommunicationFault => DN_NET_FAULT,
+                },
+                has_established_conn: st.has_established_conn,
+                has_io_timed_out: st.has_io_timed_out,
+                mod_minor_recoverable: st.mod_minor_recoverable,
+                mod_major_recoverable: st.mod_major_recoverable,
+                mod_unrecoverable: st.mod_unrecoverable,
+                mac_switch_mismatch: st.mac_switch_mismatch,
+                baud_switch_mismatch: st.baud_switch_mismatch,
             });
             DN_OK
         })
@@ -1687,30 +1740,44 @@ mod tests {
             );
         }
 
-        // 2. Hardware out-of-range switch faults immediately.
-        let fault_hw = DnSwitchConfig {
+        // 2. Hardware switch >= 64 (MAC) or >= 3 (Baud) normalizes cleanly into Software (PGM) mode.
+        let pgm_hw = DnSwitchConfig {
             mac_switch_mode: 1,
             baud_switch_mode: 1,
             mac_switch_value: 64,
-            baud_switch_value: 1,
+            baud_switch_value: 3,
         };
-        let fault_hw_cfg = DnDeviceConfig {
-            switches: fault_hw,
+        let pgm_hw_cfg = DnDeviceConfig {
+            switches: pgm_hw,
             ..base_cfg
         };
         // SAFETY: Stack-owned storage and config pointers are valid and disjoint.
         unsafe {
             assert_eq!(
-                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &fault_hw_cfg, 0x27),
+                dn_device_init(&mut storage, DEVICE_STORAGE_BYTES, &pgm_hw_cfg, 0x27),
                 DN_OK
             );
             let mut net_state = 0xff;
+            let mut ind = DnIndicatorStatus::default();
             assert_eq!(dn_device_network_state(&mut storage, &mut net_state), DN_OK);
-            assert_eq!(net_state, 3);
+            assert_eq!(net_state, DN_NET_CHECKING);
+            assert_eq!(
+                dn_device_indicator_status(&mut storage, ptr::null_mut()),
+                DN_INVALID
+            );
+            assert_eq!(dn_device_indicator_status(&mut storage, &mut ind), DN_OK);
+            assert_eq!(ind.net_state, DN_NET_CHECKING);
+            assert!(!ind.has_established_conn);
+            assert!(!ind.has_io_timed_out);
+            assert!(!ind.mod_minor_recoverable);
+            assert!(!ind.mod_major_recoverable);
+            assert!(!ind.mod_unrecoverable);
+            assert!(!ind.mac_switch_mismatch);
+            assert!(!ind.baud_switch_mismatch);
             assert_eq!(dn_device_deinit(&mut storage), DN_OK);
         }
 
-        // 3. Hardware switches + runtime update_hardware_switches + 0x03/1/4 reset-to-0.
+        // 3. Hardware switches + runtime update_hardware_switches + dial-back + Baud->PGM no-op + 0x03/1/4 reset-to-0.
         let hw_cfg = DnSwitchConfig {
             mac_switch_mode: 1,
             baud_switch_mode: 1,
@@ -1736,7 +1803,16 @@ mod tests {
             );
             assert_eq!((mac, baud, pending), (12, 1, 1));
 
-            // Out-of-range runtime switch reading is accepted and latches mismatch + 0x0200.
+            // Runtime Baud->PGM (3) does not raise baud_changed or mismatch; Attr 9 updates live.
+            assert_eq!(
+                dn_device_update_hardware_switches(&mut storage, 12, 3),
+                DN_OK
+            );
+            let mut ind = DnIndicatorStatus::default();
+            assert_eq!(dn_device_indicator_status(&mut storage, &mut ind), DN_OK);
+            assert!(!ind.baud_switch_mismatch && !ind.mod_minor_recoverable);
+
+            // Runtime MAC=70 (PGM, no live MAC mismatch) & Baud=2 (valid != 1 -> live baud mismatch + Bit 8 0x0100).
             assert_eq!(
                 dn_device_update_hardware_switches(&mut storage, 70, 2),
                 DN_OK
@@ -1785,10 +1861,31 @@ mod tests {
                 ),
                 DN_OK
             );
-            assert_eq!(u16::from_le_bytes([buf[0], buf[1]]) & 0x0200, 0x0200);
+            let id_word = u16::from_le_bytes([buf[0], buf[1]]);
+            assert_eq!(id_word & 0x0100, 0x0100);
+            assert_eq!(id_word & 0x0200, 0);
+            assert_eq!(id_word & 0xF00A, 0);
+            assert_eq!(dn_device_indicator_status(&mut storage, &mut ind), DN_OK);
+            assert!(!ind.mac_switch_mismatch);
+            assert!(ind.baud_switch_mismatch);
+            assert!(ind.mod_minor_recoverable);
 
-            // 0x03/1/4 SET resets bus_off_counter to 0 regardless of non-zero payload.
+            // Dial back to (12, 1) immediately clears Bit 8 and mismatch flags.
+            assert_eq!(
+                dn_device_update_hardware_switches(&mut storage, 12, 1),
+                DN_OK
+            );
+            assert_eq!(dn_device_indicator_status(&mut storage, &mut ind), DN_OK);
+            assert!(!ind.mac_switch_mismatch && !ind.baud_switch_mismatch);
+            assert!(!ind.mod_minor_recoverable);
+
+            // 0x03/1/4 SET resets bus_off_counter to 0 regardless of non-zero payload;
+            // Bus-Off (CommunicationFault) must NOT set mod_major_recoverable!
             assert_eq!(dn_device_bus_off(&mut storage), DN_OK);
+            assert_eq!(dn_device_indicator_status(&mut storage, &mut ind), DN_OK);
+            assert_eq!(ind.net_state, DN_NET_FAULT);
+            assert!(!ind.mod_major_recoverable);
+            assert!(!ind.has_established_conn && !ind.has_io_timed_out);
             let req_bo_get = DnRequest {
                 class_id: 3,
                 instance_id: 1,
@@ -2618,7 +2715,8 @@ mod tests {
 
         // Verify -DP-6000-test suffix is baked into dn_stack_version().
         let ver_ptr = dn_stack_version();
-        let ver_bytes = unsafe { slice::from_raw_parts(ver_ptr.cast::<u8>(), dn_stack_version_len()) };
+        let ver_bytes =
+            unsafe { slice::from_raw_parts(ver_ptr.cast::<u8>(), dn_stack_version_len()) };
         let ver_str = core::str::from_utf8(ver_bytes).unwrap();
         assert!(ver_str.contains("0.1.0-DP-6000-test"), "ver={ver_str}");
 
@@ -2739,14 +2837,24 @@ mod tests {
             );
             assert_eq!(written, 32);
             assert_eq!(f32::from_le_bytes([out[0], out[1], out[2], out[3]]), 1.0);
-            assert_eq!(f32::from_le_bytes([out[28], out[29], out[30], out[31]]), 8.0);
+            assert_eq!(
+                f32::from_le_bytes([out[28], out[29], out[30], out[31]]),
+                8.0
+            );
 
             assert_eq!(
                 dn_device_select_predefined(&mut storage, 0x02, 0x64, 0x65),
                 DN_OK
             );
             assert_eq!(
-                dn_device_set_vendor_assemblies(&mut storage, ptr::null(), 0, None, None, ptr::null_mut()),
+                dn_device_set_vendor_assemblies(
+                    &mut storage,
+                    ptr::null(),
+                    0,
+                    None,
+                    None,
+                    ptr::null_mut()
+                ),
                 DN_OK
             );
             assert_eq!(dn_device_deinit(&mut storage), DN_OK);

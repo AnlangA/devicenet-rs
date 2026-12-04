@@ -17,11 +17,12 @@ pub use device::dn_emfc_init;
 pub use device::dn_mfc_init;
 #[cfg(feature = "device")]
 pub use device::{
-    DnDeviceConfig, DnDeviceStorage, DnProductCallbacks, DnSwitchConfig, dn_device_baud_rate,
-    dn_device_bind_storage, dn_device_bus_off, dn_device_deinit, dn_device_dispatch,
-    dn_device_init, dn_device_mac_id, dn_device_network_state, dn_device_next_deadline,
-    dn_device_notify_cos_dirty, dn_device_on_frame, dn_device_on_time, dn_device_pending_baud_rate,
-    dn_device_pending_tx, dn_device_predefined_capability, dn_device_reset, dn_device_select_ack,
+    DnDeviceConfig, DnDeviceStorage, DnIndicatorStatus, DnProductCallbacks, DnSwitchConfig,
+    dn_device_baud_rate, dn_device_bind_storage, dn_device_bus_off, dn_device_deinit,
+    dn_device_dispatch, dn_device_indicator_status, dn_device_init, dn_device_mac_id,
+    dn_device_network_state, dn_device_next_deadline, dn_device_notify_cos_dirty,
+    dn_device_on_frame, dn_device_on_time, dn_device_pending_baud_rate, dn_device_pending_tx,
+    dn_device_predefined_capability, dn_device_reset, dn_device_select_ack,
     dn_device_select_predefined, dn_device_set_cos_sample_period_ms, dn_device_set_product_info,
     dn_device_set_ucmm_body_formats, dn_device_take_retry_limit_reached, dn_device_tx_complete,
     dn_device_update_hardware_switches,
