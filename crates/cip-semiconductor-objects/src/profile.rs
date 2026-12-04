@@ -1,4 +1,9 @@
 //! Shared CIP Semiconductor Flow Controller profile (`0x04` Assembly + `0x30..=0x34` S-Series).
+//!
+//! Wraps a [`SemiconductorDevice`] inside [`FlowControllerProfile`] to implement
+//! `ObjectDictionary` and `RoutedDictionary`, unifying Assembly metadata/codecs,
+//! optional vendor assemblies (`100..=199`), S-series explicit dispatch, and active
+//! `INT`/`REAL` I/O mutual exclusion across MFC (`SENSORS = 1`) and EMFC (`SENSORS = 3`).
 
 use devicenet_core::protocol::{
     attr as core_attr, can_id, class_id as core_class, identity_status, service,
@@ -24,17 +29,24 @@ use crate::{
 /// Metadata describing a supported CIP Assembly (`0x04`) instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AssemblySpec {
+    /// CIP Assembly (`0x04`) instance ID.
     pub instance: u16,
+    /// Fixed payload length in bytes reported by Assembly attribute `4` (`Size`).
     pub size_bytes: usize,
+    /// `true` for consuming (output) assemblies; `false` for producing (input) assemblies.
     pub is_output: bool,
+    /// `true` for `REAL` (`0xCA`) assemblies; `false` for `INT` (`0xC3`) assemblies.
     pub is_real: bool,
 }
 
 /// Descriptor for an application-defined vendor-specific Assembly (`0x04`, `100..=199`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VendorAssemblySpec {
+    /// Vendor Assembly (`0x04`) instance ID in the range `100..=199`.
     pub instance: u16,
+    /// `true` for a consuming (output) assembly; `false` for a producing (input) assembly.
     pub is_output: bool,
+    /// Fixed non-zero wire image length in bytes (`1..=255`).
     pub byte_len: u8,
 }
 
@@ -90,6 +102,8 @@ pub struct FlowControllerProfile<D, const SENSORS: u16> {
 
 impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSORS> {
     /// Wraps `device` in a shared flow controller profile handler.
+    ///
+    /// Enforces at compile time that `SENSORS` is `1` (MFC) or `3` (EMFC).
     #[must_use]
     pub const fn new(device: D) -> Self {
         const {

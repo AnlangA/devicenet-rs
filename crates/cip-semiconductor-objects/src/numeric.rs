@@ -1,4 +1,8 @@
 //! Numeric representation (`INT` vs `REAL`) codecs, `Data_Type` caching, and I/O mutual exclusion.
+//!
+//! Manages per-instance S-series `Data_Type` (`0x31..=0x33` Attribute `3`) values via
+//! [`NumericState`], validates `(input, output)` assembly pairs with [`assembly_binding`],
+//! and provides little-endian `INT`/`REAL` scalar and Assembly (`0x04`) codecs.
 
 use core::fmt;
 
@@ -27,8 +31,10 @@ enum AttrOp {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DataType {
+    /// Signed 16-bit integer (`INT`, `0xC3`, 2 bytes little-endian).
     #[default]
     Int = 0xC3,
+    /// IEEE-754 single-precision float (`REAL`, `0xCA`, 4 bytes little-endian).
     Real = 0xCA,
 }
 
@@ -88,26 +94,37 @@ impl fmt::Display for DataType {
 /// Upstream pressure and temperature snapshot in `REAL` representation (EMFC Assembly 23).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RealUpstream {
+    /// Upstream gas pressure reading (`f32`) mapped to Sensor instance `2`.
     pub pressure: f32,
+    /// Upstream gas temperature reading (`f32`) mapped to Sensor instance `3`.
     pub temperature: f32,
 }
 
 /// Atomic `REAL` process snapshot returned by [`SemiconductorDevice::real_inputs`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RealInputs {
+    /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitmask.
     pub status: u8,
+    /// Mass-flow reading (`f32`) mapped to Sensor instance `1`.
     pub flow: f32,
+    /// Active controller setpoint (`f32`) mapped to Controller (`0x33/1/6`).
     pub setpoint: f32,
+    /// Valve position (`f32`) mapped to Actuator (`0x32/1/6`).
     pub valve: f32,
+    /// Active valve override mode mapped to Actuator (`0x32/1/5`).
     pub override_mode: ValveOverride,
+    /// Optional EMFC upstream pressure and temperature readings for Assembly `23` and Sensors `2`–`3`.
     pub upstream: Option<RealUpstream>,
 }
 
 /// Partial update to `REAL` controller/actuator outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RealOutputUpdate {
+    /// Optional `REAL` setpoint written via Controller (`0x33/1/6`) or Output Assembly `19`/`20`.
     pub setpoint: Option<f32>,
+    /// Optional valve override mode written via Actuator (`0x32/1/5`) or Output Assembly `20`.
     pub override_mode: Option<ValveOverride>,
+    /// Optional direct `REAL` valve command written via Actuator (`0x32/1/6`).
     pub valve: Option<f32>,
 }
 
@@ -166,8 +183,11 @@ pub fn encode_f32(value: f32, output: &mut [u8]) -> Result<usize, CipError> {
 /// Validated I/O assembly format and sizes for an active I/O connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AssemblyBinding {
+    /// Resolved numeric representation ([`DataType::Int`] or [`DataType::Real`]) for the pair.
     pub format: DataType,
+    /// Produced input assembly payload length in bytes (`0` when input is omitted).
     pub input_len: usize,
+    /// Consumed output assembly payload length in bytes (`0` when output is omitted).
     pub output_len: usize,
 }
 
@@ -466,8 +486,9 @@ impl NumericState {
 
     /// Returns the cached or optional-NV `DataType` for `(class, instance)`.
     ///
-    /// Defaults to [`DataType::Int`] (`0xC3`) if `!device.capabilities().real` or if the
-    /// device returns `AttributeNotSupported` / `ResourceUnavailable` for `Attr 3`.
+    /// Defaults to [`DataType::Int`] (`0xC3`) if [`DeviceCapabilities::supports_real`] is `false`
+    /// or if the device returns [`CipError::AttributeNotSupported`] or
+    /// [`CipError::ResourceUnavailable`] for attribute `3`.
     ///
     /// # Errors
     ///
@@ -551,11 +572,11 @@ impl NumericState {
 
     /// Computes the device-wide coherent numeric representation (`INT` vs `REAL`).
     ///
-    /// - Returns `DataType::Int` if `!device.capabilities().real`.
+    /// - Returns [`DataType::Int`] if [`DeviceCapabilities::supports_real`] is `false`.
     /// - Returns the active I/O format if an I/O connection is open.
     /// - Otherwise checks coherence across all active S-series instances (`0x31..=0x33`),
-    ///   returning `Real` if all active instances are `Real`, `Int` if all are `Int`, or
-    ///   falling back to `active_io_format.unwrap_or(DataType::Int)` if mixed.
+    ///   returning [`DataType::Real`] if all active instances are `Real`, [`DataType::Int`] if
+    ///   all are `Int`, or falling back to `active_io_format.unwrap_or(DataType::Int)` if mixed.
     ///
     /// # Errors
     ///

@@ -1,11 +1,88 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! CIP Semiconductor S-Series (`0x30`–`0x34`) objects and shared MFC/EMFC profile logic.
+//! CIP Semiconductor S-Series (`0x30`–`0x34`) objects and shared MFC/EMFC profile routing.
 //!
-//! Implements zero-heap, `#![no_std]` object routing, Assembly (`0x04`) codecs, `Data_Type`
-//! persistence, and INT/REAL mutual exclusion per CIP Vol. 1 Ed. 3.37 §§5A-5, 5A-35..5A-39,
-//! §6-29 (MFC `0x1A`), and §6-39 (EMFC `0x27`).
+//! Provides a zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]` implementation of the CIP
+//! Semiconductor Flow Controller profiles (CIP Vol. 1 Ed. 3.37 §5A-5, §5A-35..§5A-39,
+//! §6-29 MFC `0x1A`, and §6-39 EMFC `0x27`).
+//!
+//! # Object Model
+//!
+//! Implement [`SemiconductorDevice`] for your device hardware and wrap it in
+//! [`FlowControllerProfile`] to expose a complete `ObjectDictionary` covering:
+//!
+//! - **Assembly (`0x04`, §5A-5)**: standard `INT` (`2`, `6`, `7`, `8`, `21`) and `REAL`
+//!   (`14`, `18`, `19`, `20`, `23`) process assemblies, optional vendor assemblies
+//!   (`100..=199`), and active I/O `INT`/`REAL` mutual exclusion.
+//! - **S-Device Supervisor (`0x30`, §5A-35)**: lifecycle state machine, coherent
+//!   `Exception_Status`, optional extended exception details, and control/diagnostic services.
+//! - **S-Analog Sensor (`0x31`, §5A-36)**: mass-flow (`1`), pressure (`2`), and temperature (`3`)
+//!   instances, `Data_Type` persistence, zero/gain calibration, and gas calibration selection.
+//! - **S-Analog Actuator (`0x32`, §5A-37)**: optional valve position and [`ValveOverride`] control.
+//! - **S-Single-Stage Controller (`0x33`, §5A-38)**: flow setpoint and EMFC process variable access.
+//! - **S-Gas Calibration (`0x34`, §5A-39)**: optional multi-slot gas calibration records and
+//!   `Get_All_Instances` (`0x4B`).
+//!
+//! # Features
+//!
+//! - `host-codec`: enables scanner/host-side process assembly codecs
+//!   (`decode_int_input_assembly`, `encode_int_output_assembly`,
+//!   `decode_real_input_assembly`, and `encode_real_output_assembly`).
+//!
+//! # Examples
+//!
+//! ```
+//! # fn main() -> Result<(), devicenet_core::CipError> {
+//! use cip_semiconductor_objects::{
+//!     DeviceCapabilities, FlowControllerProfile, IntInputs, OutputUpdate, SemiconductorDevice,
+//! };
+//! use devicenet_core::{CipError, ObjectDictionary, ObjectPath, Request};
+//!
+//! struct SimpleMfc {
+//!     setpoint: i16,
+//! }
+//!
+//! impl SemiconductorDevice for SimpleMfc {
+//!     fn capabilities(&self) -> DeviceCapabilities {
+//!         DeviceCapabilities::mfc()
+//!     }
+//!
+//!     fn int_inputs(&self) -> IntInputs {
+//!         IntInputs {
+//!             flow: self.setpoint,
+//!             setpoint: self.setpoint,
+//!             ..IntInputs::default()
+//!         }
+//!     }
+//!
+//!     fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
+//!         if let Some(sp) = update.setpoint {
+//!             self.setpoint = sp;
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! let mut profile = FlowControllerProfile::<_, 1>::new(SimpleMfc { setpoint: 500 });
+//! let mut buf = [0u8; 8];
+//! let len = profile.dispatch(
+//!     Request {
+//!         service: 0x0E,
+//!         path: ObjectPath {
+//!             class: 0x04,
+//!             instance: 2,
+//!             attribute: Some(3),
+//!         },
+//!         data: &[],
+//!     },
+//!     &mut buf,
+//! )?;
+//! assert_eq!(&buf[..len], &[0x00, 0xF4, 0x01]);
+//! # Ok(())
+//! # }
+//! ```
 
 use core::fmt;
 
@@ -148,11 +225,16 @@ impl Default for DeviceCapabilities {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ValveOverride {
+    /// Normal closed-loop controller operation (`0`).
     #[default]
     Normal = 0,
+    /// Force valve closed / zero output (`1`).
     Closed = 1,
+    /// Force valve fully open / maximum output (`2`).
     Open = 2,
+    /// Freeze valve at its current position (`3`).
     Hold = 3,
+    /// Drive valve according to the actuator's configured `Safe_State` (`4`).
     Safe = 4,
 }
 
@@ -203,17 +285,24 @@ impl fmt::Display for ValveOverride {
 /// Upstream pressure and temperature snapshot in `INT` representation (EMFC Assembly 21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct IntUpstream {
+    /// Upstream gas pressure reading (`i16`) mapped to Sensor instance `2`.
     pub pressure: i16,
+    /// Upstream gas temperature reading (`i16`) mapped to Sensor instance `3`.
     pub temperature: i16,
 }
 
 /// Atomic baseline flow snapshot in `INT` representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FlowSnapshot {
+    /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitmask.
     pub status: u8,
+    /// Mass-flow reading (`i16`) mapped to Sensor instance `1`.
     pub flow: i16,
+    /// Active controller setpoint (`i16`) mapped to Controller (`0x33/1/6`).
     pub setpoint: i16,
+    /// Valve position (`i16`) mapped to Actuator (`0x32/1/6`).
     pub valve: i16,
+    /// Active valve override mode mapped to Actuator (`0x32/1/5`).
     pub override_mode: ValveOverride,
 }
 
@@ -226,7 +315,9 @@ impl AsRef<FlowSnapshot> for FlowSnapshot {
 /// Actuator-only snapshot helper in `INT` representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ActuatorSnapshot {
+    /// Valve position (`i16`) mapped to Actuator (`0x32/1/6`).
     pub valve: i16,
+    /// Active valve override mode mapped to Actuator (`0x32/1/5`).
     pub override_mode: ValveOverride,
 }
 
@@ -242,8 +333,11 @@ impl From<FlowSnapshot> for ActuatorSnapshot {
 /// Atomic EMFC snapshot in `INT` representation including upstream pressure and temperature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct EmfcSnapshot {
+    /// Baseline flow, status, setpoint, and actuator readings shared with MFC profiles.
     pub base: FlowSnapshot,
+    /// Upstream gas pressure reading (`i16`) mapped to Sensor instance `2`.
     pub pressure: i16,
+    /// Upstream gas temperature reading (`i16`) mapped to Sensor instance `3`.
     pub temperature: i16,
 }
 
@@ -290,11 +384,17 @@ impl<S: ProcessSample> From<S> for IntInputs {
 /// Complete `INT` process snapshot returned by [`SemiconductorDevice::int_inputs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct IntInputs {
+    /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitmask.
     pub status: u8,
+    /// Mass-flow reading (`i16`) mapped to Sensor instance `1`.
     pub flow: i16,
+    /// Active controller setpoint (`i16`) mapped to Controller (`0x33/1/6`).
     pub setpoint: i16,
+    /// Valve position (`i16`) mapped to Actuator (`0x32/1/6`).
     pub valve: i16,
+    /// Active valve override mode mapped to Actuator (`0x32/1/5`).
     pub override_mode: ValveOverride,
+    /// Optional EMFC upstream pressure and temperature readings for Assembly `21` and Sensors `2`–`3`.
     pub upstream: Option<IntUpstream>,
 }
 
@@ -315,8 +415,11 @@ impl IntInputs {
 /// Partial update to `INT` controller/actuator outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct OutputUpdate {
+    /// Optional `INT` setpoint written via Controller (`0x33/1/6`) or Output Assembly `7`/`8`.
     pub setpoint: Option<i16>,
+    /// Optional valve override mode written via Actuator (`0x32/1/5`) or Output Assembly `8`.
     pub override_mode: Option<ValveOverride>,
+    /// Optional direct `INT` valve command written via Actuator (`0x32/1/6`).
     pub valve: Option<i16>,
 }
 
@@ -324,7 +427,9 @@ pub struct OutputUpdate {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SensorCalibrationValue {
+    /// Signed 16-bit integer reference used when the sensor's `Data_Type` is [`DataType::Int`].
     Int(i16),
+    /// Finite IEEE-754 single-precision reference used when `Data_Type` is [`DataType::Real`].
     Real(f32),
 }
 
@@ -334,12 +439,16 @@ pub enum SensorCalibrationValue {
 pub enum SensorCalibrationCommand {
     /// `Zero_Adjust` (`0x4B`): optional target matching the sensor's `Data_Type`.
     ZeroAdjust {
+        /// 1-based S-Analog Sensor (`0x31`) instance ID.
         instance: u16,
+        /// Optional zero-point reference (`None` calibrates against the implicit zero reference).
         target: Option<SensorCalibrationValue>,
     },
     /// `Gain_Adjust` (`0x4C`): required target matching the sensor's `Data_Type`.
     GainAdjust {
+        /// 1-based S-Analog Sensor (`0x31`) instance ID.
         instance: u16,
+        /// Required gain reference value matching the sensor's active `Data_Type`.
         target: SensorCalibrationValue,
     },
 }
@@ -368,7 +477,7 @@ pub trait SemiconductorDevice {
     /// Returns a [`CipError`] if the application rejects the output update.
     fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError>;
 
-    /// Reads an atomic `REAL` process snapshot when `capabilities().real` is true.
+    /// Reads an atomic `REAL` process snapshot when [`DeviceCapabilities::supports_real`] is `true`.
     ///
     /// # Errors
     ///
@@ -477,15 +586,25 @@ pub trait SemiconductorDevice {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssemblyLayout {
+    /// Input Assembly `2` (`3` bytes, `INT`): `[status: u8, flow: i16]`.
     Input2,
+    /// Input Assembly `6` (`8` bytes, `INT`): `[status: u8, flow: i16, setpoint: i16, valve: i16, override: u8]`.
     Input6,
+    /// Input Assembly `14` (`5` bytes, `REAL`): `[status: u8, flow: f32]`.
     Input14,
+    /// Input Assembly `18` (`14` bytes, `REAL`): `[status: u8, flow: f32, setpoint: f32, valve: f32, override: u8]`.
     Input18,
+    /// EMFC Input Assembly `21` (`7` bytes, `INT`): `[status: u8, flow: i16, pressure: i16, temperature: i16]`.
     Input21,
+    /// EMFC Input Assembly `23` (`13` bytes, `REAL`): `[status: u8, flow: f32, pressure: f32, temperature: f32]`.
     Input23,
+    /// Output Assembly `7` (`2` bytes, `INT`): `[setpoint: i16]`.
     Output7,
+    /// Output Assembly `8` (`3` bytes, `INT`): `[override: u8, setpoint: i16]`.
     Output8,
+    /// Output Assembly `19` (`4` bytes, `REAL`): `[setpoint: f32]`.
     Output19,
+    /// Output Assembly `20` (`5` bytes, `REAL`): `[override: u8, setpoint: f32]`.
     Output20,
 }
 

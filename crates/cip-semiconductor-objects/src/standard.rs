@@ -1,4 +1,9 @@
 //! CIP Semiconductor S-Series (`0x30..=0x34`) standard object routing, codecs, and helpers.
+//!
+//! Implements Class `0` attributes, S-Device Supervisor (`0x30`) state transitions and
+//! exception detail encoding, S-Analog Sensor (`0x31`) calibration and gas-slot validation,
+//! S-Analog Actuator (`0x32`) / Controller (`0x33`) guards, and S-Gas Calibration (`0x34`)
+//! multi-instance helpers per CIP Vol. 1 Ed. 3.37 §5A-35..§5A-39.
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -45,7 +50,9 @@ const ATTR_SUPERVISOR_WARNING_ENABLE: u16 = attr::supervisor::WARNING_ENABLE;
 /// Device profile shortcut for MFC (`1` sensor) vs EMFC (`3` sensors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProfileKind {
+    /// Mass Flow Controller profile (`0x1A`, CIP Vol. 1 §6-29) with `1` sensor instance.
     Mfc,
+    /// Enhanced Mass Flow Controller profile (`0x27`, CIP Vol. 1 §6-39) with `3` sensor instances.
     Emfc,
 }
 
@@ -68,6 +75,8 @@ pub struct ShortText {
 }
 
 impl ShortText {
+    /// Maximum UTF-8 byte length (`64`) stored in a [`ShortText`].
+    ///
     /// cbindgen:ignore
     pub const MAX_LEN: usize = 64;
 
@@ -210,8 +219,11 @@ impl FromStr for ShortText {
 /// - EMFC (`sensors >= 3`): `[2, c0, c1, 2, d0, d1, 1, m0]` (`8` bytes)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ExceptionDetail {
+    /// Two-byte common exception bitmask (`[byte0, byte1]`, CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
     pub common: [u8; 2],
+    /// Profile-specific device exception bitmask (`[byte0, byte1]`; MFC encodes `device[0]` only).
     pub device: [u8; 2],
+    /// Single-byte manufacturer-specific exception bitmask.
     pub manufacturer: u8,
 }
 
@@ -416,15 +428,25 @@ impl TryFrom<&[u8]> for StandardBytes {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum StandardValue {
+    /// CIP `BOOL` (`1` byte: `0x00` = `false`, `0x01` = `true`).
     Bool(bool),
+    /// CIP `USINT` / `BYTE` (unsigned 8-bit integer, `1` byte).
     Usint(u8),
+    /// CIP `UINT` / `ENGUNIT` (unsigned 16-bit little-endian integer, `2` bytes).
     Uint(u16),
+    /// CIP `UDINT` (unsigned 32-bit little-endian integer, `4` bytes).
     Udint(u32),
+    /// CIP `INT` (signed 16-bit little-endian integer, `2` bytes).
     Int(i16),
+    /// CIP `DINT` (signed 32-bit little-endian integer, `4` bytes).
     Dint(i32),
+    /// CIP `REAL` (finite IEEE-754 single-precision little-endian float, `4` bytes).
     Real(f32),
+    /// CIP `SHORT_STRING` (`1`-byte length prefix + up to `64` UTF-8 bytes).
     ShortString(ShortText),
+    /// S-Device Supervisor `Exception_Detail_Alarm` / `Exception_Detail_Warning` (`7` or `8` bytes).
     ExceptionDetail(ExceptionDetail),
+    /// Pre-encoded raw CIP byte sequence (up to [`StandardBytes::MAX_LEN`] bytes).
     Bytes(StandardBytes),
 }
 
@@ -477,17 +499,29 @@ impl StandardValue {
 /// Zero-heap S-Gas Calibration (`0x34`) instance record for multi-instance devices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GasCalibrationSlot {
+    /// 1-based S-Gas Calibration (`0x34`) instance ID.
     pub instance: u16,
+    /// Attribute `3` (`Gas_Standard_Number`, `UINT`): SEMI E52 standard gas code.
     pub gas_standard_number: u16,
+    /// Attribute `4` (`Valid_Sensor_Instance`, `UINT`): S-Analog Sensor (`0x31`) instance bound to this slot.
     pub valid_sensor_instance: u16,
+    /// Attribute `5` (`Gas_Symbol`, `SHORT_STRING`): chemical formula or gas symbol (e.g. `"N2"`).
     pub gas_symbol: ShortText,
+    /// Optional Attribute `6` (`Full_Scale`) scalar flow magnitude (`REAL`).
     pub full_scale_amount: Option<f32>,
+    /// Attribute `6` (`Full_Scale`) CIP engineering unit code (`ENGUNIT`, default `0x1401` sccm).
     pub full_scale_units: u16,
+    /// Optional Attribute `7` (`Additional_Scaler`, `REAL`): user-writable gas scaling factor.
     pub additional_scaler: Option<f32>,
+    /// Optional Attribute `8` (`Calibration_Date`, `UINT`): read-only factory calibration date code.
     pub calibration_date: Option<u16>,
+    /// Optional Attribute `9` (`Calibration_Gas_Number`, `UINT`): read-only surrogate calibration gas ID.
     pub calibration_gas_number: Option<u16>,
+    /// Optional Attribute `10` (`Gas_Correction_Factor`, `REAL`): read-only relative gas conversion factor.
     pub gas_correction_factor: Option<f32>,
+    /// Optional Attribute `95` (`Calibration_Pressure`, `REAL`): reference pressure (`StdTp` subclass).
     pub calibration_pressure: Option<f32>,
+    /// Optional Attribute `96` (`Calibration_Temperature`, `REAL`): reference temperature (`StdTp` subclass).
     pub calibration_temperature: Option<f32>,
 }
 
@@ -717,12 +751,18 @@ pub fn write_gas_slot_attribute(
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SupervisorState {
+    /// Power-up or diagnostic self-test in progress (`1`).
     SelfTesting = 1,
+    /// Ready and idle; accepts configuration, setpoint writes, and `Start` (`2`).
     #[default]
     Idle = 2,
+    /// Recoverable self-test failure; outputs inhibited until `Recover` or `Reset` (`3`).
     SelfTestException = 3,
+    /// Active closed-loop execution; accepts setpoint writes, `Stop`, and `Abort` (`4`).
     Executing = 4,
+    /// Aborted state; outputs inhibited until `Recover` or `Reset` (`5`).
     Abort = 5,
+    /// Unrecoverable critical fault; rejects operational services and output writes (`6`).
     CriticalFault = 6,
 }
 
@@ -782,11 +822,17 @@ impl fmt::Display for SupervisorState {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupervisorCommand {
+    /// `Reset` (`0x05`): reset supervisor state machine to power-up self-test or idle.
     Reset,
+    /// `Start` (`0x06`): transition from [`SupervisorState::Idle`] to [`SupervisorState::Executing`].
     Start,
+    /// `Stop` (`0x07`): transition from [`SupervisorState::Executing`] to [`SupervisorState::Idle`].
     Stop,
+    /// `Abort` (`0x4B`): immediately abort execution and enter [`SupervisorState::Abort`].
     Abort,
+    /// `Perform_Diagnostics` (`0x4E`): run standard (`0`) or vendor (`128..=255`) diagnostic test ID.
     PerformDiagnostics(u8),
+    /// `Recover` (`0x4C`): recover from `Abort`, `SelfTesting`, or `SelfTestException` to `Idle`.
     Recover,
 }
 
@@ -794,8 +840,11 @@ pub enum SupervisorCommand {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupervisorEvent {
+    /// An explicit or predefined I/O connection was opened.
     IoOpened,
+    /// Fresh cyclic/poll I/O output data arrived from the scanner.
     IoDataReceived,
+    /// An active I/O connection closed or timed out.
     IoClosed,
 }
 

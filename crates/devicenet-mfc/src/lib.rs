@@ -1,11 +1,68 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! Mass Flow Controller (Device Type `0x1A` / `26`), CIP Volume 1 Ed. 3.37 §6-29.
+//! Mass Flow Controller (Device Type `0x1A` / `26`) profile for DeviceNet, CIP Vol. 1 §6-29.
 //!
-//! Thin profile wrapper over [`cip_semiconductor_objects::FlowControllerProfile`] with
-//! `SENSORS = 1`, `INT` Assemblies `{2, 6, 7, 8}`, and optional `REAL` Assemblies
-//! `{14, 18, 19, 20}`. Defaults are input Assembly `2` and output Assembly `7`.
+//! Thin, zero-heap, `#![no_std]` wrapper over [`FlowControllerProfile`] configured with
+//! `SENSORS = 1` (Flow sensor `0x31/1`), S-Device Supervisor (`0x30`), optional S-Analog
+//! Actuator (`0x32`), S-Single-Stage Controller (`0x33`), and optional S-Gas Calibration
+//! (`0x34`). Supports `INT` Assemblies `{2, 6, 7, 8}` and optional `REAL` Assemblies
+//! `{14, 18, 19, 20}`, defaulting to Poll input Assembly `2` and output Assembly `7`
+//! ([`DEFAULT_POLL`]).
+//!
+//! Enable the `host-codec` feature to re-export host-side Assembly encoders and decoders
+//! from `cip-semiconductor-objects`.
+//!
+//! # Examples
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use devicenet_core::CipError;
+//! use devicenet_mfc::{
+//!     DeviceCapabilities, IntInputs, Mfc, OutputUpdate, PollConfig, SemiconductorDevice,
+//! };
+//!
+//! struct App {
+//!     setpoint: i16,
+//! }
+//!
+//! impl SemiconductorDevice for App {
+//!     fn capabilities(&self) -> DeviceCapabilities {
+//!         DeviceCapabilities::mfc()
+//!     }
+//!     fn product_name(&self) -> &str {
+//!         "Demo MFC"
+//!     }
+//!     fn int_inputs(&self) -> IntInputs {
+//!         IntInputs {
+//!             flow: self.setpoint,
+//!             setpoint: self.setpoint,
+//!             ..IntInputs::default()
+//!         }
+//!     }
+//!     fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
+//!         if let Some(sp) = update.setpoint {
+//!             self.setpoint = sp;
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! let mfc = Mfc::new(App { setpoint: 500 });
+//! let poll = mfc.poll_config(2, 7)?;
+//! assert_eq!(
+//!     poll,
+//!     PollConfig {
+//!         input_instance: 2,
+//!         output_instance: 7,
+//!         input_size: 3,
+//!         output_size: 2,
+//!     }
+//! );
+//! # Ok(())
+//! # }
+//! ```
 
 use core::mem::MaybeUninit;
 
@@ -64,6 +121,7 @@ pub const SENSOR_COUNT: u16 = 1;
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MfcSensorInstance {
+    /// Primary mass flow sensor (Instance `1`).
     Flow = 1,
 }
 
@@ -71,6 +129,7 @@ pub enum MfcSensorInstance {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MfcActuatorInstance {
+    /// Control valve actuator (Instance `1`).
     Valve = 1,
 }
 
@@ -78,6 +137,7 @@ pub enum MfcActuatorInstance {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MfcControllerInstance {
+    /// Mass flow closed-loop controller (Instance `1`).
     Flow = 1,
 }
 
@@ -85,25 +145,45 @@ pub enum MfcControllerInstance {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MfcAssembly {
+    /// Input Assembly `1`: Flow (`INT`, 2 bytes).
     InputFlow = 1,
+    /// Input Assembly `2` (default): Exception Status and Flow (`INT`, 3 bytes).
     InputStatusFlow = 2,
+    /// Input Assembly `3`: Exception Status, Flow, and Valve (`INT`, 5 bytes).
     InputStatusFlowValve = 3,
+    /// Input Assembly `4`: Exception Status, Flow, and Setpoint (`INT`, 5 bytes).
     InputStatusFlowSp = 4,
+    /// Input Assembly `5`: Exception Status, Flow, Setpoint, and Valve (`INT`, 7 bytes).
     InputStatusFlowSpValve = 5,
+    /// Input Assembly `6`: Exception Status, Flow, Setpoint, Valve, and Override (`INT`, 8 bytes).
     InputExtended = 6,
+    /// Output Assembly `7` (default): Setpoint (`INT`, 2 bytes).
     OutputSetpoint = 7,
+    /// Output Assembly `8`: Valve Override and Setpoint (`INT`, 3 bytes).
     OutputOverrideSetpoint = 8,
+    /// Input Assembly `9`: Exception Status only (1 byte).
     InputStatus = 9,
+    /// Input Assembly `10`: Exception Detail Alarm (8 bytes).
     InputExcAlarm = 10,
+    /// Input Assembly `11`: Exception Detail Warning (8 bytes).
     InputExcWarning = 11,
+    /// Input Assembly `12`: Exception Detail Alarm and Warning (15 bytes).
     InputExcAlarmWarning = 12,
+    /// Input Assembly `13`: Floating-point Flow (`REAL`, 4 bytes).
     InputRealFlow = 13,
+    /// Input Assembly `14`: Floating-point Exception Status and Flow (`REAL`, 5 bytes).
     InputRealStatusFlow = 14,
+    /// Input Assembly `15`: Floating-point Exception Status, Flow, and Valve (`REAL`, 9 bytes).
     InputRealStatusFlowValve = 15,
+    /// Input Assembly `16`: Floating-point Exception Status, Flow, and Setpoint (`REAL`, 9 bytes).
     InputRealStatusFlowSp = 16,
+    /// Input Assembly `17`: Floating-point Exception Status, Flow, Setpoint, and Valve (`REAL`, 13 bytes).
     InputRealStatusFlowSpValve = 17,
+    /// Input Assembly `18`: Floating-point Exception Status, Flow, Setpoint, Valve, and Override (`REAL`, 14 bytes).
     InputRealExtended = 18,
+    /// Output Assembly `19`: Floating-point Setpoint (`REAL`, 4 bytes).
     OutputRealSetpoint = 19,
+    /// Output Assembly `20`: Valve Override and floating-point Setpoint (`REAL`, 5 bytes).
     OutputRealOverrideSetpoint = 20,
 }
 
@@ -166,25 +246,45 @@ impl MfcAssembly {
 
 /// Standard MFC Assembly (`0x04`) fixed byte sizes (CIP Vol. 1 Ed. 3.37 §6-29.4 Table 6-29.7).
 pub mod assembly_size {
+    /// Byte length of [`MfcAssembly::InputFlow`](super::MfcAssembly::InputFlow) (`2`).
     pub const SIZE_INPUT_1: usize = 2;
+    /// Byte length of [`MfcAssembly::InputStatusFlow`](super::MfcAssembly::InputStatusFlow) (`3`).
     pub const SIZE_INPUT_2: usize = 3;
+    /// Byte length of [`MfcAssembly::InputStatusFlowValve`](super::MfcAssembly::InputStatusFlowValve) (`5`).
     pub const SIZE_INPUT_3: usize = 5;
+    /// Byte length of [`MfcAssembly::InputStatusFlowSp`](super::MfcAssembly::InputStatusFlowSp) (`5`).
     pub const SIZE_INPUT_4: usize = 5;
+    /// Byte length of [`MfcAssembly::InputStatusFlowSpValve`](super::MfcAssembly::InputStatusFlowSpValve) (`7`).
     pub const SIZE_INPUT_5: usize = 7;
+    /// Byte length of [`MfcAssembly::InputExtended`](super::MfcAssembly::InputExtended) (`8`).
     pub const SIZE_INPUT_6: usize = 8;
+    /// Byte length of [`MfcAssembly::OutputSetpoint`](super::MfcAssembly::OutputSetpoint) (`2`).
     pub const SIZE_OUTPUT_7: usize = 2;
+    /// Byte length of [`MfcAssembly::OutputOverrideSetpoint`](super::MfcAssembly::OutputOverrideSetpoint) (`3`).
     pub const SIZE_OUTPUT_8: usize = 3;
+    /// Byte length of [`MfcAssembly::InputStatus`](super::MfcAssembly::InputStatus) (`1`).
     pub const SIZE_INPUT_9: usize = 1;
+    /// Byte length of [`MfcAssembly::InputExcAlarm`](super::MfcAssembly::InputExcAlarm) (`8`).
     pub const SIZE_INPUT_10: usize = 8;
+    /// Byte length of [`MfcAssembly::InputExcWarning`](super::MfcAssembly::InputExcWarning) (`8`).
     pub const SIZE_INPUT_11: usize = 8;
+    /// Byte length of [`MfcAssembly::InputExcAlarmWarning`](super::MfcAssembly::InputExcAlarmWarning) (`15`).
     pub const SIZE_INPUT_12: usize = 15;
+    /// Byte length of [`MfcAssembly::InputRealFlow`](super::MfcAssembly::InputRealFlow) (`4`).
     pub const SIZE_INPUT_13: usize = 4;
+    /// Byte length of [`MfcAssembly::InputRealStatusFlow`](super::MfcAssembly::InputRealStatusFlow) (`5`).
     pub const SIZE_INPUT_14: usize = 5;
+    /// Byte length of [`MfcAssembly::InputRealStatusFlowValve`](super::MfcAssembly::InputRealStatusFlowValve) (`9`).
     pub const SIZE_INPUT_15: usize = 9;
+    /// Byte length of [`MfcAssembly::InputRealStatusFlowSp`](super::MfcAssembly::InputRealStatusFlowSp) (`9`).
     pub const SIZE_INPUT_16: usize = 9;
+    /// Byte length of [`MfcAssembly::InputRealStatusFlowSpValve`](super::MfcAssembly::InputRealStatusFlowSpValve) (`13`).
     pub const SIZE_INPUT_17: usize = 13;
+    /// Byte length of [`MfcAssembly::InputRealExtended`](super::MfcAssembly::InputRealExtended) (`14`).
     pub const SIZE_INPUT_18: usize = 14;
+    /// Byte length of [`MfcAssembly::OutputRealSetpoint`](super::MfcAssembly::OutputRealSetpoint) (`4`).
     pub const SIZE_OUTPUT_19: usize = 4;
+    /// Byte length of [`MfcAssembly::OutputRealOverrideSetpoint`](super::MfcAssembly::OutputRealOverrideSetpoint) (`5`).
     pub const SIZE_OUTPUT_20: usize = 5;
 }
 
@@ -215,11 +315,17 @@ const _: () = {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MfcDeviceExceptionBit {
+    /// Bit 0 (`0x01`): S-Analog Sensor reading not valid (Warning Detail only; always `0` in Alarm).
     ReadingValid = 0x01,
+    /// Bit 1 (`0x02`): S-Analog Sensor flow below low threshold.
     FlowLow = 0x02,
+    /// Bit 2 (`0x04`): S-Analog Sensor flow above high threshold.
     FlowHigh = 0x04,
+    /// Bit 3 (`0x08`): S-Single-Stage Controller flow control error band exceeded.
     FlowControl = 0x08,
+    /// Bit 4 (`0x10`): S-Analog Actuator valve position below low threshold.
     ValveLow = 0x10,
+    /// Bit 5 (`0x20`): S-Analog Actuator valve position above high threshold.
     ValveHigh = 0x20,
 }
 
@@ -234,7 +340,7 @@ pub const DEFAULT_POLL: PollConfig = PollConfig {
 };
 
 /// Mass Flow Controller (`DEVICE_TYPE = 0x1A`) object dictionary wrapper over
-/// [`FlowControllerProfile<A, 1>`].
+/// [`FlowControllerProfile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mfc<A> {
     profile: FlowControllerProfile<A, MFC_SENSOR_INSTANCES>,
@@ -253,12 +359,12 @@ impl<A: SemiconductorDevice> Mfc<A> {
         }
     }
 
-    /// Initializes an [`Mfc`] directly inside caller-owned `MaybeUninit` storage.
+    /// Initializes an [`Mfc`] directly inside caller-owned [`MaybeUninit`] storage.
     pub fn init_in_place(slot: &mut MaybeUninit<Self>, app: A) -> &mut Self {
         slot.write(Self::new(app))
     }
 
-    /// Wraps an already-constructed [`FlowControllerProfile<A, 1>`].
+    /// Wraps an already-constructed single-sensor [`FlowControllerProfile`].
     #[must_use]
     pub const fn from_profile(profile: FlowControllerProfile<A, 1>) -> Self {
         Self { profile }
@@ -310,7 +416,8 @@ impl<A: SemiconductorDevice> Mfc<A> {
     }
 
     /// Resolves and validates a Poll `(input, output)` assembly pair supported by this application.
-    /// `Device::select_poll` uses this layout before allocating the connection.
+    ///
+    /// [`Device::select_poll`] uses this layout before allocating the connection.
     ///
     /// # Errors
     ///
@@ -361,7 +468,7 @@ impl<A: SemiconductorDevice> Mfc<A> {
     }
 }
 
-/// Constructs an [`MfcDevice`] hosting an [`Mfc<A>`] object dictionary.
+/// Constructs an [`MfcDevice`] hosting an [`Mfc`] object dictionary.
 #[must_use]
 pub fn new_device<
     A: SemiconductorDevice,
@@ -375,7 +482,7 @@ pub fn new_device<
     Device::new(config, Mfc::new(app))
 }
 
-/// Initializes an [`MfcDevice`] directly in caller-owned `MaybeUninit` storage.
+/// Initializes an [`MfcDevice`] directly in caller-owned [`MaybeUninit`] storage.
 pub fn init_device_in_place<
     A: SemiconductorDevice,
     S: NonvolatileStore,

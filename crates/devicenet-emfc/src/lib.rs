@@ -1,13 +1,72 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! Enhanced Mass Flow Controller (EMFC), CIP Volume 1 Ed. 3.37 §6-39 (`Device Type = 0x27`).
+//! Enhanced Mass Flow Controller (Device Type `0x27` / `39`) profile for DeviceNet, CIP Vol. 1 §6-39.
 //!
-//! Thin, zero-duplication wrapper over [`FlowControllerProfile<A, 3>`] supporting the
-//! three EMFC S-Analog Sensor (`0x31/1..=3`) instances (flow, upstream pressure, upstream
-//! temperature), S-Device Supervisor (`0x30`), S-Analog Actuator (`0x32`), S-Single-Stage
-//! Controller (`0x33`), S-Gas Calibration (`0x34`), and INT/REAL Assemblies
-//! `{2, 6, 7, 8, 14, 18, 19, 20, 21, 23}`.
+//! Thin, zero-heap, `#![no_std]` wrapper over [`FlowControllerProfile`] configured with
+//! `SENSORS = 3` (`0x31/1` flow, `0x31/2` upstream pressure, `0x31/3` upstream temperature),
+//! S-Device Supervisor (`0x30`), S-Analog Actuator (`0x32`), S-Single-Stage Controller
+//! (`0x33`), and S-Gas Calibration (`0x34`). Supports `INT` Assemblies `{2, 6, 7, 8, 21}` and
+//! optional `REAL` Assemblies `{14, 18, 19, 20, 23}`, defaulting to Poll input Assembly `2`
+//! and output Assembly `7` ([`DEFAULT_POLL`]).
+//!
+//! Enable the `host-codec` feature to re-export host-side Assembly encoders and decoders
+//! from `cip-semiconductor-objects`.
+//!
+//! # Examples
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use devicenet_emfc::{
+//!     CipError, DeviceCapabilities, Emfc, IntInputs, IntUpstream, OutputUpdate, PollConfig,
+//!     SemiconductorDevice,
+//! };
+//!
+//! struct App {
+//!     setpoint: i16,
+//! }
+//!
+//! impl SemiconductorDevice for App {
+//!     fn capabilities(&self) -> DeviceCapabilities {
+//!         DeviceCapabilities::emfc()
+//!     }
+//!     fn product_name(&self) -> &str {
+//!         "Demo EMFC"
+//!     }
+//!     fn int_inputs(&self) -> IntInputs {
+//!         IntInputs {
+//!             flow: self.setpoint,
+//!             setpoint: self.setpoint,
+//!             upstream: Some(IntUpstream {
+//!                 pressure: 1000,
+//!                 temperature: 250,
+//!             }),
+//!             ..IntInputs::default()
+//!         }
+//!     }
+//!     fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
+//!         if let Some(sp) = update.setpoint {
+//!             self.setpoint = sp;
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! let emfc = Emfc::new(App { setpoint: 500 });
+//! let poll = emfc.poll_config(21, 7)?;
+//! assert_eq!(
+//!     poll,
+//!     PollConfig {
+//!         input_instance: 21,
+//!         output_instance: 7,
+//!         input_size: 7,
+//!         output_size: 2,
+//!     }
+//! );
+//! # Ok(())
+//! # }
+//! ```
 
 use core::mem::MaybeUninit;
 
@@ -71,8 +130,11 @@ pub const SENSOR_INSTANCES: u16 = 3;
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcSensorInstance {
+    /// Primary mass flow sensor (Instance `1`).
     Flow = 1,
+    /// Upstream gas pressure sensor (Instance `2`).
     Pressure = 2,
+    /// Upstream gas temperature sensor (Instance `3`).
     Temperature = 3,
 }
 
@@ -80,6 +142,7 @@ pub enum EmfcSensorInstance {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcActuatorInstance {
+    /// Control valve actuator (Instance `1`).
     Valve = 1,
 }
 
@@ -87,6 +150,7 @@ pub enum EmfcActuatorInstance {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcControllerInstance {
+    /// Mass flow closed-loop controller (Instance `1`).
     Flow = 1,
 }
 
@@ -97,27 +161,49 @@ pub enum EmfcControllerInstance {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcAssembly {
+    /// Input Assembly `1`: Flow (`INT`, 2 bytes).
     InputFlow = 1,
+    /// Input Assembly `2` (default): Exception Status and Flow (`INT`, 3 bytes).
     InputStatusFlow = 2,
+    /// Input Assembly `3`: Exception Status, Flow, and Valve (`INT`, 5 bytes).
     InputStatusFlowValve = 3,
+    /// Input Assembly `4`: Exception Status, Flow, and Setpoint (`INT`, 5 bytes).
     InputStatusFlowSp = 4,
+    /// Input Assembly `5`: Exception Status, Flow, Setpoint, and Valve (`INT`, 7 bytes).
     InputStatusFlowSpValve = 5,
+    /// Input Assembly `6`: Exception Status, Flow, Setpoint, Valve, and Override (`INT`, 8 bytes).
     InputExtended = 6,
+    /// Output Assembly `7` (default): Setpoint (`INT`, 2 bytes).
     OutputSetpoint = 7,
+    /// Output Assembly `8`: Valve Override and Setpoint (`INT`, 3 bytes).
     OutputOverrideSetpoint = 8,
+    /// Input Assembly `9`: Exception Status only (1 byte).
     InputStatus = 9,
+    /// Input Assembly `13`: Floating-point Flow (`REAL`, 4 bytes).
     InputRealFlow = 13,
+    /// Input Assembly `14`: Floating-point Exception Status and Flow (`REAL`, 5 bytes).
     InputRealStatusFlow = 14,
+    /// Input Assembly `15`: Floating-point Exception Status, Flow, and Valve (`REAL`, 9 bytes).
     InputRealStatusFlowValve = 15,
+    /// Input Assembly `16`: Floating-point Exception Status, Flow, and Setpoint (`REAL`, 9 bytes).
     InputRealStatusFlowSp = 16,
+    /// Input Assembly `17`: Floating-point Exception Status, Flow, Setpoint, and Valve (`REAL`, 13 bytes).
     InputRealStatusFlowSpValve = 17,
+    /// Input Assembly `18`: Floating-point Exception Status, Flow, Setpoint, Valve, and Override (`REAL`, 14 bytes).
     InputRealExtended = 18,
+    /// Output Assembly `19`: Floating-point Setpoint (`REAL`, 4 bytes).
     OutputRealSetpoint = 19,
+    /// Output Assembly `20`: Valve Override and floating-point Setpoint (`REAL`, 5 bytes).
     OutputRealOverrideSetpoint = 20,
+    /// Input Assembly `21`: Exception Status, Flow, Pressure, and Temperature (`INT`, 7 bytes).
     InputFlowPressureTemp = 21,
+    /// Input Assembly `22`: Exception Status, Flow, Valve, Pressure, and Temperature (`INT`, 9 bytes).
     InputFlowValvePressureTemp = 22,
+    /// Input Assembly `23`: Floating-point Exception Status, Flow, Pressure, and Temperature (`REAL`, 13 bytes).
     InputRealFlowPressureTemp = 23,
+    /// Input Assembly `24`: Floating-point Exception Status, Flow, Valve, Pressure, and Temperature (`REAL`, 17 bytes).
     InputRealFlowValvePressureTemp = 24,
+    /// Input Assembly `25`: Exception Detail Alarm and Warning (17 bytes).
     InputExcAlarmWarning = 25,
 }
 
@@ -184,27 +270,49 @@ impl EmfcAssembly {
 
 /// Standard EMFC Assembly (`0x04`) fixed byte sizes (CIP Vol. 1 Ed. 3.37 §6-39.8 Table 6-39.7).
 pub mod assembly_size {
+    /// Byte length of [`EmfcAssembly::InputFlow`](super::EmfcAssembly::InputFlow) (`2`).
     pub const SIZE_INPUT_1: usize = 2;
+    /// Byte length of [`EmfcAssembly::InputStatusFlow`](super::EmfcAssembly::InputStatusFlow) (`3`).
     pub const SIZE_INPUT_2: usize = 3;
+    /// Byte length of [`EmfcAssembly::InputStatusFlowValve`](super::EmfcAssembly::InputStatusFlowValve) (`5`).
     pub const SIZE_INPUT_3: usize = 5;
+    /// Byte length of [`EmfcAssembly::InputStatusFlowSp`](super::EmfcAssembly::InputStatusFlowSp) (`5`).
     pub const SIZE_INPUT_4: usize = 5;
+    /// Byte length of [`EmfcAssembly::InputStatusFlowSpValve`](super::EmfcAssembly::InputStatusFlowSpValve) (`7`).
     pub const SIZE_INPUT_5: usize = 7;
+    /// Byte length of [`EmfcAssembly::InputExtended`](super::EmfcAssembly::InputExtended) (`8`).
     pub const SIZE_INPUT_6: usize = 8;
+    /// Byte length of [`EmfcAssembly::OutputSetpoint`](super::EmfcAssembly::OutputSetpoint) (`2`).
     pub const SIZE_OUTPUT_7: usize = 2;
+    /// Byte length of [`EmfcAssembly::OutputOverrideSetpoint`](super::EmfcAssembly::OutputOverrideSetpoint) (`3`).
     pub const SIZE_OUTPUT_8: usize = 3;
+    /// Byte length of [`EmfcAssembly::InputStatus`](super::EmfcAssembly::InputStatus) (`1`).
     pub const SIZE_INPUT_9: usize = 1;
+    /// Byte length of [`EmfcAssembly::InputRealFlow`](super::EmfcAssembly::InputRealFlow) (`4`).
     pub const SIZE_INPUT_13: usize = 4;
+    /// Byte length of [`EmfcAssembly::InputRealStatusFlow`](super::EmfcAssembly::InputRealStatusFlow) (`5`).
     pub const SIZE_INPUT_14: usize = 5;
+    /// Byte length of [`EmfcAssembly::InputRealStatusFlowValve`](super::EmfcAssembly::InputRealStatusFlowValve) (`9`).
     pub const SIZE_INPUT_15: usize = 9;
+    /// Byte length of [`EmfcAssembly::InputRealStatusFlowSp`](super::EmfcAssembly::InputRealStatusFlowSp) (`9`).
     pub const SIZE_INPUT_16: usize = 9;
+    /// Byte length of [`EmfcAssembly::InputRealStatusFlowSpValve`](super::EmfcAssembly::InputRealStatusFlowSpValve) (`13`).
     pub const SIZE_INPUT_17: usize = 13;
+    /// Byte length of [`EmfcAssembly::InputRealExtended`](super::EmfcAssembly::InputRealExtended) (`14`).
     pub const SIZE_INPUT_18: usize = 14;
+    /// Byte length of [`EmfcAssembly::OutputRealSetpoint`](super::EmfcAssembly::OutputRealSetpoint) (`4`).
     pub const SIZE_OUTPUT_19: usize = 4;
+    /// Byte length of [`EmfcAssembly::OutputRealOverrideSetpoint`](super::EmfcAssembly::OutputRealOverrideSetpoint) (`5`).
     pub const SIZE_OUTPUT_20: usize = 5;
+    /// Byte length of [`EmfcAssembly::InputFlowPressureTemp`](super::EmfcAssembly::InputFlowPressureTemp) (`7`).
     pub const SIZE_INPUT_21: usize = 7;
+    /// Byte length of [`EmfcAssembly::InputFlowValvePressureTemp`](super::EmfcAssembly::InputFlowValvePressureTemp) (`9`).
     pub const SIZE_INPUT_22: usize = 9;
+    /// Byte length of [`EmfcAssembly::InputRealFlowPressureTemp`](super::EmfcAssembly::InputRealFlowPressureTemp) (`13`).
     pub const SIZE_INPUT_23: usize = 13;
+    /// Byte length of [`EmfcAssembly::InputRealFlowValvePressureTemp`](super::EmfcAssembly::InputRealFlowValvePressureTemp) (`17`).
     pub const SIZE_INPUT_24: usize = 17;
+    /// Byte length of [`EmfcAssembly::InputExcAlarmWarning`](super::EmfcAssembly::InputExcAlarmWarning) (`17`).
     pub const SIZE_INPUT_25: usize = 17;
 }
 
@@ -237,11 +345,17 @@ const _: () = {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcDeviceException0Bit {
+    /// Bit 0 (`0x01`): Flow sensor (`0x31/1`) reading not valid (Warning Detail only; always `0` in Alarm).
     FlowNotReadingValid = 0x01,
+    /// Bit 1 (`0x02`): Flow sensor (`0x31/1`) reading below low threshold.
     FlowLow = 0x02,
+    /// Bit 2 (`0x04`): Flow sensor (`0x31/1`) reading above high threshold.
     FlowHigh = 0x04,
+    /// Bit 3 (`0x08`): S-Single-Stage Controller (`0x33/1`) flow control error band exceeded.
     FlowControl = 0x08,
+    /// Bit 4 (`0x10`): Control valve actuator (`0x32/1`) below low threshold.
     ValveLow = 0x10,
+    /// Bit 5 (`0x20`): Control valve actuator (`0x32/1`) above high threshold.
     ValveHigh = 0x20,
 }
 
@@ -249,11 +363,17 @@ pub enum EmfcDeviceException0Bit {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EmfcDeviceException1Bit {
+    /// Bit 0 (`0x01`): Upstream pressure sensor (`0x31/2`) reading below low threshold.
     PressureLow = 0x01,
+    /// Bit 1 (`0x02`): Upstream pressure sensor (`0x31/2`) reading above high threshold.
     PressureHigh = 0x02,
+    /// Bit 2 (`0x04`): Upstream gas temperature sensor (`0x31/3`) reading below low threshold.
     TempLow = 0x04,
+    /// Bit 3 (`0x08`): Upstream gas temperature sensor (`0x31/3`) reading above high threshold.
     TempHigh = 0x08,
+    /// Bit 4 (`0x10`): Upstream pressure sensor (`0x31/2`) reading not valid (Warning Detail only; always `0` in Alarm).
     PressureNotReadingValid = 0x10,
+    /// Bit 5 (`0x20`): Upstream temperature sensor (`0x31/3`) reading not valid (Warning Detail only; always `0` in Alarm).
     TempNotReadingValid = 0x20,
 }
 
@@ -290,7 +410,7 @@ pub const fn identity(
 pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 255> =
     Device<Emfc<A>, S, EXP_CAP, IO_CAP>;
 
-/// Constructs an [`EmfcDevice`] hosting an [`Emfc<A>`] object dictionary.
+/// Constructs an [`EmfcDevice`] hosting an [`Emfc`] object dictionary.
 #[must_use]
 pub fn new_device<
     A: SemiconductorDevice,
@@ -304,7 +424,7 @@ pub fn new_device<
     Device::new(config, Emfc::new(app))
 }
 
-/// Initializes an [`EmfcDevice`] directly in caller-owned `MaybeUninit` storage without
+/// Initializes an [`EmfcDevice`] directly in caller-owned [`MaybeUninit`] storage without
 /// stack temporaries.
 pub fn init_device_in_place<
     A: SemiconductorDevice,
@@ -322,7 +442,7 @@ pub fn init_device_in_place<
 /// Enhanced Mass Flow Controller CIP profile dictionary (`0x04` + `0x30..=0x34`, `3` sensors).
 ///
 /// Delegates Assembly routing, Class `0` attributes, `Data_Type` persistence, and
-/// INT/REAL mutual exclusion to [`FlowControllerProfile<A, 3>`].
+/// INT/REAL mutual exclusion to [`FlowControllerProfile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Emfc<A> {
     profile: FlowControllerProfile<A, SENSOR_INSTANCES>,
@@ -337,12 +457,12 @@ impl<A: SemiconductorDevice> Emfc<A> {
         }
     }
 
-    /// Initializes an [`Emfc`] directly inside caller-owned `MaybeUninit` storage.
+    /// Initializes an [`Emfc`] directly inside caller-owned [`MaybeUninit`] storage.
     pub fn init_in_place(slot: &mut MaybeUninit<Self>, app: A) -> &mut Self {
         slot.write(Self::new(app))
     }
 
-    /// Wraps an already-constructed [`FlowControllerProfile<A, 3>`].
+    /// Wraps an already-constructed three-sensor [`FlowControllerProfile`].
     #[must_use]
     pub const fn from_profile(profile: FlowControllerProfile<A, SENSOR_INSTANCES>) -> Self {
         Self { profile }
