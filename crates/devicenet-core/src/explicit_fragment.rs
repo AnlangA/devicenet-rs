@@ -82,7 +82,11 @@ impl Transmission {
     }
 }
 
-/// One connected explicit port with compile-time sized message bodies, including the service byte.
+/// Acknowledged explicit fragmentation state machine for one connected port.
+///
+/// The const generic `N` sets the compile-time capacity in bytes for both
+/// reassembled requests and outgoing response bodies (including the CIP service
+/// byte). `N` must lie in `7..=65535`.
 #[derive(Debug)]
 pub struct ExplicitFragmentEngine<const N: usize> {
     input: [u8; N],
@@ -110,7 +114,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Creates an engine with a custom fragment acknowledgment timeout in milliseconds.
     ///
-    /// Compile-time fails if `N < 7` or `N > u16::MAX`.
+    /// Fails to compile if `N < 7` or `N > u16::MAX`.
     #[must_use]
     pub const fn with_ack_timeout(ack_timeout_ms: u64) -> Self {
         const {
@@ -140,13 +144,16 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         self.received_activity = false;
     }
 
-    /// Includes multi-frame sends waiting for an ACK after their CAN TX completed.
+    /// Reports whether an outgoing response transfer is currently in progress.
+    ///
+    /// Remains `true` for multi-frame sends waiting for a peer ACK after CAN
+    /// transmission completes.
     #[must_use]
     pub fn transmitting(&self) -> bool {
         self.transmission.is_some()
     }
 
-    /// A first or middle fragment has been accepted and more request data is expected.
+    /// Reports whether a multi-frame request is mid-reassembly and awaiting more fragments.
     #[must_use]
     pub fn receiving(&self) -> bool {
         self.reception
@@ -203,14 +210,17 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         self.transmission.as_ref().and_then(|tx| tx.deadline)
     }
 
-    /// Takes the latched flag indicating whether the last [`Self::receive_fragment`] call
-    /// accepted protocol traffic that should refresh the connection watchdog.
+    /// Takes and clears the latched connection-activity flag from the last fragment call.
+    ///
+    /// Returns `true` when the latest [`Self::receive_fragment`] accepted valid
+    /// protocol traffic that should refresh the explicit connection watchdog.
     pub fn take_received_activity(&mut self) -> bool {
         core::mem::take(&mut self.received_activity)
     }
 
-    /// Returns `(route_header, fragment_control)` for the latest accepted fragment
-    /// on this port, enabling per-port duplicate final fragment tracking.
+    /// Returns `(route_header, fragment_control)` for the latest accepted fragment.
+    ///
+    /// Enables per-port duplicate final fragment detection by upper layers.
     #[must_use]
     pub fn last_rx_receipt(&self) -> Option<(u8, u8)> {
         self.reception.map(|rx| (rx.route.header, rx.control))
@@ -242,6 +252,10 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     }
 
     /// Starts sending the first `len` bytes of [`Self::response_buffer`] on `reply_id`.
+    ///
+    /// If `len` is zero or exceeds the compile-time buffer capacity `N`, the
+    /// engine substitutes a 3-byte `ReplyDataTooLarge` (`0x11`) error response
+    /// instead of indexing out of bounds.
     ///
     /// # Errors
     ///

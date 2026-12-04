@@ -65,7 +65,7 @@ impl fmt::Display for ClientError {
 
 impl core::error::Error for ClientError {}
 
-/// Completed operation response metadata returned by `Group2Client` and `UcmmClient`.
+/// Completed operation response metadata returned by [`crate::Group2Client`] and [`crate::UcmmClient`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ClientResponse {
     /// CIP reply service code (or `0` for Poll I/O responses).

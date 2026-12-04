@@ -6,18 +6,23 @@ use crate::{
 use core::error::Error;
 use core::fmt;
 
-/// A dictionary that can identify its operations without executing a request.
+/// Dictionary that declares which CIP operations it handles without executing them.
 pub trait RoutedDictionary: ObjectDictionary {
-    /// Match the class, instance, attribute and service, independently of data,
-    /// permissions and current object state. Declare standard access to a known
-    /// attribute even when that access is denied (e.g. Set on a read-only value).
+    /// Reports whether this dictionary owns the `(path, service)` operation.
+    ///
+    /// Matches class, instance, attribute, and service independently of payload,
+    /// access permissions, and current object state. Declare standard access to
+    /// a known attribute even when that access is denied (for example, `Set` on
+    /// a read-only attribute).
     fn declares(&self, path: ObjectPath, service: u8) -> bool {
         self.claims_extension(path, service)
     }
 }
 
-/// Supplies route metadata for an existing dictionary without changing it.
-/// A matcher only inspects the operation and must not run application callbacks.
+/// Wrapper that supplies route metadata for an existing [`ObjectDictionary`].
+///
+/// The matcher inspects only `(path, service)` and must not trigger application
+/// side effects.
 #[derive(Debug)]
 pub struct DeclaredDictionary<D, M> {
     /// Wrapped inner dictionary.
@@ -102,9 +107,12 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> RoutedDictionary
 {
 }
 
-/// Adds operations to a profile without replacing operations declared by it.
-/// The base handles undeclared requests so its precise CIP errors are preserved.
-/// Both dictionaries are owned inline. Composed dictionaries can be extended again.
+/// Composed dictionary that extends a base [`RoutedDictionary`] without overriding it.
+///
+/// Operations declared by `base` always take precedence, and `base` also handles
+/// undeclared requests so its precise [`CipError`] codes are preserved. Both
+/// dictionaries are stored inline and may be wrapped in another
+/// [`ExtendedDictionary`].
 #[derive(Debug)]
 pub struct ExtendedDictionary<Base, Extension> {
     /// Primary dictionary whose declared operations take precedence.
@@ -292,8 +300,46 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
 {
 }
 
-/// Static dispatch table, built by chaining `with` at initialization.
-/// Each class is stored inline, including its application state.
+/// Inline CIP dispatch table built by chaining [`StaticDictionary::with`] at startup.
+///
+/// Each registered [`CipClass`] is stored inline alongside its application state.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{
+///     CipClass, CipError, ObjectDictionary, ObjectPath, Request, StaticDictionary,
+/// };
+/// use devicenet_core::protocol::service;
+///
+/// struct VendorObject(u8);
+///
+/// impl CipClass for VendorObject {
+///     const CLASS_ID: u16 = 0x64;
+///
+///     fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+///         if req.path.instance != 1 {
+///             return Err(CipError::ObjectDoesNotExist);
+///         }
+///         let slot = out.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
+///         *slot = self.0;
+///         Ok(1)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut dict = StaticDictionary::new().with(VendorObject(0x2A))?;
+/// let req = Request {
+///     service: service::GET_ATTRIBUTE_SINGLE,
+///     path: ObjectPath { class: 0x64, instance: 1, attribute: Some(1) },
+///     data: &[],
+/// };
+/// let mut buf = [0u8; 4];
+/// let len = dict.dispatch(req, &mut buf)?;
+/// assert_eq!(&buf[..len], &[0x2A]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct StaticDictionary<Classes = ()> {
     classes: Classes,
@@ -314,8 +360,13 @@ impl Default for StaticDictionary {
 }
 
 /// Error returned by [`StaticDictionary::with`] when a CIP class ID is already registered.
+///
+/// Contains the colliding 16-bit CIP class ID.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct DuplicateClass(pub u16);
+pub struct DuplicateClass(
+    /// Duplicate CIP class identifier.
+    pub u16,
+);
 
 impl fmt::Display for DuplicateClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -325,10 +376,15 @@ impl fmt::Display for DuplicateClass {
 
 impl Error for DuplicateClass {}
 
-/// Implementations correspond to the nested class list owned by a dictionary.
+/// Type-level list of [`CipClass`] entries stored inline inside [`StaticDictionary`].
 pub trait ClassList {
+    /// Notifies all registered classes that a valid consumed I/O image was delivered.
     fn io_data_received(&mut self) {}
-    /// Validate both I/O endpoint IDs before committing the connection.
+    /// Validates both I/O assembly endpoint IDs across all registered classes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`CipError`] produced by any class rejecting the pairing.
     fn validate_io_assemblies(
         &self,
         _input: Option<u16>,
@@ -336,15 +392,30 @@ pub trait ClassList {
     ) -> Result<(), CipError> {
         Ok(())
     }
-    /// Sent once after the connection becomes established.
+    /// Notifies all registered classes once after an I/O connection becomes established.
     fn io_connection_opened(&mut self, _input: Option<u16>, _output: Option<u16>) {}
-    /// Sent once when the established connection is released or times out.
+    /// Notifies all registered classes once when an I/O connection closes or times out.
     fn io_connection_closed(&mut self, _input: Option<u16>, _output: Option<u16>) {}
 
+    /// Reports whether `class` is already present in this type-level list.
     fn contains(class: u16) -> bool;
+    /// Writes all registered CIP class IDs into `out` and returns the count written.
     fn class_ids(&self, out: &mut [u16]) -> usize;
+    /// Reports whether any registered class declares ownership of `(path, service)`.
     fn declares(&self, path: ObjectPath, service: u8) -> bool;
+    /// Routes a CIP request to the matching registered class.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::PathDestinationUnknown`] if no class matches, or
+    /// propagates any [`CipError`] returned by the target class.
     fn route(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError>;
+    /// Routes an explicit CIP request to the matching registered class.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExplicitError`] if no class matches or the target class rejects
+    /// the request.
     fn route_explicit(
         &mut self,
         request: Request<'_>,

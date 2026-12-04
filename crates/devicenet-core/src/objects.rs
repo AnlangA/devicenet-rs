@@ -1,4 +1,4 @@
-//! CIP object access and the Identity class (Vol. 1 Ed. 3.37 §5A-2).
+//! CIP object access helpers and the Identity class (`0x01`, CIP Vol. 1 Ed. 3.37 §5A-2).
 
 use crate::protocol::{attr, identity_status, service};
 use crate::{CipError, Request, ResetKind};
@@ -70,8 +70,10 @@ enum IdentityField {
 }
 
 impl Identity {
-    /// Parse a CIP Identity Reset (`0x05`) service request payload
-    /// (CIP Vol. 1 Ed. 3.37 §5A-2.4.1).
+    /// Parses a CIP Identity Reset (`0x05`) request payload (CIP Vol. 1 Ed. 3.37 §5A-2.4.1).
+    ///
+    /// An empty payload or `[0]` selects [`ResetKind::PowerCycle`]; `[1]` selects
+    /// [`ResetKind::RestoreDefaults`].
     ///
     /// # Errors
     ///
@@ -86,15 +88,17 @@ impl Identity {
         }
     }
 
-    /// Routes a decoded Identity class (0x01) read, including Get_Attributes_All.
-    /// The node supplies its current status word and product name (up to 32 bytes).
-    /// Rejects Reset (`0x05`) with `ServiceNotSupported` because this helper has
-    /// no reset side-effect channel; use [`Identity::dispatch_product`] when Reset is supported.
+    /// Routes a decoded Identity (`0x01`) read request, including `Get_Attributes_All`.
+    ///
+    /// The caller supplies the current `status` word and `name` (at most 32 bytes).
+    /// Rejects Reset (`0x05`) with [`CipError::ServiceNotSupported`] because this
+    /// helper has no reset side-effect channel; use [`Identity::dispatch_product`]
+    /// when Reset is supported.
     ///
     /// # Errors
     ///
     /// Returns [`CipError::ServiceNotSupported`] for Reset (`0x05`) or unsupported
-    /// services, or any CIP error produced by [`Identity::dispatch_product`].
+    /// services, or any [`CipError`] produced by [`Identity::dispatch_product`].
     pub fn dispatch(
         &self,
         request: Request<'_>,
@@ -112,10 +116,12 @@ impl Identity {
         Ok(len)
     }
 
-    /// Validate the operation before asking the application for live product data.
-    /// Supports Instance 0 attributes `1..=3`, Instance 1 `Get_Attributes_All` (`0x01`),
-    /// `Get_Attribute_Single` (`0x0E`, attributes `1..=7`), and `Reset` (`0x05`)
-    /// returning `Some(ResetKind)` for the caller to execute after replying.
+    /// Dispatches an Identity (`0x01`) request with lazy product status/name lookup and Reset handling.
+    ///
+    /// Validates the path and service before invoking `status` or `name`. Supports
+    /// Instance `0` class attributes `1..=3`, Instance `1` `Get_Attributes_All`
+    /// (`0x01`), `Get_Attribute_Single` (`0x0E`, attributes `1..=7`), and `Reset`
+    /// (`0x05`), returning `Some(ResetKind)` for the caller to execute after replying.
     ///
     /// # Errors
     ///

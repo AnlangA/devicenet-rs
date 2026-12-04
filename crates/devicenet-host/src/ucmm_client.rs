@@ -45,12 +45,12 @@ struct MgmtSuccess {
     data: [u8; 4],
 }
 
-/// Originator of one connection on an admitted link. Reserve a local Group 3
-/// source message ID (0..=4) per session. Serialize UCMM handshakes to a given
-/// peer and observe the source-ID reuse delay in Vol. 3 Ed. 1.16 §3-3.
-/// Supports both single-frame and fragmented explicit messages up to `EXP_CAP`
-/// bytes (including service byte). Consume each operation's result before
-/// submitting the next request.
+/// Dynamic UCMM explicit-connection client on an admitted DeviceNet link (Vol. 3 §2-7.2).
+///
+/// Reserve a local Group 3 source message ID (`0..=4`) per session, serialize UCMM
+/// handshakes to a given peer, and observe the source-ID reuse delay in Vol. 3 Ed. 1.16
+/// §3-3. Supports single-frame and fragmented explicit messages up to `EXP_CAP` bytes
+/// (including service byte); consume each operation's result before submitting the next.
 pub struct UcmmClient<const EXP_CAP: usize = 64> {
     local: MacId,
     remote: MacId,
@@ -93,7 +93,8 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
     }
 
     /// Open a dynamic explicit connection in the selected message group.
-    /// Group 2 obtains both identifiers from the responder; pass zero as its source ID.
+    ///
+    /// Group 2 obtains both identifiers from the responder; pass `0` as `source_id`.
     ///
     /// # Errors
     ///
@@ -204,9 +205,10 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         }
     }
 
-    /// Copy the response payload for Open, connected explicit requests, or Close
-    /// into `out`, returning response metadata. If `out` is too small, returns
-    /// `Err(ClientError::TooLarge)` without consuming the pending result.
+    /// Copy the completed Open, explicit, or Close response payload into `out`.
+    ///
+    /// If `out` is too small, returns `Err(ClientError::TooLarge)` without consuming the
+    /// pending result.
     ///
     /// # Errors
     ///

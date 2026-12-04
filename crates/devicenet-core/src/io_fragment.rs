@@ -7,8 +7,10 @@ use crate::{CanFrame, FrameError};
 
 const IO_FRAG_CHUNK_U16: u16 = 7;
 
-/// Reassembly state for one connection. The receive buffer must be the same
-/// buffer (limited to consumed_connection_size) throughout a transfer.
+/// Unacknowledged I/O fragment reassembly state for one connection (Vol. 3 §2-9.2).
+///
+/// The caller supplies the same receive buffer (sized to
+/// `consumed_connection_size`) across every frame of a series.
 #[derive(Debug, Default)]
 pub struct IoReassembly {
     used: u16,
@@ -30,8 +32,11 @@ impl IoReassembly {
         *self = Self::new();
     }
 
-    /// Returns data only upon a complete series. A new first fragment starts
-    /// a fresh series, even if the previous one was incomplete (table 2-9.3).
+    /// Feeds one I/O fragment frame into `buffer`, returning the complete image on the last fragment.
+    ///
+    /// A new first fragment starts a fresh series even if the previous series
+    /// was incomplete (DeviceNet Vol. 3 Ed. 1.16, Table 2-9.3). Out-of-sequence
+    /// or oversized fragments reset reassembly and return `None`.
     pub fn receive<'a>(&mut self, frame: &CanFrame, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
         let Some((&header, payload)) = frame.data().split_first() else {
             self.reset();
@@ -72,8 +77,31 @@ impl IoReassembly {
     }
 }
 
-/// Cursor over one frozen production. The caller retains each returned CAN
-/// frame until confirmed on the bus and supplies the same snapshot for all frames.
+/// Fragmentation cursor over one frozen I/O production snapshot (Vol. 3 §2-9.2).
+///
+/// The caller retains each returned [`CanFrame`] until transmitted on the bus
+/// and passes the same unchanged snapshot slice to every [`Self::next_frame`]
+/// call.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{FrameError, IoFragmenter, IoReassembly};
+///
+/// # fn main() -> Result<(), FrameError> {
+/// let payload = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+/// let mut tx = IoFragmenter::new();
+/// let mut rx = IoReassembly::new();
+/// let mut buf = [0u8; 16];
+/// let mut completed = None;
+///
+/// while let Some(frame) = tx.next_frame(0x3CA, &payload)? {
+///     completed = rx.receive(&frame, &mut buf);
+/// }
+/// assert_eq!(completed, Some(&payload[..]));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct IoFragmenter {
     offset: u16,
@@ -96,10 +124,11 @@ impl IoFragmenter {
         }
     }
 
-    /// Produces up to seven data bytes per frame (table 2-9.2). The single-
-    /// fragment marker is used even for an empty production on this connection.
+    /// Emits the next I/O fragment carrying up to seven bytes of `snapshot` (Table 2-9.2).
     ///
-    /// Returns `Ok(None)` once all fragments of the snapshot have been emitted.
+    /// Emits the single-fragment marker (`0x3F`) even for an empty production on
+    /// a fragmented connection, and returns `Ok(None)` once all fragments have
+    /// been produced.
     ///
     /// # Errors
     ///

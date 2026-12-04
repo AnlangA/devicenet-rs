@@ -3,19 +3,47 @@ use crate::{CipError, MacId, Request};
 
 const FORMAT_NIBBLE_MASK: u8 = 0x0F;
 
-/// Short explicit message body format (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
+/// Short explicit message body format selector (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
+///
+/// Selects the byte width of the Class ID and Instance ID fields in DeviceNet
+/// explicit message bodies.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CipError, MessageBodyFormat, ObjectPath, Request};
+/// use devicenet_core::protocol::service;
+///
+/// # fn main() -> Result<(), CipError> {
+/// let fmt = MessageBodyFormat::EightSixteen;
+/// let req = Request {
+///     service: service::GET_ATTRIBUTE_SINGLE,
+///     path: ObjectPath { class: 0x04, instance: 0x0102, attribute: Some(3) },
+///     data: &[],
+/// };
+/// let mut wire = [0u8; 8];
+/// let len = fmt.encode_request(req, &mut wire)?;
+/// assert_eq!(&wire[..len], &[0x0E, 0x04, 0x02, 0x01, 0x03]);
+/// assert_eq!(fmt.decode_path(&wire[1..len]), Some((0x04, 0x0102, &[0x03][..])));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum MessageBodyFormat {
+    /// 8-bit Class ID and 8-bit Instance ID (`0`).
     #[default]
     EightEight = 0,
+    /// 8-bit Class ID and 16-bit little-endian Instance ID (`1`).
     EightSixteen = 1,
+    /// 16-bit little-endian Class ID and 16-bit little-endian Instance ID (`2`).
     SixteenSixteen = 2,
+    /// 16-bit little-endian Class ID and 8-bit Instance ID (`3`).
     SixteenEight = 3,
 }
 
 impl MessageBodyFormat {
-    /// Decode the low nibble, ignoring the reserved high nibble (Vol. 3 §3-5.1.4).
+    /// Decodes the low nibble of `byte`, ignoring the reserved high nibble (Vol. 3 §3-5.1.4).
     #[must_use]
     pub const fn decode_nibble(byte: u8) -> Option<Self> {
         match byte & FORMAT_NIBBLE_MASK {
@@ -33,7 +61,7 @@ impl MessageBodyFormat {
         self as u8
     }
 
-    /// Encode the service byte, short explicit path, and service arguments into `out`.
+    /// Encodes the service byte, short explicit path, and service arguments into `out`.
     ///
     /// # Errors
     ///
@@ -80,15 +108,30 @@ impl MessageBodyFormat {
         Ok(end)
     }
 
-    /// Decode `(class, instance, rest)` from a short explicit request body after its service byte.
+    /// Decodes `(class, instance, rest)` from a short explicit body after its service byte.
     #[must_use]
     pub fn decode_path<'a>(&self, body: &'a [u8]) -> Option<(u16, u16, &'a [u8])> {
         decode_explicit_path(self.as_u8(), body)
     }
 }
 
-/// Encode a padded CIP logical EPATH (`Class`, `Instance`, optional `Attribute`)
-/// per CIP Vol. 1 Ed. 3.37 Appendix C §C-1.4.2.
+/// Encodes a padded CIP logical EPATH (`Class`, `Instance`, optional `Attribute`).
+///
+/// Follows CIP Vol. 1 Ed. 3.37 Appendix C §C-1.4.2, choosing 8-bit or 16-bit
+/// padded logical segments automatically for each component.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CipError, encode_padded_epath};
+///
+/// # fn main() -> Result<(), CipError> {
+/// let mut buf = [0u8; 12];
+/// let len = encode_padded_epath(0x04, 0x0007, Some(3), &mut buf)?;
+/// assert_eq!(&buf[..len], &[0x20, 0x04, 0x24, 0x07, 0x30, 0x03]);
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// # Errors
 ///
@@ -128,8 +171,9 @@ pub fn encode_padded_epath(
     Ok(len)
 }
 
-/// Decodes class and instance IDs from a short explicit request after its service byte.
-/// The format is the negotiated low nibble (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
+/// Decodes `(class, instance, rest)` from a short explicit body after its service byte.
+///
+/// `format` is the negotiated low-nibble code (`0..=3`, DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
 #[must_use]
 pub fn decode_explicit_path(format: u8, body: &[u8]) -> Option<(u16, u16, &[u8])> {
     match (format, body) {
@@ -162,12 +206,15 @@ pub fn decode_explicit_path(format: u8, body: &[u8]) -> Option<(u16, u16, &[u8])
     }
 }
 
-/// UCMM Open group selector (DeviceNet Vol. 3, tables 2-7.5 through 2-7.7).
+/// UCMM Open message group selector (DeviceNet Vol. 3, Tables 2-7.5 through 2-7.7).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum ExplicitGroup {
+    /// Message Group 1 (`0x000..=0x3FF`), selected by nibble `0`.
     One = 0,
+    /// Message Group 2 (`0x400..=0x5FF`), selected by nibble `1`.
     Two = 1,
+    /// Message Group 3 (`0x600..=0x7BF`), selected by nibble `3`.
     Three = 3,
 }
 
@@ -193,7 +240,9 @@ impl ExplicitGroup {
         }
     }
 
-    /// Group 2 always uses the server MAC; the other groups use the producer MAC.
+    /// Builds the 11-bit CAN identifier for this group, or `None` if `id` exceeds [`Self::max_id`].
+    ///
+    /// Group 2 embeds `server`; Groups 1 and 3 embed `producer`.
     #[must_use]
     pub const fn identifier(self, producer: MacId, server: MacId, id: u8) -> Option<u16> {
         if id > self.max_id() {

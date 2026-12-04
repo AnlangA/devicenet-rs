@@ -1,9 +1,54 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! Synchronous `DeviceNet` server. The application supplies its object dictionary and clock.
-//! Predefined explicit connections use 8/8 addresses. Dynamic UCMM connections
-//! can negotiate any of the four `DeviceNet` short message-body formats.
+//! Synchronous, zero-heap DeviceNet server implementing CIP core objects and transports.
+//!
+//! Applications supply an [`ObjectDictionary`], a monotonic millisecond clock via
+//! [`Node::on_time`], and an optional [`NonvolatileStore`]. Built-in CIP objects cover
+//! Identity (`0x01`), Message Router (`0x02`), DeviceNet (`0x03`), Connection (`0x05`),
+//! and (when `cos` or `cyclic` is enabled) Acknowledge Handler (`0x2B`) per DeviceNet
+//! Vol. 3 Ed. 1.16 §§2–5.
+//!
+//! Compile-time Cargo features select available transports (`group2-only`, `ucmm`) and
+//! predefined I/O modes (`poll`, `bit-strobe`, `multicast-poll`, `cos`, `cyclic`), while
+//! [`DeviceMode`] picks the per-instance network personality. Predefined explicit
+//! connections use 8/8 addresses; dynamic UCMM connections negotiate any of the four
+//! DeviceNet short message-body formats (Vol. 3 Table 2-7.4).
+//!
+//! # Examples
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use devicenet_core::{MacId, ObjectPath, Request, StaticDictionary};
+//! use devicenet_device::{Device, DeviceConfig, Identity};
+//!
+//! let identity = Identity {
+//!     vendor_id: 0x1234,
+//!     device_type: 0x1A,
+//!     product_code: 1,
+//!     major_revision: 1,
+//!     minor_revision: 0,
+//!     serial_number: 0x0001_0002,
+//! };
+//! let config = DeviceConfig::new(MacId::try_from(2)?, identity);
+//! let mut device: Device<_> = Device::new(config, StaticDictionary::new());
+//!
+//! let req = Request {
+//!     service: 0x0E,
+//!     path: ObjectPath {
+//!         class: 0x01,
+//!         instance: 1,
+//!         attribute: Some(1),
+//!     },
+//!     data: &[],
+//! };
+//! let mut out = [0u8; 8];
+//! let len = device.dispatch(req, &mut out)?;
+//! assert_eq!(&out[..len], &0x1234u16.to_le_bytes());
+//! # Ok(())
+//! # }
+//! ```
 
 mod capabilities;
 #[cfg(all(
@@ -125,7 +170,7 @@ pub enum DeviceMode {
 pub enum MacSwitchMode {
     /// Hardware switch reading (`0..=63` locks MAC and syncs to NV; `>= 64`, e.g. `64..=99`, enters PGM/Software mode).
     Hardware(u8),
-    /// Software-settable (PGM) mode; MAC loads from NV `(3,1,1)` or `DeviceConfig::mac`.
+    /// Software-settable (PGM) mode; MAC loads from NV `(3,1,1)` or [`DeviceConfig::mac`].
     Software {
         /// Raw value reported in `0x03/1/8` (`MACID_Switch_Value`).
         switch_value: u8,
@@ -137,7 +182,7 @@ pub enum MacSwitchMode {
 pub enum BaudSwitchMode {
     /// Hardware switch reading (`0..=2` locks baud and syncs to NV; `>= 3`, e.g. `3..=9`, enters PGM/Software mode).
     Hardware(u8),
-    /// Software-settable (PGM) mode; baud loads from NV `(3,1,2)` or `DeviceConfig::baud_rate`.
+    /// Software-settable (PGM) mode; baud loads from NV `(3,1,2)` or [`DeviceConfig::baud_rate`].
     Software {
         /// Raw value reported in `0x03/1/9` (`BaudRate_Switch_Value`).
         switch_value: u8,
@@ -335,7 +380,8 @@ enum TxSource {
 }
 
 /// Device-produced input and device-consumed output Assembly instances.
-/// Each direction uses its negotiated size to select raw or fragmented I/O.
+///
+/// Each direction uses its negotiated byte size to select raw (`<= 8` bytes) or fragmented I/O.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PollConfig {
     /// Assembly instance produced by this device (`0` when `input_size == 0`).
@@ -348,9 +394,10 @@ pub struct PollConfig {
     pub output_size: u8,
 }
 
-/// Resolves a produced/consumed Assembly pair supported by this dictionary.
-/// The mapping uses the same layouts as dispatch and does not sample or write
-/// process data. Unknown instances and reversed directions must be rejected.
+/// Resolves a produced/consumed Assembly pair supported by an object dictionary.
+///
+/// Implementations must match the same layouts as dispatch without sampling or writing
+/// process data, rejecting unknown instances and reversed directions.
 pub trait PollAssemblyMap: ObjectDictionary {
     /// Resolves and validates the Poll input/output Assembly pair.
     ///
@@ -604,9 +651,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         device
     }
 
-    /// Initializes a `Device` directly into caller-owned `MaybeUninit` storage
-    /// to avoid large stack temporaries on Cortex-M4 targets.
+    /// Initializes a [`Device`] directly inside caller-owned [`MaybeUninit`] storage.
     ///
+    /// Avoids large stack temporaries on resource-constrained targets such as Cortex-M.
     /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
     pub fn init_in_place(
         slot: &mut MaybeUninit<Self>,
@@ -677,13 +724,16 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 
     /// Activates optional nonvolatile attributes after loading their persisted values.
-    /// Must be called at most once before the node reaches `Online` or `CommunicationFault`.
+    ///
+    /// Must be called at most once before the node reaches [`NetworkState::Online`] or
+    /// [`NetworkState::CommunicationFault`].
     ///
     /// # Errors
     ///
     /// Returns [`CipError::ObjectStateConflict`] if storage is already bound or the device
-    /// is already `Online`/`CommunicationFault`, [`CipError::StoreOperationFailure`] if
-    /// persisted bytes are malformed, or any error propagated from [`NonvolatileStore::load`].
+    /// is already [`NetworkState::Online`] or [`NetworkState::CommunicationFault`],
+    /// [`CipError::StoreOperationFailure`] if persisted bytes are malformed, or any error
+    /// propagated from [`NonvolatileStore::load`].
     pub fn bind_storage(&mut self, mut store: S) -> Result<(), CipError> {
         if self.store.is_some()
             || matches!(
@@ -870,13 +920,15 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         &mut self.dictionary
     }
 
-    /// Selects the formats offered for new dynamic UCMM connections (Vol. 3 Table 2-7.4).
-    /// Bits 0–3 select 8/8, 8/16, 16/16 and 16/8. Default is bit 0.
+    /// Selects the short message-body formats offered for dynamic UCMM connections (Vol. 3 Table 2-7.4).
+    ///
+    /// Bits `0..=3` select 8/8, 8/16, 16/16, and 16/8 formats respectively; bit `0` is enabled by default.
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::ServiceNotSupported`] if this instance is not in [`DeviceMode::Ucmm`],
-    /// or a [`CipError`] from UCMM configuration if `mask` is invalid or a connection is open.
+    /// Returns [`CipError::ServiceNotSupported`] if this instance is not in UCMM mode
+    /// (`DeviceMode::Ucmm`, requires the `ucmm` feature), or a [`CipError`] from UCMM
+    /// configuration if `mask` is invalid or a dynamic connection is open.
     pub fn set_ucmm_body_formats(&mut self, mask: u8) -> Result<(), CipError> {
         #[cfg(feature = "ucmm")]
         if let Transport::Ucmm(u) = &mut self.transport {
@@ -1619,8 +1671,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.reply = None;
     }
 
-    /// Reports bus-off. Increments the saturating Bus-Off Counter (`0x03/1/4`).
-    /// With BOI enabled, an online port restarts duplicate MAC detection (Vol. 3 §2-3.1, §5-4).
+    /// Reports a CAN bus-off condition and increments the saturating Bus-Off Counter (`0x03/1/4`).
+    ///
+    /// With Bus-Off Interrupt (BOI) enabled, an online port restarts duplicate MAC ID detection
+    /// (Vol. 3 §2-3.1, §5-4).
     pub fn bus_off(&mut self) {
         self.bus_off_counter = self.bus_off_counter.saturating_add(1);
         let retry = self.state() == NetworkState::Online && self.restart_on_bus_off;
@@ -1640,7 +1694,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.apply_reset_state(ResetKind::PowerCycle);
     }
 
-    /// Resets the device according to `kind` (`PowerCycle` or `RestoreDefaults`).
+    /// Resets the device according to `kind` ([`ResetKind::PowerCycle`] or [`ResetKind::RestoreDefaults`]).
     ///
     /// For [`ResetKind::RestoreDefaults`], clears bound nonvolatile storage first and
     /// resets BOI before reinitializing volatile state.
@@ -1908,7 +1962,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
     }
 
-    /// Accepts a received frame, or returns [`ReceiveBusy`] before dispatching its service.
+    /// Accepts a received CAN frame, returning [`ReceiveBusy`] before dispatching its service.
+    ///
     /// Driver loopback of local transmissions must be filtered by the adapter.
     ///
     /// # Errors

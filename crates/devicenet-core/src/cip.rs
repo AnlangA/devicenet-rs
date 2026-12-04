@@ -12,8 +12,13 @@ pub enum IoDirection {
 }
 
 /// Error returned when converting an unrecognized byte into a [`ResetKind`].
+///
+/// Contains the rejected wire reset type byte.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct InvalidResetKind(pub u8);
+pub struct InvalidResetKind(
+    /// Rejected wire reset type byte.
+    pub u8,
+);
 
 impl fmt::Display for InvalidResetKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -23,8 +28,24 @@ impl fmt::Display for InvalidResetKind {
 
 impl Error for InvalidResetKind {}
 
-/// Class, instance and optional attribute after transport-specific decoding.
-/// Instance zero addresses the CIP class object.
+/// Decoded CIP object path targeting a class, instance, and optional attribute.
+///
+/// Instance `0` addresses the CIP class object itself rather than an instance.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::ObjectPath;
+/// use devicenet_core::protocol::{attr, class_id};
+///
+/// let path = ObjectPath {
+///     class: class_id::IDENTITY,
+///     instance: 1,
+///     attribute: Some(attr::identity::PRODUCT_NAME),
+/// };
+/// assert_eq!(path.class, 0x01);
+/// assert_eq!(path.attribute, Some(7));
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ObjectPath {
     /// CIP class identifier.
@@ -35,7 +56,38 @@ pub struct ObjectPath {
     pub attribute: Option<u16>,
 }
 
-/// Decoded CIP explicit service request passed to an object dictionary or class.
+/// Decoded CIP explicit service request passed to an [`ObjectDictionary`] or [`CipClass`].
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CipError, Identity, ObjectPath, Request};
+/// use devicenet_core::protocol::{attr, class_id, service};
+///
+/// # fn main() -> Result<(), CipError> {
+/// let id = Identity {
+///     vendor_id: 1,
+///     device_type: 0x1A,
+///     product_code: 2,
+///     major_revision: 1,
+///     minor_revision: 0,
+///     serial_number: 42,
+/// };
+/// let req = Request {
+///     service: service::GET_ATTRIBUTE_SINGLE,
+///     path: ObjectPath {
+///         class: class_id::IDENTITY,
+///         instance: 1,
+///         attribute: Some(attr::identity::REVISION),
+///     },
+///     data: &[],
+/// };
+/// let mut out = [0u8; 4];
+/// let n = id.dispatch(req, &mut out, 0, "MFC")?;
+/// assert_eq!(&out[..n], &[1, 0]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Request<'a> {
     /// CIP service code (`0x00..=0x7F`).
@@ -94,24 +146,43 @@ impl From<ResetKind> for u8 {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum CipError {
+    /// Connection-related service failed along the connection path (`0x01`).
     ConnectionFailure = 0x01,
+    /// Needed resources for the object to perform the service were unavailable (`0x02`).
     ResourceUnavailable = 0x02,
+    /// Path segment identifier or syntax was not understood (`0x04`).
     PathSegmentError = 0x04,
+    /// Path referenced an unknown object class, instance, or attribute (`0x05`).
     PathDestinationUnknown = 0x05,
+    /// Requested service is not implemented or defined for this class or instance (`0x08`).
     ServiceNotSupported = 0x08,
+    /// Invalid attribute data was detected (`0x09`).
     InvalidAttributeValue = 0x09,
+    /// Object is already in the mode or state requested by the service (`0x0B`).
     AlreadyInRequestedMode = 0x0b,
+    /// Object cannot perform the requested service in its current state (`0x0C`).
     ObjectStateConflict = 0x0c,
+    /// Request attempted to modify a non-modifiable attribute (`0x0E`).
     AttributeNotSettable = 0x0e,
+    /// Device's current mode or state prohibits executing the requested service (`0x10`).
     DeviceStateConflict = 0x10,
+    /// Response data exceeds the allocated reply buffer capacity (`0x11`).
     ReplyDataTooLarge = 0x11,
+    /// Request did not supply enough data to perform the specified operation (`0x13`).
     NotEnoughData = 0x13,
+    /// Attribute specified in the request is not supported (`0x14`).
     AttributeNotSupported = 0x14,
+    /// Request supplied more data than expected (`0x15`).
     TooMuchData = 0x15,
+    /// Specified object instance does not exist in the device (`0x16`).
     ObjectDoesNotExist = 0x16,
+    /// Non-volatile attribute storage failed before the service completed (`0x19`).
     StoreOperationFailure = 0x19,
+    /// Vendor-specific error occurred; see additional status for details (`0x1F`).
     VendorSpecificError = 0x1f,
+    /// Service request parameter did not meet specification requirements (`0x20`).
     InvalidParameter = 0x20,
+    /// Request attempted to read a non-readable attribute (`0x2C`).
     AttributeNotGettable = 0x2c,
 }
 
@@ -179,9 +250,11 @@ impl fmt::Display for CipError {
 
 impl Error for CipError {}
 
-/// Failure of an explicit service. A standard error retains the stack's
-/// object-specific mapping. A detailed error supplies both bytes of the
-/// DeviceNet response (Vol. 3 Ed. 1.16 §2-7.3.4).
+/// Failure of an explicit CIP service response (Vol. 3 Ed. 1.16 §2-7.3.4).
+///
+/// [`ExplicitError::Standard`] retains the stack's standard [`CipError`] mapping,
+/// while [`ExplicitError::Detailed`] supplies both the general and additional
+/// status bytes emitted in a DeviceNet `Error_Response` frame.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ExplicitError {
@@ -197,8 +270,11 @@ pub enum ExplicitError {
 }
 
 impl ExplicitError {
-    /// Construct a wire status, including a vendor or object-class-specific
-    /// general status (CIP Vol. 1 Ed. 3.37, Appendix B). Zero denotes success.
+    /// Constructs a detailed wire status from raw general and additional status bytes.
+    ///
+    /// Supports vendor- and object-class-specific general status codes
+    /// (CIP Vol. 1 Ed. 3.37, Appendix B). Returns `None` when `general == 0`,
+    /// which denotes success rather than an error.
     #[must_use]
     pub const fn from_codes(general: u8, additional: u8) -> Option<Self> {
         match core::num::NonZeroU8::new(general) {
@@ -279,16 +355,19 @@ impl From<CipError> for ExplicitError {
     }
 }
 
-/// Accepts decoded requests and writes response service data into the caller's
-/// buffer. Success returns the number of bytes written, including zero for an
-/// empty response. The caller discards the buffer on error.
+/// Application-supplied CIP object dictionary for explicit requests and I/O hooks.
+///
+/// Implementations accept decoded [`Request`] values and write response service
+/// data into the caller's buffer. Success returns the number of bytes written,
+/// including zero for an empty response; the caller discards the buffer on error.
 pub trait ObjectDictionary {
     /// Returns `true` if `Connection` (`0x05/2`) path attributes (`14`/`16`) may select assemblies.
     fn supports_io_path_config(&self) -> bool {
         false
     }
-    /// Resolves the byte length of an I/O assembly endpoint for the given [`IoDirection`]
-    /// when configuring `0x05/2/14..=16`.
+    /// Resolves the byte length of an I/O assembly endpoint for the given [`IoDirection`].
+    ///
+    /// Used when configuring `Connection` (`0x05/2`) path attributes `14..=16`.
     ///
     /// # Errors
     ///
@@ -301,7 +380,7 @@ pub trait ObjectDictionary {
     ) -> Result<usize, CipError> {
         Err(CipError::AttributeNotSettable)
     }
-    /// Validate both I/O endpoint IDs before committing the connection.
+    /// Validates both I/O assembly endpoint IDs before committing a connection.
     ///
     /// # Errors
     ///
@@ -314,36 +393,40 @@ pub trait ObjectDictionary {
     ) -> Result<(), CipError> {
         Ok(())
     }
-    /// A valid I/O image has been delivered to the application.
+    /// Notifies the application that a valid consumed I/O image was delivered.
     fn io_data_received(&mut self) {}
-    /// Sent once after the connection becomes established.
+    /// Notifies the application once after an I/O connection becomes established.
     fn io_connection_opened(&mut self, _input: Option<u16>, _output: Option<u16>) {}
-    /// Sent once when the established connection is released or times out.
+    /// Notifies the application once when an established I/O connection closes or times out.
     fn io_connection_closed(&mut self, _input: Option<u16>, _output: Option<u16>) {}
 
-    /// Short product description for the Identity object, at most 32 encoded bytes.
+    /// Returns the short product name for `Identity` (`0x01/1/7`), at most 32 bytes.
     fn product_name(&self) -> &str {
         "DeviceNet Device"
     }
 
-    /// Application-configured bit (2) and fault bits (8..11) for Identity.Status.
+    /// Returns the application-owned `Configured` (bit 2) and fault bits (`8..=11`) for `Identity.Status`.
     fn identity_status(&self) -> u16 {
         0
     }
 
-    /// Reset the application according to `kind` (`PowerCycle` retains NV parameters;
-    /// `RestoreDefaults` restores factory defaults).
+    /// Resets application state according to `kind`.
+    ///
+    /// [`ResetKind::PowerCycle`] retains non-volatile parameters;
+    /// [`ResetKind::RestoreDefaults`] restores factory defaults before resetting.
     fn reset_application(&mut self, _kind: ResetKind) {}
 
-    /// Write the unique CIP class IDs implemented by this dictionary into `out`
-    /// (up to `out.len()`), returning the number of IDs written (`<= out.len()`).
+    /// Writes unique CIP class IDs implemented by this dictionary into `out`.
+    ///
+    /// Returns the number of class IDs written (`<= out.len()`).
     fn class_ids(&self, _out: &mut [u16]) -> usize {
         0
     }
 
-    /// Claims an operation when adding to a generic device's built-in classes.
+    /// Reports whether this dictionary claims an operation extending built-in device classes.
+    ///
     /// Opaque dictionaries continue to receive requests for application classes.
-    /// Use `DeclaredDictionary` to attach a matcher to an existing dictionary.
+    /// Use [`crate::DeclaredDictionary`] to attach a matcher to an existing dictionary.
     fn claims_extension(&self, _path: ObjectPath, _service: u8) -> bool {
         false
     }
@@ -356,8 +439,10 @@ pub trait ObjectDictionary {
     /// payload, state, or output buffer capacity rejects the request.
     fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError>;
 
-    /// Explicit-message entry point. Override this to supply a detailed error
-    /// for an application service. Each request invokes one dispatch path.
+    /// Handles an explicit-message request with optional DeviceNet additional status.
+    ///
+    /// Override this to supply an [`ExplicitError::Detailed`] status for an
+    /// application service. Each request invokes one dispatch path.
     ///
     /// # Errors
     ///
@@ -372,13 +457,15 @@ pub trait ObjectDictionary {
     }
 }
 
-/// A statically identifiable object class. The class handles its own class
-/// object, instances, services and attributes (CIP Vol. 1 Ed. 3.37, Ch. 4).
+/// Statically identifiable CIP object class for inline dispatch (CIP Vol. 1 Ed. 3.37, Ch. 4).
+///
+/// The class handles its own class object (instance `0`), instances, services,
+/// and attributes.
 pub trait CipClass {
     /// CIP class identifier handled by this implementation.
     const CLASS_ID: u16;
 
-    /// Validate both I/O endpoint IDs before committing the connection.
+    /// Validates both I/O assembly endpoint IDs before committing a connection.
     ///
     /// # Errors
     ///
@@ -390,15 +477,17 @@ pub trait CipClass {
     ) -> Result<(), CipError> {
         Ok(())
     }
-    /// A valid I/O image has been delivered to the application.
+    /// Notifies the class that a valid consumed I/O image was delivered.
     fn io_data_received(&mut self) {}
-    /// Sent once after the connection becomes established.
+    /// Notifies the class once after an I/O connection becomes established.
     fn io_connection_opened(&mut self, _input: Option<u16>, _output: Option<u16>) {}
-    /// Sent once when the established connection is released or times out.
+    /// Notifies the class once when an established I/O connection closes or times out.
     fn io_connection_closed(&mut self, _input: Option<u16>, _output: Option<u16>) {}
 
-    /// A registered class owns the entire class by default. Narrow this to
-    /// individual operations when composing implementations of the same class.
+    /// Reports whether this class owns the operation at `path` for `service`.
+    ///
+    /// A registered class owns the entire class by default; narrow this to
+    /// individual operations when composing multiple implementations of the same class.
     fn declares(&self, path: ObjectPath, _service: u8) -> bool {
         path.class == Self::CLASS_ID
     }
@@ -410,7 +499,7 @@ pub trait CipClass {
     /// Returns a [`CipError`] when the request cannot be satisfied.
     fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError>;
 
-    /// The class may return its own general and additional status on the wire.
+    /// Handles an explicit-message request targeting this class with wire status detail.
     ///
     /// # Errors
     ///

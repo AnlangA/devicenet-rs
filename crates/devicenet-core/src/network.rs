@@ -10,9 +10,13 @@ const DUPLICATE_WAIT_MS: u64 = 1_000;
 /// Network access state visible to the driver or application.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NetworkState {
+    /// Offline until the local Vendor ID and Serial Number are supplied.
     AwaitingIdentity,
+    /// Performing the two-stage Duplicate MAC ID check before going online.
     Checking,
+    /// Duplicate MAC ID check succeeded; defending the local MAC ID on the bus.
     Online,
+    /// Duplicate MAC ID conflict or bus-off fault; held in reset until [`NetworkAccess::reset`].
     CommunicationFault,
 }
 
@@ -25,8 +29,33 @@ enum Access {
     Fault,
 }
 
-/// Duplicate MAC ID check and address defence for one network attachment.
-/// Keep the local CAN controller's transmit echo out of this receiver.
+/// Duplicate MAC ID check and online address defense for one network attachment.
+///
+/// Drivers must exclude the local CAN controller's transmit echo from frames
+/// passed to [`Self::receive_duplicate`] or [`Node::on_frame`].
+///
+/// # Examples
+///
+/// Complete the two 1 000 ms Duplicate MAC ID checks to bring a node online:
+///
+/// ```
+/// use devicenet_core::{InvalidMacId, MacId, NetworkAccess, NetworkState, TxOutcome};
+///
+/// # fn main() -> Result<(), InvalidMacId> {
+/// let mut access = NetworkAccess::new(MacId::try_from(10)?, Some((0x0005, 0x0102_0304)));
+/// assert_eq!(access.state(), NetworkState::Checking);
+/// assert!(access.pending_tx().is_some());
+///
+/// access.tx_result(TxOutcome::Sent);
+/// access.on_time(1_000);
+/// assert!(access.pending_tx().is_some());
+///
+/// access.tx_result(TxOutcome::Sent);
+/// access.on_time(2_000);
+/// assert_eq!(access.state(), NetworkState::Online);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct NetworkAccess {
     mac: MacId,
@@ -38,7 +67,7 @@ pub struct NetworkAccess {
 }
 
 impl NetworkAccess {
-    /// Construct an offline attachment for statically initialized driver state.
+    /// Constructs an offline attachment awaiting identity for static initialization.
     #[must_use]
     pub const fn awaiting_identity(mac: MacId) -> Self {
         Self {
@@ -51,8 +80,10 @@ impl NetworkAccess {
         }
     }
 
-    /// Identity is (vendor ID, serial number). A configured node immediately
-    /// queues its first check, with the timer starting at actual CAN completion.
+    /// Creates a network attachment with optional `(vendor_id, serial_number)` identity.
+    ///
+    /// When `identity` is `Some`, the first Duplicate MAC ID check frame is queued
+    /// immediately and the 1 000 ms wait timer begins upon CAN transmission completion.
     #[must_use]
     pub fn new(mac: MacId, identity: Option<(u16, u32)>) -> Self {
         let mut network = Self::awaiting_identity(mac);
@@ -62,8 +93,9 @@ impl NetworkAccess {
         network
     }
 
-    /// Install the local Identity values and restart admission. Retire any
-    /// driver-owned network transmission before replacing it with a new check.
+    /// Installs the local Vendor ID and Serial Number and restarts network admission.
+    ///
+    /// Retire any driver-owned transmit mailbox before replacing it with the new check.
     pub fn set_identity(&mut self, vendor: u16, serial: u32) {
         self.identity = Some((vendor, serial));
         self.reset();
@@ -92,7 +124,7 @@ impl NetworkAccess {
         self.generation
     }
 
-    /// Restart the network-access state machine after clearing the CAN mailbox.
+    /// Restarts the duplicate-MAC state machine and increments the TX generation token.
     pub fn reset(&mut self) {
         self.pending = None;
         self.generation = self.generation.wrapping_add(1);
@@ -103,7 +135,7 @@ impl NetworkAccess {
         }
     }
 
-    /// Uses the default bus-off behavior, Hold in Reset (Vol. 3 §2-3.1, §5-4).
+    /// Enters [`NetworkState::CommunicationFault`] using the default Hold-in-Reset bus-off action (Vol. 3 §2-3.1, §5-4).
     pub fn bus_off(&mut self) {
         self.access = Access::Fault;
         self.pending = None;

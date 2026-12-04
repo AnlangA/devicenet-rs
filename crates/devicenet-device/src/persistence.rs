@@ -1,8 +1,9 @@
 use devicenet_core::protocol::{attr, class_id};
 use devicenet_core::{CipError, ObjectPath};
 
-/// Synchronous, instance-local storage for nonvolatile CIP attributes. A missing
-/// key selects its factory default. A failed save must preserve the old value.
+/// Synchronous, instance-local storage for nonvolatile CIP attributes.
+///
+/// A missing key selects its factory default; a failed save must preserve the previous value.
 pub trait NonvolatileStore {
     /// Loads the persisted bytes for `key` into `out`, returning `Ok(None)` if unset.
     ///

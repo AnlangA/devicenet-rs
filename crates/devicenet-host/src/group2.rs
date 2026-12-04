@@ -63,11 +63,12 @@ enum ResultData {
     Poll(u16),
 }
 
-/// A single remote Group 2 Only server on an admitted link. One transaction
-/// may be outstanding; consume its result before starting the next one.
-/// Supports both single-frame and fragmented explicit messages up to `EXP_CAP`
-/// bytes (including service byte) and Poll I/O up to `IO_CAP` bytes.
-/// The caller schedules Polls according to the endpoint's expected packet rate.
+/// Predefined explicit and Poll client for one Group 2 Only server on an admitted link.
+///
+/// Only one transaction may be outstanding; consume its result before starting the next.
+/// Supports both single-frame and fragmented explicit messages up to `EXP_CAP` bytes
+/// (including service byte) and Poll I/O up to `IO_CAP` bytes. The caller schedules Polls
+/// according to the endpoint's expected packet rate.
 pub struct Group2Client<const EXP_CAP: usize = 64, const IO_CAP: usize = 255> {
     local: MacId,
     remote: MacId,
@@ -105,8 +106,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug for Group2Client<EXP_
 
 impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// Adopt an already established and owned explicit + Poll connection set.
-    /// The caller is responsible for completing address admission, allocation,
-    /// Poll EPR setup and draining any previous transactions on this link.
+    ///
+    /// The caller is responsible for completing address admission, allocation, Poll EPR
+    /// setup, and draining any previous transactions on this link.
     ///
     /// # Errors
     ///
@@ -152,8 +154,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     }
 
     /// Start an explicit + Poll allocation on the Group 2 unconnected port.
-    /// Precondition: the two UCMM **Open** attempts required by Vol. 3 Ed.
-    /// 1.16 §3-15.1 timed out; see [`crate::Group2Admission::take_result`].
+    ///
+    /// Precondition: the two UCMM **Open** attempts required by Vol. 3 Ed. 1.16 §3-15.1
+    /// timed out; see [`crate::Group2Admission::take_result`].
     ///
     /// # Errors
     ///
@@ -206,9 +209,10 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         self.format
     }
 
-    /// Configure negotiated Poll input/output byte sizes (Class `0x05` Instance `2`
-    /// Attributes `7` and `8`) so fragmented Poll (`> 8` bytes, including `0x3F`
-    /// empty-idle frames when `output_size > 8`) is framed per Vol. 3 §2-9.2.
+    /// Configure negotiated Poll input and output byte sizes (Class `0x05`, Instance `2`, Attrs `7`/`8`).
+    ///
+    /// Enables fragmented Poll framing (`> 8` bytes, including `0x3F` empty-idle frames when
+    /// `output_size > 8`) per Vol. 3 §2-9.2.
     ///
     /// # Errors
     ///
@@ -274,9 +278,10 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         }
     }
 
-    /// Copy the response payload for Allocate, Release, explicit requests, or
-    /// Poll into `out`, returning response metadata. If `out` is too small,
-    /// returns `Err(ClientError::TooLarge)` without consuming the pending result.
+    /// Copy the completed Allocate, Release, explicit, or Poll payload into `out`.
+    ///
+    /// If `out` is too small, returns `Err(ClientError::TooLarge)` without consuming the
+    /// pending result.
     ///
     /// # Errors
     ///
@@ -356,9 +361,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         }
     }
 
-    /// Send a connection-based explicit request in the negotiated DeviceNet
-    /// body format (§2-7.3.1), supporting both single-frame and fragmented
-    /// requests/responses up to `EXP_CAP` bytes.
+    /// Send a connected explicit request in the negotiated DeviceNet body format (Vol. 3 §2-7.3.1).
+    ///
+    /// Supports both single-frame and fragmented requests and responses up to `EXP_CAP` bytes.
     ///
     /// # Errors
     ///
@@ -421,7 +426,8 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         })
     }
 
-    /// Submit one output Assembly, or an idle command (empty), up to `IO_CAP` bytes.
+    /// Submit one Poll output Assembly, or an empty idle command, up to `IO_CAP` bytes.
+    ///
     /// Fragments automatically when `output.len() > 8` or `output_size > 8`.
     ///
     /// # Errors

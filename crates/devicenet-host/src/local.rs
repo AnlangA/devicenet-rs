@@ -1,5 +1,7 @@
-//! The scanner's own explicit-message endpoint. DeviceNet Vol. 3 Ed. 1.16
-//! §§2-7.2, 3-15.4.2, 3-16.1. This is addressed to the controller itself.
+//! Local UCMM explicit-message server addressed to the controller itself (Vol. 3 Ed. 1.16 §§2-7.2, 3-15.4.2, 3-16.1).
+//!
+//! Exposes the controller's Identity (`0x01`), Message Router (`0x02`), DeviceNet (`0x03`),
+//! and Connection (`0x05`) objects via [`LocalServer`].
 
 use core::fmt;
 pub use devicenet_core::Identity as LocalIdentity;
@@ -130,8 +132,10 @@ impl LocalServer {
     pub fn set_status(&mut self, status: u16) {
         self.status = status;
     }
-    /// Identity Reset triggers the enclosing scanner only after the success
-    /// response has left the CAN controller (Vol. 1 Ed. 3.37 §5A-2.4.1).
+    /// Take the latched Identity Reset trigger after the reply has left the CAN controller.
+    ///
+    /// Per CIP Vol. 1 Ed. 3.37 §5A-2.4.1, reset fires only after the success response is
+    /// confirmed transmitted.
     pub fn take_reset(&mut self) -> bool {
         core::mem::take(&mut self.reset_requested)
     }

@@ -1,12 +1,44 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! Fixed-capacity DeviceNet scanner on a link admitted by the application.
-//! [`HostPing`] uses Node Ping for inventory. [`Group2Admission`] implements
-//! the UCMM Open checks for a controller seeking ownership. After both Open
-//! attempts time out, [`Group2Client::allocate_prequalified`] requests the
-//! predefined explicit + Poll connections. Each transaction uses [`Node`]
-//! and a single driver-owned transmit mailbox.
+//! Fixed-capacity, zero-heap DeviceNet scanner and explicit/I/O client for controller nodes.
+//!
+//! Provides composable, event-driven state machines implementing [`Node`] for a single
+//! driver-owned CAN transmit mailbox (DeviceNet Vol. 3 Ed. 1.16 §§2-7, 3-5..3-16):
+//! - [`scanner::Scanner`]: multi-node scanner combining duplicate-MAC admission, automatic
+//!   UCMM vs. Group 2 Only discovery, predefined I/O scheduling, [`local::LocalServer`], and
+//!   [`Group2Proxy`].
+//! - [`HostPing`]: serialized UCMM Node Ping inventory prober.
+//! - [`Group2Admission`] and [`Group2Client`]: controller prequalification (Vol. 3 §3-15.1)
+//!   and predefined explicit + Poll sessions with automatic fragmentation.
+//! - [`UcmmClient`] and [`ExplicitExchange`]: dynamic UCMM explicit connections and
+//!   fragmented explicit transactions.
+//! - [`io::IoScanner`]: scheduler for Poll, Bit-Strobe, Multicast Poll, COS, and Cyclic I/O.
+//!
+//! # Examples
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use devicenet_core::{CanFrame, MacId, Node, TxOutcome};
+//! use devicenet_host::{HostPing, LinkState, ScanState};
+//!
+//! let local = MacId::try_from(1)?;
+//! let remote = MacId::try_from(4)?;
+//! let mut ping = HostPing::<4>::new(local);
+//! ping.add(remote)?;
+//! ping.set_link_state(LinkState::Online);
+//!
+//! if let Some(frame) = ping.pending_tx().copied() {
+//!     assert_eq!(frame.id(), 0x781);
+//!     ping.tx_result(TxOutcome::Sent);
+//! }
+//! let reply = CanFrame::new(0x744, &[1, 0x94, 0x20, 0x01])?;
+//! ping.on_frame(&reply)?;
+//! assert_eq!(ping.status(remote), Some(ScanState::UcmmResponded));
+//! # Ok(())
+//! # }
+//! ```
 
 use core::fmt;
 use devicenet_core::{CanFrame, MacId, Node, ReceiveBusy, TxOutcome};
@@ -147,10 +179,11 @@ impl<const N: usize> HostPing<N> {
         }
     }
 
-    /// Transition link admission state. Set [`LinkState::Online`] only after
-    /// the local network-access state machine admits this MAC ID (DeviceNet
-    /// Vol. 3 Ed. 1.16 §2-3). On bus-off, first withdraw driver-owned TX work,
-    /// then set [`LinkState::Offline`]. A new admission reprobes the list.
+    /// Transition the scanner's link admission state.
+    ///
+    /// Set [`LinkState::Online`] only after the local network-access state machine admits
+    /// this MAC ID (DeviceNet Vol. 3 Ed. 1.16 §2-3). On bus-off, first withdraw
+    /// driver-owned TX work, then set [`LinkState::Offline`]. A new admission reprobes the list.
     pub fn set_link_state(&mut self, state: LinkState) {
         let online = state == LinkState::Online;
         if self.online == online {

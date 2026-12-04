@@ -62,8 +62,10 @@ impl UcmmResponder {
         self.active.is_some()
     }
 
-    /// Select supported short body formats before opening a connection. Bits
-    /// 0–3 correspond to the four formats in DeviceNet Table 2-7.4.
+    /// Selects supported short explicit body formats before opening a connection.
+    ///
+    /// Bits `0..=3` of `mask` correspond to the four [`MessageBodyFormat`] codes
+    /// in DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4.
     ///
     /// # Errors
     ///
@@ -95,7 +97,7 @@ impl UcmmResponder {
             .is_some_and(|connection| connection.group == ExplicitGroup::Two)
     }
 
-    /// Create a device server supporting Groups 1, 2 and 3, with short format 0.
+    /// Creates a device UCMM responder supporting Groups 1, 2, and 3 with format `0` (`8/8`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -106,7 +108,7 @@ impl UcmmResponder {
         }
     }
 
-    /// Reserve Group 3 producer ID 4 for the scanner’s local explicit server.
+    /// Creates a scanner UCMM responder reserving Group 3 producer ID `4` for local explicit traffic.
     #[must_use]
     pub const fn for_scanner() -> Self {
         Self {
@@ -145,9 +147,11 @@ impl UcmmResponder {
             .and_then(|connection| connection.deadline)
     }
 
-    /// Process the service and payload following the unconnected message header.
-    /// The caller checks the incoming port, direction, destination and transmit
-    /// capacity. Returns success data or a [`ExplicitError`] carrying the wire status.
+    /// Processes a UCMM Open (`0x4B`) or Close (`0x4C`) management request payload.
+    ///
+    /// The caller validates the incoming CAN port, direction, destination MAC, and
+    /// transmit capacity before calling. On success, writes reply bytes into `out`
+    /// and returns the byte count written.
     ///
     /// # Errors
     ///
@@ -278,8 +282,11 @@ impl UcmmResponder {
         Ok(4)
     }
 
-    /// Match the CAN identifier and given request header, returning the response
-    /// port and header. A fragment transaction can recheck its saved route this way.
+    /// Matches a received frame and explicit header against the active dynamic connection.
+    ///
+    /// Returns `Some((reply_can_id, reply_header))` when `frame` and `header`
+    /// belong to the open connection, allowing fragmented transfers to recheck
+    /// their saved return route.
     #[must_use]
     pub fn connected_route(&self, local: MacId, frame: &CanFrame, header: u8) -> Option<(u16, u8)> {
         let connection = self.active.as_ref()?;
@@ -300,8 +307,9 @@ impl UcmmResponder {
         }
     }
 
-    /// Connection Object (Class 0x05) Instance 0 class attributes 1..=3 for a
-    /// standalone UCMM responder (CIP Vol. 1 Ed. 3.37 §3-4.2).
+    /// Handles Connection Object (`0x05`) Instance `0` class attributes `1..=3` (CIP Vol. 1 Ed. 3.37 §3-4.2).
+    ///
+    /// Intended for a standalone UCMM responder without a predefined connection set.
     ///
     /// # Errors
     ///

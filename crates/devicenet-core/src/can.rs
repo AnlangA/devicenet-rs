@@ -3,8 +3,13 @@ use core::error::Error;
 use core::fmt;
 
 /// Error returned when converting an out-of-range byte (`> 63`) into a [`MacId`].
+///
+/// Contains the rejected raw byte value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct InvalidMacId(pub u8);
+pub struct InvalidMacId(
+    /// Rejected raw byte value outside `0..=63`.
+    pub u8,
+);
 
 impl fmt::Display for InvalidMacId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -14,7 +19,21 @@ impl fmt::Display for InvalidMacId {
 
 impl Error for InvalidMacId {}
 
-/// A DeviceNet node address (Volume 3, Ed. 1.16, §1-4).
+/// Validated 6-bit DeviceNet node address (`0..=63`, Volume 3, Ed. 1.16, §1-4).
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{InvalidMacId, MacId};
+///
+/// # fn main() -> Result<(), InvalidMacId> {
+/// let mac = MacId::try_from(12)?;
+/// assert_eq!(mac.get(), 12);
+/// assert_eq!(u8::from(mac), 12);
+/// assert_eq!(MacId::try_from(64), Err(InvalidMacId(64)));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MacId(u8);
 
@@ -57,8 +76,13 @@ impl From<MacId> for u8 {
 }
 
 /// Error returned when converting an unrecognized byte into a [`BaudRate`].
+///
+/// Contains the rejected wire baud-rate code.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct InvalidBaudRate(pub u8);
+pub struct InvalidBaudRate(
+    /// Rejected wire code outside `0..=2`.
+    pub u8,
+);
 
 impl fmt::Display for InvalidBaudRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,6 +93,20 @@ impl fmt::Display for InvalidBaudRate {
 impl Error for InvalidBaudRate {}
 
 /// DeviceNet CAN bit rate selector (Volume 3, Ed. 1.16, §5-4.2.2).
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{BaudRate, InvalidBaudRate};
+///
+/// # fn main() -> Result<(), InvalidBaudRate> {
+/// let rate = BaudRate::try_from(2)?;
+/// assert_eq!(rate, BaudRate::Baud500k);
+/// assert_eq!(rate.as_u8(), 2);
+/// assert_eq!(BaudRate::try_from(3), Err(InvalidBaudRate(3)));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum BaudRate {
@@ -154,7 +192,21 @@ impl fmt::Display for FrameError {
 
 impl Error for FrameError {}
 
-/// A standard eleven-bit CAN data frame (Volume 3, Ed. 1.16, §2-2).
+/// Standard 11-bit classic CAN data frame carrying up to 8 payload bytes (Volume 3, Ed. 1.16, §2-2).
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CanFrame, FrameError};
+///
+/// # fn main() -> Result<(), FrameError> {
+/// let frame = CanFrame::new(0x413, &[0x01, 0x8E, 0x34, 0x12])?;
+/// assert_eq!(frame.id(), 0x413);
+/// assert_eq!(frame.data(), &[0x01, 0x8E, 0x34, 0x12]);
+/// assert_eq!(CanFrame::new(0x800, &[]), Err(FrameError::IdentifierOutOfRange));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct CanFrame {
     id: u16,
@@ -193,7 +245,10 @@ impl CanFrame {
     }
 }
 
-/// The node has not consumed the frame. The driver retains it for retry.
+/// Backpressure error indicating the node cannot consume an incoming frame yet.
+///
+/// The driver retains the frame and retries it in receive order after pending
+/// work progresses.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ReceiveBusy;
 
@@ -205,15 +260,17 @@ impl fmt::Display for ReceiveBusy {
 
 impl Error for ReceiveBusy {}
 
-/// Synchronous boundary shared by a superloop and an event-driven adapter.
+/// Synchronous boundary shared by a superloop and an event-driven CAN adapter.
 ///
 /// A single owner serializes all calls. Deliver the current monotonic time in
-/// milliseconds before processing events at that time. Deadlines use that same
-/// clock. A driver can copy a pending frame into its transmit mailbox. It feeds
-/// the completion time to `on_time` and reports `tx_result(TxOutcome::Sent)` when
-/// CAN transmission succeeds. While awaiting completion, it must not enqueue the
-/// same frame twice. A busy or failed submission reports `TxOutcome::Retry`.
-/// See DeviceNet Vol. 3 Ed. 1.16 §2-3.3 for duplicate MAC check timing.
+/// milliseconds via [`Self::on_time`] before processing events at that time;
+/// deadlines returned by [`Self::next_deadline`] use that same clock. A driver
+/// can copy a pending frame from [`Self::pending_tx`] into its transmit mailbox,
+/// feed the completion timestamp to [`Self::on_time`], and report
+/// [`TxOutcome::Sent`] to [`Self::tx_result`] when CAN transmission succeeds.
+/// While awaiting completion, it must not enqueue the same frame twice; a busy
+/// or failed submission reports [`TxOutcome::Retry`]. See DeviceNet Vol. 3
+/// Ed. 1.16 §2-3.3 for duplicate MAC check timing.
 pub trait Node {
     /// Processes an incoming CAN frame.
     ///
@@ -236,12 +293,19 @@ pub trait Node {
     fn tx_result(&mut self, outcome: TxOutcome);
 }
 
-/// Extension of [`Node`] pairing each pending CAN frame with a generation token
-/// so stale completions after reset, bus-off, or prior transmission are ignored.
+/// Extension of [`Node`] pairing each pending CAN frame with a generation token.
+///
+/// Drivers pass the token returned by [`Self::pending_transmission`] back to
+/// [`Self::complete_transmission`] so stale completions after a reset, bus-off,
+/// or prior transmission are ignored.
 pub trait TaggedNode: Node {
     /// Returns the active transmission token and pending CAN frame, if any.
     fn pending_transmission(&self) -> Option<(u32, &CanFrame)>;
     /// Completes a pending transmission only if `token` matches the current generation.
+    ///
+    /// Returns `true` when `token` matched an active pending transmission and
+    /// `outcome` was applied, or `false` when the completion was stale or no
+    /// transmission was pending.
     fn complete_transmission(&mut self, token: u32, outcome: TxOutcome) -> bool;
 }
 

@@ -1,6 +1,7 @@
-//! Scheduler for established predefined I/O connections. See DeviceNet Vol. 3
-//! Ed. 1.16 §§3-7–3-13. Call `on_time` after staging configuration/outputs;
-//! `next_deadline` also reports when a command or acknowledgement is ready.
+//! Scheduler for established predefined DeviceNet I/O connections (Vol. 3 Ed. 1.16 §§3-7–3-13).
+//!
+//! Call [`Node::on_time`] after staging configuration or outputs on [`IoScanner`];
+//! [`Node::next_deadline`] reports when a command, acknowledgement, or watchdog is due.
 
 mod config;
 use config::group2;
@@ -211,9 +212,11 @@ struct Transmission<const B: usize> {
     fragments: Option<IoFragmenter>,
 }
 
-/// `C` counts channels, not devices. One device can own several channels.
-/// `IO_CAP` bounds each direction's application payload in bytes. `ACK_CAP`
-/// independently reserves space for optional ACK path data; its default is zero.
+/// Fixed-capacity scheduler for established predefined DeviceNet I/O connections.
+///
+/// `C` counts channels rather than devices (one device can own several channels),
+/// `IO_CAP` bounds each direction's application payload in bytes, and `ACK_CAP`
+/// independently reserves optional COS/Cyclic ACK path storage (default `0`).
 pub struct IoScanner<const C: usize, const IO_CAP: usize = 16, const ACK_CAP: usize = 0> {
     local: MacId,
     channels: [Option<Channel<IO_CAP, ACK_CAP>>; C],
@@ -270,9 +273,11 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         }
     }
 
-    /// The caller has confirmed allocation and establishment of each instance,
-    /// including EPR and (for multicast) the consumed CAN identifier. Attach
-    /// the device providing a multicast group's address before other members.
+    /// Attach an established predefined I/O channel to the scheduler.
+    ///
+    /// The caller must have confirmed allocation and establishment of each instance,
+    /// including EPR and (for multicast) the consumed CAN identifier. Attach the device
+    /// providing a multicast group's address before other members.
     ///
     /// # Errors
     ///
@@ -348,9 +353,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Rearm one channel after the integration has re-established the remote
-    /// connection and drained old driver traffic. The first production uses
-    /// its most recently staged output.
+    /// Rearm a suspended or timed-out channel using its most recently staged output.
+    ///
+    /// Call only after re-establishing the remote connection and draining old driver traffic.
     ///
     /// # Errors
     ///
@@ -384,9 +389,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Stop all producers for one disconnected remote. A frame already owned
-    /// by the driver keeps its identity until its completion. Other channels
-    /// retain their mailboxes, timers and buffered data.
+    /// Stop all I/O producers targeting a disconnected remote peer.
+    ///
+    /// A frame already owned by the driver keeps its identity until completion; other
+    /// channels retain their mailboxes, timers, and buffered data.
     pub fn suspend_remote(&mut self, remote: MacId) {
         for ch in self
             .channels
@@ -465,8 +471,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         ch.input.latest()
     }
 
-    /// Configure non-default ACK application paths (§3-13.3/.5) before driving
-    /// this channel. The optional third const parameter bounds ACK storage.
+    /// Configure non-default COS/Cyclic ACK payload sizes before driving this channel (Vol. 3 §3-13.3/.5).
+    ///
+    /// The optional third const parameter `ACK_CAP` bounds ACK storage.
     ///
     /// # Errors
     ///

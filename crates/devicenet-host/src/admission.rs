@@ -109,11 +109,11 @@ enum Phase {
     Complete(Option<Result<(), AdmissionError>>),
 }
 
-/// Normal (non-QuickConnect) Group 2 Only controller admission on a local
-/// MAC ID already online. Reserve the local Group 3 source message ID 0 and
-/// serialize UCMM requests to this peer while this handshake is running.
-/// Drive to completion on the same link, including cleanup of a temporary
-/// UCMM connection. See DeviceNet Vol. 3 Ed. 1.16 §3-15.1.
+/// Normal (non-QuickConnect) Group 2 Only controller admission handshake (Vol. 3 Ed. 1.16 §3-15.1).
+///
+/// Operates on an already-online local MAC ID. Reserve local Group 3 source message ID `0`
+/// and serialize UCMM requests to this peer while running, driving the handshake to
+/// completion on the same link including cleanup of any temporary UCMM connection.
 pub struct Group2Admission {
     local: MacId,
     remote: MacId,
@@ -169,9 +169,10 @@ impl Group2Admission {
         })
     }
 
-    /// `Ok` means that two Open response windows elapsed and the controller
-    /// may attempt a Group 2 Only allocation. Only its Allocate reply can
-    /// establish ownership or confirm that a device is present.
+    /// Consume the completed admission outcome once both UCMM Open attempts finish.
+    ///
+    /// `Ok(())` means two Open response windows elapsed and the controller may attempt a
+    /// Group 2 Only allocation; only its Allocate reply establishes ownership or presence.
     pub fn take_result(&mut self) -> Option<Result<(), AdmissionError>> {
         match &mut self.phase {
             Phase::Complete(result) => result.take(),
@@ -179,8 +180,9 @@ impl Group2Admission {
         }
     }
 
-    /// Opened remote connection whose Close is still in flight. Retain the
-    /// instance ID for recovery if the link is lost during this window.
+    /// Return an opened remote UCMM instance whose Close request is still in flight.
+    ///
+    /// Retain this instance ID for recovery if link admission is lost during this window.
     #[must_use]
     pub fn pending_close_instance(&self) -> Option<u16> {
         match (&self.operation, &self.phase) {

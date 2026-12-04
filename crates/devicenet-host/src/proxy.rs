@@ -246,9 +246,11 @@ struct Forward {
     has_deadline: bool,
 }
 
-/// One proxy per successful predefined explicit allocation. The caller supplies
-/// the server's negotiated format and routes all relevant frames to this node.
-/// Serialize its use of the Group 2 explicit port with local application calls.
+/// Group 2 Only explicit-message proxy for a single owned server (Vol. 3 Ed. 1.16 §3-15.2–3).
+///
+/// Construct one proxy per successful predefined explicit allocation with the server's
+/// negotiated format, route relevant frames to this node, and serialize its use of the
+/// Group 2 explicit port with local controller calls.
 pub struct Group2Proxy<const TOOLS: usize, const BYTES: usize = 64> {
     local: MacId,
     server: MacId,
@@ -355,9 +357,10 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         self.forward.is_some() || self.down.engine().pending().is_some()
     }
 
-    /// A failed downstream transaction requires the owner to reestablish its
-    /// connection before constructing a fresh proxy. Old replies cannot then
-    /// be delivered to a different tool.
+    /// Return `true` if a failed downstream transaction left the server port uncertain.
+    ///
+    /// When `true`, the owner must re-establish its connection before constructing a fresh
+    /// proxy so stale replies cannot be delivered to a different configuration tool.
     #[must_use]
     pub fn downstream_uncertain(&self) -> bool {
         self.uncertain

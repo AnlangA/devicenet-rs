@@ -1,4 +1,8 @@
-//! A statically provisioned multi-node scanner. Drive it on an admitted CAN link.
+//! Statically provisioned multi-node DeviceNet scanner for an admitted CAN link.
+//!
+//! [`Scanner`] orchestrates optional built-in duplicate-MAC admission, automatic UCMM vs.
+//! Group 2 Only peer discovery, predefined I/O scheduling, [`crate::local::LocalServer`],
+//! and [`Group2Proxy`] forwarding for configuration tools.
 use crate::admission::{close_request, is_competing_open, open_request, parse_open_instance};
 use crate::io::{IoChannelConfig, IoError, IoKind, IoScanner, IoStatus};
 use crate::transaction::{Transaction, decode_format, encode_request_frame, matches_explicit};
@@ -807,8 +811,10 @@ enum Producer {
     Proxy(usize),
 }
 
-/// `N` peers, `C` I/O channels, `EXP_CAP` explicit message-body bytes per endpoint,
-/// `IO_CAP` I/O image bytes per channel, `T` simultaneous tool connections per
+/// Statically provisioned multi-node DeviceNet scanner managing explicit and I/O sessions.
+///
+/// Supports up to `N` peers, `C` I/O channels, `EXP_CAP` explicit message-body bytes per
+/// endpoint, `IO_CAP` I/O image bytes per channel, `T` simultaneous tool connections per
 /// owned Group 2 Only server, and `ACK_CAP` optional COS/Cyclic ACK path bytes.
 pub struct Scanner<
     const N: usize,
@@ -907,8 +913,10 @@ impl<
         }
     }
 
-    /// Initialize directly into `MaybeUninit` from the `.rodata` template `Self::EMPTY`
-    /// to avoid large stack temporaries on bare-metal Cortex-M targets.
+    /// Initialize directly into caller-owned [`core::mem::MaybeUninit`] storage.
+    ///
+    /// Copies from the `.rodata` template [`Self::EMPTY`] to avoid large stack temporaries
+    /// on bare-metal Cortex-M targets.
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>, local: MacId) -> &mut Self {
         let scanner = slot.write(const { Self::EMPTY });
         let _ = scanner.set_offline_address(local);
@@ -1033,8 +1041,10 @@ impl<
         }
     }
 
-    /// Begin built-in normal address admission (§2-3). Withdraw any external
-    /// driver-owned transmissions before switching from an already active link.
+    /// Begin built-in duplicate-MAC address admission (Vol. 3 Ed. 1.16 §2-3).
+    ///
+    /// Withdraw any external driver-owned transmissions before switching from an already
+    /// active link.
     pub fn start_network(&mut self, vendor: u16, serial: u32) {
         self.transition_link(false);
         self.local_server.set_network_identity(vendor, serial);
@@ -1054,8 +1064,10 @@ impl<
             .map(devicenet_core::NetworkAccess::state)
     }
 
-    /// Addressed to the scanner's own MAC. The local server copies its product
-    /// name. A managed link's Identity agrees with its duplicate MAC check.
+    /// Configure the local explicit server's CIP Identity Object and product name.
+    ///
+    /// Copies `name` into fixed storage; on a managed link, `vendor_id` and `serial_number`
+    /// must match the duplicate-MAC check identity passed to [`Self::start_network`].
     ///
     /// # Errors
     ///
@@ -1179,8 +1191,9 @@ impl<
         self.io.input(remote, kind)
     }
 
-    /// Non-default COS/Cyclic application data carried by acknowledged I/O.
-    /// Set negotiated sizes before peer allocation. ACK_CAP = 0 selects empty ACKs.
+    /// Configure non-default COS/Cyclic ACK payload sizes before peer allocation.
+    ///
+    /// Setting `ACK_CAP = 0` selects empty acknowledgements.
     ///
     /// # Errors
     ///

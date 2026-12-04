@@ -150,9 +150,11 @@ pub(super) fn group2(mac: MacId, message: u16) -> u16 {
     can_id::GROUP2_BASE | (u16::from(mac.get()) << can_id::MAC_SHIFT) | message
 }
 
-/// Sizes are from the host's perspective. A strobe's command size is 8 and
-/// its per-member API value is one bit. COS/Cyclic use zero-length ACKs by
-/// default. Use an input-only channel alongside Poll on the same device.
+/// Timing, size, and mode parameters for one predefined I/O channel.
+///
+/// Sizes are from the host's perspective. A Bit-Strobe command size is `8` bytes while
+/// its per-member API value is one bit. COS/Cyclic channels use zero-length ACKs by
+/// default; use an input-only channel alongside Poll on the same device.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct IoChannelConfig {
     /// Target remote peer MAC ID.
@@ -198,8 +200,10 @@ impl IoChannelConfig {
             }
         }
     }
-    /// Checks data-port uniqueness and the common production parameters of
-    /// members consuming the same strobe or multicast command.
+    /// Return `true` if `self` conflicts with `other` on port ownership or shared parameters.
+    ///
+    /// Checks data-port uniqueness and verifies that members consuming the same Bit-Strobe
+    /// or Multicast Poll command agree on `interval_ms` and `output_size`.
     #[must_use]
     pub fn conflicts(self, other: Self) -> bool {
         let same_remote = self.remote == other.remote;
