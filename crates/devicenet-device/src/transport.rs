@@ -114,6 +114,26 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
         }
     }
 
+    pub(crate) fn has_established_connection(&self) -> bool {
+        match self {
+            Self::Local => false,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(g) => g.predefined.has_established_connection(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.ucmm.is_open() || u.predefined.has_established_connection(),
+        }
+    }
+
+    pub(crate) fn has_io_timed_out(&self) -> bool {
+        match self {
+            Self::Local => false,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(g) => g.predefined.has_io_timed_out(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.predefined.has_io_timed_out(),
+        }
+    }
+
     pub(crate) fn connection_instance_stats(&self) -> (u16, u16) {
         match self {
             Self::Local => (0, 0),

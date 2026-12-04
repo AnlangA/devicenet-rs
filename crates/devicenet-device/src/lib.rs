@@ -31,6 +31,8 @@ mod transport;
 
 use core::fmt;
 use core::mem::MaybeUninit;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use devicenet_core::ExplicitError;
 #[cfg(feature = "ucmm")]
 use devicenet_core::MessageBodyFormat;
 use devicenet_core::NetworkAccess as Network;
@@ -39,9 +41,9 @@ use devicenet_core::protocol::epath;
 use devicenet_core::protocol::{
     additional_status, attr, can_id, class_id, connection, fragment, identity_status, service,
 };
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TaggedNode};
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::{ExplicitError, ObjectPath};
+use devicenet_core::{
+    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TaggedNode,
+};
 use objects::{GET, SET, read_only, write_value};
 use persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -118,10 +120,10 @@ pub enum DeviceMode {
     Ucmm,
 }
 
-/// Hardware vs. software (PGM) MAC ID switch configuration at power-up or reset.
+/// Hardware vs. software (PGM) MAC ID switch configuration at power-up or reset (Vol. 3 Ed. 1.16 §5-4.2.1).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MacSwitchMode {
-    /// Hardware switches supply `raw` (`0..=63` locks MAC; `> 63` triggers `CommunicationFault`).
+    /// Hardware switch reading (`0..=63` locks MAC and syncs to NV; `>= 64`, e.g. `64..=99`, enters PGM/Software mode).
     Hardware(u8),
     /// Software-settable (PGM) mode; MAC loads from NV `(3,1,1)` or `DeviceConfig::mac`.
     Software {
@@ -130,16 +132,42 @@ pub enum MacSwitchMode {
     },
 }
 
-/// Hardware vs. software (PGM) baud rate switch configuration at power-up or reset.
+/// Hardware vs. software (PGM) baud rate switch configuration at power-up or reset (Vol. 3 Ed. 1.16 §5-4.2.2).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BaudSwitchMode {
-    /// Hardware switches supply `raw` (`0..=2` locks baud; `>= 3` triggers `CommunicationFault`).
+    /// Hardware switch reading (`0..=2` locks baud and syncs to NV; `>= 3`, e.g. `3..=9`, enters PGM/Software mode).
     Hardware(u8),
     /// Software-settable (PGM) mode; baud loads from NV `(3,1,2)` or `DeviceConfig::baud_rate`.
     Software {
         /// Raw value reported in `0x03/1/9` (`BaudRate_Switch_Value`).
         switch_value: u8,
     },
+}
+
+/// Aggregated Module/Network status indicator inputs (Vol. 3 Ed. 1.16 Ch. 9, Vol. 1 Ed. 3.37 §5A-2.3.1.5).
+#[non_exhaustive]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "models 7 orthogonal ODVA Vol. 3 Ch. 9 MS/NS indicator flags exposed verbatim across the C ABI"
+)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct IndicatorStatus {
+    /// Active duplicate-MAC / network access state.
+    pub net_state: NetworkState,
+    /// `true` when `Online` and at least one Explicit or I/O connection (Predefined or UCMM) is `Established`.
+    pub has_established_conn: bool,
+    /// `true` when `Online` and at least one I/O connection (never Explicit) is `TimedOut`.
+    pub has_io_timed_out: bool,
+    /// Module-level minor recoverable fault (`0x0100` from application dictionary or live switch mismatch).
+    pub mod_minor_recoverable: bool,
+    /// Module-level major recoverable fault (`0x0400` from application dictionary / supervisor, excluding network-only `CommunicationFault`).
+    pub mod_major_recoverable: bool,
+    /// Module-level unrecoverable fault (`0x0800` from application dictionary / supervisor).
+    pub mod_unrecoverable: bool,
+    /// Live MAC rotary switch mismatch (`live_mac_sw <= 63 && live_mac_sw != active_mac`).
+    pub mac_switch_mismatch: bool,
+    /// Live Baud rotary switch mismatch (`live_baud_sw <= 2 && live_baud_sw != active_baud`).
+    pub baud_switch_mismatch: bool,
 }
 
 /// Switch configuration for `DeviceNet` (`0x03`) Attributes `1..=2` and `6..=9` (Vol. 3 §5-4.2).
@@ -371,32 +399,131 @@ impl<B: PollAssemblyMap + devicenet_core::RoutedDictionary, E: devicenet_core::R
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActiveMacMode {
+    /// Hardware-locked MAC switch (`0..=63`); `sync_nv` is `true` when physical switches are configured.
+    Hardware { mac: MacId, sync_nv: bool },
+    /// Software-settable (PGM) mode (`>= 64`).
+    Software,
+}
+
+impl ActiveMacMode {
+    const fn from_live_switch(raw: u8) -> Self {
+        match MacId::new(raw) {
+            Some(mac) => Self::Hardware { mac, sync_nv: true },
+            None => Self::Software,
+        }
+    }
+
+    const fn from_config(mode: MacSwitchMode) -> (Self, u8) {
+        match mode {
+            MacSwitchMode::Hardware(raw) => (Self::from_live_switch(raw), raw),
+            MacSwitchMode::Software { switch_value } => (Self::Software, switch_value),
+        }
+    }
+
+    const fn is_software(self) -> bool {
+        matches!(self, Self::Software)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActiveBaudMode {
+    /// Hardware-locked baud switch (`0..=2`); `sync_nv` is `true` when physical switches are configured.
+    Hardware { baud: BaudRate, sync_nv: bool },
+    /// Software-settable (PGM) mode (`>= 3`).
+    Software,
+}
+
+impl ActiveBaudMode {
+    const fn from_live_switch(raw: u8) -> Self {
+        match BaudRate::from_u8(raw) {
+            Some(baud) => Self::Hardware {
+                baud,
+                sync_nv: true,
+            },
+            None => Self::Software,
+        }
+    }
+
+    const fn from_config(mode: BaudSwitchMode) -> (Self, u8) {
+        match mode {
+            BaudSwitchMode::Hardware(raw) => (Self::from_live_switch(raw), raw),
+            BaudSwitchMode::Software { switch_value } => (Self::Software, switch_value),
+        }
+    }
+
+    const fn is_software(self) -> bool {
+        matches!(self, Self::Software)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SwitchAxis<M> {
+    mode: M,
+    boot_value: u8,
+    live_value: u8,
+    changed: bool,
+    mismatch: bool,
+}
+
+impl<M> SwitchAxis<M> {
+    const fn new(mode: M, initial_value: u8) -> Self {
+        Self {
+            mode,
+            boot_value: initial_value,
+            live_value: initial_value,
+            changed: false,
+            mismatch: false,
+        }
+    }
+
+    fn clear_on_reset(&mut self) {
+        self.boot_value = self.live_value;
+        self.changed = false;
+        self.mismatch = false;
+    }
+}
+
 struct HardwareSwitches {
-    mac_mode: MacSwitchMode,
-    baud_mode: BaudSwitchMode,
-    mac_value: u8,
-    baud_value: u8,
-    mac_changed: bool,
-    baud_changed: bool,
-    mismatch_fault: bool,
+    mac: SwitchAxis<ActiveMacMode>,
+    baud: SwitchAxis<ActiveBaudMode>,
+    live_updated: bool,
 }
 
 impl HardwareSwitches {
     const fn hardware_locked(mac: MacId, baud_rate: BaudRate) -> Self {
         Self {
-            mac_mode: MacSwitchMode::Hardware(mac.get()),
-            baud_mode: BaudSwitchMode::Hardware(baud_rate.as_u8()),
-            mac_value: mac.get(),
-            baud_value: baud_rate.as_u8(),
-            mac_changed: false,
-            baud_changed: false,
-            mismatch_fault: false,
+            mac: SwitchAxis::new(
+                ActiveMacMode::Hardware {
+                    mac,
+                    sync_nv: false,
+                },
+                mac.get(),
+            ),
+            baud: SwitchAxis::new(
+                ActiveBaudMode::Hardware {
+                    baud: baud_rate,
+                    sync_nv: false,
+                },
+                baud_rate.as_u8(),
+            ),
+            live_updated: false,
         }
     }
+}
 
-    fn has_invalid_hw_value(&self) -> bool {
-        matches!(self.mac_mode, MacSwitchMode::Hardware(v) if v > can_id::MAX_MAC_ID)
-            || matches!(self.baud_mode, BaudSwitchMode::Hardware(v) if v > MAX_BAUD_RATE_RAW)
+fn load_nv_byte<S: NonvolatileStore>(store: &mut S, key: ObjectPath) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    match store.load(key, &mut byte) {
+        Ok(Some(1)) => Some(byte[0]),
+        _ => None,
+    }
+}
+
+fn sync_nv_byte_if_changed<S: NonvolatileStore>(store: &mut S, key: ObjectPath, value: u8) {
+    if load_nv_byte(store, key) != Some(value) {
+        let _ = store.save(key, &[value]);
     }
 }
 
@@ -513,31 +640,17 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         device
     }
 
-    fn has_invalid_hw_switch(&self) -> bool {
-        self.switches.has_invalid_hw_value()
-    }
-
     fn finish_init(&mut self, config: DeviceConfig) {
         if let Some(sw) = config.switches {
-            self.switches.mac_mode = sw.mac_switch;
-            self.switches.baud_mode = sw.baud_switch;
-            self.switches.mac_value = match sw.mac_switch {
-                MacSwitchMode::Hardware(v) => v,
-                MacSwitchMode::Software { switch_value } => switch_value,
-            };
-            self.switches.baud_value = match sw.baud_switch {
-                BaudSwitchMode::Hardware(v) => v,
-                BaudSwitchMode::Software { switch_value } => switch_value,
-            };
-            if let MacSwitchMode::Hardware(v) = sw.mac_switch
-                && let Some(hw_mac) = MacId::new(v)
-            {
+            let (mac_mode, mac_val) = ActiveMacMode::from_config(sw.mac_switch);
+            let (baud_mode, baud_val) = ActiveBaudMode::from_config(sw.baud_switch);
+            self.switches.mac = SwitchAxis::new(mac_mode, mac_val);
+            self.switches.baud = SwitchAxis::new(baud_mode, baud_val);
+            if let ActiveMacMode::Hardware { mac: hw_mac, .. } = mac_mode {
                 self.mac = hw_mac;
                 self.network = Network::awaiting_identity(hw_mac);
             }
-            if let BaudSwitchMode::Hardware(v) = sw.baud_switch
-                && let Some(hw_baud) = BaudRate::from_u8(v)
-            {
+            if let ActiveBaudMode::Hardware { baud: hw_baud, .. } = baud_mode {
                 self.baud_rate = hw_baud;
                 self.configured_baud_rate = hw_baud;
             }
@@ -559,9 +672,6 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         if self.mode() != DeviceMode::Local {
             self.network
                 .set_identity(config.identity.vendor_id, config.identity.serial_number);
-            if self.has_invalid_hw_switch() {
-                self.network.bus_off();
-            }
         }
         self.refresh_tx_head();
     }
@@ -599,38 +709,48 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             Some(1) => Some(byte[0]),
             _ => return Err(CipError::StoreOperationFailure),
         };
-        if let Some(raw_mac) = nv_mac {
-            match self.switches.mac_mode {
-                MacSwitchMode::Software { .. } => {
-                    if let Some(nv_mac) = MacId::new(raw_mac) {
-                        self.mac = nv_mac;
-                        if self.mode() != DeviceMode::Local {
-                            self.network.set_mac(nv_mac);
-                            if self.has_invalid_hw_switch() {
-                                self.network.bus_off();
-                            }
-                        }
+        self.switches.mac.changed = false;
+        self.switches.baud.changed = false;
+        match self.switches.mac.mode {
+            ActiveMacMode::Software => {
+                if let Some(raw_mac) = nv_mac
+                    && let Some(nv_mac_id) = MacId::new(raw_mac)
+                {
+                    self.mac = nv_mac_id;
+                    if self.mode() != DeviceMode::Local {
+                        self.network.set_mac(nv_mac_id);
                     }
                 }
-                MacSwitchMode::Hardware(sw) if sw <= can_id::MAX_MAC_ID && raw_mac != sw => {
-                    self.switches.mac_changed = true;
-                }
-                MacSwitchMode::Hardware(_) => {}
             }
+            ActiveMacMode::Hardware { mac, sync_nv: true } => {
+                // Vol. 3 Ed. 1.16 §5-4.2.1: sync valid HW switch MAC into NV on boot/reset if changed.
+                let raw = mac.get();
+                if nv_mac != Some(raw) {
+                    store.save(DEVICENET_MAC, &[raw])?;
+                }
+            }
+            ActiveMacMode::Hardware { sync_nv: false, .. } => {}
         }
-        if let Some(raw_baud) = nv_baud {
-            match self.switches.baud_mode {
-                BaudSwitchMode::Software { .. } => {
-                    if let Some(nv_baud) = BaudRate::from_u8(raw_baud) {
-                        self.baud_rate = nv_baud;
-                        self.configured_baud_rate = nv_baud;
-                    }
+        match self.switches.baud.mode {
+            ActiveBaudMode::Software => {
+                if let Some(raw_baud) = nv_baud
+                    && let Some(nv_baud_rate) = BaudRate::from_u8(raw_baud)
+                {
+                    self.baud_rate = nv_baud_rate;
+                    self.configured_baud_rate = nv_baud_rate;
                 }
-                BaudSwitchMode::Hardware(sw) if sw <= MAX_BAUD_RATE_RAW && raw_baud != sw => {
-                    self.switches.baud_changed = true;
-                }
-                BaudSwitchMode::Hardware(_) => {}
             }
+            ActiveBaudMode::Hardware {
+                baud,
+                sync_nv: true,
+            } => {
+                // Vol. 3 Ed. 1.16 §5-4.2.2: sync valid HW switch baud into NV on boot/reset if changed.
+                let raw = baud.as_u8();
+                if nv_baud != Some(raw) {
+                    store.save(DEVICENET_BAUD, &[raw])?;
+                }
+            }
+            ActiveBaudMode::Hardware { sync_nv: false, .. } => {}
         }
         self.restart_on_bus_off = restart;
         self.store = Some(store);
@@ -640,31 +760,55 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
     /// Updates live hardware MAC and baud switch readings (`0x03/1/6..=9`).
     ///
-    /// Per Vol. 3 §5-4.2.1/.2, changes while online latch `MACID_Switch_Changed` /
-    /// `BaudRate_Switch_Changed` and assert Identity minor unrecoverable fault (`0x0200`)
-    /// until reset.
+    /// Per Vol. 3 Ed. 1.16 §5-4.2.1/.2:
+    /// - Keeps the active boot/reset `Hardware`/`Software` mode intact until reset.
+    /// - Updates live switch values (`Attr 8` / `Attr 9`).
+    /// - Latches `Attr 6` (`MACID_Switch_Changed`) when `mac_switch != boot_mac_value`, and
+    ///   `Attr 7` (`BaudRate_Switch_Changed`) when `baud_switch <= 2 && baud_switch != boot_baud_value`
+    ///   (dialing baud to PGM `> 2` is ignored at runtime).
+    /// - Recomputes live mismatch flags (`mac_switch <= 63 && mac_switch != active_mac`,
+    ///   `baud_switch <= 2 && baud_switch != active_baud`) without latching so dialing back or
+    ///   to PGM clears Identity Bit 8 (`0x0100` `MINOR_RECOVERABLE_FAULT`) immediately.
     pub fn update_hardware_switches(&mut self, mac_switch: u8, baud_switch: u8) {
-        if mac_switch != self.switches.mac_value {
-            self.switches.mac_changed = true;
-            self.switches.mac_value = mac_switch;
+        self.switches.live_updated = true;
+        self.switches.mac.live_value = mac_switch;
+        self.switches.baud.live_value = baud_switch;
+        if mac_switch != self.switches.mac.boot_value {
+            self.switches.mac.changed = true;
         }
-        if matches!(self.switches.mac_mode, MacSwitchMode::Hardware(_)) {
-            self.switches.mac_mode = MacSwitchMode::Hardware(mac_switch);
+        if baud_switch <= MAX_BAUD_RATE_RAW && baud_switch != self.switches.baud.boot_value {
+            self.switches.baud.changed = true;
         }
-        if baud_switch != self.switches.baud_value {
-            self.switches.baud_changed = true;
-            self.switches.baud_value = baud_switch;
+        self.switches.mac.mismatch =
+            mac_switch <= can_id::MAX_MAC_ID && mac_switch != self.mac.get();
+        self.switches.baud.mismatch =
+            baud_switch <= MAX_BAUD_RATE_RAW && baud_switch != self.baud_rate.as_u8();
+    }
+
+    /// Returns structured indicator status inputs for driving ODVA Vol. 3 Ch. 9 MS/NS LEDs.
+    ///
+    /// Module fault flags exclude network-only [`NetworkState::CommunicationFault`], and
+    /// `has_io_timed_out` reads the connection table directly so it is never masked by
+    /// Extended Device Status faults.
+    #[must_use]
+    pub fn indicator_status(&self) -> IndicatorStatus {
+        let net_state = self.state();
+        let online = net_state == NetworkState::Online;
+        let app_status = self.dictionary.identity_status() & identity_status::APPLICATION_MASK;
+        let mac_switch_mismatch = self.switches.mac.mismatch;
+        let baud_switch_mismatch = self.switches.baud.mismatch;
+        IndicatorStatus {
+            net_state,
+            has_established_conn: online && self.transport.has_established_connection(),
+            has_io_timed_out: online && self.transport.has_io_timed_out(),
+            mod_minor_recoverable: (app_status & identity_status::MINOR_RECOVERABLE_FAULT != 0)
+                || mac_switch_mismatch
+                || baud_switch_mismatch,
+            mod_major_recoverable: app_status & identity_status::MAJOR_RECOVERABLE_FAULT != 0,
+            mod_unrecoverable: app_status & identity_status::MAJOR_UNRECOVERABLE_FAULT != 0,
+            mac_switch_mismatch,
+            baud_switch_mismatch,
         }
-        if matches!(self.switches.baud_mode, BaudSwitchMode::Hardware(_)) {
-            self.switches.baud_mode = BaudSwitchMode::Hardware(baud_switch);
-        }
-        let mac_mismatch =
-            matches!(self.switches.mac_mode, MacSwitchMode::Hardware(sw) if sw != self.mac.get());
-        let baud_mismatch = matches!(
-            self.switches.baud_mode,
-            BaudSwitchMode::Hardware(sw) if sw != self.baud_rate.as_u8()
-        );
-        self.switches.mismatch_fault = mac_mismatch || baud_mismatch;
     }
 
     /// Returns the configured baud rate that takes effect on the next reset.
@@ -1284,24 +1428,24 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             Some(attr::devicenet::MAC_SWITCH_CHANGED) => {
                 read_only(request)?;
                 Ok((
-                    write_value(output, &[u8::from(self.switches.mac_changed)])?,
+                    write_value(output, &[u8::from(self.switches.mac.changed)])?,
                     None,
                 ))
             }
             Some(attr::devicenet::BAUD_SWITCH_CHANGED) => {
                 read_only(request)?;
                 Ok((
-                    write_value(output, &[u8::from(self.switches.baud_changed)])?,
+                    write_value(output, &[u8::from(self.switches.baud.changed)])?,
                     None,
                 ))
             }
             Some(attr::devicenet::MAC_SWITCH_VALUE) => {
                 read_only(request)?;
-                Ok((write_value(output, &[self.switches.mac_value])?, None))
+                Ok((write_value(output, &[self.switches.mac.live_value])?, None))
             }
             Some(attr::devicenet::BAUD_SWITCH_VALUE) => {
                 read_only(request)?;
-                Ok((write_value(output, &[self.switches.baud_value])?, None))
+                Ok((write_value(output, &[self.switches.baud.live_value])?, None))
             }
             _ => Err(CipError::AttributeNotSupported),
         }
@@ -1339,7 +1483,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         output: &mut [u8],
     ) -> Result<(usize, Option<PendingReplyAction>), CipError> {
         if request.service == SET {
-            if !matches!(self.switches.mac_mode, MacSwitchMode::Software { .. }) {
+            if !self.switches.mac.mode.is_software() {
                 return Err(CipError::AttributeNotSettable);
             }
             let raw = decode_usint(request.data)?;
@@ -1359,7 +1503,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         output: &mut [u8],
     ) -> Result<(usize, Option<PendingReplyAction>), CipError> {
         if request.service == SET {
-            if !matches!(self.switches.baud_mode, BaudSwitchMode::Software { .. }) {
+            if !self.switches.baud.mode.is_software() {
                 return Err(CipError::AttributeNotSettable);
             }
             let raw = decode_usint(request.data)?;
@@ -1482,7 +1626,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let retry = self.state() == NetworkState::Online && self.restart_on_bus_off;
         self.clear_connections();
         if self.mode() != DeviceMode::Local {
-            if retry && !self.has_invalid_hw_switch() {
+            if retry {
                 self.network.reset();
             } else {
                 self.network.bus_off();
@@ -1519,40 +1663,64 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     fn apply_reset_state(&mut self, kind: ResetKind) {
         self.clear_connections();
         self.bus_off_counter = 0;
-        self.switches.mac_changed = false;
-        self.switches.baud_changed = false;
-        self.switches.mismatch_fault = false;
 
-        let mac_changed = match self.switches.mac_mode {
-            MacSwitchMode::Hardware(sw) => {
-                if let Some(hw_mac) = MacId::new(sw) {
-                    let changed = hw_mac != self.mac;
-                    self.mac = hw_mac;
-                    changed
-                } else {
-                    false
+        if self.switches.live_updated {
+            self.switches.mac.mode = ActiveMacMode::from_live_switch(self.switches.mac.live_value);
+            self.switches.baud.mode =
+                ActiveBaudMode::from_live_switch(self.switches.baud.live_value);
+            self.switches.live_updated = false;
+        }
+        self.switches.mac.clear_on_reset();
+        self.switches.baud.clear_on_reset();
+
+        let mac_changed = match self.switches.mac.mode {
+            ActiveMacMode::Hardware {
+                mac: hw_mac,
+                sync_nv,
+            } => {
+                let changed = hw_mac != self.mac;
+                self.mac = hw_mac;
+                if sync_nv && let Some(store) = &mut self.store {
+                    sync_nv_byte_if_changed(store, DEVICENET_MAC, hw_mac.get());
                 }
+                changed
             }
-            MacSwitchMode::Software { .. } => {
+            ActiveMacMode::Software => {
                 if kind == ResetKind::RestoreDefaults {
                     let changed = self.default_mac != self.mac;
                     self.mac = self.default_mac;
+                    changed
+                } else if let Some(store) = &mut self.store
+                    && let Some(raw_mac) = load_nv_byte(store, DEVICENET_MAC)
+                    && let Some(nv_mac) = MacId::new(raw_mac)
+                {
+                    let changed = nv_mac != self.mac;
+                    self.mac = nv_mac;
                     changed
                 } else {
                     false
                 }
             }
         };
-        match self.switches.baud_mode {
-            BaudSwitchMode::Hardware(sw) => {
-                if let Some(hw_baud) = BaudRate::from_u8(sw) {
-                    self.configured_baud_rate = hw_baud;
+        match self.switches.baud.mode {
+            ActiveBaudMode::Hardware {
+                baud: hw_baud,
+                sync_nv,
+            } => {
+                self.configured_baud_rate = hw_baud;
+                if sync_nv && let Some(store) = &mut self.store {
+                    sync_nv_byte_if_changed(store, DEVICENET_BAUD, hw_baud.as_u8());
                 }
             }
-            BaudSwitchMode::Software { .. } => {
+            ActiveBaudMode::Software => {
                 // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.2: software-settable (PGM) baud defaults to 125 kbps on Type 1 Reset.
                 if kind == ResetKind::RestoreDefaults {
                     self.configured_baud_rate = BaudRate::Baud125k;
+                } else if let Some(store) = &mut self.store
+                    && let Some(raw_baud) = load_nv_byte(store, DEVICENET_BAUD)
+                    && let Some(nv_baud) = BaudRate::from_u8(raw_baud)
+                {
+                    self.configured_baud_rate = nv_baud;
                 }
             }
         }
@@ -1560,9 +1728,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
         self.dictionary.reset_application(kind);
         if self.mode() != DeviceMode::Local {
-            if self.has_invalid_hw_switch() {
-                self.network.bus_off();
-            } else if mac_changed {
+            if mac_changed {
                 self.network.set_mac(self.mac);
             } else {
                 self.network.reset();
@@ -1583,20 +1749,20 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     fn apply_mac_change(&mut self, new_mac: MacId) {
         self.clear_connections();
         self.mac = new_mac;
+        self.switches.mac.mismatch = self.switches.mac.live_value <= can_id::MAX_MAC_ID
+            && self.switches.mac.live_value != new_mac.get();
         if self.mode() != DeviceMode::Local {
-            if self.has_invalid_hw_switch() {
-                self.network.bus_off();
-            } else {
-                self.network.set_mac(new_mac);
-            }
+            self.network.set_mac(new_mac);
         }
         self.refresh_tx_head();
     }
 
     fn identity_word(&self) -> u16 {
+        let switch_mismatch = self.switches.mac.mismatch || self.switches.baud.mismatch;
         let application = (self.dictionary.identity_status() & identity_status::APPLICATION_MASK)
-            | if self.switches.mismatch_fault {
-                identity_status::MINOR_UNRECOVERABLE_FAULT
+            | if switch_mismatch {
+                // Vol. 3 Ed. 1.16 §5-4.2.1/.2, Vol. 1 Ed. 3.37 §5A-2.3.1.5: live switch mismatch is Minor Recoverable Fault (Bit 8).
+                identity_status::MINOR_RECOVERABLE_FAULT
             } else {
                 0
             };
@@ -3260,24 +3426,33 @@ mod tests {
             }
         }
 
-        // 1. Hardware switch > 63 or > 2 in Hardware mode enters CommunicationFault immediately.
-        let fault_mac_dev: Device<_> = Device::new(
-            DeviceConfig::new(MacId::new(2).unwrap(), test_identity())
+        // 1. Hardware switch >= 64 (MAC) or >= 3 (Baud) enters Software (PGM) mode cleanly
+        //    instead of CommunicationFault (Vol. 3 Ed. 1.16 §5-4.2.1/.2).
+        let mut pgm_mac_dev: Device<_> = Device::new(
+            DeviceConfig::new(MacId::new(63).unwrap(), test_identity())
                 .with_mode(DeviceMode::Group2Only)
                 .with_switches(SwitchConfig::hardware(64, 0)),
             StaticDictionary::new(),
         );
-        assert_eq!(fault_mac_dev.state(), NetworkState::CommunicationFault);
-        assert!(fault_mac_dev.pending_tx().is_none());
+        assert_eq!(pgm_mac_dev.state(), NetworkState::Checking);
+        assert_eq!(pgm_mac_dev.mac().get(), 63);
+        assert!(pgm_mac_dev.pending_tx().is_some());
+        let mut out = [0u8; 4];
+        assert_eq!(pgm_mac_dev.dispatch(get_req(3, 1, 8), &mut out), Ok(1));
+        assert_eq!(out[0], 64);
 
-        let fault_baud_dev: Device<_> = Device::new(
+        let mut pgm_baud_dev: Device<_> = Device::new(
             DeviceConfig::new(MacId::new(2).unwrap(), test_identity())
+                .with_baud_rate(BaudRate::Baud250k)
                 .with_mode(DeviceMode::Group2Only)
                 .with_switches(SwitchConfig::hardware(2, 3)),
             StaticDictionary::new(),
         );
-        assert_eq!(fault_baud_dev.state(), NetworkState::CommunicationFault);
-        assert!(fault_baud_dev.pending_tx().is_none());
+        assert_eq!(pgm_baud_dev.state(), NetworkState::Checking);
+        assert_eq!(pgm_baud_dev.baud_rate(), BaudRate::Baud250k);
+        assert!(pgm_baud_dev.pending_tx().is_some());
+        assert_eq!(pgm_baud_dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
+        assert_eq!(out[0], 3);
 
         // 2. Software (PGM) mode: Attrs 8/9 report raw PGM switch values, SET MAC waits for TX confirm,
         //    SET Baud updates pending_baud_rate and GET 0x03/1/2 immediately, applies to baud_rate on Reset.
@@ -3287,7 +3462,6 @@ mod tests {
         let mut dev: Device<_, MapStore, 64, 16> = Device::new(cfg, StaticDictionary::new());
         dev.bind_storage(MapStore::default()).unwrap();
 
-        let mut out = [0u8; 4];
         assert_eq!(dev.dispatch(get_req(3, 1, 8), &mut out), Ok(1));
         assert_eq!(out[0], 99);
         assert_eq!(dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
@@ -3368,7 +3542,11 @@ mod tests {
     }
 
     #[test]
-    fn runtime_hardware_switch_change_latches_attrs_6_to_9_and_identity_minor_fault() {
+    fn runtime_hardware_switch_change_latches_attrs_6_to_9_and_clears_minor_recoverable_on_dial_back()
+     {
+        // Vol. 3 Ed. 1.16 §5-4.2.1/.2, Vol. 1 Ed. 3.37 §5A-2.3.1.5:
+        // Live mismatch sets Bit 8 (0x0100 MINOR_RECOVERABLE_FAULT), never Bit 9 (0x0200),
+        // keeps reserved bits (0xF00A) zero, and clears immediately when dialed back or to PGM.
         let mut dev: Device<_> = Device::new(
             test_config(DeviceMode::Local).with_switches(SwitchConfig::hardware(5, 1)),
             StaticDictionary::new(),
@@ -3376,7 +3554,8 @@ mod tests {
         let mut out = [0u8; 4];
         assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
         assert_eq!(out[0], 0);
-        assert_eq!(dev.identity_word() & 0x0200, 0);
+        assert_eq!(dev.identity_word() & 0x0100, 0);
+        assert_eq!(dev.identity_word() & 0xF00A, 0);
 
         dev.update_hardware_switches(11, 2);
         assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
@@ -3387,14 +3566,408 @@ mod tests {
         assert_eq!(out[0], 11);
         assert_eq!(dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
         assert_eq!(out[0], 2);
-        assert_eq!(dev.identity_word() & 0x0200, 0x0200);
+        let status = dev.identity_word();
+        assert_eq!(status & 0x0100, 0x0100);
+        assert_eq!(status & 0x0200, 0);
+        assert_eq!(status & 0xF00A, 0);
+        let ind = dev.indicator_status();
+        assert!(ind.mac_switch_mismatch);
+        assert!(ind.baud_switch_mismatch);
+        assert!(ind.mod_minor_recoverable);
 
+        // Dialing back to active boot values clears Bit 8 and live mismatches immediately,
+        // while Attr 6 and Attr 7 stay latched until Reset.
+        dev.update_hardware_switches(5, 1);
+        assert_eq!(dev.identity_word() & 0x0100, 0);
+        let ind = dev.indicator_status();
+        assert!(!ind.mac_switch_mismatch);
+        assert!(!ind.baud_switch_mismatch);
+        assert!(!ind.mod_minor_recoverable);
+        assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
+        assert_eq!(out[0], 1);
+        assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
+        assert_eq!(out[0], 1);
+
+        // Move again and verify Reset applies the new HW values and clears Attr 6/7.
+        dev.update_hardware_switches(11, 2);
+        assert_eq!(dev.identity_word() & 0x0100, 0x0100);
         dev.reset();
         assert_eq!(dev.mac().get(), 11);
         assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
         assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
         assert_eq!(out[0], 0);
-        assert_eq!(dev.identity_word() & 0x0200, 0);
+        assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
+        assert_eq!(out[0], 0);
+        assert_eq!(dev.identity_word() & 0x0100, 0);
+        assert!(!dev.indicator_status().mod_minor_recoverable);
+    }
+
+    #[cfg(feature = "group2-only")]
+    #[test]
+    fn runtime_baud_pgm_noop_nv_sync_and_ct71_hw_to_pgm_handoff() {
+        #[derive(Default)]
+        struct CountingStore {
+            mac: Option<u8>,
+            baud: Option<u8>,
+            boi: Option<u8>,
+            mac_saves: usize,
+            baud_saves: usize,
+            clears: usize,
+        }
+        impl NonvolatileStore for &mut CountingStore {
+            fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+                let v = match key {
+                    DEVICENET_MAC => self.mac,
+                    DEVICENET_BAUD => self.baud,
+                    BUS_OFF_INTERRUPT => self.boi,
+                    _ => None,
+                };
+                Ok(v.map(|b| {
+                    out[0] = b;
+                    1
+                }))
+            }
+            fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+                match key {
+                    DEVICENET_MAC => {
+                        self.mac = Some(data[0]);
+                        self.mac_saves += 1;
+                    }
+                    DEVICENET_BAUD => {
+                        self.baud = Some(data[0]);
+                        self.baud_saves += 1;
+                    }
+                    BUS_OFF_INTERRUPT => self.boi = Some(data[0]),
+                    _ => {}
+                }
+                Ok(())
+            }
+            fn clear_all(&mut self) -> Result<(), CipError> {
+                self.mac = None;
+                self.baud = None;
+                self.boi = None;
+                self.clears += 1;
+                Ok(())
+            }
+        }
+
+        // Vol. 3 Ed. 1.16 §5-4.2.1/.2 & DNetCT 7.1:
+        // Booting with HW MAC=42, Baud=500k (2) syncs NV only when changed, leaves Attr 6/7 = 0.
+        let mut store = CountingStore {
+            mac: Some(5),
+            baud: Some(0),
+            boi: Some(1),
+            ..Default::default()
+        };
+        let hw_cfg = DeviceConfig::group2_only(MacId::new(63).unwrap(), test_identity())
+            .with_switches(SwitchConfig::hardware(42, 2));
+        let mut out = [0u8; 4];
+        {
+            let mut dev: Device<_, &mut CountingStore, 64, 16> =
+                Device::new(hw_cfg, StaticDictionary::new());
+            dev.bind_storage(&mut store).unwrap();
+            assert_eq!(dev.mac().get(), 42);
+            assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
+            assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
+            assert_eq!(out[0], 0);
+            assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
+            assert_eq!(out[0], 0);
+            assert_eq!(dev.dispatch(get_req(3, 1, 8), &mut out), Ok(1));
+            assert_eq!(out[0], 42);
+            assert_eq!(dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
+            assert_eq!(out[0], 2);
+
+            // Bring online.
+            dev.tx_result(TxOutcome::Sent);
+            dev.on_time(1_000);
+            dev.tx_result(TxOutcome::Sent);
+            dev.on_time(2_000);
+            assert_eq!(dev.state(), NetworkState::Online);
+
+            // Runtime turn Baud -> PGM (3..=9): no fault, no baud_changed, no baud_switch_mismatch,
+            // Attr 9 updates live, active mode stays Hardware until Reset, BOI=1 bus-off still recovers!
+            for pgm_baud in 3u8..=9 {
+                dev.update_hardware_switches(42, pgm_baud);
+                assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
+                assert_eq!(out[0], 0, "PGM baud {pgm_baud} must not set Attr 7");
+                assert_eq!(dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
+                assert_eq!(out[0], pgm_baud);
+                assert_eq!(dev.identity_word() & 0x0100, 0);
+                let ind = dev.indicator_status();
+                assert!(!ind.baud_switch_mismatch);
+                assert!(!ind.mod_minor_recoverable);
+            }
+            // Set 0x03/1/2 still returns 0x0E (AttributeNotSettable) until Reset.
+            let set_baud_req = Request {
+                service: SET,
+                path: ObjectPath {
+                    class: 3,
+                    instance: 1,
+                    attribute: Some(2),
+                },
+                data: &[1],
+            };
+            assert_eq!(
+                dev.dispatch(set_baud_req, &mut out),
+                Err(CipError::AttributeNotSettable)
+            );
+            // BOI=1 Bus-Off while Baud switch is at PGM must recover into Checking (not CommunicationFault!).
+            dev.bus_off();
+            assert_eq!(dev.state(), NetworkState::Checking);
+            dev.tx_result(TxOutcome::Sent);
+            dev.on_time(3_000);
+            dev.tx_result(TxOutcome::Sent);
+            dev.on_time(4_000);
+            assert_eq!(dev.state(), NetworkState::Online);
+
+            // Runtime HW Baud 2 -> 1 raises mismatch, then -> 3 (PGM) clears mismatch immediately.
+            dev.update_hardware_switches(42, 1);
+            assert!(dev.indicator_status().baud_switch_mismatch);
+            assert_eq!(dev.identity_word() & 0x0100, 0x0100);
+            dev.update_hardware_switches(42, 3);
+            assert!(!dev.indicator_status().baud_switch_mismatch);
+            assert_eq!(dev.identity_word() & 0x0100, 0);
+
+            // Runtime turn MAC -> 99 (PGM) & Reset(0) switches cleanly to Software mode inheriting NV (42, 500k).
+            dev.update_hardware_switches(99, 3);
+            assert!(!dev.indicator_status().mac_switch_mismatch);
+            assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
+            assert_eq!(out[0], 1);
+            dev.reset_with(ResetKind::PowerCycle).unwrap();
+            assert_eq!(dev.state(), NetworkState::Checking);
+            assert_eq!(dev.mac().get(), 42);
+            assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
+            assert_eq!(dev.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
+            assert_eq!(out[0], 0);
+            assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
+            assert_eq!(out[0], 0);
+            // Now in Software mode, Set 0x03/1/2 succeeds and persists to NV.
+            assert_eq!(dev.dispatch(set_baud_req, &mut out), Ok(0));
+            assert_eq!(dev.pending_baud_rate(), BaudRate::Baud250k);
+
+            // Reset(1) in Software mode clears NV and restores default_mac (63) + 125k (0).
+            dev.reset_with(ResetKind::RestoreDefaults).unwrap();
+            assert_eq!(dev.mac().get(), 63);
+            assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
+        }
+
+        // Verify NV write skipping on matching reboot + HW Reset(1) re-syncing HW switches to NV.
+        assert_eq!(store.mac_saves, 1, "only changed boot HW MAC wrote NV");
+        assert_eq!(store.baud_saves, 2, "boot HW baud + SET baud wrote NV");
+        store.mac = Some(42);
+        store.baud = Some(2);
+        let saves_before = (store.mac_saves, store.baud_saves);
+        {
+            let mut dev2: Device<_, &mut CountingStore, 64, 16> =
+                Device::new(hw_cfg, StaticDictionary::new());
+            dev2.bind_storage(&mut store).unwrap();
+        }
+        assert_eq!(
+            (store.mac_saves, store.baud_saves),
+            saves_before,
+            "unchanged HW MAC/Baud must skip redundant EEPROM writes"
+        );
+
+        // Reboot in PGM (99, 3) with NV={42, 2} comes online at MAC 42, Baud 500k, Attr 6/7 == 0 (CT 7.1).
+        let pgm_cfg = DeviceConfig::group2_only(MacId::new(63).unwrap(), test_identity())
+            .with_switches(SwitchConfig::hardware(99, 3));
+        {
+            let mut dev3: Device<_, &mut CountingStore, 64, 16> =
+                Device::new(pgm_cfg, StaticDictionary::new());
+            dev3.bind_storage(&mut store).unwrap();
+            assert_eq!(dev3.mac().get(), 42);
+            assert_eq!(dev3.baud_rate(), BaudRate::Baud500k);
+            assert_eq!(dev3.dispatch(get_req(3, 1, 6), &mut out), Ok(1));
+            assert_eq!(out[0], 0);
+            assert_eq!(dev3.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
+            assert_eq!(out[0], 0);
+            // Dial HW MAC 20 in Software mode -> mismatch; Reset(1) in HW mode keeps HW 20 and syncs NV!
+            dev3.update_hardware_switches(20, 1);
+            assert!(dev3.indicator_status().mac_switch_mismatch);
+            assert!(dev3.indicator_status().baud_switch_mismatch);
+            dev3.reset_with(ResetKind::RestoreDefaults).unwrap();
+            assert_eq!(dev3.mac().get(), 20);
+            assert_eq!(dev3.baud_rate(), BaudRate::Baud250k);
+        }
+        assert_eq!(store.mac, Some(20));
+        assert_eq!(store.baud, Some(1));
+    }
+
+    #[cfg(all(feature = "group2-only", feature = "poll"))]
+    #[test]
+    fn indicator_status_matches_ct72_tests_1_to_6_and_fault_isolation() {
+        // Vol. 3 Ed. 1.16 Ch. 9 & DNetCT.exe 7.2 Tests 1-6 + MS/NS fault isolation.
+        struct FaultyPollApp {
+            app_status: u16,
+            input: [u8; 2],
+            output: [u8; 2],
+        }
+        impl ObjectDictionary for FaultyPollApp {
+            fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+                match (
+                    req.service,
+                    req.path.class,
+                    req.path.instance,
+                    req.path.attribute,
+                ) {
+                    (GET, class_id::ASSEMBLY, 1, Some(attr::assembly::DATA)) => {
+                        out[..2].copy_from_slice(&self.input);
+                        Ok(2)
+                    }
+                    (SET, class_id::ASSEMBLY, 2, Some(attr::assembly::DATA))
+                        if req.data.len() == 2 =>
+                    {
+                        self.output.copy_from_slice(req.data);
+                        Ok(0)
+                    }
+                    _ => Err(CipError::PathDestinationUnknown),
+                }
+            }
+            fn identity_status(&self) -> u16 {
+                self.app_status
+            }
+        }
+        impl PollAssemblyMap for FaultyPollApp {
+            fn poll_config(&self, input: u16, output: u16) -> Result<PollConfig, CipError> {
+                Ok(PollConfig {
+                    input_instance: input,
+                    output_instance: output,
+                    input_size: 2,
+                    output_size: 2,
+                })
+            }
+        }
+
+        let bring_online = |dev: &mut Device<FaultyPollApp, NoStorage, 64, 16>, t: &mut u64| {
+            dev.tx_result(TxOutcome::Sent);
+            *t += 1_000;
+            dev.on_time(*t);
+            dev.tx_result(TxOutcome::Sent);
+            *t += 1_000;
+            dev.on_time(*t);
+            assert_eq!(dev.state(), NetworkState::Online);
+        };
+        let alloc_em_and_poll = |dev: &mut Device<FaultyPollApp, NoStorage, 64, 16>,
+                                 em_wta: u8,
+                                 poll_epr_ms: u16| {
+            // Allocate Group 2 Explicit + Poll (choice = 0x03) from Master MAC 1.
+            dev.on_frame(&CanFrame::new(0x400 | (5 << 3) | 6, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
+                .unwrap();
+            dev.tx_result(TxOutcome::Sent);
+            // Set EM (0x05/1) WTA = em_wta.
+            dev.on_frame(
+                &CanFrame::new(0x400 | (5 << 3) | 4, &[1, 0x10, 5, 1, 12, em_wta]).unwrap(),
+            )
+            .unwrap();
+            dev.tx_result(TxOutcome::Sent);
+            // Set Poll (0x05/2) EPR = poll_epr_ms (transitions Poll Configuring -> Established).
+            let epr = poll_epr_ms.to_le_bytes();
+            dev.on_frame(
+                &CanFrame::new(0x400 | (5 << 3) | 4, &[1, 0x10, 5, 2, 9, epr[0], epr[1]]).unwrap(),
+            )
+            .unwrap();
+            dev.tx_result(TxOutcome::Sent);
+            // Exchange one Poll command/response so Poll switches from 10 s pre-consumption to 4*EPR.
+            dev.on_frame(&CanFrame::new(0x400 | (5 << 3) | 5, &[0x12, 0x34]).unwrap())
+                .unwrap();
+            dev.tx_result(TxOutcome::Sent);
+        };
+
+        let mut dev: Device<FaultyPollApp, NoStorage, 64, 16> = Device::new(
+            DeviceConfig::group2_only(MacId::new(5).unwrap(), test_identity()),
+            FaultyPollApp {
+                app_status: 0,
+                input: [1, 2],
+                output: [0, 0],
+            },
+        );
+        dev.select_poll(1, 2).unwrap();
+
+        // T1 (Checking -> Online Not Connected)
+        let mut t = 0u64;
+        let st = dev.indicator_status();
+        assert_eq!(st.net_state, NetworkState::Checking);
+        assert!(!st.has_established_conn && !st.has_io_timed_out);
+        bring_online(&mut dev, &mut t);
+        let st = dev.indicator_status();
+        assert_eq!(st.net_state, NetworkState::Online);
+        assert!(!st.has_established_conn && !st.has_io_timed_out);
+
+        // T2 (EM + Poll Established -> Solid Green)
+        alloc_em_and_poll(&mut dev, connection::WTA_DEFERRED_DELETE, 500);
+        let st = dev.indicator_status();
+        assert!(st.has_established_conn && !st.has_io_timed_out);
+
+        // T3b: Poll times out (4*500ms = 2000ms -> TimedOut) while EM has WTA=3 Deferred Delete;
+        // also verify Major Fault (Abort 0x0400) NEVER masks has_io_timed_out!
+        t += 2_000;
+        dev.on_time(t);
+        dev.dictionary_mut().app_status = identity_status::MAJOR_RECOVERABLE_FAULT;
+        let st = dev.indicator_status();
+        assert!(st.has_io_timed_out, "Poll TimedOut must be reported");
+        assert!(st.mod_major_recoverable);
+        assert!(!st.mod_unrecoverable);
+        dev.dictionary_mut().app_status = 0;
+
+        // Now EM expires (10_000ms pre-consumption): even with WTA=3, Poll is TimedOut (not Established),
+        // so M/S is released and has_io_timed_out clears to false!
+        t += 8_000;
+        dev.on_time(t);
+        let st = dev.indicator_status();
+        assert!(!st.has_io_timed_out);
+        assert!(!st.has_established_conn);
+
+        // T4: EM + Poll -> Poll times out -> Release EM -> releases M/S, has_io_timed_out == false.
+        alloc_em_and_poll(&mut dev, connection::WTA_AUTO_DELETE, 500);
+        t += 2_000;
+        dev.on_time(t);
+        assert!(dev.indicator_status().has_io_timed_out);
+        dev.on_frame(&CanFrame::new(0x400 | (5 << 3) | 6, &[1, 0x4c, 3, 1, 1]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        let st = dev.indicator_status();
+        assert!(!st.has_io_timed_out && !st.has_established_conn);
+
+        // T5: EM + Poll -> Close/Release Poll (stays Established via EM) -> EM times out -> Not Connected.
+        alloc_em_and_poll(&mut dev, connection::WTA_AUTO_DELETE, 500);
+        dev.on_frame(&CanFrame::new(0x400 | (5 << 3) | 6, &[1, 0x4c, 3, 1, 2]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        let st = dev.indicator_status();
+        assert!(st.has_established_conn && !st.has_io_timed_out);
+        t += 10_000;
+        dev.on_time(t);
+        let st = dev.indicator_status();
+        assert!(!st.has_established_conn && !st.has_io_timed_out);
+
+        // T6: EM (WTA=3) + Poll -> EM goes Deferred while Poll Established -> Close Poll -> Not Connected.
+        alloc_em_and_poll(&mut dev, connection::WTA_DEFERRED_DELETE, 3_000);
+        t += 10_000;
+        dev.on_time(t);
+        let st = dev.indicator_status();
+        assert!(
+            st.has_established_conn && !st.has_io_timed_out,
+            "Deferred EM + Established Poll must stay Solid Green"
+        );
+        dev.on_frame(&CanFrame::new(0x400 | (5 << 3) | 6, &[1, 0x4c, 3, 1, 2]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        let st = dev.indicator_status();
+        assert!(!st.has_established_conn && !st.has_io_timed_out);
+
+        // Network-only CommunicationFault (Bus-Off with BOI=0) MUST NOT set mod_major_recoverable!
+        dev.bus_off();
+        let st = dev.indicator_status();
+        assert_eq!(st.net_state, NetworkState::CommunicationFault);
+        assert!(!st.has_established_conn && !st.has_io_timed_out);
+        assert!(!st.mod_major_recoverable);
+        assert!(!st.mod_minor_recoverable);
+        assert!(!st.mod_unrecoverable);
+        // CriticalFault (0x0800) maps strictly to mod_unrecoverable.
+        dev.dictionary_mut().app_status = identity_status::MAJOR_UNRECOVERABLE_FAULT;
+        let st = dev.indicator_status();
+        assert!(st.mod_unrecoverable);
+        assert!(!st.mod_major_recoverable);
     }
 
     #[cfg(feature = "group2-only")]

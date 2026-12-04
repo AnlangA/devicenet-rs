@@ -1141,9 +1141,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
     }
 
-    pub(crate) fn io_status(&self) -> (bool, u16) {
-        let owned = self.owner.is_some();
-        let any_timed_out = self.instance2.endpoint.is_timed_out() || {
+    pub(crate) fn has_established_connection(&self) -> bool {
+        self.explicit.state == State::Established || self.has_established_io()
+    }
+
+    pub(crate) fn has_io_timed_out(&self) -> bool {
+        self.instance2.endpoint.is_timed_out() || {
             #[cfg(feature = "bit-strobe")]
             let s = self.strobe.is_timed_out();
             #[cfg(not(feature = "bit-strobe"))]
@@ -1157,8 +1160,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             #[cfg(not(any(feature = "cos", feature = "cyclic")))]
             let p = false;
             s || m || p
-        };
-        if any_timed_out {
+        }
+    }
+
+    pub(crate) fn io_status(&self) -> (bool, u16) {
+        let owned = self.owner.is_some();
+        if self.has_io_timed_out() {
             return (owned, identity_status::EXT_IO_FAULT);
         }
         let mut active = 0u8;
