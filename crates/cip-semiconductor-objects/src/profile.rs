@@ -30,6 +30,39 @@ pub struct AssemblySpec {
     pub is_real: bool,
 }
 
+/// Descriptor for an application-defined vendor-specific Assembly (`0x04`, `100..=199`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VendorAssemblySpec {
+    pub instance: u16,
+    pub is_output: bool,
+    pub byte_len: u8,
+}
+
+const VENDOR_ASSEMBLY_MIN_INSTANCE: u16 = 100;
+const VENDOR_ASSEMBLY_MAX_INSTANCE: u16 = 199;
+
+#[derive(Clone, Copy)]
+enum ResolvedAssembly {
+    Standard(AssemblyLayout),
+    Vendor(VendorAssemblySpec),
+}
+
+impl ResolvedAssembly {
+    const fn is_output(self) -> bool {
+        match self {
+            Self::Standard(layout) => layout.is_output(),
+            Self::Vendor(spec) => spec.is_output,
+        }
+    }
+
+    const fn byte_len_u16(self) -> u16 {
+        match self {
+            Self::Standard(layout) => layout.byte_len_u16(),
+            Self::Vendor(spec) => spec.byte_len as u16,
+        }
+    }
+}
+
 impl AssemblySpec {
     /// Builds an [`AssemblySpec`] from an [`AssemblyLayout`].
     #[must_use]
@@ -107,6 +140,25 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         &mut self.numeric
     }
 
+    fn resolve_vendor_assembly(&self, instance: u16) -> Option<VendorAssemblySpec> {
+        self.device
+            .vendor_assemblies()
+            .iter()
+            .copied()
+            .find(|spec| {
+                spec.instance == instance
+                    && (VENDOR_ASSEMBLY_MIN_INSTANCE..=VENDOR_ASSEMBLY_MAX_INSTANCE)
+                        .contains(&spec.instance)
+                    && spec.byte_len >= 1
+            })
+    }
+
+    fn has_standard_endpoint(&self, input: Option<u16>, output: Option<u16>) -> bool {
+        let caps = self.device.capabilities();
+        input.is_some_and(|id| resolve_input_layout(id, caps, SENSORS).is_some())
+            || output.is_some_and(|id| resolve_output_layout(id, caps).is_some())
+    }
+
     /// Resolves and validates a Poll/Predefined `(input, output)` assembly pair.
     ///
     /// # Errors
@@ -118,7 +170,59 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         input: Option<u16>,
         output: Option<u16>,
     ) -> Result<AssemblyBinding, CipError> {
-        assembly_binding(input, output, self.device.capabilities(), SENSORS)
+        let caps = self.device.capabilities();
+        let std_in = input.and_then(|id| resolve_input_layout(id, caps, SENSORS));
+        let std_out = output.and_then(|id| resolve_output_layout(id, caps));
+        let vendor_in = match input {
+            Some(id) if std_in.is_none() => Some(
+                self.resolve_vendor_assembly(id)
+                    .filter(|spec| !spec.is_output)
+                    .ok_or(CipError::InvalidAttributeValue)?,
+            ),
+            _ => None,
+        };
+        let vendor_out = match output {
+            Some(id) if std_out.is_none() => Some(
+                self.resolve_vendor_assembly(id)
+                    .filter(|spec| spec.is_output)
+                    .ok_or(CipError::InvalidAttributeValue)?,
+            ),
+            _ => None,
+        };
+        if vendor_in.is_none() && vendor_out.is_none() {
+            return assembly_binding(input, output, caps, SENSORS);
+        }
+
+        let format = match (std_in, std_out) {
+            (Some(i), Some(o)) => {
+                if i.is_real() != o.is_real() {
+                    return Err(CipError::InvalidAttributeValue);
+                }
+                i.data_type()
+            }
+            (Some(layout), None) | (None, Some(layout)) => layout.data_type(),
+            (None, None) => {
+                if caps.supports_real() {
+                    DataType::Real
+                } else {
+                    DataType::Int
+                }
+            }
+        };
+        let input_len = std_in
+            .map(AssemblyLayout::byte_len)
+            .or_else(|| vendor_in.map(|spec| usize::from(spec.byte_len)))
+            .unwrap_or(0);
+        let output_len = std_out
+            .map(AssemblyLayout::byte_len)
+            .or_else(|| vendor_out.map(|spec| usize::from(spec.byte_len)))
+            .unwrap_or(0);
+
+        Ok(AssemblyBinding {
+            format,
+            input_len,
+            output_len,
+        })
     }
 
     /// Resolves the byte width of an I/O assembly endpoint for `direction` without requiring
@@ -134,12 +238,18 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         direction: IoDirection,
     ) -> Result<usize, CipError> {
         let caps = self.device.capabilities();
-        let layout = match direction {
+        let std_len = match direction {
             IoDirection::Produced => resolve_input_layout(instance, caps, SENSORS),
             IoDirection::Consumed => resolve_output_layout(instance, caps),
-        };
-        layout
-            .map(AssemblyLayout::byte_len)
+        }
+        .map(AssemblyLayout::byte_len);
+        if let Some(len) = std_len {
+            return Ok(len);
+        }
+        let expected_output = direction == IoDirection::Consumed;
+        self.resolve_vendor_assembly(instance)
+            .filter(|spec| spec.is_output == expected_output)
+            .map(|spec| usize::from(spec.byte_len))
             .ok_or(CipError::InvalidAttributeValue)
     }
 
@@ -226,8 +336,10 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     pub fn on_io_open(&mut self, input: Option<u16>, output: Option<u16>) -> Result<(), CipError> {
         let binding = self.poll_binding(input, output)?;
         self.numeric.on_io_open(binding)?;
-        self.numeric
-            .sync_nv(&mut self.device, binding.format, SENSORS);
+        if self.has_standard_endpoint(input, output) {
+            self.numeric
+                .sync_nv(&mut self.device, binding.format, SENSORS);
+        }
         notify_io_opened(&mut self.device);
         Ok(())
     }
@@ -238,7 +350,25 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         notify_io_closed(&mut self.device);
     }
 
-    /// Encodes a supported input assembly (`2`, `6`, `14`, `18`, `21`, `23`) into `output`.
+    fn read_vendor_image(
+        &self,
+        spec: VendorAssemblySpec,
+        output: &mut [u8],
+    ) -> Result<usize, CipError> {
+        let expected = usize::from(spec.byte_len);
+        if output.len() < expected {
+            return Err(CipError::ReplyDataTooLarge);
+        }
+        let len = self
+            .device
+            .read_vendor_assembly(spec.instance, &mut output[..expected])?;
+        if len != expected {
+            return Err(CipError::ResourceUnavailable);
+        }
+        Ok(len)
+    }
+
+    /// Encodes a supported input assembly (`2`, `6`, `14`, `18`, `21`, `23`, or vendor `100..=199`) into `output`.
     ///
     /// # Errors
     ///
@@ -253,6 +383,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             if resolve_output_layout(instance, caps).is_some() {
                 return Err(CipError::AttributeNotGettable);
             }
+            if let Some(spec) = self.resolve_vendor_assembly(instance) {
+                if spec.is_output {
+                    return Err(CipError::AttributeNotGettable);
+                }
+                return self.read_vendor_image(spec, output);
+            }
             return Err(unsupported_instance(instance));
         };
         if layout.is_real() {
@@ -264,8 +400,8 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         }
     }
 
-    /// Decodes and applies a supported output assembly (`7`, `8`, `19`, `20`), enforcing
-    /// Supervisor writability and active I/O representation coherence.
+    /// Decodes and applies a supported output assembly (`7`, `8`, `19`, `20`, or vendor `100..=199`),
+    /// enforcing Supervisor writability and active I/O representation coherence.
     ///
     /// # Errors
     ///
@@ -281,6 +417,20 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         let Some(layout) = resolve_output_layout(instance, caps) else {
             if resolve_input_layout(instance, caps, SENSORS).is_some() {
                 return Err(CipError::AttributeNotSettable);
+            }
+            if let Some(spec) = self.resolve_vendor_assembly(instance) {
+                if !spec.is_output {
+                    return Err(CipError::AttributeNotSettable);
+                }
+                let expected = usize::from(spec.byte_len);
+                if data.len() < expected {
+                    return Err(CipError::NotEnoughData);
+                }
+                if data.len() > expected {
+                    return Err(CipError::TooMuchData);
+                }
+                ensure_output_writable(&self.device)?;
+                return self.device.write_vendor_assembly(instance, data);
             }
             return Err(unsupported_instance(instance));
         };
@@ -329,13 +479,28 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             }
         }
 
+        for spec in self.device.vendor_assemblies() {
+            if (VENDOR_ASSEMBLY_MIN_INSTANCE..=VENDOR_ASSEMBLY_MAX_INSTANCE)
+                .contains(&spec.instance)
+                && spec.byte_len >= 1
+            {
+                count = count.saturating_add(1);
+                max_id = max_id.max(spec.instance);
+            }
+        }
+
         (max_id, count)
     }
 
-    fn resolve_any_assembly(&self, instance: u16) -> Option<AssemblyLayout> {
+    fn resolve_any_assembly(&self, instance: u16) -> Option<ResolvedAssembly> {
         let caps = self.device.capabilities();
         resolve_input_layout(instance, caps, SENSORS)
             .or_else(|| resolve_output_layout(instance, caps))
+            .map(ResolvedAssembly::Standard)
+            .or_else(|| {
+                self.resolve_vendor_assembly(instance)
+                    .map(ResolvedAssembly::Vendor)
+            })
     }
 
     fn read_output_image(
@@ -393,14 +558,14 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             return write_slice(output, &val.to_le_bytes());
         }
 
-        let Some(layout) = self.resolve_any_assembly(request.path.instance) else {
+        let Some(resolved) = self.resolve_any_assembly(request.path.instance) else {
             return Err(CipError::ObjectDoesNotExist);
         };
 
         // CIP Vol. 1 Ed. 3.37 §5A-5.4 / CIP PCTS §4.0: Input Assemblies only support GET (0x0E);
         // Output Assemblies support GET (0x0E) and SET (0x10).
         if request.service != service::GET_ATTRIBUTE_SINGLE
-            && !(layout.is_output() && request.service == service::SET_ATTRIBUTE_SINGLE)
+            && !(resolved.is_output() && request.service == service::SET_ATTRIBUTE_SINGLE)
         {
             return Err(CipError::ServiceNotSupported);
         }
@@ -414,15 +579,18 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             service::GET_ATTRIBUTE_SINGLE => {
                 ensure_empty(request.data)?;
                 match attr {
-                    core_attr::assembly::DATA => {
-                        if layout.is_output() {
-                            self.read_output_image(layout, output)
-                        } else {
-                            self.read_input_assembly(request.path.instance, output)
+                    core_attr::assembly::DATA => match resolved {
+                        ResolvedAssembly::Standard(layout) => {
+                            if layout.is_output() {
+                                self.read_output_image(layout, output)
+                            } else {
+                                self.read_input_assembly(request.path.instance, output)
+                            }
                         }
-                    }
+                        ResolvedAssembly::Vendor(spec) => self.read_vendor_image(spec, output),
+                    },
                     core_attr::assembly::SIZE => {
-                        write_slice(output, &layout.byte_len_u16().to_le_bytes())
+                        write_slice(output, &resolved.byte_len_u16().to_le_bytes())
                     }
                     _ => Err(CipError::AttributeNotSupported),
                 }
@@ -550,7 +718,7 @@ mod tests {
     use crate::standard::attr_path;
     use crate::{
         IntInputs, IntUpstream, OutputUpdate, RealInputs, RealOutputUpdate, RealUpstream,
-        SupervisorCommand, SupervisorEvent, ValveOverride,
+        StandardValue, SupervisorCommand, SupervisorEvent, ValveOverride,
     };
 
     #[derive(Clone)]
@@ -958,5 +1126,228 @@ mod tests {
                 assert_eq!(out, [0xAA; 8]);
             }
         }
+    }
+
+    #[test]
+    fn vendor_assemblies_support_explicit_poll_and_mixed_output_without_nv_mutation() {
+        struct VendorApp {
+            inner: DummyController,
+            specs: [VendorAssemblySpec; 3],
+            cmd_mode: u8,
+            cmd_sp: f32,
+            nv_datatype_writes: usize,
+        }
+
+        impl SemiconductorDevice for VendorApp {
+            fn capabilities(&self) -> DeviceCapabilities {
+                self.inner.capabilities()
+            }
+
+            fn int_inputs(&self) -> IntInputs {
+                self.inner.int_inputs()
+            }
+
+            fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
+                self.inner.apply_int_outputs(update)
+            }
+
+            fn real_inputs(&self) -> Result<RealInputs, CipError> {
+                self.inner.real_inputs()
+            }
+
+            fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
+                self.inner.apply_real_outputs(update)
+            }
+
+            fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+                self.inner.read_standard(path)
+            }
+
+            fn write_standard(
+                &mut self,
+                path: ObjectPath,
+                value: StandardValue,
+            ) -> Result<(), CipError> {
+                if path.attribute == Some(attr::sensor::DATA_TYPE) {
+                    self.nv_datatype_writes += 1;
+                }
+                self.inner.write_standard(path, value)
+            }
+
+            fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
+                self.inner.supervisor_state()
+            }
+
+            fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
+                &self.specs
+            }
+
+            fn read_vendor_assembly(
+                &self,
+                instance: u16,
+                output: &mut [u8],
+            ) -> Result<usize, CipError> {
+                match instance {
+                    0x64 => {
+                        for (idx, chunk) in output[..32].chunks_exact_mut(4).enumerate() {
+                            chunk.copy_from_slice(&((idx as f32) + 1.5).to_le_bytes());
+                        }
+                        Ok(32)
+                    }
+                    0x65 => {
+                        output[0] = self.cmd_mode;
+                        output[1..5].copy_from_slice(&self.cmd_sp.to_le_bytes());
+                        Ok(5)
+                    }
+                    0x66 => {
+                        for (idx, chunk) in output[..20].chunks_exact_mut(4).enumerate() {
+                            chunk.copy_from_slice(&((idx as f32) + 10.25).to_le_bytes());
+                        }
+                        Ok(20)
+                    }
+                    _ => Err(CipError::ObjectDoesNotExist),
+                }
+            }
+
+            fn write_vendor_assembly(
+                &mut self,
+                instance: u16,
+                data: &[u8],
+            ) -> Result<(), CipError> {
+                if instance != 0x65 {
+                    return Err(CipError::ObjectDoesNotExist);
+                }
+                let sp = f32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                if !sp.is_finite() {
+                    return Err(CipError::InvalidAttributeValue);
+                }
+                self.cmd_mode = data[0];
+                self.cmd_sp = sp;
+                Ok(())
+            }
+        }
+
+        let mut emfc = FlowControllerProfile::<_, 3>::new(VendorApp {
+            inner: DummyController::new(DeviceCapabilities::emfc().with_real()),
+            specs: [
+                VendorAssemblySpec {
+                    instance: 0x64,
+                    is_output: false,
+                    byte_len: 32,
+                },
+                VendorAssemblySpec {
+                    instance: 0x65,
+                    is_output: true,
+                    byte_len: 5,
+                },
+                VendorAssemblySpec {
+                    instance: 0x66,
+                    is_output: false,
+                    byte_len: 20,
+                },
+            ],
+            cmd_mode: 0,
+            cmd_sp: 0.0,
+            nv_datatype_writes: 0,
+        });
+
+        let mut out = [0u8; 64];
+        // Class 0 Max Instance reflects 0x66 (102) and count includes 3 vendor assemblies.
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x04, 0, 2),
+                    data: &[],
+                },
+                &mut out,
+            ),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 0x66);
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x04, 0, 3),
+                    data: &[],
+                },
+                &mut out,
+            ),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 13);
+
+        // Explicit Size & Data readback
+        assert_eq!(emfc.resolve_io_assembly_size(0x64, IoDirection::Produced), Ok(32));
+        assert_eq!(emfc.resolve_io_assembly_size(0x65, IoDirection::Consumed), Ok(5));
+        assert_eq!(emfc.resolve_io_assembly_size(0x66, IoDirection::Produced), Ok(20));
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x04, 0x64, 4),
+                    data: &[],
+                },
+                &mut out,
+            ),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 32);
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x0E,
+                    path: attr_path(0x04, 0x64, 3),
+                    data: &[],
+                },
+                &mut out,
+            ),
+            Ok(32)
+        );
+        assert_eq!(f32::from_le_bytes([out[0], out[1], out[2], out[3]]), 1.5);
+        assert_eq!(f32::from_le_bytes([out[28], out[29], out[30], out[31]]), 8.5);
+
+        // SET on Input 0x64 fails; SET on Output 0x65 writes mode + setpoint.
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x04, 0x64, 3),
+                    data: &[0; 32],
+                },
+                &mut out,
+            ),
+            Err(CipError::ServiceNotSupported)
+        );
+        let mut cmd = [0u8; 5];
+        cmd[0] = 0x15;
+        cmd[1..5].copy_from_slice(&42.25f32.to_le_bytes());
+        assert_eq!(
+            emfc.dispatch(
+                Request {
+                    service: 0x10,
+                    path: attr_path(0x04, 0x65, 3),
+                    data: &cmd,
+                },
+                &mut out,
+            ),
+            Ok(0)
+        );
+        assert_eq!(emfc.device().cmd_mode, 0x15);
+        assert_eq!(emfc.device().cmd_sp, 42.25);
+
+        // Pure vendor Poll binding skips NV Data_Type writes; mixed vendor + standard 19 binds cleanly.
+        let binding = emfc.poll_binding(Some(0x64), Some(0x65)).unwrap();
+        assert_eq!((binding.input_len, binding.output_len), (32, 5));
+        emfc.on_io_open(Some(0x64), Some(0x65)).unwrap();
+        assert_eq!(emfc.device().nv_datatype_writes, 0);
+        emfc.on_io_close();
+
+        let mixed = emfc.poll_binding(Some(0x64), Some(19)).unwrap();
+        assert_eq!((mixed.format, mixed.input_len, mixed.output_len), (DataType::Real, 32, 4));
+        emfc.on_io_open(Some(0x64), Some(19)).unwrap();
+        assert!(emfc.device().nv_datatype_writes > 0);
+        emfc.on_io_close();
     }
 }

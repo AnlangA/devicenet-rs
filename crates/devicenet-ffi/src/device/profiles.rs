@@ -1,7 +1,7 @@
-use super::{DnDeviceStorage, ProfileDictionary, run};
-use crate::{DN_OK, DN_STATE};
+use super::{DnDeviceStorage, ProfileDictionary, run, valid};
+use crate::{DN_INVALID, DN_OK, DN_STATE};
 use cip_semiconductor_objects::{SensorCalibrationCommand, SensorCalibrationValue};
-use core::{ffi::c_void, ptr};
+use core::{ffi::c_void, ptr, slice};
 use devicenet_core::{CipError, ObjectPath, ResetKind};
 
 #[cfg(all(not(feature = "mfc"), feature = "emfc"))]
@@ -11,7 +11,7 @@ use devicenet_mfc as shared;
 
 pub(crate) use shared::{
     ExceptionDetail, OutputUpdate, RealOutputUpdate, ShortText, StandardValue, SupervisorCommand,
-    SupervisorEvent, SupervisorState,
+    SupervisorEvent, SupervisorState, VendorAssemblySpec,
 };
 
 /// Baseline `INT` flow process inputs (`dn_mfc_int_inputs_t`).
@@ -295,6 +295,49 @@ pub(crate) type IdentityStatusFn = unsafe extern "C" fn(*mut c_void) -> u16;
 pub(crate) type ResetApplicationFn = unsafe extern "C" fn(*mut c_void, u8);
 pub(crate) type CalibrateSensorFn =
     unsafe extern "C" fn(*mut c_void, *const DnSensorCalibration) -> u8;
+pub(crate) type ReadVendorAssemblyFn =
+    unsafe extern "C" fn(*mut c_void, u16, *mut u8, usize, *mut usize) -> u8;
+pub(crate) type WriteVendorAssemblyFn =
+    unsafe extern "C" fn(*mut c_void, u16, *const u8, usize) -> u8;
+
+/// Maximum number of vendor-specific Assembly (`100..=199`) entries per device (`DN_MAX_VENDOR_ASSEMBLIES`).
+pub const DN_MAX_VENDOR_ASSEMBLIES: usize = 8;
+const VENDOR_ASSEMBLY_MIN_INSTANCE: u16 = 100;
+const VENDOR_ASSEMBLY_MAX_INSTANCE: u16 = 199;
+
+/// C ABI descriptor for one vendor-specific Assembly (`dn_vendor_assembly_spec_t`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DnVendorAssemblySpec {
+    pub instance: u16,
+    pub is_output: u8,
+    pub byte_len: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VendorAssemblyTable {
+    specs: [VendorAssemblySpec; DN_MAX_VENDOR_ASSEMBLIES],
+    len: usize,
+    read_cb: Option<ReadVendorAssemblyFn>,
+    write_cb: Option<WriteVendorAssemblyFn>,
+    ctx: *mut c_void,
+}
+
+impl Default for VendorAssemblyTable {
+    fn default() -> Self {
+        Self {
+            specs: [VendorAssemblySpec {
+                instance: 0,
+                is_output: false,
+                byte_len: 0,
+            }; DN_MAX_VENDOR_ASSEMBLIES],
+            len: 0,
+            read_cb: None,
+            write_cb: None,
+            ctx: ptr::null_mut(),
+        }
+    }
+}
 
 /// S-Analog Sensor calibration service arguments (`dn_sensor_calibration_t`).
 #[repr(C)]
@@ -377,6 +420,7 @@ pub(crate) struct CommonCallbacks {
     pub(crate) identity_status: Option<IdentityStatusFn>,
     pub(crate) reset_application: Option<ResetApplicationFn>,
     pub(crate) calibration: CalibrationHook,
+    pub(crate) vendor_assemblies: VendorAssemblyTable,
 }
 
 impl CommonCallbacks {
@@ -478,6 +522,135 @@ impl CommonCallbacks {
 
     pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
         self.calibration = hook;
+    }
+
+    pub(crate) fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
+        &self.vendor_assemblies.specs[..self.vendor_assemblies.len]
+    }
+
+    pub(crate) fn read_vendor_assembly(
+        &self,
+        instance: u16,
+        output: &mut [u8],
+    ) -> Result<usize, CipError> {
+        let read = self
+            .vendor_assemblies
+            .read_cb
+            .ok_or(CipError::ObjectDoesNotExist)?;
+        let mut written = 0usize;
+        // SAFETY: Callback pointer and `ctx` remain valid until replaced or `dn_device_deinit`;
+        // `output` is a valid mutable slice and `&mut written` is a local `usize`.
+        application_result(unsafe {
+            read(
+                self.vendor_assemblies.ctx,
+                instance,
+                output.as_mut_ptr(),
+                output.len(),
+                &mut written,
+            )
+        })?;
+        if written > output.len() {
+            return Err(CipError::ReplyDataTooLarge);
+        }
+        Ok(written)
+    }
+
+    pub(crate) fn write_vendor_assembly(
+        &mut self,
+        instance: u16,
+        data: &[u8],
+    ) -> Result<(), CipError> {
+        let write = self
+            .vendor_assemblies
+            .write_cb
+            .ok_or(CipError::ObjectDoesNotExist)?;
+        // SAFETY: Callback pointer and `ctx` remain valid until replaced or `dn_device_deinit`;
+        // `data` is a valid initialized byte slice of `data.len()` bytes.
+        application_result(unsafe {
+            write(
+                self.vendor_assemblies.ctx,
+                instance,
+                data.as_ptr(),
+                data.len(),
+            )
+        })
+    }
+
+    pub(crate) fn set_vendor_assemblies(&mut self, table: VendorAssemblyTable) {
+        self.vendor_assemblies = table;
+    }
+}
+
+/// Registers or clears vendor-specific Assembly (`0x04`, instances `100..=199`) callbacks.
+///
+/// # Safety
+/// Storage must hold a live MFC or EMFC device initialized via `dn_mfc_init` or `dn_emfc_init`.
+/// When `spec_count > 0`, `specs` must point to `spec_count` initialized `DnVendorAssemblySpec`
+/// entries and `ctx` must remain valid until cleared or `dn_device_deinit`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_set_vendor_assemblies(
+    storage: *mut DnDeviceStorage,
+    specs: *const DnVendorAssemblySpec,
+    spec_count: usize,
+    read_cb: Option<ReadVendorAssemblyFn>,
+    write_cb: Option<WriteVendorAssemblyFn>,
+    ctx: *mut c_void,
+) -> i32 {
+    if spec_count > DN_MAX_VENDOR_ASSEMBLIES {
+        return DN_INVALID;
+    }
+
+    let mut table = VendorAssemblyTable::default();
+    if spec_count > 0 {
+        if !valid(specs) || read_cb.is_none() {
+            return DN_INVALID;
+        }
+        // SAFETY: Caller guarantees `specs` points to `spec_count` valid `DnVendorAssemblySpec` items.
+        let slice = unsafe { slice::from_raw_parts(specs, spec_count) };
+        let mut has_output = false;
+        for (idx, item) in slice.iter().enumerate() {
+            if !(VENDOR_ASSEMBLY_MIN_INSTANCE..=VENDOR_ASSEMBLY_MAX_INSTANCE)
+                .contains(&item.instance)
+                || item.is_output > 1
+                || item.byte_len < 1
+                || table.specs[..idx]
+                    .iter()
+                    .any(|prev| prev.instance == item.instance)
+            {
+                return DN_INVALID;
+            }
+            let is_output = item.is_output != 0;
+            has_output |= is_output;
+            table.specs[idx] = VendorAssemblySpec {
+                instance: item.instance,
+                is_output,
+                byte_len: item.byte_len,
+            };
+        }
+        if has_output && write_cb.is_none() {
+            return DN_INVALID;
+        }
+        table.len = spec_count;
+        table.read_cb = read_cb;
+        table.write_cb = write_cb;
+        table.ctx = ctx;
+    }
+
+    // SAFETY: Caller upholds the live, serialized `storage` contract and keeps `ctx` valid while bound.
+    unsafe {
+        run(storage, |device| match &mut device.dictionary_mut().inner {
+            #[cfg(feature = "mfc")]
+            ProfileDictionary::Mfc(profile) => {
+                profile.app_mut().set_vendor_assemblies(table);
+                DN_OK
+            }
+            #[cfg(feature = "emfc")]
+            ProfileDictionary::Emfc(profile) => {
+                profile.app_mut().set_vendor_assemblies(table);
+                DN_OK
+            }
+            ProfileDictionary::Generic => DN_STATE,
+        })
     }
 }
 

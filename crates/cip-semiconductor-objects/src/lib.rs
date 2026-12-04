@@ -25,7 +25,7 @@ pub use numeric::{
 };
 #[cfg(feature = "host-codec")]
 pub use numeric::{decode_real_input_assembly, encode_real_output_assembly};
-pub use profile::{AssemblySpec, FlowControllerProfile};
+pub use profile::{AssemblySpec, FlowControllerProfile, VendorAssemblySpec};
 pub use standard::{
     ExceptionDetail, GasCalibrationSlot, ProfileKind, ShortText, StandardBytes, StandardValue,
     SupervisorCommand, SupervisorEvent, SupervisorState, encode_gas_calibration_list,
@@ -448,6 +448,29 @@ pub trait SemiconductorDevice {
 
     /// Resets application state in response to Identity Reset (`Type 0` or `Type 1`).
     fn reset_application(&mut self, _kind: ResetKind) {}
+
+    /// Declares optional vendor-specific Assembly (`0x04`, instances `100..=199`) descriptors.
+    fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
+        &[]
+    }
+
+    /// Reads the raw wire image of a vendor-specific Assembly (`0x04`, `100..=199`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ObjectDoesNotExist`] by default or an application read error.
+    fn read_vendor_assembly(&self, _instance: u16, _output: &mut [u8]) -> Result<usize, CipError> {
+        Err(CipError::ObjectDoesNotExist)
+    }
+
+    /// Writes the raw wire image of a vendor-specific Output Assembly (`0x04`, `100..=199`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ObjectDoesNotExist`] by default or an application write error.
+    fn write_vendor_assembly(&mut self, _instance: u16, _data: &[u8]) -> Result<(), CipError> {
+        Err(CipError::ObjectDoesNotExist)
+    }
 }
 
 /// Supported Assembly (`0x04`) layout descriptor.

@@ -166,6 +166,28 @@ int32_t dn_device_set_sensor_calibration_callback(dn_device_storage_t *storage,
                                                   dn_sensor_calibration_fn cb,
                                                   void *ctx);
 
+/* Vendor-specific Assembly (0x04, instances 100..=199) hook types. */
+#define DN_MAX_VENDOR_ASSEMBLIES 8u
+
+typedef struct {
+    uint16_t instance;
+    uint8_t is_output;
+    uint8_t byte_len;
+} dn_vendor_assembly_spec_t;
+
+typedef uint8_t (*dn_read_vendor_assembly_fn)(void *ctx, uint16_t instance,
+                                             uint8_t *out, size_t cap,
+                                             size_t *out_len);
+typedef uint8_t (*dn_write_vendor_assembly_fn)(void *ctx, uint16_t instance,
+                                              const uint8_t *data, size_t len);
+
+int32_t dn_device_set_vendor_assemblies(dn_device_storage_t *storage,
+                                        const dn_vendor_assembly_spec_t *specs,
+                                        size_t spec_count,
+                                        dn_read_vendor_assembly_fn read_cb,
+                                        dn_write_vendor_assembly_fn write_cb,
+                                        void *ctx);
+
 #ifdef DN_ENABLE_MFC
 /* Callback struct is validated (callbacks_bytes == sizeof(*callbacks)) and
  * copied by value into device storage at dn_mfc_init. Optional pointers may

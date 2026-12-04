@@ -12,7 +12,7 @@ members = [
 default-members = ["crates/devicenet-device"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 edition = "2024"
 rust-version = "1.88"
 

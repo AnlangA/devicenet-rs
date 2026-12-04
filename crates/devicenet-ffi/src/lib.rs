@@ -27,7 +27,10 @@ pub use device::{
     dn_device_update_hardware_switches,
 };
 #[cfg(any(feature = "mfc", feature = "emfc"))]
-pub use device::{DnSensorCalibration, dn_device_set_sensor_calibration_callback};
+pub use device::{
+    DnSensorCalibration, DnVendorAssemblySpec, dn_device_set_sensor_calibration_callback,
+    dn_device_set_vendor_assemblies,
+};
 
 #[cfg(feature = "host")]
 mod host;

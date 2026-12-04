@@ -437,3 +437,150 @@ fn exchanges_all_five_predefined_modes_with_a_real_device() {
         );
     }
 }
+
+#[test]
+fn poll_exchanges_255_byte_fragmented_payload_with_group2_client() {
+    use devicenet_core::{CipError, IoDirection, ObjectDictionary, Request};
+    use devicenet_device::{
+        BaudRate, Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig,
+        PredefinedConnection as Conn,
+    };
+    use devicenet_host::{Group2Client, Group2State};
+
+    struct BigPollApp {
+        last_out: [u8; 255],
+        out_len: usize,
+    }
+
+    impl BigPollApp {
+        const fn new() -> Self {
+            Self {
+                last_out: [0u8; 255],
+                out_len: 0,
+            }
+        }
+    }
+
+    impl ObjectDictionary for BigPollApp {
+        fn resolve_io_assembly_size(
+            &self,
+            _instance: u16,
+            _direction: IoDirection,
+        ) -> Result<usize, CipError> {
+            Ok(255)
+        }
+
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+            match (
+                req.path.class,
+                req.path.instance,
+                req.path.attribute,
+                req.service,
+            ) {
+                (4, 100, Some(3), 0x0e) => {
+                    for (i, b) in out[..255].iter_mut().enumerate() {
+                        *b = (i as u8) ^ 0x5A;
+                    }
+                    Ok(255)
+                }
+                (4, 101, Some(3), 0x10) => {
+                    self.out_len = req.data.len();
+                    self.last_out[..req.data.len()].copy_from_slice(req.data);
+                    Ok(0)
+                }
+                _ => Err(CipError::PathDestinationUnknown),
+            }
+        }
+    }
+
+    fn pump(
+        host: &mut Group2Client<64, 255>,
+        peer: &mut Device<BigPollApp, NoStorage, 64, 255>,
+        now_ms: u64,
+    ) {
+        host.on_time(now_ms);
+        peer.on_time(now_ms);
+        for _ in 0..16 {
+            let mut moved = false;
+            if host.pending_tx().is_some() {
+                let f = sent(host);
+                peer.on_frame(&f).unwrap();
+                moved = true;
+            }
+            if peer.pending_tx().is_some() {
+                let f = sent(peer);
+                host.on_frame(&f).unwrap();
+                moved = true;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    let mut peer = Device::<_, NoStorage, 64, 255>::new(
+        DeviceConfig::new(
+            mac(9),
+            Identity {
+                vendor_id: 1,
+                device_type: 0x27,
+                product_code: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 1,
+            },
+        )
+        .with_baud_rate(BaudRate::Baud500k)
+        .with_mode(DeviceMode::Group2Only),
+        BigPollApp::new(),
+    );
+
+    for time in [1000, 2000] {
+        sent(&mut peer);
+        peer.on_time(time);
+    }
+    peer.configure_predefined(
+        Conn::Poll,
+        PollConfig {
+            input_instance: 100,
+            output_instance: 101,
+            input_size: 255,
+            output_size: 255,
+        },
+    )
+    .unwrap();
+
+    let mut host = Group2Client::<64, 255>::allocate_prequalified(mac(1), mac(9)).unwrap();
+    let mut rsp_buf = [0u8; 255];
+    pump(&mut host, &mut peer, 2001);
+    assert!(host.take_result(&mut rsp_buf).unwrap().is_some());
+    assert_eq!(host.state(), Group2State::ConfiguringPoll);
+
+    host.set_poll_sizes(255, 255).unwrap();
+    host.configure_poll(100).unwrap();
+    pump(&mut host, &mut peer, 2002);
+    assert!(host.take_result(&mut rsp_buf).unwrap().is_some());
+    assert_eq!(host.state(), Group2State::Ready);
+
+    let mut payload = [0u8; 255];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+    }
+    host.poll(&payload).unwrap();
+
+    let mut rx_len = None;
+    for step in 0..80 {
+        pump(&mut host, &mut peer, 2010 + step);
+        if let Some(rsp) = host.take_result(&mut rsp_buf).unwrap() {
+            rx_len = Some(rsp.len);
+            break;
+        }
+    }
+
+    assert_eq!(rx_len, Some(255));
+    assert_eq!(peer.dictionary().out_len, 255);
+    assert_eq!(peer.dictionary().last_out, payload);
+    for (i, &b) in rsp_buf.iter().enumerate() {
+        assert_eq!(b, (i as u8) ^ 0x5A);
+    }
+}

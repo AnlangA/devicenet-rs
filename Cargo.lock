@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "cip-semiconductor-objects"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 dependencies = [
  "devicenet-core",
 ]
 
 [[package]]
 name = "devicenet-core"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 
 [[package]]
 name = "devicenet-device"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 dependencies = [
  "devicenet-core",
 ]
 
 [[package]]
 name = "devicenet-emfc"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 dependencies = [
  "cip-semiconductor-objects",
  "devicenet-core",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "devicenet-ffi"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 dependencies = [
  "cip-semiconductor-objects",
  "devicenet-core",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "devicenet-host"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 dependencies = [
  "cip-semiconductor-objects",
  "devicenet-core",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "devicenet-mfc"
-version = "0.1.0"
+version = "0.1.0-DP-6000-test"
 dependencies = [
  "cip-semiconductor-objects",
  "devicenet-core",

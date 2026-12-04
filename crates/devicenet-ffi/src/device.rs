@@ -32,7 +32,10 @@ pub use emfc::dn_emfc_init;
 pub use mfc::dn_mfc_init;
 pub use persistent::dn_device_bind_storage;
 #[cfg(any(feature = "mfc", feature = "emfc"))]
-pub use profiles::{DnSensorCalibration, dn_device_set_sensor_calibration_callback};
+pub use profiles::{
+    DnSensorCalibration, DnVendorAssemblySpec, dn_device_set_sensor_calibration_callback,
+    dn_device_set_vendor_assemblies,
+};
 pub use transmit::{dn_device_pending_tx, dn_device_tx_complete};
 
 const STORAGE_UNINITIALIZED: u32 = 0;
@@ -2524,6 +2527,227 @@ mod tests {
             assert_eq!(
                 u16::from_le_bytes([large_ptr.read(), large_ptr.add(1).read()]),
                 0x1234
+            );
+            assert_eq!(dn_device_deinit(&mut storage), DN_OK);
+        }
+    }
+
+    #[cfg(feature = "emfc")]
+    #[test]
+    fn vendor_assemblies_ffi_and_dp6000_version_suffix() {
+        use super::emfc::{DnEmfcCallbacks, DnEmfcIntInputs, DnEmfcRealInputs};
+        use super::profiles::{DnIntOutputUpdate, DnRealOutputUpdate};
+        use crate::{dn_emfc_init, dn_stack_version, dn_stack_version_len};
+
+        struct State {
+            mode: u8,
+            sp: f32,
+            last_read_inst: u16,
+        }
+
+        unsafe extern "C" fn read_int(_ctx: *mut c_void, _out: *mut DnEmfcIntInputs) -> u8 {
+            0
+        }
+        unsafe extern "C" fn apply_int(_ctx: *mut c_void, _upd: *const DnIntOutputUpdate) -> u8 {
+            0
+        }
+        unsafe extern "C" fn read_real(_ctx: *mut c_void, _out: *mut DnEmfcRealInputs) -> u8 {
+            0
+        }
+        unsafe extern "C" fn apply_real(_ctx: *mut c_void, _upd: *const DnRealOutputUpdate) -> u8 {
+            0
+        }
+        unsafe extern "C" fn read_vendor(
+            ctx: *mut c_void,
+            inst: u16,
+            out: *mut u8,
+            cap: usize,
+            out_len: *mut usize,
+        ) -> u8 {
+            let st = unsafe { &mut *ctx.cast::<State>() };
+            st.last_read_inst = inst;
+            let need = match inst {
+                0x64 => 32,
+                0x65 => 5,
+                0x66 => 20,
+                _ => return 1,
+            };
+            if cap < need {
+                return 1;
+            }
+            let buf = unsafe { slice::from_raw_parts_mut(out, need) };
+            match inst {
+                0x64 => {
+                    for (i, ch) in buf.chunks_exact_mut(4).enumerate() {
+                        ch.copy_from_slice(&(1.0f32 + i as f32).to_le_bytes());
+                    }
+                }
+                0x65 => {
+                    buf[0] = st.mode;
+                    buf[1..5].copy_from_slice(&st.sp.to_le_bytes());
+                }
+                0x66 => {
+                    for (i, ch) in buf.chunks_exact_mut(4).enumerate() {
+                        ch.copy_from_slice(&(10.0f32 + i as f32).to_le_bytes());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            unsafe { *out_len = need };
+            0
+        }
+        unsafe extern "C" fn write_vendor(
+            ctx: *mut c_void,
+            inst: u16,
+            data: *const u8,
+            len: usize,
+        ) -> u8 {
+            if inst != 0x65 || len != 5 {
+                return 2;
+            }
+            let bytes = unsafe { slice::from_raw_parts(data, 5) };
+            let sp = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            if !sp.is_finite() {
+                return 2;
+            }
+            let st = unsafe { &mut *ctx.cast::<State>() };
+            st.mode = bytes[0];
+            st.sp = sp;
+            0
+        }
+
+        // Verify -DP-6000-test suffix is baked into dn_stack_version().
+        let ver_ptr = dn_stack_version();
+        let ver_bytes = unsafe { slice::from_raw_parts(ver_ptr.cast::<u8>(), dn_stack_version_len()) };
+        let ver_str = core::str::from_utf8(ver_bytes).unwrap();
+        assert!(ver_str.contains("0.1.0-DP-6000-test"), "ver={ver_str}");
+
+        let mut st = State {
+            mode: 0,
+            sp: 0.0,
+            last_read_inst: 0,
+        };
+        let mut storage = DnDeviceStorage {
+            bytes: [0; DEVICE_STORAGE_BYTES],
+        };
+        let cbs = DnEmfcCallbacks {
+            ctx: (&raw mut st).cast(),
+            read_int_inputs: Some(read_int),
+            apply_int_outputs: Some(apply_int),
+            read_real_inputs: Some(read_real),
+            apply_real_outputs: Some(apply_real),
+            read_standard: None,
+            write_standard: None,
+            supervisor_state: None,
+            supervisor_command: None,
+            supervisor_io_state: None,
+            identity_status: None,
+            reset_application: None,
+            supports_actuator: 1,
+            supports_gas_calibration: 1,
+        };
+        let cfg = DnDeviceConfig {
+            serial_number: 7,
+            vendor_id: 0x0715,
+            product_code: 115,
+            cos_sample_period_ms: 0,
+            major_revision: 1,
+            minor_revision: 1,
+            mac_id: 2,
+            baud_rate: 2,
+            mode: DN_MODE_GROUP2_ONLY,
+            switches: DnSwitchConfig::default(),
+        };
+        let specs = [
+            DnVendorAssemblySpec {
+                instance: 0x64,
+                is_output: 0,
+                byte_len: 32,
+            },
+            DnVendorAssemblySpec {
+                instance: 0x65,
+                is_output: 1,
+                byte_len: 5,
+            },
+            DnVendorAssemblySpec {
+                instance: 0x66,
+                is_output: 0,
+                byte_len: 20,
+            },
+        ];
+
+        unsafe {
+            assert_eq!(
+                dn_emfc_init(
+                    &mut storage,
+                    DEVICE_STORAGE_BYTES,
+                    &cfg,
+                    &cbs,
+                    mem::size_of::<DnEmfcCallbacks>(),
+                ),
+                DN_OK
+            );
+            // Reject out-of-range instance (<100) and duplicate instances.
+            let bad_spec = DnVendorAssemblySpec {
+                instance: 99,
+                is_output: 0,
+                byte_len: 4,
+            };
+            assert_eq!(
+                dn_device_set_vendor_assemblies(
+                    &mut storage,
+                    &bad_spec,
+                    1,
+                    Some(read_vendor),
+                    None,
+                    (&raw mut st).cast(),
+                ),
+                DN_INVALID
+            );
+            assert_eq!(
+                dn_device_set_vendor_assemblies(
+                    &mut storage,
+                    specs.as_ptr(),
+                    specs.len(),
+                    Some(read_vendor),
+                    Some(write_vendor),
+                    (&raw mut st).cast(),
+                ),
+                DN_OK
+            );
+
+            let mut out = [0u8; 64];
+            let mut written = 0usize;
+            let req = DnRequest {
+                service: service::GET_ATTRIBUTE_SINGLE,
+                class_id: class_id::ASSEMBLY,
+                instance_id: 0x64,
+                attribute_id: attr::assembly::DATA,
+                has_attribute: 1,
+            };
+            assert_eq!(
+                dn_device_dispatch(
+                    &mut storage,
+                    &req,
+                    ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                ),
+                DN_OK
+            );
+            assert_eq!(written, 32);
+            assert_eq!(f32::from_le_bytes([out[0], out[1], out[2], out[3]]), 1.0);
+            assert_eq!(f32::from_le_bytes([out[28], out[29], out[30], out[31]]), 8.0);
+
+            assert_eq!(
+                dn_device_select_predefined(&mut storage, 0x02, 0x64, 0x65),
+                DN_OK
+            );
+            assert_eq!(
+                dn_device_set_vendor_assemblies(&mut storage, ptr::null(), 0, None, None, ptr::null_mut()),
+                DN_OK
             );
             assert_eq!(dn_device_deinit(&mut storage), DN_OK);
         }

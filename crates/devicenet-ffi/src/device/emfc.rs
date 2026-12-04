@@ -1,7 +1,8 @@
 use super::profiles::{
     ApplyIntOutputsFn, ApplyRealOutputsFn, CalibrationHook, CommonCallbacks, DnFlowIntInputs,
     DnFlowRealInputs, IdentityStatusFn, ReadStandardFn, ResetApplicationFn, SupervisorCommandFn,
-    SupervisorIoStateFn, SupervisorStateFn, WriteStandardFn, application_result,
+    SupervisorIoStateFn, SupervisorStateFn, VendorAssemblyTable, WriteStandardFn,
+    application_result,
 };
 use super::{DnDeviceConfig, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize, valid};
 use crate::DN_INVALID;
@@ -11,7 +12,7 @@ use devicenet_core::{CipError, ObjectPath, ResetKind};
 use devicenet_emfc::{
     DeviceCapabilities, IntInputs, IntUpstream, OutputUpdate, RealInputs, RealOutputUpdate,
     RealUpstream, SemiconductorDevice, StandardValue, SupervisorCommand, SupervisorEvent,
-    SupervisorState, ValveOverride,
+    SupervisorState, ValveOverride, VendorAssemblySpec,
 };
 
 /// `INT` process inputs for EMFC (`0x27`) devices (`dn_emfc_int_inputs_t`).
@@ -103,6 +104,7 @@ impl EmfcBackend {
                 identity_status: cb.identity_status,
                 reset_application: cb.reset_application,
                 calibration: CalibrationHook::default(),
+                vendor_assemblies: VendorAssemblyTable::default(),
             },
         })
     }
@@ -199,6 +201,18 @@ impl SemiconductorDevice for EmfcBackend {
     fn reset_application(&mut self, kind: ResetKind) {
         self.common.reset_application(kind);
     }
+
+    fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
+        self.common.vendor_assemblies()
+    }
+
+    fn read_vendor_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
+        self.common.read_vendor_assembly(instance, output)
+    }
+
+    fn write_vendor_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), CipError> {
+        self.common.write_vendor_assembly(instance, data)
+    }
 }
 
 impl EmfcBackend {
@@ -208,6 +222,10 @@ impl EmfcBackend {
 
     pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
         self.common.set_calibration_hook(hook);
+    }
+
+    pub(crate) fn set_vendor_assemblies(&mut self, table: VendorAssemblyTable) {
+        self.common.set_vendor_assemblies(table);
     }
 }
 

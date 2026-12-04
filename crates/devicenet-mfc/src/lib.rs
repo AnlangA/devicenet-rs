@@ -22,7 +22,7 @@ pub use cip_semiconductor_objects::{
     ExceptionDetail, FlowControllerProfile, FlowSnapshot, IntInputs, NumericState, OutputUpdate,
     ProcessSample, RealInputs, RealOutputUpdate, RealUpstream, SemiconductorDevice, ShortText,
     StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
-    ValveOverride, decode_f32, decode_i16, encode_f32,
+    ValveOverride, VendorAssemblySpec, decode_f32, decode_i16, encode_f32,
 };
 #[cfg(feature = "host-codec")]
 pub use cip_semiconductor_objects::{
