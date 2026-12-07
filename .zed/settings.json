@@ -1,0 +1,27 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "cargo": {
+          "features": "all",
+          "allTargets": true,
+          "targetDir": true
+        },
+        "check": {
+          "workspace": true,
+          "allTargets": true,
+          "features": "all"
+        }
+      }
+    },
+    "clangd": {
+      "binary": {
+        "arguments": [
+          "--compile-commands-dir=.zed",
+          "--background-index",
+          "--header-insertion=never"
+        ]
+      }
+    }
+  }
+}

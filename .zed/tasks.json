@@ -1,0 +1,57 @@
+[
+  {
+    "label": "Zed: Refresh compile_commands.json (host)",
+    "command": "pwsh",
+    "args": [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      "scripts/setup-zed.ps1",
+      "-Target",
+      "host"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Zed: Refresh compile_commands.json (cortex-m4)",
+    "command": "pwsh",
+    "args": [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      "scripts/setup-zed.ps1",
+      "-Target",
+      "cortex-m4"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Zed: Refresh compile_commands.json (cortex-m0)",
+    "command": "pwsh",
+    "args": [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      "scripts/setup-zed.ps1",
+      "-Target",
+      "cortex-m0"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Zed: Verify LSP Jump (rust-analyzer + clangd)",
+    "command": "pwsh",
+    "args": [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      "scripts/setup-zed.ps1",
+      "-Verify"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

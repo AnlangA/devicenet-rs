@@ -1,0 +1,10 @@
+# Workspace Clippy configuration aligned with BeautifulRust recommendations.
+
+# Flag any function with a bool parameter; prefer a two-variant enum or separate methods.
+max-fn-params-bools = 0
+
+# Allow unwrap, expect, print, and direct indexing inside test code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true
