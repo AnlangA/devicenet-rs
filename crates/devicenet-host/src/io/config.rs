@@ -47,13 +47,13 @@ pub enum AckPolicy {
 }
 
 impl AckPolicy {
-    /// Return `true` when productions require explicit acknowledgements.
+    /// Returns `true` when productions require explicit acknowledgements.
     #[must_use]
     pub const fn is_acknowledged(self) -> bool {
         matches!(self, Self::Acknowledged { .. })
     }
 
-    /// Return the configured retry count (`0` when unacknowledged).
+    /// Returns the configured retry count (`0` when unacknowledged).
     #[must_use]
     pub const fn retries(self) -> u8 {
         match self {
@@ -99,7 +99,7 @@ impl AckSizes {
         consumed: 0,
     };
 
-    /// Return `true` when both produced and consumed ACK sizes are zero.
+    /// Returns `true` when both produced and consumed ACK sizes are zero.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.produced == 0 && self.consumed == 0
@@ -135,7 +135,7 @@ pub enum IoMode {
 }
 
 impl IoMode {
-    /// Return the connection kind corresponding to this mode.
+    /// Returns the connection kind corresponding to this mode.
     #[must_use]
     pub const fn kind(self) -> IoKind {
         match self {
@@ -211,13 +211,13 @@ impl IoMode {
         }
     }
 
-    /// Return `true` for event-triggered COS or Cyclic modes.
+    /// Returns `true` for event-triggered COS or Cyclic modes.
     #[must_use]
     pub const fn is_triggered(self) -> bool {
         matches!(self, Self::ChangeOfState { .. } | Self::Cyclic { .. })
     }
 
-    /// Return `true` if the host produces outgoing commands or outputs on this mode.
+    /// Returns `true` if the host produces outgoing commands or outputs on this mode.
     #[must_use]
     pub const fn produces(self) -> bool {
         !matches!(
@@ -232,7 +232,7 @@ impl IoMode {
         )
     }
 
-    /// Return `true` if this mode uses explicit COS/Cyclic acknowledgements.
+    /// Returns `true` if this mode uses explicit COS/Cyclic acknowledgements.
     #[must_use]
     pub const fn is_acknowledged(self) -> bool {
         match self {
@@ -428,21 +428,21 @@ impl IoChannelConfig {
         }
     }
 
-    /// Set the COS production inhibit time in milliseconds.
+    /// Sets the COS production inhibit time in milliseconds.
     #[must_use]
     pub const fn with_inhibit_ms(mut self, inhibit_ms: u32) -> Self {
         self.inhibit_ms = inhibit_ms;
         self
     }
 
-    /// Set the response/ACK timeout in milliseconds.
+    /// Sets the response/ACK timeout in milliseconds.
     #[must_use]
     pub const fn with_reply_timeout_ms(mut self, reply_timeout_ms: u32) -> Self {
         self.reply_timeout_ms = reply_timeout_ms;
         self
     }
 
-    /// Set the unsolicited COS/Cyclic input watchdog in milliseconds.
+    /// Sets the unsolicited COS/Cyclic input watchdog in milliseconds.
     #[must_use]
     pub const fn with_input_watchdog_ms(mut self, input_watchdog_ms: u32) -> Self {
         self.input_watchdog_ms = input_watchdog_ms;
@@ -481,7 +481,7 @@ impl IoChannelConfig {
         }
     }
 
-    /// Return `true` if `self` conflicts with `other` on port ownership or shared parameters.
+    /// Returns `true` if `self` conflicts with `other` on port ownership or shared parameters.
     ///
     /// Checks data-port uniqueness and verifies that members consuming the same Bit-Strobe
     /// or Multicast Poll command agree on `interval_ms` and `output_size`.

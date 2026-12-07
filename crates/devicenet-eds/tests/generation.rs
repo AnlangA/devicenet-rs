@@ -9,8 +9,8 @@ use devicenet_core::protocol::AllocationChoice;
 use devicenet_core::{BaudRate, Identity, IoDirection, MacId};
 use devicenet_eds::{
     BoiAccess, DEVICE_TYPE_EMFC, DEVICE_TYPE_MFC, DeviceDescriptor, Error, FileMetadata,
-    SettingMechanism, SupportedBaudRates, TransportMode, VendorParam, write_eds,
-    write_stc_baseline,
+    MultipleServiceSupport, ParamAccess, SettingMechanism, SupportedBaudRates, TransportMode,
+    VendorParam, write_eds, write_stc_baseline,
 };
 
 fn render_eds(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
@@ -255,7 +255,7 @@ fn emfc_full_profile_eds_matches_vol3_ch7_and_canonical_sizes() {
 
 #[test]
 fn emfc_full_profile_stc_matches_ct31_4_rules_and_dpo_profile_039() {
-    // CT31.4-DN dpo.dat Profile 039 & docs/ct31_4_emfc_catalog.md §4.1.
+    // CT31.4-DN dpo.dat Profile 039 & docs/ct31_4_emfc_catalog.json.
     let stc = render_stc(&full_emfc_descriptor()).expect("valid EMFC STC");
 
     assert!(
@@ -833,7 +833,7 @@ fn vendor_classes_params_and_assemblies_integrate_cleanly_in_eds_and_stc() {
             path: (0x64, 1, 1),
             cip_data_type: 0xC6,
             byte_len: 1,
-            writable: true,
+            access: ParamAccess::ReadWrite,
             default_decimal: "0",
         },
         VendorParam {
@@ -842,7 +842,7 @@ fn vendor_classes_params_and_assemblies_integrate_cleanly_in_eds_and_stc() {
             path: (0x65, 1, 0x0102),
             cip_data_type: 0xCA,
             byte_len: 4,
-            writable: false,
+            access: ParamAccess::ReadOnly,
             default_decimal: "1.0",
         },
     ];
@@ -926,7 +926,7 @@ fn validates_vendor_classes_and_vendor_params() {
         path: (0x64, 1, 1),
         cip_data_type: 0xC6,
         byte_len: 1,
-        writable: false,
+        access: ParamAccess::ReadOnly,
         default_decimal: "0",
     }];
     assert_eq!(
@@ -943,7 +943,7 @@ fn validates_vendor_classes_and_vendor_params() {
         path: (0x64, 1, 1),
         cip_data_type: 0xC6,
         byte_len: 0,
-        writable: false,
+        access: ParamAccess::ReadOnly,
         default_decimal: "0",
     }];
     assert_eq!(
@@ -957,11 +957,21 @@ fn validates_vendor_classes_and_vendor_params() {
         path: (0, 1, 1),
         cip_data_type: 0xC6,
         byte_len: 1,
-        writable: false,
+        access: ParamAccess::ReadOnly,
         default_decimal: "0",
     }];
     assert_eq!(
         base.with_vendor_params(&bad_path).validate(),
         Err(Error::InvalidVendorParam { name: "path" })
+    );
+
+    // Disabling Multiple_Service_Packet clears [<02>] Message Router IS slot 2.
+    let no_msp = base.with_multiple_service_packet(MultipleServiceSupport::Unsupported);
+    let stc = render_stc(&no_msp).expect("valid STC without MSP");
+    let mr_services = stc_block_fields(&stc, "02", "IS").expect("[<02>] IS");
+    assert_eq!(mr_services[1], "X", "0x02 Get_Attribute_Single");
+    assert_eq!(
+        mr_services[2], "",
+        "0x02 Multiple_Service_Packet must be blank when unsupported"
     );
 }

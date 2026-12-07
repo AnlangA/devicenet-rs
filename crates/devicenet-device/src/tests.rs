@@ -6,7 +6,9 @@ use core::mem::MaybeUninit;
 #[cfg(all(feature = "group2-only", feature = "poll"))]
 use devicenet_core::objects::write_value;
 #[cfg(feature = "group2-only")]
-use devicenet_core::protocol::{IdentityStatus, attr, class_id, connection, service};
+use devicenet_core::protocol::service;
+#[cfg(all(feature = "group2-only", feature = "poll"))]
+use devicenet_core::protocol::{IdentityStatus, attr, class_id, connection};
 use devicenet_core::{ExplicitError, ObjectPath, StaticDictionary};
 
 #[cfg(feature = "group2-only")]

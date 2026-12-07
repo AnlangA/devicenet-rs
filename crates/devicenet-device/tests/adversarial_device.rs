@@ -1,15 +1,26 @@
 //! Deterministic zero-dependency xorshift64* adversarial tests for `devicenet-device`.
 //!
-//! Exercises `Multiple_Service_Packet` (`0x0A`) and [`Device::on_frame`] across thousands of
+//! Exercises `Multiple_Service_Packet` (`0x0A`) and `Device::on_frame` across thousands of
 //! malformed CAN frames and payloads to prove zero panics and bounded state.
+
+#![cfg(any(
+    feature = "multiple-service-packet",
+    feature = "group2-only",
+    feature = "ucmm"
+))]
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::CanFrame;
+use devicenet_core::MacId;
 #[cfg(feature = "ucmm")]
 use devicenet_core::StaticDictionary;
+#[cfg(any(feature = "multiple-service-packet", feature = "group2-only"))]
 use devicenet_core::protocol::{class_id, service};
-use devicenet_core::{CipError, ExplicitError, MacId, ObjectDictionary, Request};
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
+#[cfg(any(feature = "multiple-service-packet", feature = "group2-only"))]
+use devicenet_core::{CipError, ExplicitError, ObjectDictionary, Request};
+#[cfg(feature = "multiple-service-packet")]
+use devicenet_device::DeviceMode;
+use devicenet_device::{Device, DeviceConfig, Identity, NoStorage};
 
 struct Xorshift64(u64);
 
@@ -66,11 +77,13 @@ fn test_identity() -> Identity {
     }
 }
 
+#[cfg(any(feature = "multiple-service-packet", feature = "group2-only"))]
 #[derive(Default)]
 struct FuzzApp {
     image: [u8; 16],
 }
 
+#[cfg(any(feature = "multiple-service-packet", feature = "group2-only"))]
 impl ObjectDictionary for FuzzApp {
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
         visit(class_id::ASSEMBLY);
@@ -114,6 +127,7 @@ impl ObjectDictionary for FuzzApp {
     }
 }
 
+#[cfg(feature = "multiple-service-packet")]
 #[test]
 fn xorshift_multiple_service_packet_adversarial_payloads() {
     // CIP Vol. 1 Ed. 3.37 §5A-3, Appendix A-4.10.
@@ -181,43 +195,52 @@ fn xorshift_multiple_service_packet_adversarial_payloads() {
 
 #[cfg(feature = "group2-only")]
 fn make_group2_fuzz_device() -> Device<FuzzApp, NoStorage, 64, 16> {
+    let cfg = DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity());
+    #[cfg(not(any(
+        feature = "poll",
+        feature = "bit-strobe",
+        feature = "multicast-poll",
+        feature = "cos"
+    )))]
+    {
+        Device::new(cfg, FuzzApp::default())
+    }
     #[cfg(any(
         feature = "poll",
         feature = "bit-strobe",
         feature = "multicast-poll",
         feature = "cos"
     ))]
-    use devicenet_core::{AssemblyEndpoint, IoMapping};
+    {
+        use devicenet_core::{AssemblyEndpoint, IoMapping};
 
-    let mut dev: Device<FuzzApp, NoStorage, 64, 16> = Device::new(
-        DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity()),
-        FuzzApp::default(),
-    );
-    #[cfg(feature = "poll")]
-    dev.configure_poll(IoMapping::new(
-        AssemblyEndpoint::new(8, 12),
-        AssemblyEndpoint::new(9, 12),
-    ))
-    .expect("configure fragmented poll");
-    #[cfg(feature = "bit-strobe")]
-    dev.configure_predefined(
-        devicenet_device::PredefinedConnection::BitStrobe,
-        IoMapping::new(AssemblyEndpoint::new(8, 2), AssemblyEndpoint::new(9, 1)),
-    )
-    .expect("configure bit-strobe");
-    #[cfg(feature = "multicast-poll")]
-    dev.configure_predefined(
-        devicenet_device::PredefinedConnection::MulticastPoll,
-        IoMapping::new(AssemblyEndpoint::new(8, 2), AssemblyEndpoint::new(9, 2)),
-    )
-    .expect("configure multicast poll");
-    #[cfg(feature = "cos")]
-    dev.configure_predefined(
-        devicenet_device::PredefinedConnection::ChangeOfState,
-        IoMapping::new(AssemblyEndpoint::new(8, 4), None),
-    )
-    .expect("configure cos");
-    dev
+        let mut dev: Device<FuzzApp, NoStorage, 64, 16> = Device::new(cfg, FuzzApp::default());
+        #[cfg(feature = "poll")]
+        dev.configure_poll(IoMapping::new(
+            AssemblyEndpoint::new(8, 12),
+            AssemblyEndpoint::new(9, 12),
+        ))
+        .expect("configure fragmented poll");
+        #[cfg(feature = "bit-strobe")]
+        dev.configure_predefined(
+            devicenet_device::PredefinedConnection::BitStrobe,
+            IoMapping::new(AssemblyEndpoint::new(8, 2), AssemblyEndpoint::new(9, 1)),
+        )
+        .expect("configure bit-strobe");
+        #[cfg(feature = "multicast-poll")]
+        dev.configure_predefined(
+            devicenet_device::PredefinedConnection::MulticastPoll,
+            IoMapping::new(AssemblyEndpoint::new(8, 2), AssemblyEndpoint::new(9, 2)),
+        )
+        .expect("configure multicast poll");
+        #[cfg(feature = "cos")]
+        dev.configure_predefined(
+            devicenet_device::PredefinedConnection::ChangeOfState,
+            IoMapping::new(AssemblyEndpoint::new(8, 4), None),
+        )
+        .expect("configure cos");
+        dev
+    }
 }
 
 #[cfg(feature = "group2-only")]
@@ -327,23 +350,28 @@ fn xorshift_device_on_frame_group2_adversarial() {
         }
     }
 
-    let diag = dev.diagnostics();
-    assert!(
-        diag.rx_frames >= 6_000,
-        "rx_frames must count at least all 6,000 injected frames"
-    );
-    assert_eq!(
-        diag.rx_busy_drops, busy_count,
-        "rx_busy_drops must exactly match ReceiveBusy returns"
-    );
-    assert!(
-        diag.silent_drop_invalid_service <= diag.rx_frames,
-        "silent_drop_invalid_service cannot exceed rx_frames"
-    );
-    assert!(
-        diag.io_frag_errors <= diag.silent_drop_io_malformed,
-        "io_frag_errors must stay bounded by silent_drop_io_malformed"
-    );
+    #[cfg(feature = "diagnostics")]
+    {
+        let diag = dev.diagnostics();
+        assert!(
+            diag.rx_frames >= 6_000,
+            "rx_frames must count at least all 6,000 injected frames"
+        );
+        assert_eq!(
+            diag.rx_busy_drops, busy_count,
+            "rx_busy_drops must exactly match ReceiveBusy returns"
+        );
+        assert!(
+            diag.silent_drop_invalid_service <= diag.rx_frames,
+            "silent_drop_invalid_service cannot exceed rx_frames"
+        );
+        assert!(
+            diag.io_frag_errors <= diag.silent_drop_io_malformed,
+            "io_frag_errors must stay bounded by silent_drop_io_malformed"
+        );
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = busy_count;
 }
 
 #[cfg(feature = "ucmm")]
@@ -424,13 +452,18 @@ fn xorshift_device_on_frame_ucmm_adversarial() {
         }
     }
 
-    let diag = dev.diagnostics();
-    assert!(
-        diag.rx_frames >= 4_000,
-        "UCMM adversarial loop must count all injected frames"
-    );
-    assert_eq!(
-        diag.rx_busy_drops, busy_count,
-        "rx_busy_drops must exactly match ReceiveBusy returns"
-    );
+    #[cfg(feature = "diagnostics")]
+    {
+        let diag = dev.diagnostics();
+        assert!(
+            diag.rx_frames >= 4_000,
+            "UCMM adversarial loop must count all injected frames"
+        );
+        assert_eq!(
+            diag.rx_busy_drops, busy_count,
+            "rx_busy_drops must exactly match ReceiveBusy returns"
+        );
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = busy_count;
 }

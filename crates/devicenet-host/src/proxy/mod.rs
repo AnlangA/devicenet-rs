@@ -97,7 +97,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         }
     };
 
-    /// Create a proxy for an owned Group 2 Only `server` using negotiated `format`.
+    /// Creates a proxy for an owned Group 2 Only `server` using negotiated `format`.
     ///
     /// Enforces `7 <= BYTES <= u16::MAX` at compile time. Advance [`Node::on_time`]
     /// to the current monotonic clock before feeding frames if starting at a non-zero time.
@@ -144,13 +144,13 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         Ok(())
     }
 
-    /// Return `true` while a forwarded tool transaction occupies the downstream Group 2 port.
+    /// Returns `true` while a forwarded tool transaction occupies the downstream Group 2 port.
     #[must_use]
     pub fn is_downstream_busy(&self) -> bool {
         self.forward.is_some() || self.down.engine().pending().is_some()
     }
 
-    /// Return `true` if a failed downstream transaction left the server port uncertain.
+    /// Returns `true` if a failed downstream transaction left the server port uncertain.
     ///
     /// When `true`, the owner must re-establish its connection before constructing a fresh
     /// proxy so stale replies cannot be delivered to a different configuration tool.
@@ -182,7 +182,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         Ok(())
     }
 
-    /// Release the downstream Group 2 explicit port back to proxied configuration tools.
+    /// Releases the downstream Group 2 explicit port back to proxied configuration tools.
     pub fn end_local_transaction(&mut self) {
         self.local_active = false;
         self.schedule();

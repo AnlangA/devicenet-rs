@@ -3,18 +3,23 @@
 //! Covers CIP Vol. 1 Ed. 3.37 §5A-3, Appendix A-4.10 (Tables A-4.17 & A-4.18),
 //! CIP PCTS §4.0 & §6.1.1–6.1.3, and `DeviceNet` Vol. 3 Ed. 1.16 §2-7.3.4 / §10-3.
 
-use devicenet_core::protocol::{class_id, service};
-use devicenet_core::{
-    CipClass, CipError, ExplicitError, MacId, ObjectDictionary, ObjectPath, Request,
-    StaticDictionary,
-};
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
+use devicenet_core::protocol::class_id;
+#[cfg(feature = "multiple-service-packet")]
+use devicenet_core::protocol::service;
+#[cfg(feature = "multiple-service-packet")]
+use devicenet_core::{CipClass, ObjectPath, StaticDictionary};
+use devicenet_core::{CipError, ExplicitError, MacId, ObjectDictionary, Request};
+use devicenet_device::{Device, DeviceConfig, Identity};
+#[cfg(feature = "multiple-service-packet")]
+use devicenet_device::{DeviceMode, NoStorage};
 
+#[cfg(feature = "multiple-service-packet")]
 struct VendorEcho {
     value: u8,
     calls: u8,
 }
 
+#[cfg(feature = "multiple-service-packet")]
 impl CipClass for VendorEcho {
     const CLASS_ID: u16 = 0x64;
 
@@ -48,7 +53,9 @@ impl CipClass for VendorEcho {
     }
 }
 
+#[cfg(feature = "multiple-service-packet")]
 struct HighClass;
+#[cfg(feature = "multiple-service-packet")]
 impl CipClass for HighClass {
     const CLASS_ID: u16 = 0x0123;
 
@@ -79,6 +86,7 @@ fn test_identity() -> Identity {
     }
 }
 
+#[cfg(feature = "multiple-service-packet")]
 fn make_local_device() -> Device<impl ObjectDictionary, NoStorage, 128, 16> {
     let dict = StaticDictionary::new()
         .with(HighClass)
@@ -92,6 +100,7 @@ fn make_local_device() -> Device<impl ObjectDictionary, NoStorage, 128, 16> {
     )
 }
 
+#[cfg(feature = "multiple-service-packet")]
 fn build_msp(subs: &[&[u8]]) -> ([u8; 256], usize) {
     let mut buf = [0u8; 256];
     let count = u16::try_from(subs.len()).expect("sub-request count fits in u16");
@@ -112,6 +121,7 @@ fn build_msp(subs: &[&[u8]]) -> ([u8; 256], usize) {
     (buf, cursor)
 }
 
+#[cfg(feature = "multiple-service-packet")]
 fn msp_req(data: &[u8]) -> Request<'_> {
     Request::service(
         service::MULTIPLE_SERVICE_PACKET,
@@ -121,6 +131,36 @@ fn msp_req(data: &[u8]) -> Request<'_> {
     )
 }
 
+#[cfg(not(feature = "multiple-service-packet"))]
+#[test]
+fn msp_returns_service_not_supported_when_feature_disabled() {
+    // CIP Vol. 1 Ed. 3.37 §5A-3, Appendix A-4.10: optional Multiple_Service_Packet (0x0A)
+    // is stripped when the `multiple-service-packet` Cargo feature is disabled.
+    use devicenet_core::StaticDictionary;
+    use devicenet_core::protocol::service;
+
+    let mut dev: Device<_> = Device::new(
+        DeviceConfig::new(MacId::new(2).expect("valid MAC"), test_identity()),
+        StaticDictionary::new(),
+    );
+    let mut out = [0u8; 32];
+    let payload = [1, 0, 4, 0, 0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01];
+    assert_eq!(
+        dev.dispatch(
+            Request::service(
+                service::MULTIPLE_SERVICE_PACKET,
+                class_id::MESSAGE_ROUTER,
+                1,
+                &payload,
+            ),
+            &mut out,
+        ),
+        Err(CipError::ServiceNotSupported.into()),
+        "0x0A must return ServiceNotSupported when multiple-service-packet is disabled"
+    );
+}
+
+#[cfg(feature = "multiple-service-packet")]
 #[test]
 fn msp_single_and_multiple_services_execute_in_order() {
     // CIP Vol. 1 Ed. 3.37 §5A-3, Appendix A-4.10; CIP PCTS §6.1.1 & §6.1.2.
@@ -209,6 +249,7 @@ fn msp_single_and_multiple_services_execute_in_order() {
     );
 }
 
+#[cfg(feature = "multiple-service-packet")]
 #[test]
 fn msp_embedded_errors_return_0x1e_and_encode_every_reply() {
     // CIP Vol. 1 Ed. 3.37 §A-4.10.1 req 4 & 7; CIP PCTS §6.1.3; Vol. 3 §10-3.
@@ -311,6 +352,7 @@ fn msp_embedded_errors_return_0x1e_and_encode_every_reply() {
     );
 }
 
+#[cfg(feature = "multiple-service-packet")]
 #[test]
 fn msp_validates_instances_headers_and_offsets() {
     // CIP Vol. 1 Ed. 3.37 Table 5A-3.3, Table A-4.17; CIP PCTS §4.0.
@@ -408,6 +450,7 @@ fn msp_validates_instances_headers_and_offsets() {
     }
 }
 
+#[cfg(feature = "multiple-service-packet")]
 #[test]
 fn msp_checks_reply_buffer_capacity() {
     // CIP Vol. 1 Ed. 3.37 Appendix A-4.10; DeviceNet Vol. 3 Ed. 1.16 §10-3.
@@ -497,7 +540,7 @@ fn message_router_object_list_sorts_unsorted_and_duplicate_classes_without_core_
     }
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 fn send_fragmented_g2_request<D: ObjectDictionary>(
     dev: &mut Device<D, NoStorage, 64, 16>,
     wire_req: &[u8],
@@ -547,7 +590,7 @@ fn send_fragmented_g2_request<D: ObjectDictionary>(
     }
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 #[test]
 fn msp_over_group2_explicit_wire_fragments_and_reports_0x1e_and_0x11() {
     // CIP Vol. 1 Ed. 3.37 Appendix A-4.10 & DeviceNet Vol. 3 Ed. 1.16 §§2-7.3.4, 2-9.3.
@@ -637,7 +680,7 @@ fn msp_over_group2_explicit_wire_fragments_and_reports_0x1e_and_0x11() {
     );
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 fn make_allocated_g2_device() -> Device<StaticDictionary, NoStorage, 64, 16> {
     use devicenet_core::{CanFrame, TxOutcome};
     use devicenet_device::SwitchConfig;
@@ -657,7 +700,7 @@ fn make_allocated_g2_device() -> Device<StaticDictionary, NoStorage, 64, 16> {
     dev
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 fn send_wire_msp_subs<D: ObjectDictionary>(dev: &mut Device<D, NoStorage, 64, 16>, subs: &[&[u8]]) {
     let (body, len) = build_msp(subs);
     let mut wire_req = [0u8; 64];
@@ -674,7 +717,7 @@ fn send_wire_msp_subs<D: ObjectDictionary>(dev: &mut Device<D, NoStorage, 64, 16
     );
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 #[test]
 fn msp_over_wire_executes_identity_reset_after_final_fragment_and_on_0x1e() {
     // CIP Vol. 1 Ed. 3.37 §5A-2.4, App. A-4.10; DeviceNet Vol. 3 Ed. 1.16 §§2-7.3.4, 2-9.3.
@@ -759,7 +802,7 @@ fn msp_over_wire_executes_identity_reset_after_final_fragment_and_on_0x1e() {
     );
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 #[test]
 fn msp_over_wire_executes_mac_change_and_preserves_reset_priority() {
     // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.1; CIP Vol. 1 Ed. 3.37 App. A-4.10.

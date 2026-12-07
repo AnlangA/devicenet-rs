@@ -34,6 +34,15 @@ impl ProfileKind {
     }
 }
 
+impl fmt::Display for ProfileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mfc => f.write_str("MFC"),
+            Self::Emfc => f.write_str("EMFC"),
+        }
+    }
+}
+
 /// Fixed-capacity CIP `SHORT_STRING` payload (`1`-byte length + up to `64` UTF-8 bytes).
 #[derive(Debug, Clone)]
 pub struct ShortText {

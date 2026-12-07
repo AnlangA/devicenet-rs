@@ -179,10 +179,10 @@ impl Transmission {
 ///
 /// ```
 /// use devicenet_core::{
-///     CanId, ExplicitFragmentEngine, ExplicitRoute, FragmentRx, InvalidCanId, TxOutcome,
+///     CanId, ExplicitFragmentEngine, ExplicitRoute, FragmentRx, TxOutcome,
 /// };
 ///
-/// # fn main() -> Result<(), InvalidCanId> {
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let route = ExplicitRoute::new(CanId::try_from(0x413)?, 0x01);
 /// let mut engine = ExplicitFragmentEngine::<16>::new();
 ///
@@ -192,7 +192,7 @@ impl Transmission {
 /// assert_eq!(engine.receive_fragment(&first, route), Ok(FragmentRx::Progress));
 /// engine.tx_result(TxOutcome::Sent, 10);
 ///
-/// let rx = engine.receive_fragment(&last, route).unwrap();
+/// let rx = engine.receive_fragment(&last, route)?;
 /// assert_eq!(rx.completed(), Some(&[0x10, 0x04, 0x02, 0x03, 0x11, 0x22, 0x33, 0x44][..]));
 /// assert!(rx.refreshes_watchdog());
 /// # Ok(())
@@ -303,12 +303,17 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Advances the fragment acknowledgment retry timer to `now` milliseconds.
     pub fn on_time(&mut self, now: u64) {
-        let _ = self.on_time_checked(now);
+        let _ = self.advance_timer(now);
     }
 
     /// Advances the fragment acknowledgment retry timer to `now` milliseconds and reports
     /// whether a retransmission was queued or the transfer aborted after exhausting retries.
+    #[must_use]
     pub fn on_time_checked(&mut self, now: u64) -> FragmentTimerEvent {
+        self.advance_timer(now)
+    }
+
+    fn advance_timer(&mut self, now: u64) -> FragmentTimerEvent {
         let Some(tx) = self.transmission.as_mut() else {
             return FragmentTimerEvent::None;
         };
@@ -362,11 +367,13 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     }
 
     /// Returns mutable access to the outgoing response body buffer.
+    #[must_use]
     pub fn response_buffer(&mut self) -> &mut [u8] {
         &mut self.output
     }
 
     /// Returns the currently reassembled input slice and mutable response buffer simultaneously.
+    #[must_use]
     pub fn buffers(&mut self) -> (&[u8], &mut [u8]) {
         let len = self.reception.map_or(0, |rx| usize::from(rx.len));
         (self.input.get(..len).unwrap_or(&[]), &mut self.output)

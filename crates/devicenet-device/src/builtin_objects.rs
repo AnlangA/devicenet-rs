@@ -17,16 +17,15 @@ use devicenet_core::protocol::{
     IdentityExtStatus, IdentityStatus, attr, class_id, connection, service,
 };
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::{AssemblyEndpoint, IoDirection};
+use devicenet_core::{AssemblyEndpoint, IoDirection, ObjectPath};
 use devicenet_core::{
-    BaudRate, CipError, ExplicitError, MacId, NetworkState, ObjectDictionary, ObjectPath, Request,
+    BaudRate, CipError, ExplicitError, MacId, NetworkState, ObjectDictionary, Request,
 };
 
 const DEVICENET_CLASS_REVISION: u16 = 2;
 const MESSAGE_ROUTER_CLASS_REVISION: u16 = 1;
 const CONNECTION_CLASS_REVISION: u16 = 1;
 const MESSAGE_ROUTER_CLASS_LIST_CAP: usize = 64;
-const MSP_MIN_EMBEDDED_REPLY_BYTES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DispatchOrigin {
@@ -210,11 +209,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                     || connection_attribute
                     || !self.predefined_instance_present(path.instance)
             }
-            #[cfg(feature = "ucmm")]
             (class_id::CONNECTION, devicenet_core::UCMM_INSTANCE)
-                if self.mode() == DeviceMode::Ucmm =>
+                if self.mode() != DeviceMode::Local =>
             {
-                !self.ucmm_is_open() || request.service == service::DELETE || connection_attribute
+                let open = self.transport.dynamic_open();
+                !open || request.service == service::DELETE || connection_attribute
             }
             (class_id::IDENTITY, 1)
                 if matches!(
@@ -335,10 +334,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             )?);
         }
         // CIP Vol. 1 Ed. 3.37 §5A-3 Table 5A-3.3, Appendix A-4.10:
-        // Message Router Instance 1 supports Get_Attribute_Single (0x0E) and Multiple_Service_Packet (0x0A).
+        // Message Router Instance 1 supports Get_Attribute_Single (0x0E) and, when enabled,
+        // Multiple_Service_Packet (0x0A).
+        #[cfg(feature = "multiple-service-packet")]
         if request.service == service::MULTIPLE_SERVICE_PACKET {
             return self.multiple_service_packet(exp_cap, request, output, origin);
         }
+        #[cfg(not(feature = "multiple-service-packet"))]
+        let _ = (exp_cap, origin);
         if request.service != service::GET_ATTRIBUTE_SINGLE {
             return Err(CipError::ServiceNotSupported.into());
         }
@@ -353,153 +356,6 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             }
             _ => Err(CipError::AttributeNotSupported.into()),
         }
-    }
-
-    /// Executes CIP `Multiple_Service_Packet` (`0x0A`, CIP Vol. 1 Ed. 3.37 §5A-3, Appendix A-4.10).
-    ///
-    /// Encodes all embedded replies into `output` in sequence. Returns
-    /// [`CipError::EmbeddedServiceError`] (`0x1E`) if any embedded service failed while still
-    /// encoding every embedded reply into `output`, or [`CipError::ReplyDataTooLarge`] (`0x11`)
-    /// if the encoded replies exceed `output`.
-    fn multiple_service_packet(
-        &mut self,
-        exp_cap: u16,
-        request: Request<'_>,
-        output: &mut [u8],
-        origin: DispatchOrigin,
-    ) -> Result<usize, ExplicitError> {
-        let prior_action = self.pending_reply_action;
-        let result = self.multiple_service_packet_inner(exp_cap, request, output, origin);
-        if let Err(err) = result
-            && err.cip_error() != Some(CipError::EmbeddedServiceError)
-        {
-            self.pending_reply_action = prior_action;
-        }
-        result
-    }
-
-    fn multiple_service_packet_inner(
-        &mut self,
-        exp_cap: u16,
-        request: Request<'_>,
-        output: &mut [u8],
-        origin: DispatchOrigin,
-    ) -> Result<usize, ExplicitError> {
-        let data = request.data;
-        let (count, header_len) = validate_msp_request(data)?;
-
-        let min_reply_len = count
-            .checked_mul(MSP_MIN_EMBEDDED_REPLY_BYTES)
-            .and_then(|n| header_len.checked_add(n))
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        if output.len() < min_reply_len {
-            return Err(CipError::ReplyDataTooLarge.into());
-        }
-        let Ok(count_u16) = u16::try_from(count) else {
-            return Err(CipError::ReplyDataTooLarge.into());
-        };
-        write_u16_le(output, 0, count_u16)?;
-
-        let mut cursor = header_len;
-        let mut any_failed = false;
-
-        for i in 0..count {
-            let sub_start =
-                usize::from(read_u16_le(data, 2 + i * 2).ok_or(CipError::InvalidParameter)?);
-            let sub_end = if i + 1 < count {
-                usize::from(read_u16_le(data, 2 + (i + 1) * 2).ok_or(CipError::InvalidParameter)?)
-            } else {
-                data.len()
-            };
-            let sub_slice = data
-                .get(sub_start..sub_end)
-                .ok_or(CipError::InvalidParameter)?;
-
-            let Ok(cursor_u16) = u16::try_from(cursor) else {
-                return Err(CipError::ReplyDataTooLarge.into());
-            };
-            write_u16_le(output, 2 + i * 2, cursor_u16)?;
-
-            let reserved_tail = (count - 1 - i) * MSP_MIN_EMBEDDED_REPLY_BYTES;
-            let reply_limit = output
-                .len()
-                .checked_sub(reserved_tail)
-                .ok_or(CipError::ReplyDataTooLarge)?;
-            let data_start = cursor
-                .checked_add(MSP_MIN_EMBEDDED_REPLY_BYTES)
-                .ok_or(CipError::ReplyDataTooLarge)?;
-            if data_start > reply_limit {
-                return Err(CipError::ReplyDataTooLarge.into());
-            }
-
-            let Some(&sub_svc) = sub_slice.first() else {
-                return Err(CipError::InvalidParameter.into());
-            };
-            let reply_svc = sub_svc | service::REPLY_BIT;
-            let sub_out = output
-                .get_mut(data_start..reply_limit)
-                .ok_or(CipError::ReplyDataTooLarge)?;
-            match self.dispatch_embedded_subrequest(exp_cap, sub_svc, sub_slice, sub_out, origin) {
-                Ok(data_len) => {
-                    let reply_end = data_start
-                        .checked_add(data_len)
-                        .ok_or(CipError::ReplyDataTooLarge)?;
-                    if reply_end > reply_limit {
-                        return Err(CipError::ReplyDataTooLarge.into());
-                    }
-                    let hdr = output
-                        .get_mut(cursor..data_start)
-                        .ok_or(CipError::ReplyDataTooLarge)?;
-                    hdr.copy_from_slice(&[reply_svc, 0, 0, 0]);
-                    cursor = reply_end;
-                }
-                Err(err) if err.cip_error() == Some(CipError::ReplyDataTooLarge) => {
-                    return Err(CipError::ReplyDataTooLarge.into());
-                }
-                Err(err) => {
-                    any_failed = true;
-                    cursor = write_embedded_error(output, cursor, reply_limit, reply_svc, err)?;
-                }
-            }
-        }
-
-        if any_failed {
-            Err(CipError::EmbeddedServiceError.into())
-        } else {
-            Ok(cursor)
-        }
-    }
-
-    fn dispatch_embedded_subrequest(
-        &mut self,
-        exp_cap: u16,
-        sub_svc: u8,
-        sub_slice: &[u8],
-        sub_output: &mut [u8],
-        origin: DispatchOrigin,
-    ) -> Result<usize, ExplicitError> {
-        // Reject reply-bit services (> 0x7F) and nested Multiple_Service_Packet (0x0A)
-        // to keep stack usage strictly O(1).
-        if sub_svc & service::REPLY_BIT != 0 || sub_svc == service::MULTIPLE_SERVICE_PACKET {
-            return Err(CipError::ServiceNotSupported.into());
-        }
-        let Some((_, rest)) = sub_slice.split_first() else {
-            return Err(CipError::NotEnoughData.into());
-        };
-        let Some((&path_words, after_size)) = rest.split_first() else {
-            return Err(CipError::NotEnoughData.into());
-        };
-        let path_bytes_len = usize::from(path_words) * 2;
-        let Some((path_bytes, sub_data)) = after_size.split_at_checked(path_bytes_len) else {
-            return Err(CipError::NotEnoughData.into());
-        };
-        let path = ObjectPath::decode_padded_epath(path_bytes)?;
-        let sub_request = Request {
-            service: sub_svc,
-            path,
-            data: sub_data,
-        };
-        self.dispatch_request(exp_cap, sub_request, sub_output, origin)
     }
 
     fn write_object_list(&self, output: &mut [u8]) -> Result<usize, CipError> {
@@ -859,92 +715,6 @@ fn insertion_sort_u16(slice: &mut [u16]) {
         if let Some(dst) = slice.get_mut(j) {
             *dst = key;
         }
-    }
-}
-
-fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let pair = bytes.get(offset..end)?;
-    let [lo, hi] = *pair else {
-        return None;
-    };
-    Some(u16::from_le_bytes([lo, hi]))
-}
-
-fn write_u16_le(bytes: &mut [u8], offset: usize, value: u16) -> Result<(), CipError> {
-    let end = offset.checked_add(2).ok_or(CipError::ReplyDataTooLarge)?;
-    let dst = bytes
-        .get_mut(offset..end)
-        .ok_or(CipError::ReplyDataTooLarge)?;
-    dst.copy_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
-/// Validates a `Multiple_Service_Packet` request header and offset table
-/// (CIP Vol. 1 Ed. 3.37 Table A-4.17), returning `(service_count, header_len)`.
-fn validate_msp_request(data: &[u8]) -> Result<(usize, usize), CipError> {
-    let count = usize::from(read_u16_le(data, 0).ok_or(CipError::NotEnoughData)?);
-    if count == 0 {
-        return Err(CipError::InvalidParameter);
-    }
-    let header_len = count
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(2))
-        .ok_or(CipError::NotEnoughData)?;
-    if data.len() < header_len {
-        return Err(CipError::NotEnoughData);
-    }
-    let mut prev_offset = 0usize;
-    for i in 0..count {
-        let offset = usize::from(read_u16_le(data, 2 + i * 2).ok_or(CipError::NotEnoughData)?);
-        if i == 0 {
-            if offset != header_len {
-                return Err(CipError::InvalidParameter);
-            }
-            if offset >= data.len() {
-                return Err(CipError::NotEnoughData);
-            }
-        } else if offset <= prev_offset || offset >= data.len() {
-            return Err(CipError::InvalidParameter);
-        }
-        prev_offset = offset;
-    }
-    Ok((count, header_len))
-}
-
-fn write_embedded_error(
-    output: &mut [u8],
-    cursor: usize,
-    reply_limit: usize,
-    reply_svc: u8,
-    err: ExplicitError,
-) -> Result<usize, CipError> {
-    let general = err.general_status();
-    if let Some(add) = err.additional() {
-        let reply_end = cursor
-            .checked_add(MSP_MIN_EMBEDDED_REPLY_BYTES + 2)
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        if reply_end > reply_limit {
-            return Err(CipError::ReplyDataTooLarge);
-        }
-        let slot = output
-            .get_mut(cursor..reply_end)
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        // DeviceNet Vol. 3 Ed. 1.16 §10-3: encode 8-bit DeviceNet additional status as 1 UINT word (zero upper byte).
-        slot.copy_from_slice(&[reply_svc, 0, general, 1, add, 0]);
-        Ok(reply_end)
-    } else {
-        let reply_end = cursor
-            .checked_add(MSP_MIN_EMBEDDED_REPLY_BYTES)
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        if reply_end > reply_limit {
-            return Err(CipError::ReplyDataTooLarge);
-        }
-        let slot = output
-            .get_mut(cursor..reply_end)
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        slot.copy_from_slice(&[reply_svc, 0, general, 0]);
-        Ok(reply_end)
     }
 }
 

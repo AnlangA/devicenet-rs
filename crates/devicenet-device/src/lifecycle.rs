@@ -17,8 +17,13 @@ use crate::switches::{ActiveBaudMode, ActiveMacMode, load_nv_byte, sync_nv_byte_
 use crate::transport::{CoreTransport, ExplicitPorts};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::CanFrame;
+#[cfg(all(
+    any(feature = "group2-only", feature = "ucmm"),
+    feature = "multiple-service-packet"
+))]
+use devicenet_core::protocol::general_status;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::protocol::{fragment, general_status, service};
+use devicenet_core::protocol::{fragment, service};
 use devicenet_core::{BaudRate, CipError, MacId, NetworkState, ObjectDictionary, ResetKind};
 
 impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
@@ -199,6 +204,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// (`DeviceNet` Vol. 3 §2-3.1, §5-4).
     pub fn bus_off(&mut self) {
         self.core.bus_off_counter = self.core.bus_off_counter.saturating_add(1);
+        #[cfg(feature = "diagnostics")]
         self.core.diagnostics.inc_bus_off_events();
         let retry = self.state() == NetworkState::Online && self.core.restart_on_bus_off;
         self.clear_connections();
@@ -342,13 +348,17 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             return false;
         };
         let data = frame.data();
+        #[cfg(feature = "multiple-service-packet")]
+        let msp_final = is_msp_final_reply(data);
+        #[cfg(not(feature = "multiple-service-packet"))]
+        let msp_final = false;
         match action {
             PendingReplyAction::Reset {
                 origin: action_origin,
                 kind,
             } if action_origin == origin
                 && (matches!(data, [header, RESET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
-                    || is_msp_final_reply(data)) =>
+                    || msp_final) =>
             {
                 self.execute_wire_reset(kind);
                 true
@@ -358,7 +368,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 new_mac,
             } if action_origin == origin
                 && (matches!(data, [header, SET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
-                    || is_msp_final_reply(data)) =>
+                    || msp_final) =>
             {
                 self.apply_mac_change(new_mac);
                 true
@@ -368,7 +378,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     }
 }
 
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[cfg(all(
+    any(feature = "group2-only", feature = "ucmm"),
+    feature = "multiple-service-packet"
+))]
 fn is_msp_final_reply(data: &[u8]) -> bool {
     // CIP Vol. 1 Ed. 3.37 App. A-4.10 & DeviceNet Vol. 3 Ed. 1.16 §§2-7.3.4, 2-9.3:
     // Positive Multiple_Service_Packet replies are always >= 9 bytes (fragmented, ending in

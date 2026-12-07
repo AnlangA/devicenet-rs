@@ -384,7 +384,7 @@ impl TxCompletion {
 ///
 /// Useful for implementing [`Node`] in drivers and protocol state machines without
 /// duplicating generation-bumping logic.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TxSlot {
     frame: Option<CanFrame>,
     token: TxToken,

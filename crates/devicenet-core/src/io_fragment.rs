@@ -75,6 +75,7 @@ impl IoReassembly {
     /// A new first fragment starts a fresh series even if the previous series
     /// was incomplete (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-9.3). Out-of-sequence
     /// or oversized fragments reset reassembly and return `None`.
+    #[must_use]
     pub fn receive<'a>(&mut self, frame: &CanFrame, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
         match self.receive_checked(frame, buffer) {
             IoFragmentRx::Complete(data) => Some(data),
@@ -84,6 +85,7 @@ impl IoReassembly {
 
     /// Feeds one I/O fragment frame into `buffer`, distinguishing valid multi-frame progress
     /// from malformed, out-of-sequence, or overflowing fragments (`DeviceNet` Vol. 3 §2-9.2).
+    #[must_use]
     pub fn receive_checked<'a>(
         &mut self,
         frame: &CanFrame,

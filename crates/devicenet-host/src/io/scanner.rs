@@ -81,7 +81,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         self.local = local;
     }
 
-    /// Create an empty predefined I/O scheduler bound to `local`.
+    /// Creates an empty predefined I/O scheduler bound to `local`.
     ///
     /// Enforces `IO_CAP <= u16::MAX` and `ACK_CAP <= u16::MAX` at compile time.
     #[must_use]
@@ -108,25 +108,25 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         }
     }
 
-    /// Return the local controller MAC ID.
+    /// Returns the local controller MAC ID.
     #[must_use]
     pub const fn local_mac(&self) -> MacId {
         self.local
     }
 
-    /// Return the number of currently attached I/O channels.
+    /// Returns the number of currently attached I/O channels.
     #[must_use]
     pub fn len(&self) -> usize {
         self.channels.iter().flatten().count()
     }
 
-    /// Return `true` when no I/O channels are attached.
+    /// Returns `true` when no I/O channels are attached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.channels.iter().all(Option::is_none)
     }
 
-    /// Attach an established predefined I/O channel to the scheduler.
+    /// Attaches an established predefined I/O channel to the scheduler.
     ///
     /// The caller must have confirmed allocation and establishment of each instance,
     /// including EPR and (for multicast) the consumed CAN identifier. Attach the device
@@ -205,7 +205,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             .ok_or(IoError::Unknown)
     }
 
-    /// Detach an established channel and release its slot.
+    /// Detaches an established channel and releases its slot.
     ///
     /// # Errors
     ///
@@ -258,7 +258,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Stop all I/O producers targeting a disconnected remote peer.
+    /// Stops all I/O producers targeting a disconnected remote peer.
     ///
     /// A frame already owned by the driver keeps its identity until completion; other
     /// channels retain their mailboxes, timers, and buffered data.
@@ -286,7 +286,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         active.config.mode == ch.config.mode && tx.members & (1u64 << ch.config.remote.get()) != 0
     }
 
-    /// Stage the next output image for `(remote, kind)`.
+    /// Stages the next output image for `(remote, kind)`.
     ///
     /// Multicast output is shared by every member of the group. Bit-Strobe members
     /// must be updated via [`Self::write_bit_strobe`] and [`Self::set_bit_strobe_idle`].
@@ -328,7 +328,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Stage one member's logical bit in the shared Bit-Strobe command (`DeviceNet` Vol. 3 §3-10).
+    /// Stages one member's logical bit in the shared Bit-Strobe command (`DeviceNet` Vol. 3 §3-10).
     ///
     /// Leaves idle mode and emits the 8-byte strobe command bitmask on subsequent scans.
     ///
@@ -346,19 +346,19 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Place the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
+    /// Places the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
     pub const fn set_bit_strobe_idle(&mut self) {
         self.strobe_idle = true;
     }
 
-    /// Return the latest received input payload for `(remote, kind)`, if any.
+    /// Returns the latest received input payload for `(remote, kind)`, if any.
     #[must_use]
     pub fn input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         let idx = self.index(remote, kind).ok()?;
         self.channels.get(idx)?.as_ref()?.input.latest()
     }
 
-    /// Configure non-default COS/Cyclic ACK payload sizes before driving this channel (Vol. 3 §3-13.3/.5).
+    /// Configures non-default COS/Cyclic ACK payload sizes before driving this channel (Vol. 3 §3-13.3/.5).
     ///
     /// The optional third const parameter `ACK_CAP` bounds ACK storage.
     ///
@@ -403,7 +403,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Stage the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
+    /// Stages the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
     ///
     /// # Errors
     ///
@@ -425,14 +425,14 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    /// Return the latest received ACK payload for `(remote, kind)`, if any.
+    /// Returns the latest received ACK payload for `(remote, kind)`, if any.
     #[must_use]
     pub fn ack_input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         let idx = self.index(remote, kind).ok()?;
         self.channels.get(idx)?.as_ref()?.ack_input.latest()
     }
 
-    /// Return the current lifecycle status for `(remote, kind)`, if attached.
+    /// Returns the current lifecycle status for `(remote, kind)`, if attached.
     #[must_use]
     pub fn status(&self, remote: MacId, kind: IoKind) -> Option<IoStatus> {
         let idx = self.index(remote, kind).ok()?;
@@ -461,7 +461,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         }
     }
 
-    /// Withdraw driver-owned frames before dropping an admitted link.
+    /// Withdraws driver-owned frames before dropping an admitted link.
     pub fn link_lost(&mut self) {
         self.tx = None;
         self.tx_token = self.tx_token.next();

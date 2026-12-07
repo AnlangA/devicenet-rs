@@ -27,13 +27,13 @@ pub struct Group2Prequalified {
 }
 
 impl Group2Prequalified {
-    /// Return the admitted local controller MAC ID.
+    /// Returns the admitted local controller MAC ID.
     #[must_use]
     pub const fn local(self) -> MacId {
         self.local
     }
 
-    /// Return the prequalified remote Group 2 Only server MAC ID.
+    /// Returns the prequalified remote Group 2 Only server MAC ID.
     #[must_use]
     pub const fn remote(self) -> MacId {
         self.remote
@@ -179,7 +179,7 @@ impl fmt::Debug for Group2Admission {
 }
 
 impl Group2Admission {
-    /// Start a Group 2 Only UCMM admission handshake targeting `remote`.
+    /// Starts a Group 2 Only UCMM admission handshake targeting `remote`.
     ///
     /// # Errors
     ///
@@ -213,7 +213,7 @@ impl Group2Admission {
         }
     }
 
-    /// Return an opened remote UCMM instance whose Close request is still in flight.
+    /// Returns an opened remote UCMM instance whose Close request is still in flight.
     ///
     /// Retain this instance ID for recovery if link admission is lost during this window.
     #[must_use]

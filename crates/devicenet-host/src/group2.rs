@@ -170,7 +170,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(Self::from_session(session))
     }
 
-    /// Start an explicit + Poll allocation using a [`Group2Prequalified`] admission proof.
+    /// Starts an explicit + Poll allocation using a [`Group2Prequalified`] admission proof.
     #[must_use]
     pub fn allocate(proof: Group2Prequalified) -> Self {
         Self::from_session(Group2Session::allocate_default(proof))
@@ -189,7 +189,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(Self::from_session(session))
     }
 
-    /// Start an explicit + Poll allocation when Vol. 3 §3-15.1 prequalification was verified externally.
+    /// Starts an explicit + Poll allocation when Vol. 3 §3-15.1 prequalification was verified externally.
     ///
     /// Prefer [`Self::allocate`] with the proof returned by [`crate::Group2Admission::take_result`].
     ///
@@ -201,19 +201,19 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(Self::allocate(proof))
     }
 
-    /// Return the current lifecycle state of this Group 2 session.
+    /// Returns the current lifecycle state of this Group 2 session.
     #[must_use]
     pub const fn state(&self) -> Group2State {
         self.session.state()
     }
 
-    /// Return the negotiated short explicit message body format.
+    /// Returns the negotiated short explicit message body format.
     #[must_use]
     pub const fn message_format(&self) -> MessageBodyFormat {
         self.session.format()
     }
 
-    /// Configure negotiated Poll input and output byte sizes (Class `0x05`, Instance `2`, Attrs `7`/`8`).
+    /// Configures negotiated Poll input and output byte sizes (Class `0x05`, Instance `2`, Attrs `7`/`8`).
     ///
     /// Enables fragmented Poll framing (`> 8` bytes, including `0x3F` empty-idle frames when
     /// `sizes.output > 8`) per Vol. 3 §2-9.2. Explicit reads of `0x05/2/7` and `0x05/2/8` also
@@ -231,13 +231,13 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(())
     }
 
-    /// Return `true` if a completed Allocate, Release, explicit, or Poll result is waiting.
+    /// Returns `true` if a completed Allocate, Release, explicit, or Poll result is waiting.
     #[must_use]
     pub const fn has_result(&self) -> bool {
         self.explicit.has_result() || self.session.has_result() || self.poll_result.is_some()
     }
 
-    /// Return the payload length in bytes of a pending successful result without consuming it.
+    /// Returns the payload length in bytes of a pending successful result without consuming it.
     #[must_use]
     pub const fn peek_result_len(&self) -> Option<usize> {
         if self.explicit.has_result() {
@@ -249,7 +249,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         None
     }
 
-    /// Copy the completed explicit or Poll payload into `out` and return its typed [`Group2Outcome`].
+    /// Copies the completed explicit or Poll payload into `out` and returns its typed [`Group2Outcome`].
     ///
     /// If `out` is too small, returns `Err(ClientError::BufferTooSmall { required })` without
     /// consuming the pending result.
@@ -318,7 +318,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         }
     }
 
-    /// Send a connected explicit request in the negotiated `DeviceNet` body format (Vol. 3 §2-7.3.1).
+    /// Sends a connected explicit request in the negotiated `DeviceNet` body format (Vol. 3 §2-7.3.1).
     ///
     /// Supports both single-frame and fragmented requests and responses up to `EXP_CAP` bytes.
     ///
@@ -338,7 +338,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(())
     }
 
-    /// Write the Poll Connection Expected Packet Rate (Class `0x05`, Instance `2`, Attribute `9`).
+    /// Writes the Poll Connection Expected Packet Rate (Class `0x05`, Instance `2`, Attribute `9`).
     ///
     /// # Errors
     ///
@@ -352,7 +352,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         ))
     }
 
-    /// Submit one Poll output Assembly, or an empty idle command, up to `IO_CAP` bytes.
+    /// Submits one Poll output Assembly, or an empty idle command, up to `IO_CAP` bytes.
     ///
     /// Fragments automatically when `output.len() > 8` or the learned/configured output size `> 8`.
     ///
@@ -410,7 +410,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         Ok(())
     }
 
-    /// Release the predefined connection set via the Group 2 unconnected port (§3-5.3, §3-14).
+    /// Releases the predefined connection set via the Group 2 unconnected port (§3-5.3, §3-14).
     ///
     /// # Errors
     ///

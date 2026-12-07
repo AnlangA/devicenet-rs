@@ -1,7 +1,7 @@
 //! ODVA CT31.4-DN Statement of Conformance (`.stc`) baseline emitter.
 //!
 //! Matches `DNetCT.exe` (SHA-256 `5446C9AC3858661613ED9E8C2B19AD74E9596F160ACF942D97274269111BFDFA`),
-//! `dpo.dat` rev. `1.23` Profiles `026` (MFC) and `039` (EMFC), and `docs/ct31_4_emfc_catalog.md` §4.1.
+//! `dpo.dat` rev. `1.23` Profiles `026` (MFC) and `039` (EMFC), and `docs/ct31_4_emfc_catalog.json`.
 
 use core::fmt;
 
@@ -248,7 +248,8 @@ fn write_message_router_block<W: fmt::Write>(
     write!(out, "  IAL        | =(")?;
     write_message_router_object_list(desc, out)?;
     writeln!(out, ")| | | |")?;
-    writeln!(out, "  IS         | |X|X| | | | | | | | | |")?;
+    let msp_mark = mark!(desc.multiple_service_packet.is_supported());
+    writeln!(out, "  IS         | |X|{msp_mark}| | | | | | | | | |")?;
     writeln!(out, "  ISP        | | | | | | | | | | | | |")?;
     writeln!(out, "  VSA        | |")?;
     writeln!(out, "  OPT        | | |")?;

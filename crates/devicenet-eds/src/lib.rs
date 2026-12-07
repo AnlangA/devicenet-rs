@@ -25,7 +25,7 @@
 //! # Examples
 //!
 //! ```
-//! # fn main() -> Result<(), devicenet_eds::Error> {
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use cip_semiconductor_objects::DeviceCapabilities;
 //! use devicenet_core::{BaudRate, Identity, MacId};
 //! use devicenet_eds::{DeviceDescriptor, write_eds, write_stc_baseline};
@@ -44,7 +44,7 @@
 //!     "Blue Dynamics",
 //!     DeviceCapabilities::emfc().with_real(),
 //! )
-//! .with_default_mac(MacId::new(2).expect("valid MAC"))
+//! .with_default_mac(MacId::try_from(2)?)
 //! .with_default_baud_rate(BaudRate::Baud500k)
 //! .with_gas_calibration_slots(5);
 //!
@@ -364,11 +364,23 @@ impl SupportedBaudRates {
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
+
+    /// Returns `self` with all bits in `other` cleared.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 impl Default for SupportedBaudRates {
     fn default() -> Self {
         Self::ALL
+    }
+}
+
+impl From<SupportedBaudRates> for u8 {
+    fn from(rates: SupportedBaudRates) -> Self {
+        rates.bits()
     }
 }
 
@@ -397,6 +409,24 @@ impl BitAnd for SupportedBaudRates {
 impl BitAndAssign for SupportedBaudRates {
     fn bitand_assign(&mut self, rhs: Self) {
         self.0 &= rhs.0;
+    }
+}
+
+impl fmt::LowerHex for SupportedBaudRates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl fmt::UpperHex for SupportedBaudRates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::UpperHex::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Binary for SupportedBaudRates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Binary::fmt(&self.0, f)
     }
 }
 
@@ -497,6 +527,42 @@ impl Default for FileMetadata<'static> {
     }
 }
 
+/// Access mode of an EDS `[Params]` entry (CIP Vol. 1 Ed. 3.37 §7-3.6.6).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ParamAccess {
+    /// Parameter is read-only (`Descriptor = 0x0010`).
+    #[default]
+    ReadOnly,
+    /// Parameter is read-write (`Descriptor = 0x0000`).
+    ReadWrite,
+}
+
+impl ParamAccess {
+    /// Returns `true` when the parameter can be modified over explicit messaging.
+    #[must_use]
+    pub const fn is_writable(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+/// Whether Message Router (`0x02/1`) implements `Multiple_Service_Packet` (`0x0A`, CIP Vol. 1 §A-4.10).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum MultipleServiceSupport {
+    /// Device implements `Multiple_Service_Packet` (`0x0A`).
+    #[default]
+    Supported,
+    /// `Multiple_Service_Packet` (`0x0A`) is omitted from the build.
+    Unsupported,
+}
+
+impl MultipleServiceSupport {
+    /// Returns `true` when `Multiple_Service_Packet` (`0x0A`) is supported.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
 /// Descriptor for an application-defined vendor parameter emitted in EDS `[Params]`
 /// (CIP Vol. 1 Ed. 3.37 §7-3.6.6).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -511,8 +577,8 @@ pub struct VendorParam<'a> {
     pub cip_data_type: u8,
     /// Encoded parameter byte length (`1..=255`).
     pub byte_len: u8,
-    /// `true` for read-write (`Descriptor = 0x0000`), `false` for read-only (`Descriptor = 0x0010`).
-    pub writable: bool,
+    /// Read-only (`0x0010`) vs. read-write (`0x0000`) EDS parameter descriptor.
+    pub access: ParamAccess,
     /// Default value formatted as an EDS decimal literal (e.g. `"0"`, `"100"`, `"1.0"`).
     pub default_decimal: &'a str,
 }
@@ -531,7 +597,7 @@ pub struct AssemblyDescriptor {
 }
 
 /// Single-source device profile metadata used to emit both `.eds` and CT31.4 `.stc` baselines.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceDescriptor<'a> {
     profile: ProfileKind,
     capabilities: DeviceCapabilities,
@@ -559,6 +625,7 @@ pub struct DeviceDescriptor<'a> {
     gas_calibration_slots: u16,
     reset_wait_ms: u32,
     boi_access: BoiAccess,
+    multiple_service_packet: MultipleServiceSupport,
 }
 
 impl<'a> DeviceDescriptor<'a> {
@@ -627,6 +694,7 @@ impl<'a> DeviceDescriptor<'a> {
             gas_calibration_slots: gas_slots,
             reset_wait_ms: 15_000,
             boi_access: BoiAccess::ReadWrite,
+            multiple_service_packet: MultipleServiceSupport::Supported,
         }
     }
 
@@ -804,6 +872,19 @@ impl<'a> DeviceDescriptor<'a> {
     pub const fn with_boi_access(mut self, access: BoiAccess) -> Self {
         self.boi_access = access;
         self
+    }
+
+    /// Declares whether Message Router (`0x02/1`) implements `Multiple_Service_Packet` (`0x0A`).
+    #[must_use]
+    pub const fn with_multiple_service_packet(mut self, support: MultipleServiceSupport) -> Self {
+        self.multiple_service_packet = support;
+        self
+    }
+
+    /// Returns whether Message Router (`0x02/1`) declares `Multiple_Service_Packet` (`0x0A`).
+    #[must_use]
+    pub const fn multiple_service_packet(&self) -> MultipleServiceSupport {
+        self.multiple_service_packet
     }
 
     /// Returns the configured [`ProfileKind`].
@@ -1250,6 +1331,8 @@ mod tests {
         assert_send_sync::<SettingMechanism>();
         assert_send_sync::<TransportMode>();
         assert_send_sync::<BoiAccess>();
+        assert_send_sync::<ParamAccess>();
+        assert_send_sync::<MultipleServiceSupport>();
         assert_send_sync::<FileMetadata<'static>>();
         assert_send_sync::<VendorParam<'static>>();
         assert_send_sync::<AssemblyDescriptor>();

@@ -11,6 +11,7 @@ pub(crate) use endpoint::Bindings;
 
 #[cfg(any(feature = "cos", feature = "cyclic"))]
 use crate::cos_cyclic::AckConsumeOutcome;
+#[cfg(feature = "diagnostics")]
 use crate::diagnostics::DeviceDiagnostics;
 #[cfg(any(
     feature = "poll",
@@ -902,7 +903,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         frame: &CanFrame,
         now: u64,
         dict: &mut impl ObjectDictionary,
-        diag: &mut DeviceDiagnostics,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
     ) -> bool {
         if self.owner.is_none() {
             return false;
@@ -916,12 +917,16 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             }
             AckConsumeOutcome::FragmentProgress => true,
             AckConsumeOutcome::Malformed => {
+                #[cfg(feature = "diagnostics")]
                 diag.inc_silent_drop_io_malformed();
                 true
             }
             AckConsumeOutcome::FragmentError => {
-                diag.inc_io_frag_errors();
-                diag.inc_silent_drop_io_malformed();
+                #[cfg(feature = "diagnostics")]
+                {
+                    diag.inc_io_frag_errors();
+                    diag.inc_silent_drop_io_malformed();
+                }
                 true
             }
             AckConsumeOutcome::NotAddressed => false,
@@ -938,27 +943,53 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         now: u64,
         tx_state: TxAvailability,
         dict: &mut impl ObjectDictionary,
-        diag: &mut DeviceDiagnostics,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
     ) -> Option<Result<Option<CanFrame>, ReceiveBusy>> {
         let owner = self.owner?;
 
         #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
-        if let Some(result) = self.receive_poll_io(local, frame, now, tx_state, dict, diag) {
+        if let Some(result) = self.receive_poll_io(
+            local,
+            frame,
+            now,
+            tx_state,
+            dict,
+            #[cfg(feature = "diagnostics")]
+            diag,
+        ) {
             return Some(result);
         }
 
         #[cfg(feature = "bit-strobe")]
-        if let Some(result) = self.receive_strobe_io(owner, local, frame, now, tx_state, dict, diag)
-        {
+        if let Some(result) = self.receive_strobe_io(
+            owner,
+            local,
+            frame,
+            now,
+            tx_state,
+            dict,
+            #[cfg(feature = "diagnostics")]
+            diag,
+        ) {
             return Some(result);
         }
 
         #[cfg(feature = "multicast-poll")]
-        if let Some(result) = self.receive_multicast_io(local, frame, now, tx_state, dict, diag) {
+        if let Some(result) = self.receive_multicast_io(
+            local,
+            frame,
+            now,
+            tx_state,
+            dict,
+            #[cfg(feature = "diagnostics")]
+            diag,
+        ) {
             return Some(result);
         }
 
-        let _ = (owner, local, frame, now, tx_state, dict, diag);
+        #[cfg(feature = "diagnostics")]
+        let _ = diag;
+        let _ = (owner, local, frame, now, tx_state, dict);
         None
     }
 
@@ -970,7 +1001,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         now: u64,
         tx_state: TxAvailability,
         dict: &mut impl ObjectDictionary,
-        diag: &mut DeviceDiagnostics,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
     ) -> Option<Result<Option<CanFrame>, ReceiveBusy>> {
         if frame.id() != can_id::Group2Message::IoCommand.can_id(local)
             || !self.instance2.endpoint.is_established()
@@ -990,12 +1021,16 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             PollRxOutcome::Replied(reply) => Some(reply),
             PollRxOutcome::FragmentProgress => None,
             PollRxOutcome::Malformed => {
+                #[cfg(feature = "diagnostics")]
                 diag.inc_silent_drop_io_malformed();
                 None
             }
             PollRxOutcome::FragmentError => {
-                diag.inc_io_frag_errors();
-                diag.inc_silent_drop_io_malformed();
+                #[cfg(feature = "diagnostics")]
+                {
+                    diag.inc_io_frag_errors();
+                    diag.inc_silent_drop_io_malformed();
+                }
                 None
             }
         };
@@ -1022,9 +1057,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     }
 
     #[cfg(feature = "bit-strobe")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper threads owner/local MAC, CAN frame, clock, TX state, dictionary, and diagnostics"
+    #[cfg_attr(
+        feature = "diagnostics",
+        expect(
+            clippy::too_many_arguments,
+            reason = "internal helper threads owner/local MAC, CAN frame, clock, TX state, dictionary, and diagnostics"
+        )
     )]
     fn receive_strobe_io(
         &mut self,
@@ -1034,7 +1072,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         now: u64,
         tx_state: TxAvailability,
         dict: &mut impl ObjectDictionary,
-        diag: &mut DeviceDiagnostics,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
     ) -> Option<Result<Option<CanFrame>, ReceiveBusy>> {
         if frame.id() != can_id::Group2Message::BitStrobeCommand.can_id(owner)
             || !self.strobe.is_established()
@@ -1046,6 +1084,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             [] => None,
             bytes => {
                 let Ok(arr) = <[u8; can_id::MAX_DLC]>::try_from(bytes) else {
+                    #[cfg(feature = "diagnostics")]
                     diag.inc_silent_drop_io_malformed();
                     return Some(Ok(None));
                 };
@@ -1070,7 +1109,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         now: u64,
         tx_state: TxAvailability,
         dict: &mut impl ObjectDictionary,
-        diag: &mut DeviceDiagnostics,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
     ) -> Option<Result<Option<CanFrame>, ReceiveBusy>> {
         if !matches!(
             can_id::parse_group2(frame.id()),
@@ -1093,12 +1132,16 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             PollRxOutcome::Replied(reply) => Some(reply),
             PollRxOutcome::FragmentProgress => None,
             PollRxOutcome::Malformed => {
+                #[cfg(feature = "diagnostics")]
                 diag.inc_silent_drop_io_malformed();
                 None
             }
             PollRxOutcome::FragmentError => {
-                diag.inc_io_frag_errors();
-                diag.inc_silent_drop_io_malformed();
+                #[cfg(feature = "diagnostics")]
+                {
+                    diag.inc_io_frag_errors();
+                    diag.inc_silent_drop_io_malformed();
+                }
                 None
             }
         };

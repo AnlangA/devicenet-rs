@@ -2,6 +2,7 @@
 
 use crate::builtin_objects::DispatchOrigin;
 use crate::config::{DeviceConfig, DeviceMode, IndicatorStatus, ModuleFaults, SwitchMismatches};
+#[cfg(feature = "diagnostics")]
 use crate::diagnostics::DeviceDiagnostics;
 use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
 #[cfg(all(
@@ -88,6 +89,7 @@ pub(crate) struct DeviceCore<D, S, const IO_CAP: usize> {
     pub(crate) network: Network,
     pub(crate) reply: Option<CanFrame>,
     pub(crate) now: u64,
+    #[cfg(feature = "diagnostics")]
     pub(crate) diagnostics: DeviceDiagnostics,
 }
 
@@ -154,6 +156,8 @@ pub struct Device<D, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usi
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Device<StaticDictionary, NoStorage>>();
+    #[cfg(feature = "diagnostics")]
+    assert_send_sync::<DeviceDiagnostics>();
 };
 
 impl<D: fmt::Debug, S, const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug
@@ -239,6 +243,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
                 network: Network::awaiting_identity(config.mac),
                 reply: None,
                 now: 0,
+                #[cfg(feature = "diagnostics")]
                 diagnostics: DeviceDiagnostics::ZERO,
             },
             #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -352,12 +357,14 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
     }
 
     /// Returns a snapshot of the device's lightweight saturating diagnostic counters.
+    #[cfg(feature = "diagnostics")]
     #[must_use]
     pub const fn diagnostics(&self) -> DeviceDiagnostics {
         self.core.diagnostics
     }
 
     /// Resets all diagnostic counters returned by [`Self::diagnostics`] back to zero.
+    #[cfg(feature = "diagnostics")]
     pub const fn reset_diagnostics(&mut self) {
         self.core.diagnostics = DeviceDiagnostics::ZERO;
     }
@@ -383,7 +390,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
         None
     }
 
-    /// Returns the offered UCMM short message-body formats if running in [`DeviceMode::Ucmm`].
+    /// Returns the offered UCMM short message-body formats if running in `DeviceMode::Ucmm`.
     #[must_use]
     pub const fn ucmm_body_formats(&self) -> Option<UcmmBodyFormats> {
         #[cfg(feature = "ucmm")]
@@ -919,6 +926,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// Returns [`ReceiveBusy`] when the device already holds a pending transmit frame
     /// that must be drained before accepting a frame requiring a reply.
     pub fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        #[cfg(feature = "diagnostics")]
         self.core.diagnostics.inc_rx_frames();
         match self.core.network.receive_duplicate(frame) {
             Ok(DuplicateFrame::Matched) => {
@@ -930,11 +938,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             }
             Ok(DuplicateFrame::Ignored) => {}
             Err(ReceiveBusy) => {
+                #[cfg(feature = "diagnostics")]
                 self.core.diagnostics.inc_rx_busy_drops();
                 return Err(ReceiveBusy);
             }
         }
         if self.state() != NetworkState::Online {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_inactive_state();
             return Ok(());
         }
@@ -942,6 +952,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let result = self.dispatch_online_frame(frame);
         #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
         let result = Ok(());
+        #[cfg(feature = "diagnostics")]
         if result.is_err() {
             self.core.diagnostics.inc_rx_busy_drops();
         }
@@ -960,8 +971,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.reconcile_closed_ports();
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         {
-            self.ports
-                .on_time(self.core.now, &mut self.core.diagnostics);
+            self.ports.on_time(
+                self.core.now,
+                #[cfg(feature = "diagnostics")]
+                &mut self.core.diagnostics,
+            );
             self.core.bindings_changed(before);
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             self.synchronize_io();
@@ -993,6 +1007,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         };
         let sent = outcome == TxOutcome::Sent;
         if sent && self.source_frame(head).is_some() {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_tx_frames();
             self.core.tx_token = self.core.tx_token.next();
         }
@@ -1075,6 +1090,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 frame,
                 self.core.now,
                 &mut self.core.dictionary,
+                #[cfg(feature = "diagnostics")]
                 &mut self.core.diagnostics,
             ) {
                 // Must-fix #1: immediately advance COS/Cyclic producer when ACK unblocks a dirty change.
@@ -1087,6 +1103,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 self.core.now,
                 tx_state,
                 &mut self.core.dictionary,
+                #[cfg(feature = "diagnostics")]
                 &mut self.core.diagnostics,
             ) {
                 if let Some(reply) = res? {

@@ -127,7 +127,7 @@ pub enum ExplicitConnectionWrite {
 /// omitted, [`CipError::TooMuchData`] if request data is non-empty,
 /// [`CipError::AttributeNotSupported`] for unknown attributes, or
 /// [`CipError::ReplyDataTooLarge`] if `output` is too small.
-pub fn get_explicit_connection_attr(
+pub fn read_explicit_connection_attr(
     view: &ExplicitConnectionView,
     request: Request<'_>,
     output: &mut [u8],
@@ -573,21 +573,21 @@ mod tests {
         let mut out = [0u8; 8];
         let get_attr = |a| Request::get_attribute(5, 1, a);
         assert_eq!(
-            get_explicit_connection_attr(&view, get_attr(1), &mut out),
+            read_explicit_connection_attr(&view, get_attr(1), &mut out),
             Ok(1)
         );
         assert_eq!(out[0], ConnectionState::Established.as_u8());
         assert_eq!(
-            get_explicit_connection_attr(&view, get_attr(7), &mut out),
+            read_explicit_connection_attr(&view, get_attr(7), &mut out),
             Ok(2)
         );
         assert_eq!(&out[..2], &128u16.to_le_bytes());
         assert_eq!(
-            get_explicit_connection_attr(&view, get_attr(14), &mut out),
+            read_explicit_connection_attr(&view, get_attr(14), &mut out),
             Ok(0)
         );
         assert_eq!(
-            get_explicit_connection_attr(&view, get_attr(99), &mut out),
+            read_explicit_connection_attr(&view, get_attr(99), &mut out),
             Err(CipError::AttributeNotSupported)
         );
 

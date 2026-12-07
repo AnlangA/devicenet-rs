@@ -3,13 +3,21 @@
 //! without allocating stack buffers.
 
 use crate::DeviceMode;
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[cfg(all(
+    any(feature = "group2-only", feature = "ucmm"),
+    feature = "diagnostics"
+))]
 use crate::diagnostics::DeviceDiagnostics;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::PredefinedSet;
+#[cfg(all(
+    any(feature = "group2-only", feature = "ucmm"),
+    feature = "diagnostics"
+))]
+use devicenet_core::FragmentTimerEvent;
 use devicenet_core::protocol::AllocationChoice;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute, FragmentTimerEvent};
+use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute};
 #[cfg(feature = "ucmm")]
 use devicenet_core::{UcmmBodyFormats, UcmmResponder};
 
@@ -133,7 +141,12 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
         }
     }
 
-    pub(crate) fn on_time(&mut self, now: u64, diag: &mut DeviceDiagnostics) {
+    pub(crate) fn on_time(
+        &mut self,
+        now: u64,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
+    ) {
+        #[cfg(feature = "diagnostics")]
         let mut record = |event: FragmentTimerEvent| match event {
             FragmentTimerEvent::None => {}
             FragmentTimerEvent::Retried => diag.inc_explicit_frag_retries(),
@@ -144,11 +157,24 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
                 let _ = now;
             }
             #[cfg(feature = "group2-only")]
-            Self::Group2(port) => record(port.engine.on_time_checked(now)),
+            Self::Group2(port) => {
+                #[cfg(feature = "diagnostics")]
+                record(port.engine.on_time_checked(now));
+                #[cfg(not(feature = "diagnostics"))]
+                port.engine.on_time(now);
+            }
             #[cfg(feature = "ucmm")]
             Self::Ucmm { predefined, ucmm } => {
-                record(predefined.engine.on_time_checked(now));
-                record(ucmm.engine.on_time_checked(now));
+                #[cfg(feature = "diagnostics")]
+                {
+                    record(predefined.engine.on_time_checked(now));
+                    record(ucmm.engine.on_time_checked(now));
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    predefined.engine.on_time(now);
+                    ucmm.engine.on_time(now);
+                }
             }
         }
     }
@@ -187,6 +213,19 @@ impl<const IO_CAP: usize> UcmmState<IO_CAP> {
 
 /// Protocol connection state (Predefined Master/Slave + optional UCMM responder),
 /// separated from [`ExplicitPorts`].
+#[cfg_attr(
+    all(
+        any(
+            all(feature = "group2-only", not(feature = "ucmm")),
+            all(feature = "ucmm", not(feature = "group2-only"))
+        ),
+        any(feature = "cos", feature = "cyclic")
+    ),
+    expect(
+        clippy::large_enum_variant,
+        reason = "no_std zero-heap transport stores PredefinedSet inline alongside unit Local mode"
+    )
+)]
 pub(crate) enum CoreTransport<const IO_CAP: usize> {
     Local,
     #[cfg(feature = "group2-only")]
@@ -237,6 +276,16 @@ impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
             Self::Group2(predefined) => predefined.has_established_connection(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => u.ucmm.is_open() || u.predefined.has_established_connection(),
+        }
+    }
+
+    pub(crate) const fn dynamic_open(&self) -> bool {
+        match self {
+            Self::Local => false,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(_) => false,
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.ucmm.is_open(),
         }
     }
 

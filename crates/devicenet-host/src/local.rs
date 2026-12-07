@@ -82,7 +82,7 @@ impl fmt::Debug for LocalServer {
 }
 
 impl LocalServer {
-    /// Create an unconfigured local explicit server bound to `mac`.
+    /// Creates an unconfigured local explicit server bound to `mac`.
     #[must_use]
     pub const fn new(mac: MacId) -> Self {
         Self {
@@ -102,7 +102,7 @@ impl LocalServer {
         }
     }
 
-    /// Set the controller's CIP Identity Object attributes and product name.
+    /// Sets the controller's CIP Identity Object attributes and product name.
     ///
     /// # Errors
     ///
@@ -118,19 +118,19 @@ impl LocalServer {
         Ok(())
     }
 
-    /// Return `true` once [`Self::configure`] or [`Self::set_network_identity`] has populated Identity.
+    /// Returns `true` once [`Self::configure`] or [`Self::set_network_identity`] has populated Identity.
     #[must_use]
     pub const fn is_configured(&self) -> bool {
         self.identity.is_some()
     }
 
-    /// Return the configured [`Identity`], if set.
+    /// Returns the configured [`Identity`], if set.
     #[must_use]
     pub const fn identity(&self) -> Option<Identity> {
         self.identity
     }
 
-    /// Set the controller's CIP Identity Status word derived from network and application state.
+    /// Sets the controller's CIP Identity Status word derived from network and application state.
     pub const fn set_status(&mut self, status: IdentityStatus) {
         self.status = status;
     }
@@ -168,7 +168,7 @@ impl LocalServer {
         }
     }
 
-    /// Reset all connection and buffer state.
+    /// Resets all connection and buffer state.
     ///
     /// The adapter must withdraw any old driver-owned frame before resetting.
     pub fn reset(&mut self) {
@@ -181,7 +181,7 @@ impl LocalServer {
         self.reset_after_reply = false;
     }
 
-    /// Reset the local explicit server and bind it to a new MAC address.
+    /// Resets the local explicit server and binds it to a new MAC address.
     pub fn set_address(&mut self, mac: MacId) {
         self.reset();
         self.mac = mac;

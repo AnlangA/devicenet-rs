@@ -4,23 +4,49 @@
 //! Semiconductor Flow Controller profiles (CIP Vol. 1 Ed. 3.37 §5A-5, §5A-35..§5A-39,
 //! §6-29 MFC `0x1A`, and §6-39 EMFC `0x27`).
 //!
-//! # Object Model
+//! # Architecture
 //!
-//! Implement [`SemiconductorDevice`] for your device hardware and wrap it in
-//! [`FlowControllerProfile`] with static [`DeviceCapabilities`] to expose a complete
-//! [`devicenet_core::ObjectDictionary`] and [`devicenet_core::IoAssemblyMap`] covering:
+//! - [`SemiconductorDevice`]: Device trait providing:
+//!   - identity: [`SemiconductorDevice::product_name`]
+//!   - atomic fallible `INT` / optional `REAL` process snapshots ([`ProcessInputs`]) and typed
+//!     output commands ([`OutputCommand`]): [`SemiconductorDevice::int_inputs`],
+//!     [`SemiconductorDevice::apply_int_outputs`], [`SemiconductorDevice::real_inputs`], and
+//!     [`SemiconductorDevice::apply_real_outputs`]
+//!   - standard S-series attribute hooks and zero-heap gas calibration enumeration:
+//!     [`SemiconductorDevice::read_standard`], [`SemiconductorDevice::write_standard`], and
+//!     [`SemiconductorDevice::visit_gas_calibrations`]
+//!   - supervisor, calibration, and reset hooks: [`SemiconductorDevice::supervisor_state`],
+//!     [`SemiconductorDevice::supervisor_event`], [`SemiconductorDevice::supervisor_command`],
+//!     [`SemiconductorDevice::calibrate_sensor`], and [`SemiconductorDevice::reset_application`]
+//!   - optional validated vendor-specific Assembly (`0x04`, `100..=199`) hooks:
+//!     [`SemiconductorDevice::vendor_assemblies`],
+//!     [`SemiconductorDevice::read_vendor_assembly`], and
+//!     [`SemiconductorDevice::write_vendor_assembly`]
+//! - [`DeviceCapabilities`]: Static capability bitflags (`ACTUATOR`, `REAL`, `GAS_CALIBRATION`,
+//!   `EXTENDED_EXCEPTION`) locked immutably at [`FlowControllerProfile::new`] construction.
+//! - [`FlowControllerProfile`]: Shared [`devicenet_core::ObjectDictionary`],
+//!   [`devicenet_core::IoAssemblyMap`], and [`devicenet_core::RoutedDictionary`] implementation
+//!   (`SENSORS = 1` for MFC, `SENSORS = 3` for EMFC) enforcing active standard I/O `INT`/`REAL`
+//!   mutual exclusion (pure-vendor I/O connections never mutate or lock `Data_Type`) and leaving
+//!   vendor attributes (`>= 100`, CIP Vol. 1 Table 4-4.1) open to composed extensions via
+//!   [`devicenet_core::ExtendedDictionary`].
+//! - [`protocol`]: Canonical CIP Semiconductor S-series constants, typed enums
+//!   ([`protocol::SemiClassId`], [`protocol::SupervisorService`], [`protocol::SensorSafeState`],
+//!   [`protocol::ActuatorSafeState`], [`protocol::ControllerControlMode`],
+//!   [`protocol::ControllerSafeState`]), and bitflag newtypes ([`protocol::CommonException0`],
+//!   [`protocol::CommonException1`], [`protocol::SensorStatus`], [`protocol::ActuatorStatus`],
+//!   [`protocol::ControllerStatus`]).
 //!
-//! - **Assembly (`0x04`, §5A-5)**: standard `INT` (`2`, `6`, `7`, `8`, `21`) and `REAL`
-//!   (`14`, `18`, `19`, `20`, `23`) process assemblies, optional validated vendor assemblies
-//!   (`100..=199`), and active I/O `INT`/`REAL` mutual exclusion.
-//! - **S-Device Supervisor (`0x30`, §5A-35)**: lifecycle state machine, coherent
-//!   `Exception_Status`, optional extended exception details, and control/diagnostic services.
-//! - **S-Analog Sensor (`0x31`, §5A-36)**: mass-flow (`1`), pressure (`2`), and temperature (`3`)
-//!   instances, `Data_Type` persistence, zero/gain calibration, and gas calibration selection.
-//! - **S-Analog Actuator (`0x32`, §5A-37)**: optional valve position and [`ValveOverride`] control.
-//! - **S-Single-Stage Controller (`0x33`, §5A-38)**: flow setpoint and EMFC process variable access.
-//! - **S-Gas Calibration (`0x34`, §5A-39)**: optional multi-slot gas calibration records and
-//!   `Get_All_Instances` (`0x4B`).
+//! # Object & Capability Matrix
+//!
+//! | Class | Object | Condition | Class `0` Rev / Max / Num / Subclass | Key Attributes & Services |
+//! | --- | --- | --- | --- | --- |
+//! | `0x04` | Assembly | Always | `2` / dynamic (`7..=23`, or up to `199` with vendor assemblies) / dynamic (`2..=10` + distinct vendor) / — | Attr `3` (`Data`), Attr `4` (`Size` `UINT`); standard `{2, 6, 7, 8, 14, 18, 19, 20, 21, 23}` + vendor `100..=199` ([`VendorAssemblySpec`]) |
+//! | `0x30` | S-Device Supervisor | Always | `2` / `1` / `1` / optional `99` | Attr `3..=11`, coherent `12` (`Exception_Status`), gated `13..=14`, `15..=16`; services `0x05` (`Reset`), `0x06` (`Start`), `0x07` (`Stop`), `0x4B` (`Abort`), `0x4C` (`Recover`), `0x4E` (`Perform_Diagnostics`) |
+//! | `0x31` | S-Analog Sensor | Always | `1` / `SENSORS` / `SENSORS` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `6` (`Value`), `8..=9`, `25` (`Safe_State`), gated `35` (`Active_Gas_Calibration_Instance`), inst `1` attr `99 = 1`; services `0x4B` (`Zero_Adjust`), `0x4C` (`Gain_Adjust`) |
+//! | `0x32` | S-Analog Actuator | [`DeviceCapabilities::ACTUATOR`] | `1` / `1` / `1` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `5` ([`ValveOverride`]), `6` (`Value`), `7` (`Status`), `8..=9`, `21` (`Safe_State`) |
+//! | `0x33` | S-Single-Stage Controller | Always | `1` / `1` / `1` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `5` (`Control_Mode`), `6` (`Setpoint`), EMFC `7` (`Process_Variable`), `10` (`Status`), `11..=12`, `17` (`Safe_State`) |
+//! | `0x34` | S-Gas Calibration | [`DeviceCapabilities::GAS_CALIBRATION`] | `1` / dynamic (default `1`) / dynamic (default `1`) / optional `99` | Class service `0x4B` (`Get_All_Instances`), Attr `3` (`Gas_Standard_Number`), `4` (`Valid_Sensor_Instance`, `1..=SENSORS`), `5..=10`, `95..=96`, `99` (`Subclass = 1`) |
 //!
 //! # Features
 //!

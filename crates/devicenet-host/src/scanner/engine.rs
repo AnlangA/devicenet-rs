@@ -117,7 +117,7 @@ impl<
 {
     const EMPTY: Self = Self::new(ZERO_MAC);
 
-    /// Create an offline scanner bound to `local`.
+    /// Creates an offline scanner bound to `local`.
     ///
     /// Enforces `7 <= EXP_CAP <= u16::MAX`, `IO_CAP <= u16::MAX`, and
     /// `ACK_CAP <= u16::MAX` at compile time.
@@ -154,9 +154,10 @@ impl<
         }
     }
 
-    /// Initialize directly into caller-owned [`core::mem::MaybeUninit`] storage.
+    /// Initializes directly into caller-owned [`core::mem::MaybeUninit`] storage.
     ///
     /// Copies from a `.rodata` template to avoid large stack temporaries on bare-metal targets.
+    #[must_use]
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>, local: MacId) -> &mut Self {
         let scanner = slot.write(const { Self::EMPTY });
         scanner.local = local;
@@ -165,25 +166,26 @@ impl<
         scanner
     }
 
-    /// Return the local controller MAC ID.
+    /// Returns the local controller MAC ID.
     #[must_use]
     pub const fn local_mac(&self) -> MacId {
         self.local
     }
 
-    /// Return the number of currently registered remote peers.
+    /// Returns the number of currently registered remote peers.
     #[must_use]
     pub fn len(&self) -> usize {
         self.peers.iter().flatten().count()
     }
 
-    /// Return `true` when no remote peers are registered.
+    /// Returns `true` when no remote peers are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.peers.iter().all(Option::is_none)
     }
 
-    /// Iterate over all registered peers and their current lifecycle statuses.
+    /// Iterates over all registered peers and their current lifecycle statuses.
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn peers(&self) -> impl Iterator<Item = (MacId, PeerStatus)> + '_ {
         self.peers.iter().flatten().map(|p| {
             let status = if p.flags.get(PeerFlags::WANT_REMOVE) {
@@ -195,7 +197,7 @@ impl<
         })
     }
 
-    /// Set the address of a fresh, unconfigured scanner held in static storage.
+    /// Sets the address of a fresh, unconfigured scanner held in static storage.
     ///
     /// # Errors
     ///
@@ -244,7 +246,7 @@ impl<
         }
     }
 
-    /// Add a remote peer to the scanner's fixed-capacity scan list.
+    /// Adds a remote peer to the scanner's fixed-capacity scan list.
     ///
     /// # Errors
     ///
@@ -291,7 +293,7 @@ impl<
         validate_and_insert_channel(&mut self.channels, self.local, IO_CAP, cfg)
     }
 
-    /// Return the current lifecycle status for `remote`, if registered.
+    /// Returns the current lifecycle status for `remote`, if registered.
     #[must_use]
     pub fn status(&self, remote: MacId) -> Option<PeerStatus> {
         let idx = self.index(remote).ok()?;
@@ -303,7 +305,7 @@ impl<
         })
     }
 
-    /// Return the most recent [`ClientError`] observed for `remote`, if any.
+    /// Returns the most recent [`ClientError`] observed for `remote`, if any.
     #[must_use]
     pub fn last_error(&self, remote: MacId) -> Option<ClientError> {
         let idx = self.index(remote).ok()?;
@@ -349,13 +351,13 @@ impl<
         self.select_wire();
     }
 
-    /// Return the built-in network-access state machine state, if started.
+    /// Returns the built-in network-access state machine state, if started.
     #[must_use]
     pub fn network_state(&self) -> Option<NetworkState> {
         self.network.as_ref().map(NetworkAccess::state)
     }
 
-    /// Configure the local explicit server's CIP Identity Object and product name.
+    /// Configures the local explicit server's CIP Identity Object and product name.
     ///
     /// Copies `name` into fixed storage; on a managed link, `vendor_id` and `serial_number`
     /// must match the duplicate-MAC check identity passed to [`Self::start_network`].
@@ -387,7 +389,7 @@ impl<
         self.transition_link(LinkState::Offline);
     }
 
-    /// Reset the managed network-access state machine after a bus-off or Identity Reset.
+    /// Resets the managed network-access state machine after a bus-off or Identity Reset.
     pub fn reset_network(&mut self) {
         self.bus_off();
         if let Some(n) = &mut self.network {
@@ -437,7 +439,7 @@ impl<
         Ok(())
     }
 
-    /// Stage the next output payload for an established `(remote, kind)` I/O channel.
+    /// Stages the next output payload for an established `(remote, kind)` I/O channel.
     ///
     /// For Bit-Strobe members, use [`Self::write_bit_strobe`] and [`Self::set_bit_strobe_idle`].
     ///
@@ -454,7 +456,7 @@ impl<
         Ok(())
     }
 
-    /// Stage one member's logical bit in the shared Bit-Strobe command (`DeviceNet` Vol. 3 §3-10).
+    /// Stages one member's logical bit in the shared Bit-Strobe command (`DeviceNet` Vol. 3 §3-10).
     ///
     /// # Errors
     ///
@@ -468,18 +470,18 @@ impl<
         Ok(())
     }
 
-    /// Place the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
+    /// Places the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
     pub const fn set_bit_strobe_idle(&mut self) {
         self.io.set_bit_strobe_idle();
     }
 
-    /// Return the latest received input payload for `(remote, kind)`, if available.
+    /// Returns the latest received input payload for `(remote, kind)`, if available.
     #[must_use]
     pub fn input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         self.io.input(remote, kind)
     }
 
-    /// Configure non-default COS/Cyclic ACK payload sizes before peer allocation.
+    /// Configures non-default COS/Cyclic ACK payload sizes before peer allocation.
     ///
     /// Setting `ACK_CAP = 0` selects empty acknowledgements.
     ///
@@ -513,7 +515,7 @@ impl<
         )
     }
 
-    /// Stage the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
+    /// Stages the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
     ///
     /// # Errors
     ///
@@ -528,19 +530,19 @@ impl<
         Ok(())
     }
 
-    /// Return the latest received ACK payload for `(remote, kind)`, if available.
+    /// Returns the latest received ACK payload for `(remote, kind)`, if available.
     #[must_use]
     pub fn ack_input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         self.io.ack_input(remote, kind)
     }
 
-    /// Return the I/O scheduler status for `(remote, kind)`, if attached.
+    /// Returns the I/O scheduler status for `(remote, kind)`, if attached.
     #[must_use]
     pub fn io_status(&self, remote: MacId, kind: IoKind) -> Option<IoStatus> {
         self.io.status(remote, kind)
     }
 
-    /// Submit an application explicit request to an online peer.
+    /// Submits an application explicit request to an online peer.
     ///
     /// # Errors
     ///
@@ -569,7 +571,7 @@ impl<
         Ok(())
     }
 
-    /// Return the byte length of a pending explicit response for `remote` without consuming it.
+    /// Returns the byte length of a pending explicit response for `remote` without consuming it.
     #[must_use]
     pub fn peek_response_len(&self, remote: MacId) -> Option<usize> {
         let i = self.index(remote).ok()?;
@@ -580,7 +582,7 @@ impl<
             .and_then(ExplicitExchange::peek_len)
     }
 
-    /// Copy the completed explicit response payload for `remote` into `out`.
+    /// Copies the completed explicit response payload for `remote` into `out`.
     ///
     /// # Errors
     ///

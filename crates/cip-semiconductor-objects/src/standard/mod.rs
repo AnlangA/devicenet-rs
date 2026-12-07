@@ -37,6 +37,14 @@ use types::gas_list_stats;
 
 const SINGLE_INSTANCE_COUNT: u16 = 1;
 
+/// First vendor-specific CIP attribute identifier (CIP Vol. 1 Ed. 3.37 Table 4-4.1).
+///
+/// Attributes `< 100` (including Class `0` attributes `1..=3` and standard S-series
+/// attributes up to Subclass `99`) are strictly owned by the profile. Attributes `>= 100`
+/// are left undeclared so composed extensions (`ExtendedDictionary`) can implement
+/// vendor attributes on `0x04` and `0x30..=0x34` without shadowing mandatory attributes.
+pub(crate) const VENDOR_ATTR_START: u16 = 100;
+
 pub(crate) const fn standard_declares(
     path: ObjectPath,
     service: u8,
@@ -44,6 +52,9 @@ pub(crate) const fn standard_declares(
     profile: ProfileKind,
 ) -> bool {
     let _ = service;
+    if matches!(path.attribute, Some(attr) if attr >= VENDOR_ATTR_START) {
+        return false;
+    }
     match path.class {
         class_id::SUPERVISOR | class_id::CONTROLLER => path.instance <= 1,
         class_id::SENSOR => path.instance <= profile.sensors(),

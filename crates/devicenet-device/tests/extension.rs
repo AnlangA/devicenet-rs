@@ -238,3 +238,107 @@ fn ucmm_owns_connection_lifetime_but_exposes_vendor_attributes_when_open() {
     );
     assert_eq!(device.dictionary().inner().0, 1);
 }
+
+#[test]
+fn custom_vendor_attributes_on_builtin_classes_preserve_mandatory_attributes() {
+    // CIP Vol. 1 Ed. 3.37 Table 4-4.1 (vendor attributes >= 100 on built-in classes 0x01..=0x05, 0x2B).
+    let mac = MacId::new(2).unwrap();
+    #[cfg(feature = "group2-only")]
+    let cfg = DeviceConfig::group2_only(mac, identity());
+    #[cfg(not(feature = "group2-only"))]
+    let cfg = DeviceConfig::new(mac, identity());
+
+    let dict = DeclaredDictionary::new(Vendor(0), |path: ObjectPath, service: u8| {
+        matches!(service, 0x0E | 0x10)
+            && matches!(path.class, 0x01..=0x05 | 0x2B)
+            && path.attribute.is_some_and(|attr| attr >= 100)
+    });
+    let mut device: Device<_, NoStorage> = Device::new(cfg, dict);
+    let mut out = [0u8; 4];
+
+    // Classes 0x01, 0x02, 0x03, 0x04, and 0x2B (unallocated Ack Handler falls through) route attr >= 100.
+    for class in [0x01u16, 0x02, 0x03, 0x04, 0x2B] {
+        out[0] = 0;
+        assert_eq!(
+            device.dispatch(request(class, 1, Some(100), 0x0E), &mut out),
+            Ok(1),
+            "vendor attr 100 on built-in class 0x{class:02X} must route to dictionary"
+        );
+        assert_eq!(out[0], 0xA5);
+    }
+
+    // Standard mandatory attributes remain strictly owned by built-in objects.
+    assert_eq!(
+        device.dispatch(request(0x01, 1, Some(1), 0x0E), &mut out),
+        Ok(2)
+    );
+    assert_eq!(&out[..2], &0x1234u16.to_le_bytes());
+    assert_eq!(
+        device.dispatch(request(0x03, 1, Some(1), 0x0E), &mut out),
+        Ok(1)
+    );
+    assert_eq!(out[0], 2);
+
+    // When Group 2 Explicit (0x05/1) and COS Ack Handler (0x2B/1) are active, vendor attr >= 100
+    // routes cleanly while standard Connection/Ack Handler attributes stay built-in.
+    #[cfg(feature = "group2-only")]
+    {
+        use devicenet_core::{CanFrame, TxOutcome};
+
+        #[cfg(feature = "cos")]
+        {
+            use devicenet_core::{AssemblyEndpoint, IoMapping};
+            device
+                .configure_predefined(
+                    devicenet_device::PredefinedConnection::ChangeOfState,
+                    IoMapping::new(AssemblyEndpoint::new(8, 2), None),
+                )
+                .unwrap();
+        }
+        for time in [0, 1_000] {
+            device.on_time(time);
+            device.tx_result(TxOutcome::Sent);
+        }
+        device.on_time(2_000);
+        let choice = if cfg!(feature = "cos") { 0x11 } else { 0x01 };
+        device
+            .on_frame(&CanFrame::from_raw(0x416, &[1, 0x4B, 3, 1, choice, 1]).unwrap())
+            .unwrap();
+        device.tx_result(TxOutcome::Sent);
+
+        out[0] = 0;
+        assert_eq!(
+            device.dispatch(request(0x05, 1, Some(100), 0x0E), &mut out),
+            Ok(1),
+            "allocated Connection 0x05/1 must route vendor attr 100"
+        );
+        assert_eq!(out[0], 0xA5);
+        assert_eq!(
+            device.dispatch(request(0x05, 1, Some(1), 0x0E), &mut out),
+            Ok(1),
+            "Connection 0x05/1 standard State attr remains built-in"
+        );
+        assert_eq!(out[0], 3); // Established
+        assert_eq!(
+            device.dispatch(request(0x05, 6, Some(100), 0x0E), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+            "Group2Only must reject vendor attr on non-existent UCMM Connection 0x05/6 even when ucmm feature is enabled"
+        );
+
+        #[cfg(feature = "cos")]
+        {
+            out[0] = 0;
+            assert_eq!(
+                device.dispatch(request(0x2B, 1, Some(100), 0x0E), &mut out),
+                Ok(1),
+                "active Ack Handler 0x2B/1 must route vendor attr 100"
+            );
+            assert_eq!(out[0], 0xA5);
+            assert_eq!(
+                device.dispatch(request(0x2B, 1, Some(2), 0x0E), &mut out),
+                Ok(1),
+                "Ack Handler 0x2B/1 standard Retry Limit attr remains built-in"
+            );
+        }
+    }
+}

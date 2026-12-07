@@ -1,4 +1,6 @@
-//! Integration tests for [`DeviceDiagnostics`] counters and [`Device::reset_diagnostics`].
+//! Integration tests for `DeviceDiagnostics` counters and `Device::reset_diagnostics`.
+
+#![cfg(feature = "diagnostics")]
 
 use devicenet_core::{CanFrame, MacId, StaticDictionary};
 #[cfg(feature = "group2-only")]

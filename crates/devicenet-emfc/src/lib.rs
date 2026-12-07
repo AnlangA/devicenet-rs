@@ -76,6 +76,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::fmt;
 use core::mem::MaybeUninit;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
@@ -240,6 +241,24 @@ macro_rules! define_u8_bitflags {
                 self.0 &= rhs.0;
             }
         }
+
+        impl fmt::LowerHex for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::LowerHex::fmt(&self.0, f)
+            }
+        }
+
+        impl fmt::UpperHex for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::UpperHex::fmt(&self.0, f)
+            }
+        }
+
+        impl fmt::Binary for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Binary::fmt(&self.0, f)
+            }
+        }
     };
 }
 
@@ -272,9 +291,9 @@ define_u8_bitflags! {
         const TEMP_LOW = 0x04;
         /// Bit `3` (`0x08`): Upstream gas temperature sensor (`0x31/3`) reading above high threshold.
         const TEMP_HIGH = 0x08;
-        /// Bit `4` (`0x10`): Upstream pressure sensor (`0x31/2`) reading not valid (Warning Detail only; always `0` in Alarm).
+        /// Bit `4` (`0x10`): Upstream pressure sensor (`0x31/2`) reading invalid (Warning only; `0` in Alarm).
         const PRESSURE_NOT_READING_VALID = 0x10;
-        /// Bit `5` (`0x20`): Upstream temperature sensor (`0x31/3`) reading not valid (Warning Detail only; always `0` in Alarm).
+        /// Bit `5` (`0x20`): Upstream temperature sensor (`0x31/3`) reading invalid (Warning only; `0` in Alarm).
         const TEMP_NOT_READING_VALID = 0x20;
     }
 }

@@ -11,13 +11,15 @@ use crate::predefined::PredefinedSet;
 #[cfg(feature = "ucmm")]
 use crate::transport::CoreTransport;
 use crate::transport::ExplicitPortState;
+#[cfg(feature = "diagnostics")]
+use devicenet_core::FragmentRx;
 use devicenet_core::protocol::{
     additional_status, alloc_status, can_id, class_id, fragment, service,
 };
 #[cfg(feature = "ucmm")]
 use devicenet_core::protocol::{connection, ucmm_status};
 use devicenet_core::{
-    CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, FragmentRx, MacId, MessageBodyFormat,
+    CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, MacId, MessageBodyFormat,
     ObjectDictionary, ObjectPath, ReceiveBusy, Request, TxOutcome,
 };
 
@@ -224,10 +226,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             return Ok(());
         };
         if header & fragment::EXPLICIT_FRAG_BIT != 0 {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_explicit_frag_errors();
             return Ok(());
         }
         if svc & service::REPLY_BIT != 0 {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
@@ -308,10 +312,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             return Ok(());
         }
         if header & fragment::EXPLICIT_FRAG_BIT != 0 {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_explicit_frag_errors();
             return Ok(());
         }
         if svc & service::REPLY_BIT != 0 {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
@@ -407,6 +413,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 && second == 0
                 && args.first().is_some_and(|s| s & service::REPLY_BIT != 0))
         {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
@@ -434,10 +441,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             let rx = port.engine.receive_fragment(bytes, route)?;
             let complete = rx.completed().is_some();
             let refreshes = rx.refreshes_watchdog();
+            #[cfg(feature = "diagnostics")]
             let frag_error = matches!(
                 rx,
                 FragmentRx::OverflowNackQueued | FragmentRx::AckRejected(_) | FragmentRx::Ignored
             );
+            #[cfg(not(feature = "diagnostics"))]
+            let frag_error = false;
             let drop_gt_7f = !is_ack
                 && port
                     .engine
@@ -450,10 +460,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             }
             (complete, !drop_gt_7f && refreshes, drop_gt_7f, frag_error)
         };
+        #[cfg(feature = "diagnostics")]
         if frag_error {
             self.core.diagnostics.inc_explicit_frag_errors();
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = frag_error;
         if drop_gt_7f {
+            #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }

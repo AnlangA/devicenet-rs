@@ -75,7 +75,7 @@ impl<const EXP_CAP: usize> fmt::Debug for UcmmClient<EXP_CAP> {
 }
 
 impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
-    /// Open a dynamic Group 3 explicit connection to `remote` using local `source_id` (`0..=4`).
+    /// Opens a dynamic Group 3 explicit connection to `remote` using local `source_id` (`0..=4`).
     ///
     /// # Errors
     ///
@@ -85,7 +85,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         Self::open(local, remote, UcmmGroupSpec::Group3 { source_id })
     }
 
-    /// Open a dynamic explicit connection in the message group selected by `group`.
+    /// Opens a dynamic explicit connection in the message group selected by `group`.
     ///
     /// # Errors
     ///
@@ -100,7 +100,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         })
     }
 
-    /// Return the current lifecycle state of this UCMM connection.
+    /// Returns the current lifecycle state of this UCMM connection.
     #[must_use]
     pub const fn state(&self) -> UcmmState {
         self.session.state()
@@ -112,19 +112,19 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         self.session.instance()
     }
 
-    /// Return the negotiated short explicit message body format.
+    /// Returns the negotiated short explicit message body format.
     #[must_use]
     pub const fn message_format(&self) -> MessageBodyFormat {
         self.session.format()
     }
 
-    /// Return `true` if a completed Open, explicit, or Close result is ready.
+    /// Returns `true` if a completed Open, explicit, or Close result is ready.
     #[must_use]
     pub const fn has_result(&self) -> bool {
         self.explicit.has_result() || self.session.has_result()
     }
 
-    /// Return the payload length in bytes of a pending successful explicit response without consuming it.
+    /// Returns the payload length in bytes of a pending successful explicit response without consuming it.
     #[must_use]
     pub const fn peek_result_len(&self) -> Option<usize> {
         if self.explicit.has_result() {
@@ -134,7 +134,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         }
     }
 
-    /// Copy any completed explicit response payload into `out` and return the typed [`UcmmOutcome`].
+    /// Copies any completed explicit response payload into `out` and returns the typed [`UcmmOutcome`].
     ///
     /// If `out` is too small for an explicit response, returns `Err(ClientError::BufferTooSmall { required })`
     /// without consuming the pending result.
@@ -188,7 +188,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         }
     }
 
-    /// Send a connected explicit request over this open UCMM session.
+    /// Sends a connected explicit request over this open UCMM session.
     ///
     /// # Errors
     ///
@@ -214,7 +214,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         Ok(())
     }
 
-    /// Close the remote dynamic Connection Object instance via UCMM Close.
+    /// Closes the remote dynamic Connection Object instance via UCMM Close.
     ///
     /// # Errors
     ///

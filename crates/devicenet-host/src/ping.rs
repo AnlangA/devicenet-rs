@@ -136,7 +136,7 @@ impl<const N: usize> fmt::Debug for HostPing<N> {
 }
 
 impl<const N: usize> HostPing<N> {
-    /// Create an offline Node Ping scanner bound to `local`.
+    /// Creates an offline Node Ping scanner bound to `local`.
     #[must_use]
     pub const fn new(local: MacId) -> Self {
         Self {
@@ -150,19 +150,19 @@ impl<const N: usize> HostPing<N> {
         }
     }
 
-    /// Return the local MAC ID bound to this scanner.
+    /// Returns the local MAC ID bound to this scanner.
     #[must_use]
     pub const fn local_mac(&self) -> MacId {
         self.local
     }
 
-    /// Return the number of targets currently registered in the scan list.
+    /// Returns the number of targets currently registered in the scan list.
     #[must_use]
     pub fn len(&self) -> usize {
         self.slots.iter().flatten().count()
     }
 
-    /// Return `true` when no targets are registered in the scan list.
+    /// Returns `true` when no targets are registered in the scan list.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -190,7 +190,7 @@ impl<const N: usize> HostPing<N> {
         }
     }
 
-    /// Add `mac` to the scan list and schedule a probe if the link is online.
+    /// Adds `mac` to the scan list and schedules a probe if the link is online.
     ///
     /// # Errors
     ///
@@ -217,7 +217,7 @@ impl<const N: usize> HostPing<N> {
         Ok(())
     }
 
-    /// Remove an idle entry from the scan list.
+    /// Removes an idle entry from the scan list.
     ///
     /// # Errors
     ///
@@ -231,7 +231,7 @@ impl<const N: usize> HostPing<N> {
         Ok(())
     }
 
-    /// Queue another ping without disturbing a probe for a different node.
+    /// Queues another ping without disturbing a probe for a different node.
     ///
     /// # Errors
     ///
@@ -249,7 +249,7 @@ impl<const N: usize> HostPing<N> {
         Ok(())
     }
 
-    /// Return the current probe state for `mac`, if present in the scan list.
+    /// Returns the current probe state for `mac`, if present in the scan list.
     #[must_use]
     pub fn status(&self, mac: MacId) -> Option<ScanState> {
         self.nodes()
@@ -257,7 +257,7 @@ impl<const N: usize> HostPing<N> {
             .map(|(_, state)| state)
     }
 
-    /// Iterate over all configured scan targets and their current probe states.
+    /// Iterates over all configured scan targets and their current probe states.
     #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn nodes(&self) -> impl Iterator<Item = (MacId, ScanState)> + '_ {
         self.slots

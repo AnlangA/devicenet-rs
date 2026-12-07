@@ -472,3 +472,115 @@ fn flow_controller_profile_coheres_numeric_exception_status_and_reset_kinds() {
     );
     assert_eq!(profile.active_representation(), Ok(DataType::Int));
 }
+
+#[test]
+fn extended_profile_routes_vendor_attributes_on_assembly_and_s_series_while_protecting_standard_attrs()
+ {
+    // CIP Vol. 1 Ed. 3.37 Table 4-4.1: attributes >= 100 are vendor-specific and must be
+    // claimable by composed extensions without shadowing standard attributes (< 100).
+    use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
+
+    struct VendorAttrs {
+        user_full_scale: [f32; 3],
+        calls: usize,
+    }
+
+    impl ObjectDictionary for VendorAttrs {
+        fn dispatch(
+            &mut self,
+            request: Request<'_>,
+            output: &mut [u8],
+        ) -> Result<usize, ExplicitError> {
+            self.calls += 1;
+            if request.path.class == 0x31
+                && (1..=3).contains(&request.path.instance)
+                && request.path.attribute == Some(110)
+            {
+                let idx = usize::from(request.path.instance - 1);
+                if request.service == 0x0E {
+                    let dst = output.get_mut(..4).ok_or(CipError::ReplyDataTooLarge)?;
+                    dst.copy_from_slice(&self.user_full_scale[idx].to_le_bytes());
+                    return Ok(4);
+                }
+                if request.service == 0x10 {
+                    let Ok(raw) = <[u8; 4]>::try_from(request.data) else {
+                        return Err(CipError::InvalidAttributeValue.into());
+                    };
+                    self.user_full_scale[idx] = f32::from_le_bytes(raw);
+                    return Ok(0);
+                }
+            }
+            if matches!(request.path.class, 0x04 | 0x30..=0x34)
+                && request.path.attribute == Some(100)
+                && request.service == 0x0E
+            {
+                *output.first_mut().ok_or(CipError::ReplyDataTooLarge)? = 0x5A;
+                return Ok(1);
+            }
+            Err(CipError::AttributeNotSupported.into())
+        }
+    }
+
+    let caps = DeviceCapabilities::emfc();
+    let profile = FlowControllerProfile::<_, 3>::new(Plant::idle(caps), caps);
+    let ext = DeclaredDictionary::new(
+        VendorAttrs {
+            user_full_scale: [100.0, 200.0, 300.0],
+            calls: 0,
+        },
+        |path: ObjectPath, service: u8| {
+            matches!(service, 0x0E | 0x10)
+                && ((matches!(path.class, 0x04 | 0x30..=0x34) && path.attribute == Some(100))
+                    || (path.class == 0x31
+                        && (1..=3).contains(&path.instance)
+                        && path.attribute == Some(110))
+                    // Intentional overlap on standard attribute 6 (< 100) must be ignored.
+                    || (path.class == 0x31 && path.instance == 1 && path.attribute == Some(6)))
+        },
+    );
+    let mut dict = ExtendedDictionary::new(profile, ext);
+    let mut out = [0u8; 8];
+
+    // Vendor attr 100 works on 0x04 and every S-series class 0x30..=0x34.
+    for class in [0x04u16, 0x30, 0x31, 0x32, 0x33, 0x34] {
+        out[0] = 0;
+        assert_eq!(
+            dict.dispatch(Request::get_attribute(class, 1, 100), &mut out),
+            Ok(1),
+            "vendor attr 100 on class 0x{class:02X} must route to extension"
+        );
+        assert_eq!(out[0], 0x5A);
+    }
+
+    // Sensor instances 1..=3 vendor attr 110 (e.g. User Full Scale) supports Get and Set.
+    assert_eq!(
+        dict.dispatch(
+            Request::set_attribute(0x31, 2, 110, &250.5_f32.to_le_bytes()),
+            &mut out
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        dict.dispatch(Request::get_attribute(0x31, 2, 110), &mut out),
+        Ok(4)
+    );
+    assert_eq!(&out[..4], &250.5_f32.to_le_bytes());
+
+    // Standard attribute 0x31/1/6 (Value) stays owned by FlowControllerProfile despite overlap.
+    let calls_before = dict.extension.inner().calls;
+    assert_eq!(
+        dict.dispatch(Request::get_attribute(0x31, 1, 6), &mut out),
+        Ok(2)
+    );
+    assert_eq!(&out[..2], &120_i16.to_le_bytes());
+    assert_eq!(
+        dict.dispatch(Request::set_attribute(0x31, 1, 6, &[0, 0]), &mut out),
+        Err(ExplicitError::from(CipError::AttributeNotSettable))
+    );
+    // Unclaimed vendor attribute 199 falls back cleanly to FlowControllerProfile.
+    assert_eq!(
+        dict.dispatch(Request::get_attribute(0x31, 1, 199), &mut out),
+        Err(ExplicitError::from(CipError::AttributeNotSupported))
+    );
+    assert_eq!(dict.extension.inner().calls, calls_before);
+}

@@ -2,8 +2,8 @@
 
 use crate::u16_to_u8;
 use devicenet_core::objects::{
-    ExplicitConnectionView, ExplicitConnectionWrite, get_explicit_connection_attr,
-    parse_explicit_connection_set,
+    ExplicitConnectionView, ExplicitConnectionWrite, parse_explicit_connection_set,
+    read_explicit_connection_attr,
 };
 use devicenet_core::protocol::{
     ConnectionState, WatchdogTimeoutAction, additional_status, can_id, connection, service,
@@ -130,7 +130,7 @@ impl<const B: usize> Tool<B> {
                         }
                     }
                     service::GET_ATTRIBUTE_SINGLE => {
-                        get_explicit_connection_attr(&view, req, &mut data)
+                        read_explicit_connection_attr(&view, req, &mut data)
                             .map(|n| (req.service, n))
                     }
                     service::SET_ATTRIBUTE_SINGLE => parse_explicit_connection_set(req, &mut data)

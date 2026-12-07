@@ -18,12 +18,20 @@ pub struct PeerConfig {
     pub heartbeat_ms: u16,
 }
 
+impl PeerConfig {
+    /// Creates a peer timing policy with explicit retry and heartbeat intervals in milliseconds.
+    #[must_use]
+    pub const fn new(retry_ms: u32, heartbeat_ms: u16) -> Self {
+        Self {
+            retry_ms,
+            heartbeat_ms,
+        }
+    }
+}
+
 impl Default for PeerConfig {
     fn default() -> Self {
-        Self {
-            retry_ms: DEFAULT_RETRY_MS,
-            heartbeat_ms: DEFAULT_HEARTBEAT_MS,
-        }
+        Self::new(DEFAULT_RETRY_MS, DEFAULT_HEARTBEAT_MS)
     }
 }
 

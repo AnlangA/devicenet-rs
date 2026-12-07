@@ -410,7 +410,11 @@ fn write_vendor_param<W: fmt::Write>(
     id: u16,
     param: &VendorParam<'_>,
 ) -> Result<(), Error> {
-    let descriptor: u16 = if param.writable { 0x0000 } else { 0x0010 };
+    let descriptor: u16 = if param.access.is_writable() {
+        0x0000
+    } else {
+        0x0010
+    };
     let (class, instance, attribute) = param.path;
     let path_bytes =
         epath_segment_len(class) + epath_segment_len(instance) + epath_segment_len(attribute);

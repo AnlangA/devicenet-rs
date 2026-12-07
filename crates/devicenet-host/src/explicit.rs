@@ -110,7 +110,7 @@ impl<const N: usize> fmt::Debug for ExplicitExchange<N> {
 }
 
 impl<const N: usize> ExplicitExchange<N> {
-    /// Create an idle explicit exchange with fixed body capacity `N` bytes.
+    /// Creates an idle explicit exchange with fixed body capacity `N` bytes.
     ///
     /// Enforces `7 <= N <= u16::MAX` at compile time.
     #[must_use]
@@ -167,20 +167,20 @@ impl<const N: usize> ExplicitExchange<N> {
         Ok(())
     }
 
-    /// Return `true` while frames or responses are still in flight.
+    /// Returns `true` while frames or responses are still in flight.
     #[must_use]
     pub fn is_busy(&self) -> bool {
         self.engine.pending().is_some()
             || self.route.is_some() && self.result.is_none() && self.delivery != Delivery::Consumed
     }
 
-    /// Return `true` when a completed response or error is ready for [`Self::take_response`].
+    /// Returns `true` when a completed response or error is ready for [`Self::take_response`].
     #[must_use]
     pub const fn has_result(&self) -> bool {
         self.result.is_some() && !matches!(self.delivery, Delivery::Finishing)
     }
 
-    /// Return the payload length in bytes of a completed successful response without consuming it.
+    /// Returns the payload length in bytes of a completed successful response without consuming it.
     #[must_use]
     pub const fn peek_len(&self) -> Option<usize> {
         if matches!(self.delivery, Delivery::Finishing) {
@@ -224,7 +224,7 @@ impl<const N: usize> ExplicitExchange<N> {
         Some(u16::from_le_bytes([lo, hi]))
     }
 
-    /// Copy the completed response payload into `out`, returning the payload length.
+    /// Copies the completed response payload into `out`, returning the payload length.
     ///
     /// A short destination retains the entire result for a subsequent call.
     ///
@@ -269,7 +269,7 @@ impl<const N: usize> ExplicitExchange<N> {
         }
     }
 
-    /// Clear all pending state, buffers, and fragment receipts in place while preserving monotonic time.
+    /// Clears all pending state, buffers, and fragment receipts in place while preserving monotonic time.
     pub fn reset(&mut self) {
         self.engine.reset();
         self.tx_token = self.tx_token.next();

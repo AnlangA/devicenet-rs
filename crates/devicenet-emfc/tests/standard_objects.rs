@@ -88,3 +88,104 @@ fn enhanced_dictionary_routes_supervisor_flow_diagnostics_and_calibration() {
     assert_eq!(device.dictionary().app().reads.get(), 0);
     assert_eq!(device.dictionary().app().writes, 0);
 }
+
+#[test]
+fn device_with_extended_emfc_routes_custom_attrs_across_builtin_and_s_series() {
+    // CIP Vol. 1 Ed. 3.37 Table 4-4.1: a single composed ExtendedDictionary(Emfc, VendorExt)
+    // inside Device cleanly routes custom attributes (>= 100) across built-in classes
+    // 0x01..=0x05, 0x2B AND semiconductor classes 0x30..=0x34 without shadowing mandatory attrs.
+    use devicenet_core::{DeclaredDictionary, ExplicitError, ExtendedDictionary, ObjectDictionary};
+
+    struct VendorExt {
+        value: u8,
+    }
+
+    impl ObjectDictionary for VendorExt {
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            match req.service {
+                0x0E => {
+                    *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = self.value;
+                    Ok(1)
+                }
+                0x10 => {
+                    let &[v] = req.data else {
+                        return Err(CipError::InvalidAttributeValue.into());
+                    };
+                    self.value = v;
+                    Ok(0)
+                }
+                _ => Err(CipError::ServiceNotSupported.into()),
+            }
+        }
+    }
+
+    let dict = ExtendedDictionary::new(
+        Emfc::new(Hardware::default()),
+        DeclaredDictionary::new(VendorExt { value: 0x42 }, |path: ObjectPath, svc: u8| {
+            matches!(svc, 0x0E | 0x10)
+                && matches!(path.class, 0x01..=0x05 | 0x2B | 0x30..=0x34)
+                && path.attribute.is_some_and(|attr| attr >= 100)
+        }),
+    );
+    let mut device: Device<_> = Device::new(
+        DeviceConfig::new(
+            MacId::new(6).unwrap(),
+            identity(ProductIdentity {
+                vendor_id: 1,
+                product_code: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 1,
+            }),
+        )
+        .with_mode(DeviceMode::Local),
+        dict,
+    );
+
+    let mut out = [0u8; 8];
+    // Write via Sensor 1 attr 110, then verify readback across built-in and S-series classes.
+    assert_eq!(
+        device.dispatch(Request::set_attribute(0x31, 1, 110, &[0x7E]), &mut out),
+        Ok(0)
+    );
+    for (class, inst, attr) in [
+        (0x01u16, 1u16, 100u16),
+        (0x02, 1, 100),
+        (0x03, 1, 100),
+        (0x04, 1, 100),
+        (0x05, 0, 100),
+        (0x2B, 1, 100),
+        (0x30, 1, 100),
+        (0x31, 1, 110),
+        (0x31, 2, 110),
+        (0x31, 3, 110),
+        (0x32, 1, 100),
+        (0x33, 1, 100),
+        (0x34, 1, 100),
+    ] {
+        out[0] = 0;
+        assert_eq!(
+            device.dispatch(Request::get_attribute(class, inst, attr), &mut out),
+            Ok(1),
+            "custom attr {attr} on class 0x{class:02X}/inst {inst} must route to extension"
+        );
+        assert_eq!(out[0], 0x7E);
+    }
+
+    // Standard mandatory attributes on both built-in and S-series objects remain intact.
+    assert_eq!(
+        device.dispatch(Request::get_attribute(0x01, 1, 1), &mut out),
+        Ok(2)
+    );
+    assert_eq!(&out[..2], &1u16.to_le_bytes());
+    assert_eq!(
+        device.dispatch(Request::get_attribute(0x30, 1, 3), &mut out),
+        Ok(5)
+    );
+    assert_eq!(&out[..5], b"\x04EMFC");
+    assert_eq!(
+        device.dispatch(Request::get_attribute(0x31, 1, 99), &mut out),
+        Ok(2)
+    );
+    assert_eq!(&out[..2], &1u16.to_le_bytes());
+}

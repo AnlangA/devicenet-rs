@@ -22,6 +22,8 @@
 //! | `multicast-poll` | No | Predefined Multicast Poll I/O connection (Instance `5`) |
 //! | `cos` | No | Predefined Change-of-State I/O producer (Instance `4`) & Ack Handler (`0x2B`) |
 //! | `cyclic` | No | Predefined Cyclic I/O producer (Instance `4`) & Ack Handler (`0x2B`) |
+//! | `diagnostics` | No | Saturating CAN/framing diagnostic counters (`DeviceDiagnostics`) |
+//! | `multiple-service-packet` | No | Message Router (`0x02/1`) `Multiple_Service_Packet` (`0x0A`) service |
 //!
 //! # Driver Contract
 //!
@@ -117,10 +119,13 @@ mod config;
 ))]
 mod cos_cyclic;
 mod device;
+#[cfg(feature = "diagnostics")]
 mod diagnostics;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 mod explicit;
 mod lifecycle;
+#[cfg(feature = "multiple-service-packet")]
+mod msp;
 mod persistence;
 #[cfg(all(
     any(feature = "group2-only", feature = "ucmm"),
@@ -154,6 +159,7 @@ pub use devicenet_core::{
     NetworkState, Node, ObjectDictionary, ObjectPath, PendingTx, PredefinedConnection, ReceiveBusy,
     Request, ResetKind, TxCompletion, TxOutcome, TxToken, UcmmBodyFormats,
 };
+#[cfg(feature = "diagnostics")]
 pub use diagnostics::DeviceDiagnostics;
 pub use persistence::{NoStorage, NonvolatileStore};
 

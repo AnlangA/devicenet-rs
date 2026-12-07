@@ -5,7 +5,7 @@
 
 use crate::objects::{
     ExplicitConnectionView, ExplicitConnectionWrite, dispatch_class_object,
-    get_explicit_connection_attr, parse_explicit_connection_set, write_value,
+    parse_explicit_connection_set, read_explicit_connection_attr, write_value,
 };
 use crate::protocol::{
     ConnectionState, WatchdogTimeoutAction, can_id, class_id, connection, fragment, service,
@@ -697,7 +697,7 @@ impl UcmmResponder {
                     expected_packet_rate: link.epr,
                     timeout_action: link.timeout_action,
                 };
-                get_explicit_connection_attr(&view, req, out)
+                read_explicit_connection_attr(&view, req, out)
             }
             service::SET_ATTRIBUTE_SINGLE => {
                 let (written, change) = parse_explicit_connection_set(req, out)?;

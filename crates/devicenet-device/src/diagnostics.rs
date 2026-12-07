@@ -5,6 +5,7 @@
 ///
 /// Counters saturate at [`u32::MAX`], persist across [`crate::Device::reset`] and
 /// [`crate::Device::bus_off`], and are cleared only by [`crate::Device::reset_diagnostics`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct DeviceDiagnostics {
     /// Total CAN frames passed to [`crate::Device::on_frame`].

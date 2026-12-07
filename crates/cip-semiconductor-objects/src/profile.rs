@@ -688,6 +688,9 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
+        if matches!(path.attribute, Some(attr) if attr >= crate::standard::VENDOR_ATTR_START) {
+            return false;
+        }
         path.class == core_class::ASSEMBLY
             || standard_declares(path, service, self.capabilities, Self::profile_kind())
     }

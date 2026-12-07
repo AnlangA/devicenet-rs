@@ -6,8 +6,8 @@ use super::endpoint::Instance2Owner;
 use super::endpoint::{AckSuppression, WatchdogArm};
 use super::{MAX_BIT_STROBE_INPUT_BYTES, PredefinedSet};
 use devicenet_core::objects::{
-    ExplicitConnectionView, ExplicitConnectionWrite, get_explicit_connection_attr,
-    parse_explicit_connection_set, write_value as emit,
+    ExplicitConnectionView, ExplicitConnectionWrite, parse_explicit_connection_set,
+    read_explicit_connection_attr, write_value as emit,
 };
 use devicenet_core::protocol::{
     ConnectionState, WatchdogTimeoutAction, attr, can_id, class_id, conn_status, connection, epath,
@@ -106,7 +106,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     expected_packet_rate: self.explicit.rate,
                     timeout_action: self.explicit.action,
                 };
-                get_explicit_connection_attr(&view, req, out)
+                read_explicit_connection_attr(&view, req, out)
             }
             AttrService::Set => {
                 let (written, change) = parse_explicit_connection_set(req, out)?;
