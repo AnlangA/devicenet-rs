@@ -1,0 +1,1311 @@
+//! Single-source `#![no_std]` `DeviceNet` EDS (Vol. 3 Ch. 7) and CT31.4-DN `.stc` baseline generator.
+//!
+//! `devicenet-eds` derives all CIP Identity (`0x01`), `DeviceNet` (`0x03`), Assembly (`0x04`),
+//! Connection (`0x05`), Acknowledge Handler (`0x2B`), and Semiconductor S-series (`0x30..=0x34`)
+//! metadata directly from [`devicenet_core`] and [`cip_semiconductor_objects`] types so that
+//! firmware descriptors, ODVA Electronic Data Sheets (`.eds`), and CT31.4-DN Statement of
+//! Conformance files (`.stc`) cannot drift apart.
+//!
+//! # References
+//!
+//! - CIP Vol. 1 Ed. 3.37 §5A-2, §5A-5, §5A-35..§5A-39, §6-29 (MFC `0x1A`), §6-39 (EMFC `0x27`),
+//!   and Ch. 7 (`[Params]`, `[Assembly]`, Common Object Class sections).
+//! - `DeviceNet` Vol. 3 Ed. 1.16 §3-5..§3-15, §5-4, and Ch. 7 (`[File]`, `[Device]`,
+//!   `[Device Classification]`, `[IO_Info]`, `[DeviceNet Class]`).
+//! - ODVA CT31.4-DN (`DNetCT.exe` SHA-256 `5446C9AC3858661613ED9E8C2B19AD74E9596F160ACF942D97274269111BFDFA`,
+//!   `dpo.dat` rev. `1.23`, `DeviceNet_PCTS.pdf` PUB00167, `CIP_PCTS.pdf` PUB00166R27).
+//!
+//! # `no_std` and `alloc`
+//!
+//! The primary streaming APIs [`write_eds`] and [`write_stc_baseline`] accept any
+//! [`core::fmt::Write`] sink with zero heap allocation and `#![forbid(unsafe_code)]`.
+//! Enabling the default `alloc` feature additionally provides `generate_eds` and
+//! `generate_stc_baseline` returning `alloc::string::String`.
+//!
+//! # Examples
+//!
+//! ```
+//! # fn main() -> Result<(), devicenet_eds::Error> {
+//! use cip_semiconductor_objects::DeviceCapabilities;
+//! use devicenet_core::{BaudRate, Identity, MacId};
+//! use devicenet_eds::{DeviceDescriptor, write_eds, write_stc_baseline};
+//!
+//! let identity = Identity {
+//!     vendor_id: 1813,
+//!     device_type: 0x27,
+//!     product_code: 115,
+//!     major_revision: 1,
+//!     minor_revision: 1,
+//!     serial_number: 0x0102_0304,
+//! };
+//! let desc = DeviceDescriptor::emfc(
+//!     identity,
+//!     "DP-6000-D",
+//!     "Blue Dynamics",
+//!     DeviceCapabilities::emfc().with_real(),
+//! )
+//! .with_default_mac(MacId::new(2).expect("valid MAC"))
+//! .with_default_baud_rate(BaudRate::Baud500k)
+//! .with_gas_calibration_slots(5);
+//!
+//! let mut eds = String::new();
+//! let mut stc = String::new();
+//! write_eds(&desc, &mut eds)?;
+//! write_stc_baseline(&desc, &mut stc)?;
+//! assert!(eds.contains("ProdType = 39;"));
+//! assert!(stc.contains("DevProfile |39|Enhanced Mass Flow Controller|"));
+//! # Ok(())
+//! # }
+//! ```
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+use core::error::Error as CoreError;
+use core::fmt;
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+
+use cip_semiconductor_objects::protocol::assembly as semi_assembly;
+use cip_semiconductor_objects::{
+    AssemblyLayout, DEFAULT_POLL_MAPPING, DeviceCapabilities, ProfileKind, VendorAssemblySpec,
+};
+use devicenet_core::protocol::{AllocationChoice, identity_status};
+use devicenet_core::{BaudRate, Identity, IoDirection, MacId};
+
+mod eds;
+mod stc;
+
+/// CIP Device Type code for Mass Flow Controller (`0x1A` = `26`, CIP Vol. 1 §6-29).
+pub const DEVICE_TYPE_MFC: u16 = 0x1A;
+
+/// CIP Device Type code for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 §6-39).
+pub const DEVICE_TYPE_EMFC: u16 = 0x27;
+
+/// Minimum explicit message buffer capacity (`7` bytes, matching `Device` `EXP_CAP >= 7`).
+pub const MIN_EXPLICIT_CAPACITY: u16 = 7;
+
+/// Maximum product name byte length (`32` bytes, CIP Vol. 1 §5A-2.3.7).
+pub const MAX_PRODUCT_NAME_LEN: usize = identity_status::MAX_PRODUCT_NAME_LEN;
+
+/// Lowest CIP vendor-specific object Class ID (`0x64` = `100`, CIP Vol. 1 §4-3 Table 4-3.1).
+pub const VENDOR_CLASS_MIN: u16 = 0x64;
+
+/// Highest CIP vendor-specific object Class ID (`0xC7` = `199`, CIP Vol. 1 §4-3 Table 4-3.1).
+pub const VENDOR_CLASS_MAX: u16 = 0xC7;
+
+/// Maximum EDS parameter name byte length (`32` bytes, CIP Vol. 1 §7-3.6.6).
+pub const MAX_PARAM_NAME_LEN: usize = 32;
+
+/// Canonical ordered list of all standard MFC/EMFC assemblies implemented by
+/// [`cip_semiconductor_objects`].
+pub(crate) const STANDARD_LAYOUTS: [AssemblyLayout; 10] = [
+    AssemblyLayout::Input2,
+    AssemblyLayout::Input6,
+    AssemblyLayout::Output7,
+    AssemblyLayout::Output8,
+    AssemblyLayout::Input14,
+    AssemblyLayout::Input18,
+    AssemblyLayout::Output19,
+    AssemblyLayout::Output20,
+    AssemblyLayout::Input21,
+    AssemblyLayout::Input23,
+];
+
+/// Error returned while validating a [`DeviceDescriptor`] or emitting EDS/STC output.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Error {
+    /// Underlying [`core::fmt::Write`] sink failed.
+    Fmt,
+    /// A required text metadata field was empty.
+    EmptyField {
+        /// Name of the invalid field.
+        field: &'static str,
+    },
+    /// A text metadata field exceeded its CIP or EDS byte length limit.
+    TextTooLong {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Actual byte length.
+        len: usize,
+        /// Maximum permitted byte length.
+        max: usize,
+    },
+    /// A text field contained a character rejected by CT31.4 `.stc` or ODVA `.eds` syntax
+    /// (such as `'|'`, `'"'`, or non-printable ASCII control characters).
+    ForbiddenCharacter {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// First forbidden character encountered.
+        ch: char,
+    },
+    /// [`Identity::device_type`] does not match the selected [`ProfileKind`].
+    DeviceTypeMismatch {
+        /// Profile selected in [`DeviceDescriptor`].
+        profile: ProfileKind,
+        /// Actual [`Identity::device_type`] supplied.
+        actual: u16,
+        /// Expected CIP Device Type (`0x1A` for MFC, `0x27` for EMFC).
+        expected: u16,
+    },
+    /// [`Identity::major_revision`] is outside CIP Vol. 1 Table 5A-2.4 (`1..=127`).
+    InvalidMajorRevision(u8),
+    /// No supported CAN baud rates were enabled.
+    NoSupportedBaudRates,
+    /// The configured default baud rate is not enabled in [`SupportedBaudRates`].
+    UnsupportedDefaultBaudRate(BaudRate),
+    /// Configured explicit buffer capacity is below [`MIN_EXPLICIT_CAPACITY`] (`7`).
+    InvalidExplicitCapacity(u16),
+    /// Configured I/O buffer capacity is zero.
+    InvalidIoCapacity(u8),
+    /// Two [`VendorAssemblySpec`] entries declared the same CIP Assembly instance ID.
+    DuplicateVendorAssembly(u16),
+    /// An enabled standard or vendor Assembly exceeds the configured `io_capacity`.
+    AssemblyExceedsIoCapacity {
+        /// Assembly (`0x04`) instance ID.
+        instance: u16,
+        /// Canonical or declared assembly byte length.
+        byte_len: u8,
+        /// Configured maximum I/O payload capacity.
+        io_capacity: u8,
+    },
+    /// Configured default Poll input or output assembly is not enabled by this descriptor.
+    UnsupportedDefaultPollAssembly {
+        /// Assembly direction (`Produced` input or `Consumed` output).
+        direction: IoDirection,
+        /// Requested Assembly (`0x04`) instance ID.
+        instance: u16,
+    },
+    /// Configured default Poll input and output assemblies mix `INT` and `REAL` formats.
+    MixedDefaultPollDataTypes {
+        /// Default Poll input Assembly instance ID.
+        input: u16,
+        /// Default Poll output Assembly instance ID.
+        output: u16,
+    },
+    /// Predefined I/O selection is empty or uses `ACK_SUPPRESS` without COS/Cyclic.
+    InvalidIoConnections(AllocationChoice),
+    /// `GAS_CALIBRATION` capability was enabled with zero gas calibration slots.
+    InvalidGasCalibrationSlots(u16),
+    /// A vendor-specific CIP Class ID was outside `0x64..=0xC7` (CIP Vol. 1 §4-3 Table 4-3.1).
+    InvalidVendorClass(u16),
+    /// Two vendor-specific CIP Class IDs had the same value.
+    DuplicateVendorClass(u16),
+    /// A [`VendorParam`] declared a zero byte length or invalid zero class/attribute path.
+    InvalidVendorParam {
+        /// Name of the invalid vendor parameter.
+        name: &'static str,
+    },
+}
+
+impl From<fmt::Error> for Error {
+    fn from(_: fmt::Error) -> Self {
+        Self::Fmt
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Fmt => f.write_str("formatting sink error while writing EDS/STC output"),
+            Self::EmptyField { field } => write!(f, "metadata field `{field}` must not be empty"),
+            Self::TextTooLong { field, len, max } => {
+                write!(
+                    f,
+                    "metadata field `{field}` length {len} exceeds limit {max}"
+                )
+            }
+            Self::ForbiddenCharacter { field, ch } => {
+                write!(
+                    f,
+                    "metadata field `{field}` contains forbidden character {ch:?}"
+                )
+            }
+            Self::DeviceTypeMismatch {
+                profile,
+                actual,
+                expected,
+            } => write!(
+                f,
+                "identity device_type 0x{actual:04X} does not match {profile:?} (expected 0x{expected:04X})"
+            ),
+            Self::InvalidMajorRevision(rev) => {
+                write!(f, "major revision {rev} outside CIP range 1..=127")
+            }
+            Self::NoSupportedBaudRates => {
+                f.write_str("at least one DeviceNet baud rate must be supported")
+            }
+            Self::UnsupportedDefaultBaudRate(rate) => {
+                write!(
+                    f,
+                    "default baud rate {rate} is not enabled in supported baud rates"
+                )
+            }
+            Self::InvalidExplicitCapacity(cap) => {
+                write!(
+                    f,
+                    "explicit capacity {cap} is below minimum {MIN_EXPLICIT_CAPACITY}"
+                )
+            }
+            Self::InvalidIoCapacity(cap) => {
+                write!(f, "I/O capacity {cap} must be at least 1 byte")
+            }
+            Self::DuplicateVendorAssembly(inst) => {
+                write!(f, "duplicate vendor Assembly instance {inst}")
+            }
+            Self::AssemblyExceedsIoCapacity {
+                instance,
+                byte_len,
+                io_capacity,
+            } => write!(
+                f,
+                "Assembly {instance} requires {byte_len} bytes, exceeding io_capacity {io_capacity}"
+            ),
+            Self::UnsupportedDefaultPollAssembly {
+                direction,
+                instance,
+            } => write!(
+                f,
+                "default Poll {direction:?} Assembly {instance} is not enabled by this profile"
+            ),
+            Self::MixedDefaultPollDataTypes { input, output } => write!(
+                f,
+                "default Poll input Assembly {input} and output Assembly {output} mix INT and REAL"
+            ),
+            Self::InvalidIoConnections(choice) => write!(
+                f,
+                "invalid predefined I/O connection mask 0x{:02X}",
+                choice.bits()
+            ),
+            Self::InvalidGasCalibrationSlots(count) => write!(
+                f,
+                "invalid S-Gas Calibration slot count {count} when GAS_CALIBRATION is enabled"
+            ),
+            Self::InvalidVendorClass(class_id) => write!(
+                f,
+                "vendor CIP class 0x{class_id:04X} outside 0x{VENDOR_CLASS_MIN:02X}..=0x{VENDOR_CLASS_MAX:02X}"
+            ),
+            Self::DuplicateVendorClass(class_id) => {
+                write!(f, "duplicate vendor CIP class 0x{class_id:04X}")
+            }
+            Self::InvalidVendorParam { name } => {
+                write!(f, "invalid vendor parameter field `{name}`")
+            }
+        }
+    }
+}
+
+impl CoreError for Error {}
+
+/// Supported `DeviceNet` CAN bit-rate bitmask (`DeviceNet` Vol. 3 §5-4.2.2, Ch. 7).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SupportedBaudRates(u8);
+
+impl SupportedBaudRates {
+    /// No baud rates enabled (`0x00`).
+    pub const EMPTY: Self = Self(0x00);
+    /// 125 kbps supported (`0x01`).
+    pub const BAUD_125K: Self = Self(1 << 0);
+    /// 250 kbps supported (`0x02`).
+    pub const BAUD_250K: Self = Self(1 << 1);
+    /// 500 kbps supported (`0x04`).
+    pub const BAUD_500K: Self = Self(1 << 2);
+    /// All three standard `DeviceNet` bit rates supported (`125k | 250k | 500k`).
+    pub const ALL: Self = Self(Self::BAUD_125K.0 | Self::BAUD_250K.0 | Self::BAUD_500K.0);
+
+    /// Returns a bitmask containing only `rate`.
+    #[must_use]
+    pub const fn from_baud(rate: BaudRate) -> Self {
+        match rate {
+            BaudRate::Baud125k => Self::BAUD_125K,
+            BaudRate::Baud250k => Self::BAUD_250K,
+            BaudRate::Baud500k => Self::BAUD_500K,
+        }
+    }
+
+    /// Returns the raw 3-bit mask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` when no baud rates are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when `rate` is supported.
+    #[must_use]
+    pub const fn supports(self, rate: BaudRate) -> bool {
+        self.contains(Self::from_baud(rate))
+    }
+
+    /// Returns `true` when every bit in `other` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns the bitwise intersection of `self` and `other`.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+impl Default for SupportedBaudRates {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl BitOr for SupportedBaudRates {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for SupportedBaudRates {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for SupportedBaudRates {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.intersection(rhs)
+    }
+}
+
+impl BitAndAssign for SupportedBaudRates {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+/// How a `DeviceNet` MAC ID or baud rate can be configured (`DeviceNet` Vol. 3 §5-4.2).
+///
+/// Drives both CT31.4 `.stc` `MAC Set` / `CRate Set` / `[<03>]` Attributes `6..=9` and EDS
+/// `[DeviceNet Class]` / `[Params]` read-only vs. read-write descriptors.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum SettingMechanism {
+    /// Configurable exclusively via explicit messaging / non-volatile memory (no physical switches).
+    SoftwareOnly,
+    /// Fixed by physical rotary/DIP switches only (not writable over the network).
+    HardwareSwitchOnly,
+    /// Physical hardware switches with a software/PGM position (switches can differ from online
+    /// values, requiring `0x03` Attributes `6..=9` per CT31.4 `CDNObjTest` `0x0502dd..0x05035e`).
+    #[default]
+    HardwareSwitchAndSoftware,
+}
+
+impl SettingMechanism {
+    /// Returns `true` when physical hardware switches are fitted.
+    #[must_use]
+    pub const fn has_hardware_switch(self) -> bool {
+        matches!(
+            self,
+            Self::HardwareSwitchOnly | Self::HardwareSwitchAndSoftware
+        )
+    }
+
+    /// Returns `true` when the setting can be written over `DeviceNet` explicit messaging.
+    #[must_use]
+    pub const fn is_software_settable(self) -> bool {
+        matches!(self, Self::SoftwareOnly | Self::HardwareSwitchAndSoftware)
+    }
+}
+
+/// `DeviceNet` messaging personality declared in the CT31.4 `.stc` `Net Behavi` block.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum TransportMode {
+    /// Group 2 Only Server using the Predefined Master/Slave Connection Set (Vol. 3 §3-5).
+    #[default]
+    Group2Only,
+    /// UCMM-capable Group 2 Server supporting dynamic Group 3 Explicit and Predefined connections.
+    Ucmm,
+}
+
+/// Access mode of `DeviceNet` (`0x03/1/3`) Bus-Off Interrupt (`BOI`, Vol. 3 §5-4.2.3).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum BoiAccess {
+    /// Non-volatile store bound; `BOI` attribute supports `Get` and `Set`.
+    #[default]
+    ReadWrite,
+    /// No writable non-volatile store bound; `BOI` attribute is read-only (`0x0E` on `Set`).
+    ReadOnly,
+}
+
+impl BoiAccess {
+    /// Returns `true` when `BOI` (`0x03/1/3`) can be modified over explicit messaging.
+    #[must_use]
+    pub const fn is_writable(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
+/// Deterministic `[File]` section metadata for ODVA Electronic Data Sheets (Vol. 1 §7-3.6.2).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FileMetadata<'a> {
+    /// Human-readable EDS file description (`DescText`).
+    pub desc_text: &'a str,
+    /// Creation date in ODVA `MM-DD-YYYY` format (`CreateDate`).
+    pub create_date: &'a str,
+    /// Creation time in ODVA `HH:MM:SS` format (`CreateTime`).
+    pub create_time: &'a str,
+    /// Modification date in ODVA `MM-DD-YYYY` format (`ModDate`).
+    pub mod_date: &'a str,
+    /// Modification time in ODVA `HH:MM:SS` format (`ModTime`).
+    pub mod_time: &'a str,
+    /// EDS file major revision (`Revision = <eds_major>.<eds_minor>`).
+    pub eds_major: u8,
+    /// EDS file minor revision (`Revision = <eds_major>.<eds_minor>`).
+    pub eds_minor: u8,
+    /// Optional manufacturer `HomeURL`.
+    pub home_url: Option<&'a str>,
+}
+
+impl Default for FileMetadata<'static> {
+    fn default() -> Self {
+        Self {
+            desc_text: "DeviceNet Flow Controller EDS",
+            create_date: "01-01-2026",
+            create_time: "00:00:00",
+            mod_date: "01-01-2026",
+            mod_time: "00:00:00",
+            eds_major: 1,
+            eds_minor: 0,
+            home_url: None,
+        }
+    }
+}
+
+/// Descriptor for an application-defined vendor parameter emitted in EDS `[Params]`
+/// (CIP Vol. 1 Ed. 3.37 §7-3.6.6).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct VendorParam<'a> {
+    /// Short parameter name (`1..=32` printable ASCII bytes, no `'|'` or `'"'`).
+    pub name: &'a str,
+    /// Optional human-readable help string (printable ASCII, no `'|'` or `'"'`).
+    pub help: &'a str,
+    /// Target CIP object `(class, instance, attribute)` encoded as an EDS padded EPATH.
+    pub path: (u16, u16, u16),
+    /// CIP elementary data type code (e.g. `0xC1` `BOOL`, `0xC6` `USINT`, `0xC7` `UINT`, `0xCA` `REAL`).
+    pub cip_data_type: u8,
+    /// Encoded parameter byte length (`1..=255`).
+    pub byte_len: u8,
+    /// `true` for read-write (`Descriptor = 0x0000`), `false` for read-only (`Descriptor = 0x0010`).
+    pub writable: bool,
+    /// Default value formatted as an EDS decimal literal (e.g. `"0"`, `"100"`, `"1.0"`).
+    pub default_decimal: &'a str,
+}
+
+/// Resolved descriptor of a single enabled CIP Assembly (`0x04`) instance.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AssemblyDescriptor {
+    /// CIP Assembly (`0x04`) instance ID (`1..=25` standard or `100..=199` vendor).
+    pub instance: u16,
+    /// Wire direction (`Produced` = device input, `Consumed` = device output).
+    pub direction: IoDirection,
+    /// Exact payload length in bytes derived from [`cip_semiconductor_objects`].
+    pub byte_len: u8,
+    /// Canonical standard layout, or `None` for vendor-specific assemblies (`100..=199`).
+    pub standard: Option<AssemblyLayout>,
+}
+
+/// Single-source device profile metadata used to emit both `.eds` and CT31.4 `.stc` baselines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceDescriptor<'a> {
+    profile: ProfileKind,
+    capabilities: DeviceCapabilities,
+    identity: Identity,
+    product_name: &'a str,
+    vendor_name: &'a str,
+    catalog: Option<&'a str>,
+    stc_name: Option<&'a str>,
+    file: FileMetadata<'a>,
+    default_mac: MacId,
+    out_of_box_mac: MacId,
+    default_baud_rate: BaudRate,
+    supported_baud_rates: SupportedBaudRates,
+    mac_setting: SettingMechanism,
+    baud_setting: SettingMechanism,
+    transport: TransportMode,
+    io_connections: AllocationChoice,
+    explicit_capacity: u16,
+    io_capacity: u8,
+    default_poll_input: Option<u16>,
+    default_poll_output: Option<u16>,
+    vendor_assemblies: &'a [VendorAssemblySpec],
+    vendor_classes: &'a [u16],
+    vendor_params: &'a [VendorParam<'a>],
+    gas_calibration_slots: u16,
+    reset_wait_ms: u32,
+    boi_access: BoiAccess,
+}
+
+impl<'a> DeviceDescriptor<'a> {
+    /// Creates a descriptor for an MFC (`0x1A`) or EMFC (`0x27`) profile.
+    #[must_use]
+    pub const fn new(
+        profile: ProfileKind,
+        identity: Identity,
+        product_name: &'a str,
+        vendor_name: &'a str,
+        capabilities: DeviceCapabilities,
+    ) -> Self {
+        let Some(default_mac) = MacId::new(2) else {
+            unreachable!()
+        };
+        let default_poll_in = match DEFAULT_POLL_MAPPING.produced {
+            Some(ep) => Some(ep.instance()),
+            None => None,
+        };
+        let default_poll_out = match DEFAULT_POLL_MAPPING.consumed {
+            Some(ep) => Some(ep.instance()),
+            None => None,
+        };
+        let gas_slots = if capabilities.supports_gas_calibration() {
+            1
+        } else {
+            0
+        };
+        let desc_text = match profile {
+            ProfileKind::Mfc => "DeviceNet Mass Flow Controller EDS",
+            ProfileKind::Emfc => "DeviceNet Enhanced Mass Flow Controller EDS",
+        };
+        Self {
+            profile,
+            capabilities,
+            identity,
+            product_name,
+            vendor_name,
+            catalog: None,
+            stc_name: None,
+            file: FileMetadata {
+                desc_text,
+                create_date: "01-01-2026",
+                create_time: "00:00:00",
+                mod_date: "01-01-2026",
+                mod_time: "00:00:00",
+                eds_major: 1,
+                eds_minor: 0,
+                home_url: None,
+            },
+            default_mac,
+            out_of_box_mac: MacId::OUT_OF_BOX,
+            default_baud_rate: BaudRate::Baud125k,
+            supported_baud_rates: SupportedBaudRates::ALL,
+            mac_setting: SettingMechanism::HardwareSwitchAndSoftware,
+            baud_setting: SettingMechanism::HardwareSwitchAndSoftware,
+            transport: TransportMode::Group2Only,
+            io_connections: AllocationChoice::EXPLICIT.union(AllocationChoice::POLL),
+            explicit_capacity: 64,
+            io_capacity: 32,
+            default_poll_input: default_poll_in,
+            default_poll_output: default_poll_out,
+            vendor_assemblies: &[],
+            vendor_classes: &[],
+            vendor_params: &[],
+            gas_calibration_slots: gas_slots,
+            reset_wait_ms: 15_000,
+            boi_access: BoiAccess::ReadWrite,
+        }
+    }
+
+    /// Creates a descriptor for an MFC (CIP Device Type `0x1A` / `26`, Vol. 1 §6-29).
+    #[must_use]
+    pub const fn mfc(
+        identity: Identity,
+        product_name: &'a str,
+        vendor_name: &'a str,
+        capabilities: DeviceCapabilities,
+    ) -> Self {
+        Self::new(
+            ProfileKind::Mfc,
+            identity,
+            product_name,
+            vendor_name,
+            capabilities,
+        )
+    }
+
+    /// Creates a descriptor for an EMFC (CIP Device Type `0x27` / `39`, Vol. 1 §6-39).
+    #[must_use]
+    pub const fn emfc(
+        identity: Identity,
+        product_name: &'a str,
+        vendor_name: &'a str,
+        capabilities: DeviceCapabilities,
+    ) -> Self {
+        Self::new(
+            ProfileKind::Emfc,
+            identity,
+            product_name,
+            vendor_name,
+            capabilities,
+        )
+    }
+
+    /// Sets the optional EDS `[Device]` `Catalog` string.
+    #[must_use]
+    pub const fn with_catalog(mut self, catalog: &'a str) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// Overrides the `.stc` configuration name written in the `StcRev Data` header.
+    #[must_use]
+    pub const fn with_stc_name(mut self, stc_name: &'a str) -> Self {
+        self.stc_name = Some(stc_name);
+        self
+    }
+
+    /// Overrides the `[File]` section metadata for EDS generation.
+    #[must_use]
+    pub const fn with_file_metadata(mut self, file: FileMetadata<'a>) -> Self {
+        self.file = file;
+        self
+    }
+
+    /// Sets the test/active MAC ID written in STC `DevData` (defaults to `2`, avoiding `63`).
+    #[must_use]
+    pub const fn with_default_mac(mut self, mac: MacId) -> Self {
+        self.default_mac = mac;
+        self
+    }
+
+    /// Sets the factory out-of-box MAC ID written in STC `MAC Set` and EDS `Param1` (defaults to `63`).
+    #[must_use]
+    pub const fn with_out_of_box_mac(mut self, mac: MacId) -> Self {
+        self.out_of_box_mac = mac;
+        self
+    }
+
+    /// Sets the default CAN bit rate.
+    #[must_use]
+    pub const fn with_default_baud_rate(mut self, baud: BaudRate) -> Self {
+        self.default_baud_rate = baud;
+        self
+    }
+
+    /// Sets the supported CAN bit rates bitmask.
+    #[must_use]
+    pub const fn with_supported_baud_rates(mut self, rates: SupportedBaudRates) -> Self {
+        self.supported_baud_rates = rates;
+        self
+    }
+
+    /// Sets the MAC ID hardware/software configuration mechanism.
+    #[must_use]
+    pub const fn with_mac_setting(mut self, setting: SettingMechanism) -> Self {
+        self.mac_setting = setting;
+        self
+    }
+
+    /// Sets the baud rate hardware/software configuration mechanism.
+    #[must_use]
+    pub const fn with_baud_setting(mut self, setting: SettingMechanism) -> Self {
+        self.baud_setting = setting;
+        self
+    }
+
+    /// Sets the `DeviceNet` transport personality (`Group2Only` or `Ucmm`).
+    #[must_use]
+    pub const fn with_transport(mut self, transport: TransportMode) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Sets the supported predefined connection bitmask (`AllocationChoice`).
+    #[must_use]
+    pub const fn with_io_connections(mut self, connections: AllocationChoice) -> Self {
+        self.io_connections = connections;
+        self
+    }
+
+    /// Sets the explicit message buffer capacity (`EXP_CAP`, minimum `7`, default `64`).
+    #[must_use]
+    pub const fn with_explicit_capacity(mut self, capacity: u16) -> Self {
+        self.explicit_capacity = capacity;
+        self
+    }
+
+    /// Sets the maximum I/O assembly payload capacity (`IO_CAP`, `1..=255`, default `32`).
+    #[must_use]
+    pub const fn with_io_capacity(mut self, capacity: u8) -> Self {
+        self.io_capacity = capacity;
+        self
+    }
+
+    /// Overrides the default Poll `(input, output)` assembly instance IDs.
+    #[must_use]
+    pub const fn with_default_poll(mut self, input: Option<u16>, output: Option<u16>) -> Self {
+        self.default_poll_input = input;
+        self.default_poll_output = output;
+        self
+    }
+
+    /// Attaches validated vendor-specific Assembly (`0x04`, `100..=199`) descriptors.
+    #[must_use]
+    pub const fn with_vendor_assemblies(mut self, specs: &'a [VendorAssemblySpec]) -> Self {
+        self.vendor_assemblies = specs;
+        self
+    }
+
+    /// Declares vendor-specific CIP object Class IDs (`0x64..=0xC7`, CIP Vol. 1 §4-3) exposed
+    /// via Message Router (`0x02/1/1`) `Object_list` and EDS vendor class sections.
+    #[must_use]
+    pub const fn with_vendor_classes(mut self, class_ids: &'a [u16]) -> Self {
+        self.vendor_classes = class_ids;
+        self
+    }
+
+    /// Attaches vendor-specific parameters appended to EDS `[Params]` (CIP Vol. 1 §7-3.6.6).
+    #[must_use]
+    pub const fn with_vendor_params(mut self, params: &'a [VendorParam<'a>]) -> Self {
+        self.vendor_params = params;
+        self
+    }
+
+    /// Sets the number of S-Gas Calibration (`0x34`) instances (`1..=N` when enabled).
+    #[must_use]
+    pub const fn with_gas_calibration_slots(mut self, slots: u16) -> Self {
+        self.gas_calibration_slots = slots;
+        self
+    }
+
+    /// Sets the CT31.4 `.stc` reset recovery delay in milliseconds (default `15_000`).
+    #[must_use]
+    pub const fn with_reset_wait_ms(mut self, reset_wait_ms: u32) -> Self {
+        self.reset_wait_ms = reset_wait_ms;
+        self
+    }
+
+    /// Declares whether `DeviceNet` (`0x03/1/3`) Bus-Off Interrupt (`BOI`) is read-write or read-only.
+    #[must_use]
+    pub const fn with_boi_access(mut self, access: BoiAccess) -> Self {
+        self.boi_access = access;
+        self
+    }
+
+    /// Returns the configured [`ProfileKind`].
+    #[must_use]
+    pub const fn profile(&self) -> ProfileKind {
+        self.profile
+    }
+
+    /// Returns the configured [`DeviceCapabilities`].
+    #[must_use]
+    pub const fn capabilities(&self) -> DeviceCapabilities {
+        self.capabilities
+    }
+
+    /// Returns the configured [`Identity`].
+    #[must_use]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    /// Returns the product name (`0x01/1/7`).
+    #[must_use]
+    pub const fn product_name(&self) -> &'a str {
+        self.product_name
+    }
+
+    /// Returns the manufacturer / vendor name.
+    #[must_use]
+    pub const fn vendor_name(&self) -> &'a str {
+        self.vendor_name
+    }
+
+    /// Returns the optional catalog string.
+    #[must_use]
+    pub const fn catalog(&self) -> Option<&'a str> {
+        self.catalog
+    }
+
+    /// Returns the explicit buffer capacity (`EXP_CAP`).
+    #[must_use]
+    pub const fn explicit_capacity(&self) -> u16 {
+        self.explicit_capacity
+    }
+
+    /// Returns the maximum I/O payload capacity (`IO_CAP`).
+    #[must_use]
+    pub const fn io_capacity(&self) -> u8 {
+        self.io_capacity
+    }
+
+    /// Returns `true` when hardware switches can differ from online MAC/baud values, requiring
+    /// `DeviceNet` (`0x03`) Attributes `6..=9` (CT31.4 `CDNObjTest` `0x0502dd..0x05035e`).
+    #[must_use]
+    pub const fn exposes_switch_attributes(&self) -> bool {
+        self.mac_setting.has_hardware_switch() || self.baud_setting.has_hardware_switch()
+    }
+
+    /// Returns `true` when Acknowledge Handler (`0x2B`) is instantiated (acknowledged COS/Cyclic).
+    #[must_use]
+    pub const fn uses_ack_handler(&self) -> bool {
+        self.io_connections.intersects(AllocationChoice::EVENT_MASK)
+            && !self.io_connections.contains(AllocationChoice::ACK_SUPPRESS)
+    }
+
+    /// Visits every enabled standard and vendor Assembly (`0x04`) descriptor in deterministic
+    /// order (standard assemblies in ascending instance order, followed by vendor assemblies
+    /// in ascending instance order).
+    pub fn for_each_assembly(&self, mut visit: impl FnMut(AssemblyDescriptor)) {
+        for layout in STANDARD_LAYOUTS {
+            if layout_supported(layout, self.capabilities, self.profile) {
+                visit(AssemblyDescriptor {
+                    instance: layout.instance(),
+                    direction: layout.direction(),
+                    byte_len: standard_byte_len(layout),
+                    standard: Some(layout),
+                });
+            }
+        }
+        // Emit vendor assemblies in ascending instance order without allocation.
+        let mut prev_min: Option<u16> = None;
+        loop {
+            let mut next_spec: Option<VendorAssemblySpec> = None;
+            for &spec in self.vendor_assemblies {
+                let id = spec.instance();
+                if let Some(floor) = prev_min
+                    && id <= floor
+                {
+                    continue;
+                }
+                if next_spec.is_none_or(|best| id < best.instance()) {
+                    next_spec = Some(spec);
+                }
+            }
+            let Some(spec) = next_spec else {
+                break;
+            };
+            prev_min = Some(spec.instance());
+            visit(AssemblyDescriptor {
+                instance: spec.instance(),
+                direction: spec.direction(),
+                byte_len: spec.byte_len(),
+                standard: None,
+            });
+        }
+    }
+
+    /// Validates all cross-field CIP, `DeviceNet`, EDS, and CT31.4 `.stc` invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] describing the first violated invariant (including forbidden `'|'` or
+    /// `'"'` characters, mismatched `Identity::device_type`, out-of-range capacities, duplicate
+    /// vendor assemblies, or invalid default Poll assembly pairs).
+    pub fn validate(&self) -> Result<(), Error> {
+        self.validate_identity_and_text()?;
+        self.validate_network_and_capacities()?;
+        self.validate_assemblies_and_poll()?;
+        self.validate_vendor_extensions()
+    }
+
+    fn validate_identity_and_text(&self) -> Result<(), Error> {
+        let expected_type = expected_device_type(self.profile);
+        if self.identity.device_type != expected_type {
+            return Err(Error::DeviceTypeMismatch {
+                profile: self.profile,
+                actual: self.identity.device_type,
+                expected: expected_type,
+            });
+        }
+        if self.identity.major_revision == 0 || self.identity.major_revision > 127 {
+            return Err(Error::InvalidMajorRevision(self.identity.major_revision));
+        }
+
+        validate_text(
+            "product_name",
+            self.product_name,
+            Some(MAX_PRODUCT_NAME_LEN),
+        )?;
+        validate_text("vendor_name", self.vendor_name, None)?;
+        if let Some(cat) = self.catalog {
+            validate_text("catalog", cat, None)?;
+        }
+        if let Some(name) = self.stc_name {
+            validate_text("stc_name", name, None)?;
+        }
+        validate_text("file.desc_text", self.file.desc_text, None)?;
+        validate_text("file.create_date", self.file.create_date, None)?;
+        validate_text("file.create_time", self.file.create_time, None)?;
+        validate_text("file.mod_date", self.file.mod_date, None)?;
+        validate_text("file.mod_time", self.file.mod_time, None)?;
+        if let Some(url) = self.file.home_url {
+            validate_text("file.home_url", url, None)?;
+        }
+        Ok(())
+    }
+
+    fn validate_network_and_capacities(&self) -> Result<(), Error> {
+        if self.supported_baud_rates.is_empty() {
+            return Err(Error::NoSupportedBaudRates);
+        }
+        if !self.supported_baud_rates.supports(self.default_baud_rate) {
+            return Err(Error::UnsupportedDefaultBaudRate(self.default_baud_rate));
+        }
+        if self.explicit_capacity < MIN_EXPLICIT_CAPACITY {
+            return Err(Error::InvalidExplicitCapacity(self.explicit_capacity));
+        }
+        if self.io_capacity == 0 {
+            return Err(Error::InvalidIoCapacity(self.io_capacity));
+        }
+
+        let io_mask = self.io_connections.difference(AllocationChoice::EXPLICIT);
+        let io_modes = io_mask.difference(AllocationChoice::ACK_SUPPRESS);
+        if io_modes.is_empty() {
+            return Err(Error::InvalidIoConnections(self.io_connections));
+        }
+        if self.io_connections.contains(AllocationChoice::ACK_SUPPRESS)
+            && !self.io_connections.intersects(AllocationChoice::EVENT_MASK)
+        {
+            return Err(Error::InvalidIoConnections(self.io_connections));
+        }
+        if self.capabilities.supports_gas_calibration() && self.gas_calibration_slots == 0 {
+            return Err(Error::InvalidGasCalibrationSlots(
+                self.gas_calibration_slots,
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_assemblies_and_poll(&self) -> Result<(), Error> {
+        // Duplicate vendor assembly check.
+        for (i, spec) in self.vendor_assemblies.iter().enumerate() {
+            for other in self.vendor_assemblies.get(i + 1..).unwrap_or(&[]) {
+                if spec.instance() == other.instance() {
+                    return Err(Error::DuplicateVendorAssembly(spec.instance()));
+                }
+            }
+        }
+
+        // Verify all enabled assemblies fit within io_capacity.
+        let mut size_err: Option<Error> = None;
+        self.for_each_assembly(|asm| {
+            if size_err.is_none() && asm.byte_len > self.io_capacity {
+                size_err = Some(Error::AssemblyExceedsIoCapacity {
+                    instance: asm.instance,
+                    byte_len: asm.byte_len,
+                    io_capacity: self.io_capacity,
+                });
+            }
+        });
+        if let Some(err) = size_err {
+            return Err(err);
+        }
+
+        // Verify default Poll assemblies exist and do not mix INT and REAL.
+        let poll_in = match self.default_poll_input {
+            Some(id) => Some(self.find_assembly(id, IoDirection::Produced).ok_or(
+                Error::UnsupportedDefaultPollAssembly {
+                    direction: IoDirection::Produced,
+                    instance: id,
+                },
+            )?),
+            None => None,
+        };
+        let poll_out = match self.default_poll_output {
+            Some(id) => Some(self.find_assembly(id, IoDirection::Consumed).ok_or(
+                Error::UnsupportedDefaultPollAssembly {
+                    direction: IoDirection::Consumed,
+                    instance: id,
+                },
+            )?),
+            None => None,
+        };
+        if let (Some(in_asm), Some(out_asm)) = (poll_in, poll_out)
+            && let (Some(in_std), Some(out_std)) = (in_asm.standard, out_asm.standard)
+            && in_std.is_real() != out_std.is_real()
+        {
+            return Err(Error::MixedDefaultPollDataTypes {
+                input: in_asm.instance,
+                output: out_asm.instance,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn validate_vendor_extensions(&self) -> Result<(), Error> {
+        for (i, &class_id) in self.vendor_classes.iter().enumerate() {
+            if !(VENDOR_CLASS_MIN..=VENDOR_CLASS_MAX).contains(&class_id) {
+                return Err(Error::InvalidVendorClass(class_id));
+            }
+            if self
+                .vendor_classes
+                .get(i + 1..)
+                .unwrap_or(&[])
+                .contains(&class_id)
+            {
+                return Err(Error::DuplicateVendorClass(class_id));
+            }
+        }
+        for param in self.vendor_params {
+            validate_text("vendor_param.name", param.name, Some(MAX_PARAM_NAME_LEN))?;
+            validate_printable_chars("vendor_param.help", param.help)?;
+            validate_text("vendor_param.default_decimal", param.default_decimal, None)?;
+            if param.byte_len == 0 {
+                return Err(Error::InvalidVendorParam { name: "byte_len" });
+            }
+            if param.path.0 == 0 || param.path.2 == 0 {
+                return Err(Error::InvalidVendorParam { name: "path" });
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits declared vendor CIP Class IDs (`0x64..=0xC7`) in ascending order without allocation.
+    pub(crate) fn for_each_vendor_class(&self, mut visit: impl FnMut(u16)) {
+        let mut prev_min: Option<u16> = None;
+        loop {
+            let mut next_id: Option<u16> = None;
+            for &id in self.vendor_classes {
+                if let Some(floor) = prev_min
+                    && id <= floor
+                {
+                    continue;
+                }
+                if next_id.is_none_or(|best| id < best) {
+                    next_id = Some(id);
+                }
+            }
+            let Some(id) = next_id else {
+                break;
+            };
+            prev_min = Some(id);
+            visit(id);
+        }
+    }
+
+    pub(crate) fn find_assembly(
+        &self,
+        instance: u16,
+        direction: IoDirection,
+    ) -> Option<AssemblyDescriptor> {
+        let mut found = None;
+        self.for_each_assembly(|asm| {
+            if asm.instance == instance && asm.direction == direction {
+                found = Some(asm);
+            }
+        });
+        found
+    }
+
+    pub(crate) fn assembly_stats(&self) -> (u16, u16) {
+        let mut max_inst = 0u16;
+        let mut count = 0u16;
+        self.for_each_assembly(|asm| {
+            if asm.instance > max_inst {
+                max_inst = asm.instance;
+            }
+            count = count.saturating_add(1);
+        });
+        (max_inst, count)
+    }
+}
+
+/// Writes an ODVA `DeviceNet` Vol. 3 Ch. 7 Electronic Data Sheet (`.eds`) to `out`.
+///
+/// Validates `desc` before emitting any bytes.
+///
+/// # Errors
+///
+/// Returns [`Error`] if `desc` fails validation or `out` returns [`core::fmt::Error`].
+pub fn write_eds<W: fmt::Write>(desc: &DeviceDescriptor<'_>, out: &mut W) -> Result<(), Error> {
+    desc.validate()?;
+    eds::write_eds_body(desc, out)
+}
+
+/// Writes a CT31.4-DN Statement of Conformance baseline (`.stc`) to `out`.
+///
+/// Validates `desc` before emitting any bytes.
+///
+/// # Errors
+///
+/// Returns [`Error`] if `desc` fails validation or `out` returns [`core::fmt::Error`].
+pub fn write_stc_baseline<W: fmt::Write>(
+    desc: &DeviceDescriptor<'_>,
+    out: &mut W,
+) -> Result<(), Error> {
+    desc.validate()?;
+    stc::write_stc_body(desc, out)
+}
+
+/// Generates an ODVA `DeviceNet` Vol. 3 Ch. 7 Electronic Data Sheet (`.eds`) as a [`String`].
+///
+/// # Errors
+///
+/// Returns [`Error`] if `desc` fails validation.
+#[cfg(feature = "alloc")]
+pub fn generate_eds(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
+    let mut out = String::new();
+    write_eds(desc, &mut out)?;
+    Ok(out)
+}
+
+/// Generates a CT31.4-DN Statement of Conformance baseline (`.stc`) as a [`String`].
+///
+/// # Errors
+///
+/// Returns [`Error`] if `desc` fails validation.
+#[cfg(feature = "alloc")]
+pub fn generate_stc_baseline(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
+    let mut out = String::new();
+    write_stc_baseline(desc, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) const fn expected_device_type(profile: ProfileKind) -> u16 {
+    match profile {
+        ProfileKind::Mfc => DEVICE_TYPE_MFC,
+        ProfileKind::Emfc => DEVICE_TYPE_EMFC,
+    }
+}
+
+pub(crate) const fn layout_supported(
+    layout: AssemblyLayout,
+    capabilities: DeviceCapabilities,
+    profile: ProfileKind,
+) -> bool {
+    match layout {
+        AssemblyLayout::Input2 | AssemblyLayout::Output7 => true,
+        AssemblyLayout::Input6 | AssemblyLayout::Output8 => capabilities.supports_actuator(),
+        AssemblyLayout::Input14 | AssemblyLayout::Output19 => capabilities.supports_real(),
+        AssemblyLayout::Input18 | AssemblyLayout::Output20 => {
+            capabilities.supports_real() && capabilities.supports_actuator()
+        }
+        AssemblyLayout::Input21 => matches!(profile, ProfileKind::Emfc),
+        AssemblyLayout::Input23 => {
+            matches!(profile, ProfileKind::Emfc) && capabilities.supports_real()
+        }
+        _ => false,
+    }
+}
+
+pub(crate) const fn standard_byte_len(layout: AssemblyLayout) -> u8 {
+    match semi_assembly::standard_size_u8(layout.instance()) {
+        Some(len) => len,
+        None => unreachable!(),
+    }
+}
+
+fn validate_text(field: &'static str, text: &str, max_len: Option<usize>) -> Result<(), Error> {
+    if text.is_empty() {
+        return Err(Error::EmptyField { field });
+    }
+    if let Some(max) = max_len
+        && text.len() > max
+    {
+        return Err(Error::TextTooLong {
+            field,
+            len: text.len(),
+            max,
+        });
+    }
+    validate_printable_chars(field, text)
+}
+
+fn validate_printable_chars(field: &'static str, text: &str) -> Result<(), Error> {
+    for ch in text.chars() {
+        // CT31.4 CStcData (0x0e44e0..0x0e4517) forbids '|' in STC text fields;
+        // '"' and non-printable ASCII break EDS quoted string syntax.
+        if ch == '|' || ch == '"' || !ch.is_ascii() || (ch as u8) < 0x20 || (ch as u8) > 0x7E {
+            return Err(Error::ForbiddenCharacter { field, ch });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const _: () = {
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Error>();
+        assert_send_sync::<SupportedBaudRates>();
+        assert_send_sync::<SettingMechanism>();
+        assert_send_sync::<TransportMode>();
+        assert_send_sync::<BoiAccess>();
+        assert_send_sync::<FileMetadata<'static>>();
+        assert_send_sync::<VendorParam<'static>>();
+        assert_send_sync::<AssemblyDescriptor>();
+        assert_send_sync::<DeviceDescriptor<'static>>();
+    };
+
+    #[test]
+    fn canonical_standard_sizes_match_assembly_layout_table() {
+        for layout in STANDARD_LAYOUTS {
+            assert_eq!(
+                usize::from(standard_byte_len(layout)),
+                layout.byte_len(),
+                "canonical assembly byte_len mismatch for {layout:?}"
+            );
+            assert_eq!(
+                semi_assembly::standard_size(layout.instance()),
+                Some(layout.byte_len()),
+                "protocol::assembly::standard_size mismatch for {layout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn counting_writer_supports_strict_no_std_streaming() {
+        struct CountingSink {
+            bytes: usize,
+        }
+
+        impl fmt::Write for CountingSink {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.bytes += s.len();
+                Ok(())
+            }
+        }
+
+        let id = Identity {
+            vendor_id: 1813,
+            device_type: DEVICE_TYPE_EMFC,
+            product_code: 115,
+            major_revision: 1,
+            minor_revision: 1,
+            serial_number: 1,
+        };
+        let desc = DeviceDescriptor::emfc(
+            id,
+            "DP-6000-D",
+            "Blue Dynamics",
+            DeviceCapabilities::emfc().with_real(),
+        );
+
+        let mut eds_sink = CountingSink { bytes: 0 };
+        write_eds(&desc, &mut eds_sink).expect("EDS write succeeds");
+        assert!(eds_sink.bytes > 500, "EDS output should be non-trivial");
+
+        let mut stc_sink = CountingSink { bytes: 0 };
+        write_stc_baseline(&desc, &mut stc_sink).expect("STC write succeeds");
+        assert!(stc_sink.bytes > 500, "STC output should be non-trivial");
+    }
+}

@@ -7,11 +7,12 @@ members = [
     "crates/cip-semiconductor-objects",
     "crates/devicenet-mfc",
     "crates/devicenet-emfc",
+    "crates/devicenet-eds",
     "crates/devicenet-ffi",
 ]
 
 [workspace.package]
-version = "0.1.0-DP-6000-test"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Pure Rust no_std DeviceNet and CIP protocol stack"
@@ -24,11 +25,17 @@ devicenet-device = { path = "crates/devicenet-device", default-features = false 
 cip-semiconductor-objects = { path = "crates/cip-semiconductor-objects", default-features = false }
 devicenet-mfc = { path = "crates/devicenet-mfc", default-features = false }
 devicenet-emfc = { path = "crates/devicenet-emfc", default-features = false }
+devicenet-eds = { path = "crates/devicenet-eds", default-features = false }
 
 [profile.dev]
 panic = "abort"
 
 [profile.release]
+# Use "s" (not "z"): LLVM minsize ("z") emits ARMv6-M __aeabi_u{read,write}* libcalls
+# absent from compiler_builtins, breaking thumbv6m-none-eabi freestanding linking.
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 
 [workspace.lints.rust]

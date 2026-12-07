@@ -816,11 +816,11 @@
       "area": ">0x7F Explicit Service Drop",
       "requirement": "CT31.4 CCommonObjTest::UnusedServices (0x099e98): drop svc > 0x7F with no reply (0x7FF).",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/explicit.rs:226-228",
-        "crates/devicenet-device/src/explicit.rs:302-307",
-        "crates/devicenet-device/src/explicit.rs:395-401",
-        "crates/devicenet-device/src/explicit.rs:426-440",
-        "crates/devicenet-device/src/explicit.rs:544-560"
+        "crates/devicenet-device/src/explicit.rs:226-233",
+        "crates/devicenet-device/src/explicit.rs:307-317",
+        "crates/devicenet-device/src/explicit.rs:405-412",
+        "crates/devicenet-device/src/explicit.rs:441-459",
+        "crates/devicenet-device/src/explicit.rs:569-585"
       ],
       "devicenet_rs_status": "PASS (implemented and covered by ct31_4_emfc_catalog_regression)",
       "firmware_locations": [
@@ -836,7 +836,7 @@
       "area": "0x03 DeviceNet Attrs 6..=9, MsgID 6 & Switch >63 Fault",
       "requirement": "CDNObjTest 0x0502dd..0x05035e requires Attrs 6..=9 if switches can differ; 0x051f35 requires fault on switch >63; 5.4 expects 94 02 03 on invalid MsgID 6.",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/builtin_objects.rs:379-454",
+        "crates/devicenet-device/src/builtin_objects.rs:555-630",
         "crates/devicenet-device/src/switches.rs:148-182",
         "crates/devicenet-device/src/explicit.rs:128-157"
       ],
@@ -878,9 +878,9 @@
       "area": "Group 2 Only Explicit+Poll Concurrency & 0x2B Ack Handler",
       "requirement": "CG2SrvrTest Test 3 (0x061c70): concurrent Explicit+Poll; CAckObjTest (0x009e80): 16ms default Ack_Timer & retry limit.",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/device.rs:907-924",
-        "crates/devicenet-device/src/explicit.rs:216-249",
-        "crates/devicenet-ffi/src/device.rs:63-66"
+        "crates/devicenet-device/src/device.rs:921-950",
+        "crates/devicenet-device/src/explicit.rs:216-254",
+        "crates/devicenet-ffi/src/device.rs:69-72"
       ],
       "devicenet_rs_status": "PASS (independent ports + ReceiveBusy backpressure + 0x2B implemented)",
       "firmware_locations": [
@@ -899,10 +899,10 @@
       "requirement": "CDupMacTest (0x057de4), CDNObjTest 5.3/6.3, CIdObjTest 0x063370 (<3.3s after 0x85 TX), Group 1/2/3/4 CAN reception.",
       "devicenet_rs_locations": [
         "crates/devicenet-core/src/network.rs:109-193",
-        "crates/devicenet-device/src/builtin_objects.rs:456-481",
-        "crates/devicenet-device/src/lifecycle.rs:200-247",
-        "crates/devicenet-device/src/lifecycle.rs:333-364",
-        "crates/devicenet-device/src/device.rs:954-1017"
+        "crates/devicenet-device/src/builtin_objects.rs:632-657",
+        "crates/devicenet-device/src/lifecycle.rs:200-248",
+        "crates/devicenet-device/src/lifecycle.rs:334-388",
+        "crates/devicenet-device/src/device.rs:981-1062"
       ],
       "devicenet_rs_status": "PASS (Dup MAC, BOI, Bus-Off counter, TX-confirmed Reset & token completion implemented)",
       "firmware_locations": [
@@ -987,7 +987,7 @@
         "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:18-142",
         "crates/cip-semiconductor-objects/src/standard/mod.rs:140-205",
         "crates/devicenet-emfc/src/lib.rs:102-131",
-        "crates/devicenet-ffi/include/devicenet_profiles.h:401-464"
+        "crates/devicenet-ffi/include/devicenet_profiles.h:380-443"
       ],
       "devicenet_rs_status": "PASS (64B StandardBytes, multi-instance 0x34, Subclass 01, typed GasFullScale, and visitor-based 0x4B 6B records implemented)",
       "firmware_locations": [
@@ -1024,9 +1024,9 @@
       "area": "scripts/test-ffi.ps1 Stale Filenames & Header Compatibility",
       "requirement": "Working Windows C ABI & Cortex-M compilation verification script; C99/C11/ArmClang header compatibility.",
       "devicenet_rs_locations": [
-        "scripts/test-ffi.ps1:45-68",
-        "scripts/test-ffi.ps1:69-144",
-        "crates/devicenet-ffi/include/devicenet.h:120-132"
+        "scripts/test-ffi.ps1:49-68",
+        "scripts/test-ffi.ps1:70-145",
+        "crates/devicenet-ffi/include/devicenet.h:148-160"
       ],
       "devicenet_rs_status": "PASS (all 7 cbindgen headers portable across C99/C11/C++17/AC6; scripts/test-ffi.ps1 -CortexM0 passes)",
       "firmware_locations": [
