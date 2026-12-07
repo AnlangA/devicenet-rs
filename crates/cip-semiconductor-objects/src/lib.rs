@@ -1,7 +1,3 @@
-#![no_std]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 //! CIP Semiconductor S-Series (`0x30`–`0x34`) objects and shared MFC/EMFC profile routing.
 //!
 //! Provides a zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]` implementation of the CIP
@@ -11,10 +7,11 @@
 //! # Object Model
 //!
 //! Implement [`SemiconductorDevice`] for your device hardware and wrap it in
-//! [`FlowControllerProfile`] to expose a complete `ObjectDictionary` covering:
+//! [`FlowControllerProfile`] with static [`DeviceCapabilities`] to expose a complete
+//! [`devicenet_core::ObjectDictionary`] and [`devicenet_core::IoAssemblyMap`] covering:
 //!
 //! - **Assembly (`0x04`, §5A-5)**: standard `INT` (`2`, `6`, `7`, `8`, `21`) and `REAL`
-//!   (`14`, `18`, `19`, `20`, `23`) process assemblies, optional vendor assemblies
+//!   (`14`, `18`, `19`, `20`, `23`) process assemblies, optional validated vendor assemblies
 //!   (`100..=199`), and active I/O `INT`/`REAL` mutual exclusion.
 //! - **S-Device Supervisor (`0x30`, §5A-35)**: lifecycle state machine, coherent
 //!   `Exception_Status`, optional extended exception details, and control/diagnostic services.
@@ -34,182 +31,260 @@
 //! # Examples
 //!
 //! ```
-//! # fn main() -> Result<(), devicenet_core::CipError> {
+//! # fn main() -> Result<(), devicenet_core::ExplicitError> {
 //! use cip_semiconductor_objects::{
-//!     DeviceCapabilities, FlowControllerProfile, IntInputs, OutputUpdate, SemiconductorDevice,
+//!     DeviceCapabilities, FlowControllerProfile, IntInputs, IntOutputCommand, SemiconductorDevice,
 //! };
-//! use devicenet_core::{CipError, ObjectDictionary, ObjectPath, Request};
+//! use devicenet_core::{CipError, ObjectDictionary, Request};
 //!
 //! struct SimpleMfc {
 //!     setpoint: i16,
 //! }
 //!
 //! impl SemiconductorDevice for SimpleMfc {
-//!     fn capabilities(&self) -> DeviceCapabilities {
-//!         DeviceCapabilities::mfc()
-//!     }
-//!
-//!     fn int_inputs(&self) -> IntInputs {
-//!         IntInputs {
+//!     fn int_inputs(&self) -> Result<IntInputs, CipError> {
+//!         Ok(IntInputs {
 //!             flow: self.setpoint,
 //!             setpoint: self.setpoint,
 //!             ..IntInputs::default()
-//!         }
+//!         })
 //!     }
 //!
-//!     fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
-//!         if let Some(sp) = update.setpoint {
+//!     fn apply_int_outputs(&mut self, command: IntOutputCommand) -> Result<(), CipError> {
+//!         if let Some(sp) = command.setpoint() {
 //!             self.setpoint = sp;
 //!         }
 //!         Ok(())
 //!     }
 //! }
 //!
-//! let mut profile = FlowControllerProfile::<_, 1>::new(SimpleMfc { setpoint: 500 });
+//! let mut profile =
+//!     FlowControllerProfile::<_, 1>::new(SimpleMfc { setpoint: 500 }, DeviceCapabilities::mfc());
 //! let mut buf = [0u8; 8];
-//! let len = profile.dispatch(
-//!     Request {
-//!         service: 0x0E,
-//!         path: ObjectPath {
-//!             class: 0x04,
-//!             instance: 2,
-//!             attribute: Some(3),
-//!         },
-//!         data: &[],
-//!     },
-//!     &mut buf,
-//! )?;
+//! let len = profile.dispatch(Request::get_attribute(0x04, 2, 3), &mut buf)?;
 //! assert_eq!(&buf[..len], &[0x00, 0xF4, 0x01]);
 //! # Ok(())
 //! # }
 //! ```
 
+#![no_std]
+#![forbid(unsafe_code)]
+
 use core::fmt;
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
-use devicenet_core::{CipError, ObjectPath, ResetKind};
+use devicenet_core::{AssemblyEndpoint, CipError, IoMapping, ObjectPath, ResetKind};
 
-pub mod numeric;
-pub mod profile;
+mod assembly;
+mod numeric;
+mod profile;
 pub mod protocol;
-pub mod standard;
+mod standard;
 
-use protocol::{EMFC_SENSOR_INSTANCES, assembly};
-use standard::write_slice;
-
-pub use numeric::{
-    AssemblyBinding, DataType, NumericState, RealInputs, RealOutputUpdate, RealUpstream,
-    assembly_binding, decode_f32, decode_i16, encode_f32,
-};
+pub use assembly::{AssemblyLayout, VendorAssemblySpec};
 #[cfg(feature = "host-codec")]
-pub use numeric::{decode_real_input_assembly, encode_real_output_assembly};
-pub use profile::{AssemblySpec, FlowControllerProfile, VendorAssemblySpec};
+pub use assembly::{
+    decode_int_input_assembly, decode_real_input_assembly, encode_int_output_assembly,
+    encode_real_output_assembly,
+};
+pub use numeric::DataType;
+pub use profile::FlowControllerProfile;
 pub use standard::{
-    ExceptionDetail, GasCalibrationSlot, ProfileKind, ShortText, StandardBytes, StandardValue,
-    SupervisorCommand, SupervisorEvent, SupervisorState, encode_gas_calibration_list,
-    gas_calibration_list_value, read_gas_slot_attribute, write_gas_slot_attribute,
+    ExceptionDetail, GasCalibrationEntry, GasCalibrationSlot, GasFullScale, ProfileKind, ShortText,
+    StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
+    encode_gas_calibration_list, read_gas_slot_attribute, visit_gas_slots,
+    write_gas_slot_attribute,
 };
 
-/// Feature flags exposed by a `DeviceNet` Semiconductor MFC/EMFC device.
+/// Default Poll I/O mapping (`Input 2` = `3` bytes, `Output 7` = `2` bytes).
+///
+/// CIP Vol. 1 Ed. 3.37 Tables 6-29.6/7 (MFC) and 6-39.6/7 (EMFC).
+pub const DEFAULT_POLL_MAPPING: IoMapping = IoMapping::new(
+    AssemblyEndpoint::new(
+        protocol::assembly::INPUT_2,
+        protocol::assembly::SIZE_INPUT_2_U16,
+    ),
+    AssemblyEndpoint::new(
+        protocol::assembly::OUTPUT_7,
+        protocol::assembly::SIZE_OUTPUT_7_U16,
+    ),
+);
+
+protocol::define_u8_bitflags! {
+    /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitflags.
+    ///
+    /// CIP Vol. 1 Ed. 3.37 §5A-35.3.7 Table 5A-35.4.
+    pub struct ExceptionStatus {
+        /// Bit `0` (`0x01`): one or more common exception alarms are active.
+        const ALARM_COMMON = 0x01;
+        /// Bit `1` (`0x02`): one or more device-profile exception alarms are active.
+        const ALARM_DEVICE = 0x02;
+        /// Bit `2` (`0x04`): one or more manufacturer-specific alarms are active.
+        const ALARM_MFG = 0x04;
+        /// Bit `4` (`0x10`): one or more common exception warnings are active.
+        const WARNING_COMMON = 0x10;
+        /// Bit `5` (`0x20`): one or more device-profile exception warnings are active.
+        const WARNING_DEVICE = 0x20;
+        /// Bit `6` (`0x40`): one or more manufacturer-specific warnings are active.
+        const WARNING_MFG = 0x40;
+        /// Bit `7` (`0x80`): expanded exception detail attributes (`13`/`14`) are populated.
+        const EXPANDED = 0x80;
+    }
+}
+
+/// Static capability bitflags exposed by a `DeviceNet` Semiconductor MFC/EMFC device.
 ///
 /// Reflects the optional and conditional object/assembly capabilities defined in
-/// CIP Vol. 1 Ed. 3.37 §6-29 (MFC) and §6-39 (EMFC).
+/// CIP Vol. 1 Ed. 3.37 §6-29 (MFC) and §6-39 (EMFC). Locked immutably when constructing
+/// [`FlowControllerProfile`].
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceCapabilities(u8);
 
 impl DeviceCapabilities {
-    const ACTUATOR: u8 = 1 << 0;
-    const REAL: u8 = 1 << 1;
-    const GAS_CALIBRATION: u8 = 1 << 2;
-    const EXTENDED_EXCEPTION: u8 = 1 << 3;
+    /// Empty capability set (baseline `INT`-only MFC without optional objects).
+    pub const EMPTY: Self = Self(0);
+    /// S-Analog Actuator (`0x32`) and actuator assemblies (`6`/`8`, `18`/`20`).
+    pub const ACTUATOR: Self = Self(1 << 0);
+    /// `REAL` (`0xCA`) process representation and `REAL` assemblies (`14`/`18`/`19`/`20`/`23`).
+    pub const REAL: Self = Self(1 << 1);
+    /// S-Gas Calibration (`0x34`) and Sensor attribute `35`.
+    pub const GAS_CALIBRATION: Self = Self(1 << 2);
+    /// Extended exception detail attributes (`0x30/1/13..=14`).
+    pub const EXTENDED_EXCEPTION: Self = Self(1 << 3);
+    const VALID_MASK: u8 =
+        Self::ACTUATOR.0 | Self::REAL.0 | Self::GAS_CALIBRATION.0 | Self::EXTENDED_EXCEPTION.0;
 
     /// Standard MFC (Device Type `0x1A`) baseline capabilities (no actuator, INT-only).
     #[must_use]
     pub const fn mfc() -> Self {
-        Self(0)
+        Self::EMPTY
     }
 
     /// Standard MFC (Device Type `0x1A`) capabilities with S-Analog Actuator (`0x32`).
     #[must_use]
     pub const fn mfc_with_actuator() -> Self {
-        Self(Self::ACTUATOR)
+        Self::ACTUATOR
     }
 
     /// Standard EMFC (Device Type `0x27`) baseline capabilities.
     #[must_use]
     pub const fn emfc() -> Self {
-        Self(Self::ACTUATOR | Self::GAS_CALIBRATION | Self::EXTENDED_EXCEPTION)
+        Self(Self::ACTUATOR.0 | Self::GAS_CALIBRATION.0 | Self::EXTENDED_EXCEPTION.0)
+    }
+
+    /// Wraps raw capability bits, clearing any unknown reserved bits.
+    #[must_use]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::VALID_MASK)
+    }
+
+    /// Returns the raw capability bitmask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` when no optional capability flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if every capability flag in `other` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns the bitwise intersection of `self` and `other`.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Returns `self` with all flags in `other` cleared.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     /// Enables S-Analog Actuator (`0x32`) and actuator assemblies (`6`/`8` and `18`/`20`).
     #[must_use]
     pub const fn with_actuator(self) -> Self {
-        Self(self.0 | Self::ACTUATOR)
+        self.union(Self::ACTUATOR)
     }
 
     /// Disables S-Analog Actuator (`0x32`) and actuator assemblies.
     #[must_use]
     pub const fn without_actuator(self) -> Self {
-        Self(self.0 & !Self::ACTUATOR)
+        self.difference(Self::ACTUATOR)
     }
 
     /// Enables `REAL` (`0xCA`) process representation and assemblies (`14`/`18`/`19`/`20`/`23`).
     #[must_use]
     pub const fn with_real(self) -> Self {
-        Self(self.0 | Self::REAL)
+        self.union(Self::REAL)
     }
 
     /// Disables `REAL` (`0xCA`) process representation and assemblies.
     #[must_use]
     pub const fn without_real(self) -> Self {
-        Self(self.0 & !Self::REAL)
+        self.difference(Self::REAL)
     }
 
     /// Enables S-Gas Calibration (`0x34`) and Sensor attribute `35`.
     #[must_use]
     pub const fn with_gas_calibration(self) -> Self {
-        Self(self.0 | Self::GAS_CALIBRATION)
+        self.union(Self::GAS_CALIBRATION)
     }
 
     /// Disables S-Gas Calibration (`0x34`) and Sensor attribute `35`.
     #[must_use]
     pub const fn without_gas_calibration(self) -> Self {
-        Self(self.0 & !Self::GAS_CALIBRATION)
+        self.difference(Self::GAS_CALIBRATION)
     }
 
     /// Enables `Exception_Detail_Alarm` (`0x30/1/13`) and `Exception_Detail_Warning` (`0x30/1/14`).
     #[must_use]
     pub const fn with_extended_exception(self) -> Self {
-        Self(self.0 | Self::EXTENDED_EXCEPTION)
+        self.union(Self::EXTENDED_EXCEPTION)
     }
 
     /// Disables extended exception detail attributes (`0x30/1/13..=14`).
     #[must_use]
     pub const fn without_extended_exception(self) -> Self {
-        Self(self.0 & !Self::EXTENDED_EXCEPTION)
+        self.difference(Self::EXTENDED_EXCEPTION)
     }
 
     /// Returns `true` if S-Analog Actuator (`0x32`) and actuator assemblies are supported.
     #[must_use]
     pub const fn supports_actuator(self) -> bool {
-        (self.0 & Self::ACTUATOR) != 0
+        self.contains(Self::ACTUATOR)
     }
 
     /// Returns `true` if `REAL` (`0xCA`) representation and REAL assemblies are supported.
     #[must_use]
     pub const fn supports_real(self) -> bool {
-        (self.0 & Self::REAL) != 0
+        self.contains(Self::REAL)
     }
 
     /// Returns `true` if S-Gas Calibration (`0x34`) and Sensor attribute `35` are supported.
     #[must_use]
     pub const fn supports_gas_calibration(self) -> bool {
-        (self.0 & Self::GAS_CALIBRATION) != 0
+        self.contains(Self::GAS_CALIBRATION)
     }
 
     /// Returns `true` if extended exception detail attributes (`0x30/1/13..=14`) are supported.
     #[must_use]
     pub const fn supports_extended_exception(self) -> bool {
-        (self.0 & Self::EXTENDED_EXCEPTION) != 0
+        self.contains(Self::EXTENDED_EXCEPTION)
     }
 }
 
@@ -219,9 +294,61 @@ impl Default for DeviceCapabilities {
     }
 }
 
+impl From<DeviceCapabilities> for u8 {
+    fn from(caps: DeviceCapabilities) -> Self {
+        caps.bits()
+    }
+}
+
+impl BitOr for DeviceCapabilities {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for DeviceCapabilities {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for DeviceCapabilities {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.intersection(rhs)
+    }
+}
+
+impl BitAndAssign for DeviceCapabilities {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl fmt::LowerHex for DeviceCapabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl fmt::UpperHex for DeviceCapabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::UpperHex::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Binary for DeviceCapabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Binary::fmt(&self.0, f)
+    }
+}
+
 /// Valve override mode for S-Analog Actuator (`0x32/1/5`) and Output Assemblies (`8`/`20`).
 ///
-/// CIP Vol. 1 Ed. 3.37 §5A-37.3.
+/// CIP Vol. 1 Ed. 3.37 §5A-37.2.2.6 Table 5A-37.4.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ValveOverride {
@@ -239,19 +366,22 @@ pub enum ValveOverride {
 }
 
 impl ValveOverride {
-    /// Decodes a raw `USINT` valve override value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CipError::InvalidAttributeValue`] if `value` is outside `0..=4`.
-    pub const fn from_raw(value: u8) -> Result<Self, CipError> {
+    /// Returns the raw `USINT` valve override code (`0..=4`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw `USINT` valve override value (`0..=4`).
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
-            0 => Ok(Self::Normal),
-            1 => Ok(Self::Closed),
-            2 => Ok(Self::Open),
-            3 => Ok(Self::Hold),
-            4 => Ok(Self::Safe),
-            _ => Err(CipError::InvalidAttributeValue),
+            0 => Some(Self::Normal),
+            1 => Some(Self::Closed),
+            2 => Some(Self::Open),
+            3 => Some(Self::Hold),
+            4 => Some(Self::Safe),
+            _ => None,
         }
     }
 }
@@ -260,13 +390,13 @@ impl TryFrom<u8> for ValveOverride {
     type Error = CipError;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::from_raw(value)
+        Self::from_u8(value).ok_or(CipError::InvalidAttributeValue)
     }
 }
 
 impl From<ValveOverride> for u8 {
     fn from(mode: ValveOverride) -> Self {
-        mode as Self
+        mode.as_u8()
     }
 }
 
@@ -282,146 +412,107 @@ impl fmt::Display for ValveOverride {
     }
 }
 
-/// Upstream pressure and temperature snapshot in `INT` representation (EMFC Assembly 21).
+/// Upstream gas pressure and temperature telemetry (EMFC Sensors `2`–`3`, Assemblies `21`/`23`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct IntUpstream {
-    /// Upstream gas pressure reading (`i16`) mapped to Sensor instance `2`.
-    pub pressure: i16,
-    /// Upstream gas temperature reading (`i16`) mapped to Sensor instance `3`.
-    pub temperature: i16,
+pub struct UpstreamReadings<T> {
+    /// Upstream gas pressure reading mapped to Sensor instance `2`.
+    pub pressure: T,
+    /// Upstream gas temperature reading mapped to Sensor instance `3`.
+    pub temperature: T,
 }
 
-/// Atomic baseline flow snapshot in `INT` representation.
+/// Upstream pressure and temperature snapshot in `INT` (`i16`) representation (EMFC Assembly `21`).
+pub type IntUpstream = UpstreamReadings<i16>;
+
+/// Upstream pressure and temperature snapshot in `REAL` (`f32`) representation (EMFC Assembly `23`).
+pub type RealUpstream = UpstreamReadings<f32>;
+
+/// Atomic process snapshot returned by [`SemiconductorDevice::int_inputs`] or
+/// [`SemiconductorDevice::real_inputs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct FlowSnapshot {
+pub struct ProcessInputs<T> {
     /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitmask.
-    pub status: u8,
-    /// Mass-flow reading (`i16`) mapped to Sensor instance `1`.
-    pub flow: i16,
-    /// Active controller setpoint (`i16`) mapped to Controller (`0x33/1/6`).
-    pub setpoint: i16,
-    /// Valve position (`i16`) mapped to Actuator (`0x32/1/6`).
-    pub valve: i16,
+    pub status: ExceptionStatus,
+    /// Mass-flow reading mapped to Sensor instance `1`.
+    pub flow: T,
+    /// Active controller setpoint mapped to Controller (`0x33/1/6`).
+    pub setpoint: T,
+    /// Valve position mapped to Actuator (`0x32/1/6`).
+    pub valve: T,
     /// Active valve override mode mapped to Actuator (`0x32/1/5`).
     pub override_mode: ValveOverride,
+    /// Optional EMFC upstream pressure and temperature readings for Assemblies `21`/`23`
+    /// and Sensor instances `2`–`3`.
+    pub upstream: Option<UpstreamReadings<T>>,
 }
 
-impl AsRef<FlowSnapshot> for FlowSnapshot {
-    fn as_ref(&self) -> &FlowSnapshot {
-        self
-    }
+/// Atomic `INT` (`i16`) process snapshot returned by [`SemiconductorDevice::int_inputs`].
+pub type IntInputs = ProcessInputs<i16>;
+
+/// Atomic `REAL` (`f32`) process snapshot returned by [`SemiconductorDevice::real_inputs`].
+pub type RealInputs = ProcessInputs<f32>;
+
+/// Atomic output command targeting Controller (`0x33`) and/or Actuator (`0x32`) outputs.
+///
+/// Encoding the exact legal CIP write shapes as variants makes empty updates and
+/// conflicting simultaneous setpoint + direct-valve writes unrepresentable.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputCommand<T> {
+    /// Write controller setpoint (`0x33/1/6` or Output Assembly `7`/`19`).
+    Setpoint(T),
+    /// Write actuator valve override mode (`0x32/1/5`).
+    Override(ValveOverride),
+    /// Write direct actuator valve command (`0x32/1/6`).
+    Valve(T),
+    /// Write actuator valve override mode and controller setpoint together
+    /// (Output Assembly `8`/`20`).
+    OverrideAndSetpoint {
+        /// Requested actuator valve override mode.
+        override_mode: ValveOverride,
+        /// Requested controller flow setpoint.
+        setpoint: T,
+    },
 }
 
-/// Actuator-only snapshot helper in `INT` representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ActuatorSnapshot {
-    /// Valve position (`i16`) mapped to Actuator (`0x32/1/6`).
-    pub valve: i16,
-    /// Active valve override mode mapped to Actuator (`0x32/1/5`).
-    pub override_mode: ValveOverride,
-}
-
-impl From<FlowSnapshot> for ActuatorSnapshot {
-    fn from(snapshot: FlowSnapshot) -> Self {
-        Self {
-            valve: snapshot.valve,
-            override_mode: snapshot.override_mode,
-        }
-    }
-}
-
-/// Atomic EMFC snapshot in `INT` representation including upstream pressure and temperature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct EmfcSnapshot {
-    /// Baseline flow, status, setpoint, and actuator readings shared with MFC profiles.
-    pub base: FlowSnapshot,
-    /// Upstream gas pressure reading (`i16`) mapped to Sensor instance `2`.
-    pub pressure: i16,
-    /// Upstream gas temperature reading (`i16`) mapped to Sensor instance `3`.
-    pub temperature: i16,
-}
-
-impl AsRef<FlowSnapshot> for EmfcSnapshot {
-    fn as_ref(&self) -> &FlowSnapshot {
-        &self.base
-    }
-}
-
-/// Common view over `INT` flow snapshots (with optional upstream telemetry).
-pub trait ProcessSample: AsRef<FlowSnapshot> {
-    /// Returns optional upstream pressure and temperature telemetry.
+impl<T: Copy> OutputCommand<T> {
+    /// Returns the setpoint carried by this command, if any.
     #[must_use]
-    fn upstream(&self) -> Option<IntUpstream> {
-        None
-    }
-}
-
-impl ProcessSample for FlowSnapshot {}
-
-impl ProcessSample for EmfcSnapshot {
-    fn upstream(&self) -> Option<IntUpstream> {
-        Some(IntUpstream {
-            pressure: self.pressure,
-            temperature: self.temperature,
-        })
-    }
-}
-
-impl<S: ProcessSample> From<S> for IntInputs {
-    fn from(sample: S) -> Self {
-        let base = *sample.as_ref();
-        Self {
-            status: base.status,
-            flow: base.flow,
-            setpoint: base.setpoint,
-            valve: base.valve,
-            override_mode: base.override_mode,
-            upstream: sample.upstream(),
+    pub const fn setpoint(self) -> Option<T> {
+        match self {
+            Self::Setpoint(sp) | Self::OverrideAndSetpoint { setpoint: sp, .. } => Some(sp),
+            Self::Override(_) | Self::Valve(_) => None,
         }
     }
-}
 
-/// Complete `INT` process snapshot returned by [`SemiconductorDevice::int_inputs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct IntInputs {
-    /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitmask.
-    pub status: u8,
-    /// Mass-flow reading (`i16`) mapped to Sensor instance `1`.
-    pub flow: i16,
-    /// Active controller setpoint (`i16`) mapped to Controller (`0x33/1/6`).
-    pub setpoint: i16,
-    /// Valve position (`i16`) mapped to Actuator (`0x32/1/6`).
-    pub valve: i16,
-    /// Active valve override mode mapped to Actuator (`0x32/1/5`).
-    pub override_mode: ValveOverride,
-    /// Optional EMFC upstream pressure and temperature readings for Assembly `21` and Sensors `2`–`3`.
-    pub upstream: Option<IntUpstream>,
-}
-
-impl IntInputs {
-    /// Extracts the baseline [`FlowSnapshot`].
+    /// Returns the valve override mode carried by this command, if any.
     #[must_use]
-    pub const fn flow_snapshot(&self) -> FlowSnapshot {
-        FlowSnapshot {
-            status: self.status,
-            flow: self.flow,
-            setpoint: self.setpoint,
-            valve: self.valve,
-            override_mode: self.override_mode,
+    pub const fn override_mode(self) -> Option<ValveOverride> {
+        match self {
+            Self::Override(mode)
+            | Self::OverrideAndSetpoint {
+                override_mode: mode,
+                ..
+            } => Some(mode),
+            Self::Setpoint(_) | Self::Valve(_) => None,
+        }
+    }
+
+    /// Returns the direct valve command carried by this command, if any.
+    #[must_use]
+    pub const fn valve(self) -> Option<T> {
+        match self {
+            Self::Valve(v) => Some(v),
+            Self::Setpoint(_) | Self::Override(_) | Self::OverrideAndSetpoint { .. } => None,
         }
     }
 }
 
-/// Partial update to `INT` controller/actuator outputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct OutputUpdate {
-    /// Optional `INT` setpoint written via Controller (`0x33/1/6`) or Output Assembly `7`/`8`.
-    pub setpoint: Option<i16>,
-    /// Optional valve override mode written via Actuator (`0x32/1/5`) or Output Assembly `8`.
-    pub override_mode: Option<ValveOverride>,
-    /// Optional direct `INT` valve command written via Actuator (`0x32/1/6`).
-    pub valve: Option<i16>,
-}
+/// `INT` (`i16`) controller/actuator output command.
+pub type IntOutputCommand = OutputCommand<i16>;
+
+/// `REAL` (`f32`) controller/actuator output command.
+pub type RealOutputCommand = OutputCommand<f32>;
 
 /// Scalar calibration reference passed to [`SensorCalibrationCommand`].
 #[non_exhaustive]
@@ -457,27 +548,34 @@ pub enum SensorCalibrationCommand {
 ///
 /// Profile routing, Assembly (`0x04`) packing/unpacking, `Data_Type` caching/persistence,
 /// Class `0` attributes, and INT/REAL mutual exclusion are implemented once in
-/// [`FlowControllerProfile`].
+/// [`FlowControllerProfile`]. Static device capabilities are locked when wrapping the
+/// implementation in [`FlowControllerProfile::new`].
 pub trait SemiconductorDevice {
-    /// Static capability flags for this device instance.
-    fn capabilities(&self) -> DeviceCapabilities;
-
     /// Device product name reported via CIP Identity (`0x01/1/7`).
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "implementors such as FFI ProductInfo borrow dynamically stored names from self"
+    )]
     fn product_name(&self) -> &str {
         "DeviceNet Flow Controller"
     }
 
     /// Reads an atomic `INT` process snapshot.
-    fn int_inputs(&self) -> IntInputs;
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the device cannot produce a valid snapshot (for example
+    /// [`CipError::ResourceUnavailable`] or [`CipError::DeviceStateConflict`]).
+    fn int_inputs(&self) -> Result<IntInputs, CipError>;
 
     /// Applies an `INT` setpoint, override mode, and/or valve command.
     ///
     /// # Errors
     ///
-    /// Returns a [`CipError`] if the application rejects the output update.
-    fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError>;
+    /// Returns a [`CipError`] if the application rejects the output command.
+    fn apply_int_outputs(&mut self, command: IntOutputCommand) -> Result<(), CipError>;
 
-    /// Reads an atomic `REAL` process snapshot when [`DeviceCapabilities::supports_real`] is `true`.
+    /// Reads an atomic `REAL` process snapshot when [`DeviceCapabilities::REAL`] is enabled.
     ///
     /// # Errors
     ///
@@ -491,7 +589,7 @@ pub trait SemiconductorDevice {
     /// # Errors
     ///
     /// Returns [`CipError::AttributeNotSupported`] by default or any application write error.
-    fn apply_real_outputs(&mut self, _update: RealOutputUpdate) -> Result<(), CipError> {
+    fn apply_real_outputs(&mut self, _command: RealOutputCommand) -> Result<(), CipError> {
         Err(CipError::AttributeNotSupported)
     }
 
@@ -499,7 +597,7 @@ pub trait SemiconductorDevice {
     ///
     /// Returning `Err(CipError::AttributeNotSupported)` or
     /// `Err(CipError::ResourceUnavailable)` for `Data_Type` (`attr == 3` on `0x31..=0x33`)
-    /// lets [`NumericState`] fall back cleanly to RAM-owned defaults (`DataType::Int`).
+    /// lets [`FlowControllerProfile`] fall back cleanly to RAM-owned defaults (`DataType::Int`).
     ///
     /// # Errors
     ///
@@ -519,6 +617,23 @@ pub trait SemiconductorDevice {
         Err(CipError::AttributeNotSupported)
     }
 
+    /// Visits every S-Gas Calibration (`0x34`) instance entry for Class `0` `Get_All_Instances`
+    /// (`0x4B`), Class `0` instance stats, and Sensor attribute `35` cross-validation.
+    ///
+    /// Returning `Ok(false)` indicates that the device does not provide a gas calibration table
+    /// (falling back to single-instance `0x34/1` probing via [`Self::read_standard`]).
+    /// Returning `Ok(true)` indicates that every active `0x34` instance was passed to `visit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] if the device fails while enumerating gas calibration slots.
+    fn visit_gas_calibrations(
+        &self,
+        _visit: &mut dyn FnMut(GasCalibrationEntry),
+    ) -> Result<bool, CipError> {
+        Ok(false)
+    }
+
     /// Current S-Device Supervisor (`0x30`) state, if tracked by the application.
     ///
     /// # Errors
@@ -529,13 +644,7 @@ pub trait SemiconductorDevice {
     }
 
     /// Notifies the application of an I/O connection lifecycle event.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CipError`] if the application cannot process the lifecycle notification.
-    fn supervisor_event(&mut self, _event: SupervisorEvent) -> Result<(), CipError> {
-        Ok(())
-    }
+    fn supervisor_event(&mut self, _event: SupervisorEvent) {}
 
     /// Executes an S-Device Supervisor (`0x30`) explicit service command.
     ///
@@ -550,20 +659,24 @@ pub trait SemiconductorDevice {
     ///
     /// # Errors
     ///
-    /// Returns a [`CipError`] if the sensor rejects the calibration command.
+    /// Returns [`CipError::ServiceNotSupported`] by default or a [`CipError`] if the sensor
+    /// rejects the calibration command.
     fn calibrate_sensor(&mut self, _command: SensorCalibrationCommand) -> Result<(), CipError> {
-        Ok(())
+        Err(CipError::ServiceNotSupported)
     }
 
     /// Resets application state in response to Identity Reset (`Type 0` or `Type 1`).
     fn reset_application(&mut self, _kind: ResetKind) {}
 
-    /// Declares optional vendor-specific Assembly (`0x04`, instances `100..=199`) descriptors.
+    /// Declares optional validated vendor-specific Assembly (`0x04`, instances `100..=199`)
+    /// descriptors.
     fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
         &[]
     }
 
     /// Reads the raw wire image of a vendor-specific Assembly (`0x04`, `100..=199`).
+    ///
+    /// `output.len()` is guaranteed to equal the descriptor's declared `byte_len`.
     ///
     /// # Errors
     ///
@@ -574,6 +687,9 @@ pub trait SemiconductorDevice {
 
     /// Writes the raw wire image of a vendor-specific Output Assembly (`0x04`, `100..=199`).
     ///
+    /// Exact payload length and S-Device Supervisor writability are validated before invoking
+    /// this method.
+    ///
     /// # Errors
     ///
     /// Returns [`CipError::ObjectDoesNotExist`] by default or an application write error.
@@ -582,318 +698,9 @@ pub trait SemiconductorDevice {
     }
 }
 
-/// Supported Assembly (`0x04`) layout descriptor.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AssemblyLayout {
-    /// Input Assembly `2` (`3` bytes, `INT`): `[status: u8, flow: i16]`.
-    Input2,
-    /// Input Assembly `6` (`8` bytes, `INT`): `[status: u8, flow: i16, setpoint: i16, valve: i16, override: u8]`.
-    Input6,
-    /// Input Assembly `14` (`5` bytes, `REAL`): `[status: u8, flow: f32]`.
-    Input14,
-    /// Input Assembly `18` (`14` bytes, `REAL`): `[status: u8, flow: f32, setpoint: f32, valve: f32, override: u8]`.
-    Input18,
-    /// EMFC Input Assembly `21` (`7` bytes, `INT`): `[status: u8, flow: i16, pressure: i16, temperature: i16]`.
-    Input21,
-    /// EMFC Input Assembly `23` (`13` bytes, `REAL`): `[status: u8, flow: f32, pressure: f32, temperature: f32]`.
-    Input23,
-    /// Output Assembly `7` (`2` bytes, `INT`): `[setpoint: i16]`.
-    Output7,
-    /// Output Assembly `8` (`3` bytes, `INT`): `[override: u8, setpoint: i16]`.
-    Output8,
-    /// Output Assembly `19` (`4` bytes, `REAL`): `[setpoint: f32]`.
-    Output19,
-    /// Output Assembly `20` (`5` bytes, `REAL`): `[override: u8, setpoint: f32]`.
-    Output20,
-}
-
-impl AssemblyLayout {
-    /// Returns the CIP Assembly instance number.
-    #[must_use]
-    pub const fn instance(self) -> u16 {
-        match self {
-            Self::Input2 => assembly::INPUT_2,
-            Self::Input6 => assembly::INPUT_6,
-            Self::Input14 => assembly::INPUT_14,
-            Self::Input18 => assembly::INPUT_18,
-            Self::Input21 => assembly::INPUT_21,
-            Self::Input23 => assembly::INPUT_23,
-            Self::Output7 => assembly::OUTPUT_7,
-            Self::Output8 => assembly::OUTPUT_8,
-            Self::Output19 => assembly::OUTPUT_19,
-            Self::Output20 => assembly::OUTPUT_20,
-        }
-    }
-
-    /// Returns the fixed byte size reported by Assembly Attribute `4` (`Size`).
-    #[must_use]
-    pub const fn byte_len(self) -> usize {
-        self.byte_len_u16() as usize
-    }
-
-    /// Returns the fixed byte size as a CIP `UINT` (`u16`) without narrowing casts.
-    #[must_use]
-    pub const fn byte_len_u16(self) -> u16 {
-        match self {
-            Self::Output7 => 2,
-            Self::Input2 | Self::Output8 => 3,
-            Self::Output19 => 4,
-            Self::Input14 | Self::Output20 => 5,
-            Self::Input21 => 7,
-            Self::Input6 => 8,
-            Self::Input23 => 13,
-            Self::Input18 => 14,
-        }
-    }
-
-    /// Returns the numeric representation ([`DataType::Int`] or [`DataType::Real`]) of this layout.
-    #[must_use]
-    pub const fn data_type(self) -> DataType {
-        if self.is_real() {
-            DataType::Real
-        } else {
-            DataType::Int
-        }
-    }
-
-    /// Returns `true` if this assembly carries `REAL` (`0xCA`) process values.
-    #[must_use]
-    pub const fn is_real(self) -> bool {
-        matches!(
-            self,
-            Self::Input14 | Self::Input18 | Self::Input23 | Self::Output19 | Self::Output20
-        )
-    }
-
-    /// Returns `true` if this assembly is a consuming (output) assembly.
-    #[must_use]
-    pub const fn is_output(self) -> bool {
-        matches!(
-            self,
-            Self::Output7 | Self::Output8 | Self::Output19 | Self::Output20
-        )
-    }
-}
-
-/// Returns `(consumed_output_bytes, produced_input_bytes)` for a Poll I/O pair.
-///
-/// Rejects unknown or unsupported assemblies and mixed `INT`/`REAL` pairs per
-/// CIP Vol. 1 Ed. 3.37 §6-29 and §6-39.
-///
-/// # Errors
-///
-/// Returns [`CipError::InvalidAttributeValue`] if either assembly ID is unsupported under
-/// `capabilities`/`sensors` or if an `INT` assembly is paired with a `REAL` assembly.
-pub const fn poll_sizes(
-    input: Option<u16>,
-    output: Option<u16>,
-    capabilities: DeviceCapabilities,
-    sensors: u16,
-) -> Result<(usize, usize), CipError> {
-    match assembly_binding(input, output, capabilities, sensors) {
-        Ok(binding) => Ok((binding.output_len, binding.input_len)),
-        Err(err) => Err(err),
-    }
-}
-
-/// Resolves an input (producing) Assembly instance ID under `capabilities` and `sensors`.
-#[must_use]
-pub const fn resolve_input_layout(
-    instance: u16,
-    capabilities: DeviceCapabilities,
-    sensors: u16,
-) -> Option<AssemblyLayout> {
-    match instance {
-        assembly::INPUT_2 => Some(AssemblyLayout::Input2),
-        assembly::INPUT_6 if capabilities.supports_actuator() => Some(AssemblyLayout::Input6),
-        assembly::INPUT_14 if capabilities.supports_real() => Some(AssemblyLayout::Input14),
-        assembly::INPUT_18 if capabilities.supports_real() && capabilities.supports_actuator() => {
-            Some(AssemblyLayout::Input18)
-        }
-        assembly::INPUT_21 if sensors >= EMFC_SENSOR_INSTANCES => Some(AssemblyLayout::Input21),
-        assembly::INPUT_23 if sensors >= EMFC_SENSOR_INSTANCES && capabilities.supports_real() => {
-            Some(AssemblyLayout::Input23)
-        }
-        _ => None,
-    }
-}
-
-/// Resolves an output (consuming) Assembly instance ID under `capabilities`.
-#[must_use]
-pub const fn resolve_output_layout(
-    instance: u16,
-    capabilities: DeviceCapabilities,
-) -> Option<AssemblyLayout> {
-    match instance {
-        assembly::OUTPUT_7 => Some(AssemblyLayout::Output7),
-        assembly::OUTPUT_8 if capabilities.supports_actuator() => Some(AssemblyLayout::Output8),
-        assembly::OUTPUT_19 if capabilities.supports_real() => Some(AssemblyLayout::Output19),
-        assembly::OUTPUT_20 if capabilities.supports_real() && capabilities.supports_actuator() => {
-            Some(AssemblyLayout::Output20)
-        }
-        _ => None,
-    }
-}
-
-/// Encodes an `INT` input assembly (`2`, `6`, or `21`).
-///
-/// # Errors
-///
-/// - Returns [`CipError::ReplyDataTooLarge`] if `output` is shorter than `layout.byte_len()`.
-/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not an `INT` input layout.
-pub fn encode_int_input_assembly(
-    layout: AssemblyLayout,
-    inputs: &IntInputs,
-    output: &mut [u8],
-) -> Result<usize, CipError> {
-    match layout {
-        AssemblyLayout::Input2 => {
-            let [f0, f1] = inputs.flow.to_le_bytes();
-            write_slice(output, &[inputs.status, f0, f1])
-        }
-        AssemblyLayout::Input6 => {
-            let [f0, f1] = inputs.flow.to_le_bytes();
-            let [s0, s1] = inputs.setpoint.to_le_bytes();
-            let [v0, v1] = inputs.valve.to_le_bytes();
-            write_slice(
-                output,
-                &[
-                    inputs.status,
-                    f0,
-                    f1,
-                    s0,
-                    s1,
-                    v0,
-                    v1,
-                    u8::from(inputs.override_mode),
-                ],
-            )
-        }
-        AssemblyLayout::Input21 => {
-            let upstream = inputs.upstream.unwrap_or_default();
-            let [f0, f1] = inputs.flow.to_le_bytes();
-            let [p0, p1] = upstream.pressure.to_le_bytes();
-            let [t0, t1] = upstream.temperature.to_le_bytes();
-            write_slice(output, &[inputs.status, f0, f1, p0, p1, t0, t1])
-        }
-        _ => Err(CipError::AttributeNotSupported),
-    }
-}
-
-/// Decodes an `INT` output assembly (`7` or `8`).
-///
-/// # Errors
-///
-/// - Returns [`CipError::NotEnoughData`] or [`CipError::TooMuchData`] if `data.len()` does not
-///   match `layout.byte_len()`.
-/// - Returns [`CipError::InvalidAttributeValue`] if Assembly `8` carries an invalid override code.
-/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not an `INT` output layout.
-pub fn decode_int_output_assembly(
-    layout: AssemblyLayout,
-    data: &[u8],
-) -> Result<OutputUpdate, CipError> {
-    check_exact_len(data.len(), layout.byte_len())?;
-    match layout {
-        AssemblyLayout::Output7 => {
-            let bytes = <[u8; 2]>::try_from(data).map_err(|_| CipError::NotEnoughData)?;
-            Ok(OutputUpdate {
-                setpoint: Some(i16::from_le_bytes(bytes)),
-                override_mode: None,
-                valve: None,
-            })
-        }
-        AssemblyLayout::Output8 => {
-            let [mode_raw, sp0, sp1] =
-                <[u8; 3]>::try_from(data).map_err(|_| CipError::NotEnoughData)?;
-            Ok(OutputUpdate {
-                override_mode: Some(ValveOverride::from_raw(mode_raw)?),
-                setpoint: Some(i16::from_le_bytes([sp0, sp1])),
-                valve: None,
-            })
-        }
-        _ => Err(CipError::AttributeNotSupported),
-    }
-}
-
-pub(crate) const fn check_exact_len(data_len: usize, expected: usize) -> Result<(), CipError> {
-    if data_len < expected {
-        return Err(CipError::NotEnoughData);
-    }
-    if data_len > expected {
-        return Err(CipError::TooMuchData);
-    }
-    Ok(())
-}
-
-/// Decodes an `INT` input assembly (`2`, `6`, or `21`) produced by a device.
-///
-/// # Errors
-///
-/// - Returns [`CipError::NotEnoughData`] if `data` is shorter than `layout.byte_len()`.
-/// - Returns [`CipError::TooMuchData`] if `data` is longer than `layout.byte_len()`.
-/// - Returns [`CipError::InvalidAttributeValue`] if `Input6` carries an invalid [`ValveOverride`] byte.
-/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not an `INT` input layout.
-#[cfg(feature = "host-codec")]
-pub fn decode_int_input_assembly(
-    layout: AssemblyLayout,
-    data: &[u8],
-) -> Result<IntInputs, CipError> {
-    check_exact_len(data.len(), layout.byte_len())?;
-    match layout {
-        AssemblyLayout::Input2 => Ok(IntInputs {
-            status: data[0],
-            flow: i16::from_le_bytes([data[1], data[2]]),
-            ..IntInputs::default()
-        }),
-        AssemblyLayout::Input6 => Ok(IntInputs {
-            status: data[0],
-            flow: i16::from_le_bytes([data[1], data[2]]),
-            setpoint: i16::from_le_bytes([data[3], data[4]]),
-            valve: i16::from_le_bytes([data[5], data[6]]),
-            override_mode: ValveOverride::from_raw(data[7])?,
-            upstream: None,
-        }),
-        AssemblyLayout::Input21 => Ok(IntInputs {
-            status: data[0],
-            flow: i16::from_le_bytes([data[1], data[2]]),
-            upstream: Some(IntUpstream {
-                pressure: i16::from_le_bytes([data[3], data[4]]),
-                temperature: i16::from_le_bytes([data[5], data[6]]),
-            }),
-            ..IntInputs::default()
-        }),
-        _ => Err(CipError::AttributeNotSupported),
-    }
-}
-
-/// Encodes an `INT` output assembly (`7` or `8`) sent by a host/scanner.
-///
-/// # Errors
-///
-/// - Returns [`CipError::ReplyDataTooLarge`] if `output` is shorter than `layout.byte_len()`.
-/// - Returns [`CipError::AttributeNotSupported`] if `layout` is not an `INT` output layout.
-#[cfg(feature = "host-codec")]
-pub fn encode_int_output_assembly(
-    layout: AssemblyLayout,
-    update: &OutputUpdate,
-    output: &mut [u8],
-) -> Result<usize, CipError> {
-    let setpoint = update.setpoint.unwrap_or(0);
-    match layout {
-        AssemblyLayout::Output7 => write_slice(output, &setpoint.to_le_bytes()),
-        AssemblyLayout::Output8 => {
-            let ovr = u8::from(update.override_mode.unwrap_or_default());
-            let [s0, s1] = setpoint.to_le_bytes();
-            write_slice(output, &[ovr, s0, s1])
-        }
-        _ => Err(CipError::AttributeNotSupported),
-    }
-}
-
 /// Maps `Instance` errors: returns `ObjectDoesNotExist` for unknown non-zero instances.
 #[must_use]
-pub const fn unsupported_instance(instance: u16) -> CipError {
+pub(crate) const fn unsupported_instance(instance: u16) -> CipError {
     if instance == 0 {
         CipError::AttributeNotSupported
     } else {
@@ -905,24 +712,32 @@ pub const fn unsupported_instance(instance: u16) -> CipError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn poll_sizes_rejects_mixed_int_and_real_assemblies() {
-        let caps = DeviceCapabilities::emfc().with_real();
-        assert_eq!(poll_sizes(Some(2), Some(7), caps, 3), Ok((2, 3)));
-        assert_eq!(poll_sizes(Some(14), Some(19), caps, 3), Ok((4, 5)));
-        assert_eq!(
-            poll_sizes(Some(2), Some(19), caps, 3),
-            Err(CipError::InvalidAttributeValue)
-        );
-        assert_eq!(
-            poll_sizes(Some(14), Some(7), caps, 3),
-            Err(CipError::InvalidAttributeValue)
-        );
-        assert_eq!(
-            poll_sizes(Some(23), Some(8), caps, 3),
-            Err(CipError::InvalidAttributeValue)
-        );
-    }
+    const _: () = {
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DeviceCapabilities>();
+        assert_send_sync::<ExceptionStatus>();
+        assert_send_sync::<ValveOverride>();
+        assert_send_sync::<DataType>();
+        assert_send_sync::<AssemblyLayout>();
+        assert_send_sync::<VendorAssemblySpec>();
+        assert_send_sync::<IntInputs>();
+        assert_send_sync::<RealInputs>();
+        assert_send_sync::<IntOutputCommand>();
+        assert_send_sync::<RealOutputCommand>();
+        assert_send_sync::<SensorCalibrationValue>();
+        assert_send_sync::<SensorCalibrationCommand>();
+        assert_send_sync::<ProfileKind>();
+        assert_send_sync::<ShortText>();
+        assert_send_sync::<StandardBytes>();
+        assert_send_sync::<ExceptionDetail>();
+        assert_send_sync::<GasFullScale>();
+        assert_send_sync::<GasCalibrationEntry>();
+        assert_send_sync::<GasCalibrationSlot>();
+        assert_send_sync::<StandardValue>();
+        assert_send_sync::<SupervisorState>();
+        assert_send_sync::<SupervisorCommand>();
+        assert_send_sync::<SupervisorEvent>();
+    };
 
     #[test]
     fn valve_override_conversions_round_trip() {
@@ -935,6 +750,7 @@ mod tests {
         ] {
             assert_eq!(ValveOverride::try_from(raw), Ok(mode));
             assert_eq!(u8::from(mode), raw);
+            assert_eq!(mode.as_u8(), raw);
         }
         assert_eq!(
             ValveOverride::try_from(5),
@@ -942,92 +758,57 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "host-codec")]
     #[test]
-    fn int_host_codecs_round_trip_and_validate() {
-        let mut buf = [0u8; 16];
-        let in2 = IntInputs {
-            status: 0x05,
-            flow: -1234,
-            ..IntInputs::default()
-        };
-        let n2 = encode_int_input_assembly(AssemblyLayout::Input2, &in2, &mut buf).unwrap();
-        assert_eq!(n2, 3);
+    fn device_capabilities_and_exception_status_bitflags_work() {
+        let caps = DeviceCapabilities::ACTUATOR | DeviceCapabilities::REAL;
+        assert!(caps.supports_actuator(), "actuator flag should be set");
+        assert!(caps.supports_real(), "real flag should be set");
+        assert!(
+            !caps.supports_gas_calibration(),
+            "gas calibration should be unset"
+        );
         assert_eq!(
-            decode_int_input_assembly(AssemblyLayout::Input2, &buf[..n2]),
-            Ok(in2)
+            DeviceCapabilities::from_bits_truncate(0xFF).bits(),
+            0x0F,
+            "reserved capability bits must be masked"
         );
 
-        let in6 = IntInputs {
-            status: 0x81,
-            flow: 1000,
-            setpoint: 1200,
-            valve: 550,
-            override_mode: ValveOverride::Hold,
-            upstream: None,
-        };
-        let n6 = encode_int_input_assembly(AssemblyLayout::Input6, &in6, &mut buf).unwrap();
-        assert_eq!(n6, 8);
+        let exc = ExceptionStatus::ALARM_COMMON | ExceptionStatus::WARNING_DEVICE;
+        assert!(exc.contains(ExceptionStatus::ALARM_COMMON), "alarm common");
+        assert!(
+            exc.contains(ExceptionStatus::WARNING_DEVICE),
+            "warning device"
+        );
+        assert_eq!(exc.bits(), 0x21);
+    }
+
+    #[test]
+    fn output_command_accessors_match_variants() {
+        let sp = IntOutputCommand::Setpoint(100);
         assert_eq!(
-            decode_int_input_assembly(AssemblyLayout::Input6, &buf[..n6]),
-            Ok(in6)
+            (sp.setpoint(), sp.override_mode(), sp.valve()),
+            (Some(100), None, None)
         );
 
-        let in21 = IntInputs {
-            status: 0x02,
-            flow: 345,
-            upstream: Some(IntUpstream {
-                pressure: 760,
-                temperature: 250,
-            }),
-            ..IntInputs::default()
-        };
-        let n21 = encode_int_input_assembly(AssemblyLayout::Input21, &in21, &mut buf).unwrap();
-        assert_eq!(n21, 7);
+        let ov = IntOutputCommand::Override(ValveOverride::Hold);
         assert_eq!(
-            decode_int_input_assembly(AssemblyLayout::Input21, &buf[..n21]),
-            Ok(in21)
+            (ov.setpoint(), ov.override_mode(), ov.valve()),
+            (None, Some(ValveOverride::Hold), None)
         );
 
-        let out7 = OutputUpdate {
-            setpoint: Some(-42),
-            override_mode: None,
-            valve: None,
-        };
-        let o7 = encode_int_output_assembly(AssemblyLayout::Output7, &out7, &mut buf).unwrap();
-        assert_eq!(o7, 2);
+        let v = IntOutputCommand::Valve(-50);
         assert_eq!(
-            decode_int_output_assembly(AssemblyLayout::Output7, &buf[..o7]),
-            Ok(out7)
+            (v.setpoint(), v.override_mode(), v.valve()),
+            (None, None, Some(-50))
         );
 
-        let out8 = OutputUpdate {
-            setpoint: Some(3210),
-            override_mode: Some(ValveOverride::Open),
-            valve: None,
+        let both = IntOutputCommand::OverrideAndSetpoint {
+            override_mode: ValveOverride::Open,
+            setpoint: 250,
         };
-        let o8 = encode_int_output_assembly(AssemblyLayout::Output8, &out8, &mut buf).unwrap();
-        assert_eq!(o8, 3);
         assert_eq!(
-            decode_int_output_assembly(AssemblyLayout::Output8, &buf[..o8]),
-            Ok(out8)
-        );
-
-        assert_eq!(
-            decode_int_input_assembly(AssemblyLayout::Input2, &[0x01, 0x02]),
-            Err(CipError::NotEnoughData)
-        );
-        assert_eq!(
-            decode_int_input_assembly(AssemblyLayout::Input2, &[0x01, 0x02, 0x03, 0x04]),
-            Err(CipError::TooMuchData)
-        );
-        assert_eq!(
-            decode_int_input_assembly(AssemblyLayout::Output7, &[0x00, 0x01]),
-            Err(CipError::AttributeNotSupported)
-        );
-        assert_eq!(
-            encode_int_output_assembly(AssemblyLayout::Input2, &out7, &mut buf),
-            Err(CipError::AttributeNotSupported)
+            (both.setpoint(), both.override_mode(), both.valve()),
+            (Some(250), Some(ValveOverride::Open), None)
         );
     }
 }

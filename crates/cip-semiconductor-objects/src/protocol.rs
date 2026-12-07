@@ -1,10 +1,150 @@
-//! Canonical CIP Semiconductor (`0x30..=0x34`) and MFC/EMFC Assembly constants and enumerations.
+//! Canonical CIP Semiconductor (`0x30..=0x34`) and MFC/EMFC Assembly constants, enums, and bitflags.
 //!
 //! References:
 //! - CIP Vol. 1 Ed. 3.37 §5A-35..§5A-39 (Semiconductor S-Series Objects)
 //! - CIP Vol. 1 Ed. 3.37 §6-29 (MFC `0x1A`), §6-39 (EMFC `0x27`), Appendix D (Engineering Units)
 
+use core::fmt;
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+
+use devicenet_core::CipError;
+
+macro_rules! define_u8_bitflags {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $Name:ident {
+            $(
+                $(#[$flag_meta:meta])*
+                const $FLAG:ident = $val:expr;
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+        $vis struct $Name(u8);
+
+        impl $Name {
+            /// Empty bitmask (`0x00`).
+            pub const EMPTY: Self = Self(0);
+            $(
+                $(#[$flag_meta])*
+                pub const $FLAG: Self = Self($val);
+            )*
+
+            /// Wraps a raw 8-bit bitmask.
+            #[must_use]
+            pub const fn from_bits(bits: u8) -> Self {
+                Self(bits)
+            }
+
+            /// Returns the raw 8-bit bitmask.
+            #[must_use]
+            pub const fn bits(self) -> u8 {
+                self.0
+            }
+
+            /// Returns `true` when no bits are set.
+            #[must_use]
+            pub const fn is_empty(self) -> bool {
+                self.0 == 0
+            }
+
+            /// Returns `true` if every bit in `other` is set in `self`.
+            #[must_use]
+            pub const fn contains(self, other: Self) -> bool {
+                (self.0 & other.0) == other.0
+            }
+
+            /// Returns `true` if any bit in `other` is set in `self`.
+            #[must_use]
+            pub const fn intersects(self, other: Self) -> bool {
+                (self.0 & other.0) != 0
+            }
+
+            /// Returns the bitwise OR of `self` and `other`.
+            #[must_use]
+            pub const fn union(self, other: Self) -> Self {
+                Self(self.0 | other.0)
+            }
+
+            /// Returns the bitwise AND of `self` and `other`.
+            #[must_use]
+            pub const fn intersection(self, other: Self) -> Self {
+                Self(self.0 & other.0)
+            }
+
+            /// Returns `self` with all bits in `other` cleared.
+            #[must_use]
+            pub const fn difference(self, other: Self) -> Self {
+                Self(self.0 & !other.0)
+            }
+        }
+
+        impl From<$Name> for u8 {
+            fn from(flags: $Name) -> Self {
+                flags.bits()
+            }
+        }
+
+        impl From<u8> for $Name {
+            fn from(bits: u8) -> Self {
+                Self::from_bits(bits)
+            }
+        }
+
+        impl BitOr for $Name {
+            type Output = Self;
+
+            fn bitor(self, rhs: Self) -> Self::Output {
+                self.union(rhs)
+            }
+        }
+
+        impl BitOrAssign for $Name {
+            fn bitor_assign(&mut self, rhs: Self) {
+                self.0 |= rhs.0;
+            }
+        }
+
+        impl BitAnd for $Name {
+            type Output = Self;
+
+            fn bitand(self, rhs: Self) -> Self::Output {
+                self.intersection(rhs)
+            }
+        }
+
+        impl BitAndAssign for $Name {
+            fn bitand_assign(&mut self, rhs: Self) {
+                self.0 &= rhs.0;
+            }
+        }
+
+        impl fmt::LowerHex for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::LowerHex::fmt(&self.0, f)
+            }
+        }
+
+        impl fmt::UpperHex for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::UpperHex::fmt(&self.0, f)
+            }
+        }
+
+        impl fmt::Binary for $Name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Binary::fmt(&self.0, f)
+            }
+        }
+    };
+}
+
+pub(crate) use define_u8_bitflags;
+
 /// CIP Semiconductor S-Series Object Class IDs (CIP Vol. 1 Ed. 3.37 §5A-35..§5A-39).
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SemiClassId {
@@ -20,6 +160,41 @@ pub enum SemiClassId {
     GasCalibration = 0x34,
 }
 
+impl SemiClassId {
+    /// Returns the raw CIP class identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Decodes a raw CIP class identifier (`0x30..=0x34`).
+    #[must_use]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0x30 => Some(Self::Supervisor),
+            0x31 => Some(Self::Sensor),
+            0x32 => Some(Self::Actuator),
+            0x33 => Some(Self::Controller),
+            0x34 => Some(Self::GasCalibration),
+            _ => None,
+        }
+    }
+}
+
+impl From<SemiClassId> for u16 {
+    fn from(id: SemiClassId) -> Self {
+        id.as_u16()
+    }
+}
+
+impl TryFrom<u16> for SemiClassId {
+    type Error = CipError;
+
+    fn try_from(raw: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(raw).ok_or(CipError::ObjectDoesNotExist)
+    }
+}
+
 /// Shared Subclass attribute ID (`99`) used across S-series objects (CIP Vol. 1 §5A-35..§5A-39).
 pub const SEMI_ATTR_SUBCLASS: u16 = 99;
 /// S-Device Supervisor (`0x30`) Class Revision (`2`, CIP Vol. 1 §5A-35.1 Table 5A-35.1).
@@ -28,6 +203,7 @@ pub const SEMI_SUP_CLASS_REVISION: u16 = 2;
 pub const SEMI_DEFAULT_CLASS_REVISION: u16 = 1;
 
 /// S-Device Supervisor (`0x30`) explicit service codes (CIP Vol. 1 §5A-35.4 Table 5A-35.7 & §5A-35.5).
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SupervisorService {
@@ -45,6 +221,42 @@ pub enum SupervisorService {
     PerformDiagnostics = 0x4E,
 }
 
+impl SupervisorService {
+    /// Returns the raw CIP service code.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw CIP service code for S-Device Supervisor (`0x30`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0x05 => Some(Self::Reset),
+            0x06 => Some(Self::Start),
+            0x07 => Some(Self::Stop),
+            0x4B => Some(Self::Abort),
+            0x4C => Some(Self::Recover),
+            0x4E => Some(Self::PerformDiagnostics),
+            _ => None,
+        }
+    }
+}
+
+impl From<SupervisorService> for u8 {
+    fn from(svc: SupervisorService) -> Self {
+        svc.as_u8()
+    }
+}
+
+impl TryFrom<u8> for SupervisorService {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::ServiceNotSupported)
+    }
+}
+
 /// Standard S-Device Supervisor (`0x30`) `Perform_Diagnostics` (`0x4E`) test ID (`0`, Table 5A-35.10).
 pub const SEMI_DIAG_TEST_STANDARD: u8 = 0;
 /// Lowest device-profile `Perform_Diagnostics` (`0x4E`) test ID (`64`, Table 5A-35.10).
@@ -57,6 +269,7 @@ pub const SEMI_DIAG_TEST_MFG_MIN: u8 = 128;
 pub const SEMI_DIAG_TEST_MFG_MAX: u8 = 255;
 
 /// S-Device Supervisor (`0x30`) standard instance attribute IDs (CIP Vol. 1 §5A-35.2 Table 5A-35.2).
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SupervisorAttr {
@@ -114,83 +327,58 @@ pub enum SupervisorAttr {
     Subclass = 99,
 }
 
-/// S-Device Supervisor (`0x30/1/11`) `Device_Status` enumeration (CIP Vol. 1 §5A-35.3.6 Table 5A-35.3).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum SupervisorDeviceStatus {
-    /// Undefined or uninitialized supervisor state (`0`).
-    Undefined = 0,
-    /// Power-up or diagnostic self-test in progress (`1`).
-    SelfTesting = 1,
-    /// Ready and idle; accepts configuration and `Start` (`2`).
-    Idle = 2,
-    /// Recoverable failure detected during self-test (`3`).
-    SelfTestException = 3,
-    /// Normal active process execution (`4`).
-    Executing = 4,
-    /// Operation aborted; outputs inhibited until `Recover` or `Reset` (`5`).
-    Abort = 5,
-    /// Unrecoverable critical fault (`6`).
-    CriticalFault = 6,
+impl SupervisorAttr {
+    /// Returns the raw CIP attribute identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
 }
 
-/// S-Device Supervisor (`0x30/1/12`) `Exception_Status` bitmasks (CIP Vol. 1 §5A-35.3.7 Table 5A-35.4).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ExceptionStatusBit {
-    /// Bit `0` (`0x01`): one or more common exception alarms are active.
-    AlarmCommon = 0x01,
-    /// Bit `1` (`0x02`): one or more device-profile exception alarms are active.
-    AlarmDevice = 0x02,
-    /// Bit `2` (`0x04`): one or more manufacturer-specific alarms are active.
-    AlarmMfg = 0x04,
-    /// Bit `4` (`0x10`): one or more common exception warnings are active.
-    WarningCommon = 0x10,
-    /// Bit `5` (`0x20`): one or more device-profile exception warnings are active.
-    WarningDevice = 0x20,
-    /// Bit `6` (`0x40`): one or more manufacturer-specific warnings are active.
-    WarningMfg = 0x40,
-    /// Bit `7` (`0x80`): expanded exception detail attributes (`13`/`14`) are populated.
-    Expanded = 0x80,
+impl From<SupervisorAttr> for u16 {
+    fn from(attr: SupervisorAttr) -> Self {
+        attr.as_u16()
+    }
 }
 
-/// S-Device Supervisor Common Exception Detail Byte 0 bitmasks (CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum CommonException0Bit {
-    /// Bit `0` (`0x01`): internal diagnostic check failed.
-    Diagnostic = 0x01,
-    /// Bit `1` (`0x02`): microprocessor fault detected.
-    Microprocessor = 0x02,
-    /// Bit `2` (`0x04`): program EPROM/flash integrity fault.
-    Eprom = 0x04,
-    /// Bit `3` (`0x08`): non-volatile EEPROM read or write failure.
-    Eeprom = 0x08,
-    /// Bit `4` (`0x10`): RAM integrity test failure.
-    Ram = 0x10,
-    /// Bit `6` (`0x40`): real-time execution deadline or clock fault.
-    RealTime = 0x40,
+define_u8_bitflags! {
+    /// S-Device Supervisor Common Exception Detail Byte 0 bitflags (CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
+    pub struct CommonException0 {
+        /// Bit `0` (`0x01`): internal diagnostic check failed.
+        const DIAGNOSTIC = 0x01;
+        /// Bit `1` (`0x02`): microprocessor fault detected.
+        const MICROPROCESSOR = 0x02;
+        /// Bit `2` (`0x04`): program EPROM/flash integrity fault.
+        const EPROM = 0x04;
+        /// Bit `3` (`0x08`): non-volatile EEPROM read or write failure.
+        const EEPROM = 0x08;
+        /// Bit `4` (`0x10`): RAM integrity test failure.
+        const RAM = 0x10;
+        /// Bit `6` (`0x40`): real-time execution deadline or clock fault.
+        const REAL_TIME = 0x40;
+    }
 }
 
-/// S-Device Supervisor Common Exception Detail Byte 1 bitmasks (CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum CommonException1Bit {
-    /// Bit `0` (`0x01`): power supply over-current condition.
-    PsOvercurrent = 0x01,
-    /// Bit `2` (`0x04`): internal power supply output voltage out of range.
-    PsOutputVoltage = 0x04,
-    /// Bit `3` (`0x08`): external power supply input voltage out of range.
-    PsInputVoltage = 0x08,
-    /// Bit `4` (`0x10`): scheduled device maintenance is due.
-    MaintDue = 0x10,
-    /// Bit `5` (`0x20`): non-specific condition requiring manufacturer service.
-    NotifyMfg = 0x20,
-    /// Bit `6` (`0x40`): unexpected device reset occurred.
-    Reset = 0x40,
+define_u8_bitflags! {
+    /// S-Device Supervisor Common Exception Detail Byte 1 bitflags (CIP Vol. 1 §5A-35.3.9 Table 5A-35.5).
+    pub struct CommonException1 {
+        /// Bit `0` (`0x01`): power supply over-current condition.
+        const PS_OVERCURRENT = 0x01;
+        /// Bit `2` (`0x04`): internal power supply output voltage out of range.
+        const PS_OUTPUT_VOLTAGE = 0x04;
+        /// Bit `3` (`0x08`): external power supply input voltage out of range.
+        const PS_INPUT_VOLTAGE = 0x08;
+        /// Bit `4` (`0x10`): scheduled device maintenance is due.
+        const MAINT_DUE = 0x10;
+        /// Bit `5` (`0x20`): non-specific condition requiring manufacturer service.
+        const NOTIFY_MFG = 0x20;
+        /// Bit `6` (`0x40`): unexpected device reset occurred.
+        const RESET = 0x40;
+    }
 }
 
 /// S-Analog Sensor (`0x31`) object-specific service codes (CIP Vol. 1 §5A-36.5 Table 5A-36.7).
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorService {
@@ -200,7 +388,40 @@ pub enum SensorService {
     GainAdjust = 0x4C,
 }
 
+impl SensorService {
+    /// Returns the raw CIP service code.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw CIP service code for S-Analog Sensor (`0x31`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0x4B => Some(Self::ZeroAdjust),
+            0x4C => Some(Self::GainAdjust),
+            _ => None,
+        }
+    }
+}
+
+impl From<SensorService> for u8 {
+    fn from(svc: SensorService) -> Self {
+        svc.as_u8()
+    }
+}
+
+impl TryFrom<u8> for SensorService {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::ServiceNotSupported)
+    }
+}
+
 /// S-Analog Sensor (`0x31`) standard instance attribute IDs (CIP Vol. 1 §5A-36.2 Table 5A-36.2 & §5A-36.8.1).
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SensorAttr {
@@ -286,25 +507,40 @@ pub enum SensorAttr {
     Subclass = 99,
 }
 
-/// S-Analog Sensor (`0x31/<inst>/7`) Status bitmasks (CIP Vol. 1 §5A-36.3.4 Table 5A-36.3).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum SensorStatusBit {
-    /// Bit `0` (`0x01`): sensor reading exceeds the high alarm trip point.
-    HighAlarm = 0x01,
-    /// Bit `1` (`0x02`): sensor reading falls below the low alarm trip point.
-    LowAlarm = 0x02,
-    /// Bit `2` (`0x04`): sensor reading exceeds the high warning trip point.
-    HighWarning = 0x04,
-    /// Bit `3` (`0x08`): sensor reading falls below the low warning trip point.
-    LowWarning = 0x08,
+impl SensorAttr {
+    /// Returns the raw CIP attribute identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+impl From<SensorAttr> for u16 {
+    fn from(attr: SensorAttr) -> Self {
+        attr.as_u16()
+    }
+}
+
+define_u8_bitflags! {
+    /// S-Analog Sensor (`0x31/<inst>/7`) Status bitflags (CIP Vol. 1 §5A-36.3.4 Table 5A-36.3).
+    pub struct SensorStatus {
+        /// Bit `0` (`0x01`): sensor reading exceeds the high alarm trip point.
+        const HIGH_ALARM = 0x01;
+        /// Bit `1` (`0x02`): sensor reading falls below the low alarm trip point.
+        const LOW_ALARM = 0x02;
+        /// Bit `2` (`0x04`): sensor reading exceeds the high warning trip point.
+        const HIGH_WARNING = 0x04;
+        /// Bit `3` (`0x08`): sensor reading falls below the low warning trip point.
+        const LOW_WARNING = 0x08;
+    }
 }
 
 /// S-Analog Sensor (`0x31/<inst>/25`) Safe State values (CIP Vol. 1 §5A-36.3.6 Table 5A-36.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SensorSafeState {
     /// Report zero (`0`) while in safe state.
+    #[default]
     Zero = 0,
     /// Report full scale (`1`) while in safe state.
     FullScale = 1,
@@ -316,17 +552,87 @@ pub enum SensorSafeState {
     ContinueSensing = 4,
 }
 
+impl SensorSafeState {
+    /// Returns the raw `USINT` safe state value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw `USINT` safe state value (`0..=4`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Zero),
+            1 => Some(Self::FullScale),
+            2 => Some(Self::HoldLastValue),
+            3 => Some(Self::UseSafeValue),
+            4 => Some(Self::ContinueSensing),
+            _ => None,
+        }
+    }
+}
+
+impl From<SensorSafeState> for u8 {
+    fn from(state: SensorSafeState) -> Self {
+        state.as_u8()
+    }
+}
+
+impl TryFrom<u8> for SensorSafeState {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::InvalidAttributeValue)
+    }
+}
+
 /// S-Analog Sensor (`0x31/<inst>/99`) Subclass values (CIP Vol. 1 §5A-36.2 Table 5A-36.2).
+#[non_exhaustive]
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SensorSubclass {
     /// No sensor subclass extensions (`0`).
+    #[default]
     None = 0,
     /// Flow Diagnostics subclass (`1`), adding flow totalizer and flow hours attributes.
     FlowDiagnostics = 1,
 }
 
+impl SensorSubclass {
+    /// Returns the raw `UINT` subclass code.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Decodes a raw `UINT` subclass code.
+    #[must_use]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::FlowDiagnostics),
+            _ => None,
+        }
+    }
+}
+
+impl From<SensorSubclass> for u16 {
+    fn from(subclass: SensorSubclass) -> Self {
+        subclass.as_u16()
+    }
+}
+
+impl TryFrom<u16> for SensorSubclass {
+    type Error = CipError;
+
+    fn try_from(raw: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(raw).ok_or(CipError::InvalidAttributeValue)
+    }
+}
+
 /// S-Analog Actuator (`0x32`) standard instance attribute IDs (CIP Vol. 1 §5A-37.2 Table 5A-37.2).
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActuatorAttr {
@@ -378,41 +684,40 @@ pub enum ActuatorAttr {
     Subclass = 99,
 }
 
-/// S-Analog Actuator (`0x32/<inst>/7`) Status bitmasks (CIP Vol. 1 §5A-37.2.2.3 Table 5A-37.3).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ActuatorStatusBit {
-    /// Bit `0` (`0x01`): actuator value exceeds the high alarm trip point.
-    HighAlarm = 0x01,
-    /// Bit `1` (`0x02`): actuator value falls below the low alarm trip point.
-    LowAlarm = 0x02,
-    /// Bit `2` (`0x04`): actuator value exceeds the high warning trip point.
-    HighWarning = 0x04,
-    /// Bit `3` (`0x08`): actuator value falls below the low warning trip point.
-    LowWarning = 0x08,
+impl ActuatorAttr {
+    /// Returns the raw CIP attribute identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
 }
 
-/// S-Analog Actuator (`0x32/<inst>/5`) Override values (CIP Vol. 1 §5A-37.2.2.6 Table 5A-37.4).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ActuatorOverride {
-    /// Normal closed-loop controller operation (`0`).
-    Normal = 0,
-    /// Force actuator to zero / valve closed (`1`).
-    Zero = 1,
-    /// Force actuator to maximum / valve fully open (`2`).
-    Maximum = 2,
-    /// Hold the current actuator position (`3`).
-    Hold = 3,
-    /// Drive actuator according to the configured `Safe_State` (`4`).
-    SafeState = 4,
+impl From<ActuatorAttr> for u16 {
+    fn from(attr: ActuatorAttr) -> Self {
+        attr.as_u16()
+    }
+}
+
+define_u8_bitflags! {
+    /// S-Analog Actuator (`0x32/<inst>/7`) Status bitflags (CIP Vol. 1 §5A-37.2.2.3 Table 5A-37.3).
+    pub struct ActuatorStatus {
+        /// Bit `0` (`0x01`): actuator value exceeds the high alarm trip point.
+        const HIGH_ALARM = 0x01;
+        /// Bit `1` (`0x02`): actuator value falls below the low alarm trip point.
+        const LOW_ALARM = 0x02;
+        /// Bit `2` (`0x04`): actuator value exceeds the high warning trip point.
+        const HIGH_WARNING = 0x04;
+        /// Bit `3` (`0x08`): actuator value falls below the low warning trip point.
+        const LOW_WARNING = 0x08;
+    }
 }
 
 /// S-Analog Actuator (`0x32/<inst>/21`) Safe State values (CIP Vol. 1 §5A-37.2.2.7 Table 5A-37.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ActuatorSafeState {
     /// Drive actuator to zero / valve closed (`0`).
+    #[default]
     Zero = 0,
     /// Drive actuator to maximum / valve fully open (`1`).
     Maximum = 1,
@@ -422,7 +727,42 @@ pub enum ActuatorSafeState {
     UseSafeValue = 3,
 }
 
+impl ActuatorSafeState {
+    /// Returns the raw `USINT` safe state value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw `USINT` safe state value (`0..=3`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Zero),
+            1 => Some(Self::Maximum),
+            2 => Some(Self::HoldLastValue),
+            3 => Some(Self::UseSafeValue),
+            _ => None,
+        }
+    }
+}
+
+impl From<ActuatorSafeState> for u8 {
+    fn from(state: ActuatorSafeState) -> Self {
+        state.as_u8()
+    }
+}
+
+impl TryFrom<u8> for ActuatorSafeState {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::InvalidAttributeValue)
+    }
+}
+
 /// S-Single-Stage Controller (`0x33`) standard instance attribute IDs (CIP Vol. 1 §5A-38.2 Table 5A-38.2).
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ControllerAttr {
@@ -468,21 +808,36 @@ pub enum ControllerAttr {
     Subclass = 99,
 }
 
-/// S-Single-Stage Controller (`0x33/<inst>/10`) Status bitmasks (CIP Vol. 1 §5A-38.3.4 Table 5A-38.3).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ControllerStatusBit {
-    /// Bit `0` (`0x01`): setpoint-tracking alarm exception is active.
-    AlarmException = 0x01,
-    /// Bit `1` (`0x02`): setpoint-tracking warning exception is active.
-    WarningException = 0x02,
+impl ControllerAttr {
+    /// Returns the raw CIP attribute identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+impl From<ControllerAttr> for u16 {
+    fn from(attr: ControllerAttr) -> Self {
+        attr.as_u16()
+    }
+}
+
+define_u8_bitflags! {
+    /// S-Single-Stage Controller (`0x33/<inst>/10`) Status bitflags (CIP Vol. 1 §5A-38.3.4 Table 5A-38.3).
+    pub struct ControllerStatus {
+        /// Bit `0` (`0x01`): setpoint-tracking alarm exception is active.
+        const ALARM_EXCEPTION = 0x01;
+        /// Bit `1` (`0x02`): setpoint-tracking warning exception is active.
+        const WARNING_EXCEPTION = 0x02;
+    }
 }
 
 /// S-Single-Stage Controller (`0x33/<inst>/5`) Control Mode values (CIP Vol. 1 §5A-38.3.5 Table 5A-38.4).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ControllerControlMode {
     /// Normal closed-loop control tracking `Setpoint` (`0`).
+    #[default]
     Normal = 0,
     /// Force controller output to zero (`1`).
     Zero = 1,
@@ -494,11 +849,47 @@ pub enum ControllerControlMode {
     SafeState = 4,
 }
 
+impl ControllerControlMode {
+    /// Returns the raw `USINT` control mode value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw `USINT` control mode value (`0..=4`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Zero),
+            2 => Some(Self::Full),
+            3 => Some(Self::Hold),
+            4 => Some(Self::SafeState),
+            _ => None,
+        }
+    }
+}
+
+impl From<ControllerControlMode> for u8 {
+    fn from(mode: ControllerControlMode) -> Self {
+        mode.as_u8()
+    }
+}
+
+impl TryFrom<u8> for ControllerControlMode {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::InvalidAttributeValue)
+    }
+}
+
 /// S-Single-Stage Controller (`0x33/<inst>/17`) Safe State values (CIP Vol. 1 §5A-38.3.6 Table 5A-38.5).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ControllerSafeState {
     /// Drive controller target to zero (`0`).
+    #[default]
     Zero = 0,
     /// Drive controller target to full scale (`1`).
     FullScale = 1,
@@ -508,7 +899,42 @@ pub enum ControllerSafeState {
     UseSafeValue = 3,
 }
 
+impl ControllerSafeState {
+    /// Returns the raw `USINT` safe state value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a raw `USINT` safe state value (`0..=3`).
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Zero),
+            1 => Some(Self::FullScale),
+            2 => Some(Self::HoldLastValue),
+            3 => Some(Self::UseSafeValue),
+            _ => None,
+        }
+    }
+}
+
+impl From<ControllerSafeState> for u8 {
+    fn from(state: ControllerSafeState) -> Self {
+        state.as_u8()
+    }
+}
+
+impl TryFrom<u8> for ControllerSafeState {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::InvalidAttributeValue)
+    }
+}
+
 /// S-Gas Calibration (`0x34`) class-level service codes (CIP Vol. 1 §5A-39.5 Table 5A-39.4).
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GasCalService {
@@ -516,7 +942,22 @@ pub enum GasCalService {
     GetAllInstances = 0x4B,
 }
 
+impl GasCalService {
+    /// Returns the raw CIP service code.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+impl From<GasCalService> for u8 {
+    fn from(svc: GasCalService) -> Self {
+        svc.as_u8()
+    }
+}
+
 /// S-Gas Calibration (`0x34`) standard instance attribute IDs (CIP Vol. 1 §5A-39.2 Table 5A-39.2 & §5A-39.7.1).
+#[non_exhaustive]
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GasCalAttr {
@@ -548,14 +989,62 @@ pub enum GasCalAttr {
     Subclass = 99,
 }
 
+impl GasCalAttr {
+    /// Returns the raw CIP attribute identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+impl From<GasCalAttr> for u16 {
+    fn from(attr: GasCalAttr) -> Self {
+        attr.as_u16()
+    }
+}
+
 /// S-Gas Calibration (`0x34/<inst>/99`) Subclass values (CIP Vol. 1 §5A-39.2 Table 5A-39.2).
+#[non_exhaustive]
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum GasCalSubclass {
     /// No gas calibration subclass extensions (`0`).
+    #[default]
     None = 0,
     /// Standard Temperature and Pressure subclass (`1`), enabling attributes `95` and `96`.
     StdTp = 1,
+}
+
+impl GasCalSubclass {
+    /// Returns the raw `UINT` subclass code.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Decodes a raw `UINT` subclass code.
+    #[must_use]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::StdTp),
+            _ => None,
+        }
+    }
+}
+
+impl From<GasCalSubclass> for u16 {
+    fn from(subclass: GasCalSubclass) -> Self {
+        subclass.as_u16()
+    }
+}
+
+impl TryFrom<u16> for GasCalSubclass {
+    type Error = CipError;
+
+    fn try_from(raw: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(raw).ok_or(CipError::InvalidAttributeValue)
+    }
 }
 
 /// Encoded byte length of `0x34/<inst>/6` (`Full_Scale`, `REAL` + `ENGUNIT`).
@@ -564,6 +1053,7 @@ pub const SEMI_GAS_CAL_FULL_SCALE_BYTES: usize = 6;
 pub const SEMI_GAS_CAL_LIST_ENTRY_BYTES: usize = 6;
 
 /// Standard CIP Engineering Unit high-byte (MSB) groups used by S-series objects (CIP Vol. 1 Appendix D §D-1.2).
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum EngineeringUnitGroup {
@@ -583,21 +1073,52 @@ pub enum EngineeringUnitGroup {
     Voltage = 0x2D,
 }
 
+impl EngineeringUnitGroup {
+    /// Returns the raw CIP engineering unit group MSB byte.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes the high byte of a CIP `ENGUNIT` code into a known group.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0x10 => Some(Self::General),
+            0x11 => Some(Self::Time),
+            0x12 => Some(Self::Temperature),
+            0x13 => Some(Self::Pressure),
+            0x14 => Some(Self::Flow),
+            0x1C => Some(Self::Current),
+            0x2D => Some(Self::Voltage),
+            _ => None,
+        }
+    }
+}
+
+impl From<EngineeringUnitGroup> for u8 {
+    fn from(group: EngineeringUnitGroup) -> Self {
+        group.as_u8()
+    }
+}
+
+impl TryFrom<u8> for EngineeringUnitGroup {
+    type Error = CipError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(CipError::InvalidAttributeValue)
+    }
+}
+
 /// Number of S-Analog Sensor (`0x31`) instances for MFC (`1`, CIP Vol. 1 §6-29).
-///
-/// cbindgen:ignore
 pub const MFC_SENSOR_INSTANCES: u16 = 1;
 /// Number of S-Analog Sensor (`0x31`) instances for EMFC (`3`, CIP Vol. 1 §6-39).
-///
-/// cbindgen:ignore
 pub const EMFC_SENSOR_INSTANCES: u16 = 3;
 
 pub mod sensor_instance {
     //! S-Analog Sensor (`0x31`) instance IDs (CIP Vol. 1 §6-29, §6-39).
     //!
     //! Canonical 1-based S-Analog Sensor (`0x31`) instance numbers for MFC and EMFC channels.
-    //!
-    //! cbindgen:ignore
 
     /// Mass-flow sensor instance (`1`, mandatory on MFC and EMFC).
     pub const MASSFLOW: u16 = 1;
@@ -611,60 +1132,54 @@ pub mod class_id {
     //! CIP Semiconductor object class IDs (CIP Vol. 1 §5A-35..§5A-39).
     //!
     //! Raw `u16` class IDs corresponding to [`SemiClassId`].
-    //!
-    //! cbindgen:ignore
 
     use super::SemiClassId;
 
     /// S-Device Supervisor class ID (`0x30`).
-    pub const SUPERVISOR: u16 = SemiClassId::Supervisor as u16;
+    pub const SUPERVISOR: u16 = SemiClassId::Supervisor.as_u16();
     /// S-Analog Sensor class ID (`0x31`).
-    pub const SENSOR: u16 = SemiClassId::Sensor as u16;
+    pub const SENSOR: u16 = SemiClassId::Sensor.as_u16();
     /// S-Analog Actuator class ID (`0x32`).
-    pub const ACTUATOR: u16 = SemiClassId::Actuator as u16;
+    pub const ACTUATOR: u16 = SemiClassId::Actuator.as_u16();
     /// S-Single-Stage Controller class ID (`0x33`).
-    pub const CONTROLLER: u16 = SemiClassId::Controller as u16;
+    pub const CONTROLLER: u16 = SemiClassId::Controller.as_u16();
     /// S-Gas Calibration class ID (`0x34`).
-    pub const GAS_CALIBRATION: u16 = SemiClassId::GasCalibration as u16;
+    pub const GAS_CALIBRATION: u16 = SemiClassId::GasCalibration.as_u16();
 }
 
 pub mod s_service {
     //! S-series explicit service codes.
     //!
     //! Raw `u8` explicit service codes for S-series classes `0x30`, `0x31`, and `0x34`.
-    //!
-    //! cbindgen:ignore
 
     use super::{GasCalService, SensorService, SupervisorService};
 
     /// S-Device Supervisor `Reset` service (`0x05`).
-    pub const SUPERVISOR_RESET: u8 = SupervisorService::Reset as u8;
+    pub const SUPERVISOR_RESET: u8 = SupervisorService::Reset.as_u8();
     /// S-Device Supervisor `Start` service (`0x06`).
-    pub const SUPERVISOR_START: u8 = SupervisorService::Start as u8;
+    pub const SUPERVISOR_START: u8 = SupervisorService::Start.as_u8();
     /// S-Device Supervisor `Stop` service (`0x07`).
-    pub const SUPERVISOR_STOP: u8 = SupervisorService::Stop as u8;
+    pub const SUPERVISOR_STOP: u8 = SupervisorService::Stop.as_u8();
     /// S-Device Supervisor `Abort` service (`0x4B`).
-    pub const SUPERVISOR_ABORT: u8 = SupervisorService::Abort as u8;
+    pub const SUPERVISOR_ABORT: u8 = SupervisorService::Abort.as_u8();
     /// S-Device Supervisor `Recover` service (`0x4C`).
-    pub const SUPERVISOR_RECOVER: u8 = SupervisorService::Recover as u8;
+    pub const SUPERVISOR_RECOVER: u8 = SupervisorService::Recover.as_u8();
     /// S-Device Supervisor `Perform_Diagnostics` service (`0x4E`).
-    pub const SUPERVISOR_PERFORM_DIAGNOSTICS: u8 = SupervisorService::PerformDiagnostics as u8;
+    pub const SUPERVISOR_PERFORM_DIAGNOSTICS: u8 = SupervisorService::PerformDiagnostics.as_u8();
 
     /// S-Analog Sensor `Zero_Adjust` service (`0x4B`).
-    pub const SENSOR_ZERO_ADJUST: u8 = SensorService::ZeroAdjust as u8;
+    pub const SENSOR_ZERO_ADJUST: u8 = SensorService::ZeroAdjust.as_u8();
     /// S-Analog Sensor `Gain_Adjust` service (`0x4C`).
-    pub const SENSOR_GAIN_ADJUST: u8 = SensorService::GainAdjust as u8;
+    pub const SENSOR_GAIN_ADJUST: u8 = SensorService::GainAdjust.as_u8();
 
     /// S-Gas Calibration class `Get_All_Instances` service (`0x4B`).
-    pub const GAS_CAL_GET_ALL_INSTANCES: u8 = GasCalService::GetAllInstances as u8;
+    pub const GAS_CAL_GET_ALL_INSTANCES: u8 = GasCalService::GetAllInstances.as_u8();
 }
 
 pub mod attr {
     //! S-series object class revisions and attribute IDs (CIP Vol. 1 §5A-35..§5A-39).
     //!
     //! Class revision constants and per-class instance attribute ID submodules.
-    //!
-    //! cbindgen:ignore
 
     /// S-Device Supervisor (`0x30`) class revision (`2`).
     pub const SUPERVISOR_CLASS_REVISION: u16 = super::SEMI_SUP_CLASS_REVISION;
@@ -681,17 +1196,17 @@ pub mod attr {
         use super::super::SupervisorAttr;
 
         /// `Device_Status` attribute ID (`11`).
-        pub const DEVICE_STATUS: u16 = SupervisorAttr::DeviceStatus as u16;
+        pub const DEVICE_STATUS: u16 = SupervisorAttr::DeviceStatus.as_u16();
         /// `Exception_Status` attribute ID (`12`).
-        pub const EXCEPTION_STATUS: u16 = SupervisorAttr::ExceptionStatus as u16;
+        pub const EXCEPTION_STATUS: u16 = SupervisorAttr::ExceptionStatus.as_u16();
         /// `Exception_Detail_Alarm` attribute ID (`13`).
-        pub const EXCEPTION_DETAIL_ALARM: u16 = SupervisorAttr::ExceptionDetailAlarm as u16;
+        pub const EXCEPTION_DETAIL_ALARM: u16 = SupervisorAttr::ExceptionDetailAlarm.as_u16();
         /// `Exception_Detail_Warning` attribute ID (`14`).
-        pub const EXCEPTION_DETAIL_WARNING: u16 = SupervisorAttr::ExceptionDetailWarning as u16;
+        pub const EXCEPTION_DETAIL_WARNING: u16 = SupervisorAttr::ExceptionDetailWarning.as_u16();
         /// `Alarm_Enable` attribute ID (`15`).
-        pub const ALARM_ENABLE: u16 = SupervisorAttr::AlarmEnable as u16;
+        pub const ALARM_ENABLE: u16 = SupervisorAttr::AlarmEnable.as_u16();
         /// `Warning_Enable` attribute ID (`16`).
-        pub const WARNING_ENABLE: u16 = SupervisorAttr::WarningEnable as u16;
+        pub const WARNING_ENABLE: u16 = SupervisorAttr::WarningEnable.as_u16();
     }
 
     pub mod sensor {
@@ -700,19 +1215,25 @@ pub mod attr {
         use super::super::SensorAttr;
 
         /// `Data_Type` attribute ID (`3`).
-        pub const DATA_TYPE: u16 = SensorAttr::DataType as u16;
+        pub const DATA_TYPE: u16 = SensorAttr::DataType.as_u16();
         /// `Data_Units` attribute ID (`4`).
-        pub const DATA_UNITS: u16 = SensorAttr::DataUnits as u16;
+        pub const DATA_UNITS: u16 = SensorAttr::DataUnits.as_u16();
         /// `Reading_Valid` attribute ID (`5`).
-        pub const READING_VALID: u16 = SensorAttr::ReadingValid as u16;
+        pub const READING_VALID: u16 = SensorAttr::ReadingValid.as_u16();
         /// `Value` attribute ID (`6`).
-        pub const VALUE: u16 = SensorAttr::Value as u16;
+        pub const VALUE: u16 = SensorAttr::Value.as_u16();
         /// `Status` attribute ID (`7`).
-        pub const STATUS: u16 = SensorAttr::Status as u16;
+        pub const STATUS: u16 = SensorAttr::Status.as_u16();
+        /// `Alarm_Enable` attribute ID (`8`).
+        pub const ALARM_ENABLE: u16 = SensorAttr::AlarmEnable.as_u16();
+        /// `Warning_Enable` attribute ID (`9`).
+        pub const WARNING_ENABLE: u16 = SensorAttr::WarningEnable.as_u16();
+        /// `Safe_State` attribute ID (`25`).
+        pub const SAFE_STATE: u16 = SensorAttr::SafeState.as_u16();
         /// `Active_Gas_Calibration_Instance` attribute ID (`35`).
-        pub const ACTIVE_GAS_CAL_INSTANCE: u16 = SensorAttr::CalibrationInstance as u16;
+        pub const ACTIVE_GAS_CAL_INSTANCE: u16 = SensorAttr::CalibrationInstance.as_u16();
         /// `Subclass` attribute ID (`99`).
-        pub const SUBCLASS: u16 = SensorAttr::Subclass as u16;
+        pub const SUBCLASS: u16 = SensorAttr::Subclass.as_u16();
     }
 
     pub mod actuator {
@@ -721,21 +1242,21 @@ pub mod attr {
         use super::super::ActuatorAttr;
 
         /// `Data_Type` attribute ID (`3`).
-        pub const DATA_TYPE: u16 = ActuatorAttr::DataType as u16;
+        pub const DATA_TYPE: u16 = ActuatorAttr::DataType.as_u16();
         /// `Data_Units` attribute ID (`4`).
-        pub const DATA_UNITS: u16 = ActuatorAttr::DataUnits as u16;
+        pub const DATA_UNITS: u16 = ActuatorAttr::DataUnits.as_u16();
         /// `Override` attribute ID (`5`).
-        pub const OVERRIDE: u16 = ActuatorAttr::Override as u16;
+        pub const OVERRIDE: u16 = ActuatorAttr::Override.as_u16();
         /// `Value` attribute ID (`6`).
-        pub const VALUE: u16 = ActuatorAttr::Value as u16;
+        pub const VALUE: u16 = ActuatorAttr::Value.as_u16();
         /// `Status` attribute ID (`7`).
-        pub const STATUS: u16 = ActuatorAttr::Status as u16;
+        pub const STATUS: u16 = ActuatorAttr::Status.as_u16();
         /// `Alarm_Enable` attribute ID (`8`).
-        pub const ALARM_ENABLE: u16 = ActuatorAttr::AlarmEnable as u16;
+        pub const ALARM_ENABLE: u16 = ActuatorAttr::AlarmEnable.as_u16();
         /// `Warning_Enable` attribute ID (`9`).
-        pub const WARNING_ENABLE: u16 = ActuatorAttr::WarningEnable as u16;
+        pub const WARNING_ENABLE: u16 = ActuatorAttr::WarningEnable.as_u16();
         /// `Safe_State` attribute ID (`21`).
-        pub const SAFE_STATE: u16 = ActuatorAttr::SafeState as u16;
+        pub const SAFE_STATE: u16 = ActuatorAttr::SafeState.as_u16();
     }
 
     pub mod controller {
@@ -744,21 +1265,27 @@ pub mod attr {
         use super::super::ControllerAttr;
 
         /// `Data_Type` attribute ID (`3`).
-        pub const DATA_TYPE: u16 = ControllerAttr::DataType as u16;
+        pub const DATA_TYPE: u16 = ControllerAttr::DataType.as_u16();
         /// `Data_Units` attribute ID (`4`).
-        pub const DATA_UNITS: u16 = ControllerAttr::DataUnits as u16;
+        pub const DATA_UNITS: u16 = ControllerAttr::DataUnits.as_u16();
         /// `Control_Mode` attribute ID (`5`).
-        pub const CONTROL_MODE: u16 = ControllerAttr::ControlMode as u16;
+        pub const CONTROL_MODE: u16 = ControllerAttr::ControlMode.as_u16();
         /// `Setpoint` attribute ID (`6`).
-        pub const SETPOINT: u16 = ControllerAttr::Setpoint as u16;
+        pub const SETPOINT: u16 = ControllerAttr::Setpoint.as_u16();
         /// `Process_Variable` attribute ID (`7`).
-        pub const PROCESS_VARIABLE: u16 = ControllerAttr::ProcessVariable as u16;
+        pub const PROCESS_VARIABLE: u16 = ControllerAttr::ProcessVariable.as_u16();
         /// `Control_Variable_Data_Type` attribute ID (`8`).
-        pub const CV_DATA_TYPE: u16 = ControllerAttr::CvDataType as u16;
+        pub const CV_DATA_TYPE: u16 = ControllerAttr::CvDataType.as_u16();
         /// `Control_Variable` attribute ID (`9`).
-        pub const CONTROL_VARIABLE: u16 = ControllerAttr::ControlVariable as u16;
+        pub const CONTROL_VARIABLE: u16 = ControllerAttr::ControlVariable.as_u16();
         /// `Status` attribute ID (`10`).
-        pub const STATUS: u16 = ControllerAttr::Status as u16;
+        pub const STATUS: u16 = ControllerAttr::Status.as_u16();
+        /// `Alarm_Enable` attribute ID (`11`).
+        pub const ALARM_ENABLE: u16 = ControllerAttr::AlarmEnable.as_u16();
+        /// `Warning_Enable` attribute ID (`12`).
+        pub const WARNING_ENABLE: u16 = ControllerAttr::WarningEnable.as_u16();
+        /// `Safe_State` attribute ID (`17`).
+        pub const SAFE_STATE: u16 = ControllerAttr::SafeState.as_u16();
     }
 
     pub mod gas_calibration {
@@ -767,27 +1294,27 @@ pub mod attr {
         use super::super::GasCalAttr;
 
         /// `Gas_Standard_Number` attribute ID (`3`).
-        pub const GAS_STD_NUMBER: u16 = GasCalAttr::GasStdNumber as u16;
+        pub const GAS_STD_NUMBER: u16 = GasCalAttr::GasStdNumber.as_u16();
         /// `Valid_Sensor_Instance` attribute ID (`4`).
-        pub const VALID_SENSOR_INSTANCE: u16 = GasCalAttr::ValidSensorInstance as u16;
+        pub const VALID_SENSOR_INSTANCE: u16 = GasCalAttr::ValidSensorInstance.as_u16();
         /// `Gas_Symbol` attribute ID (`5`).
-        pub const GAS_SYMBOL: u16 = GasCalAttr::GasSymbol as u16;
+        pub const GAS_SYMBOL: u16 = GasCalAttr::GasSymbol.as_u16();
         /// `Full_Scale` attribute ID (`6`).
-        pub const FULL_SCALE: u16 = GasCalAttr::FullScale as u16;
+        pub const FULL_SCALE: u16 = GasCalAttr::FullScale.as_u16();
         /// `Additional_Scaler` attribute ID (`7`).
-        pub const ADDITIONAL_SCALER: u16 = GasCalAttr::AdditionalScaler as u16;
+        pub const ADDITIONAL_SCALER: u16 = GasCalAttr::AdditionalScaler.as_u16();
         /// `Calibration_Date` attribute ID (`8`).
-        pub const CALIBRATION_DATE: u16 = GasCalAttr::CalibrationDate as u16;
+        pub const CALIBRATION_DATE: u16 = GasCalAttr::CalibrationDate.as_u16();
         /// `Calibration_Gas_Number` attribute ID (`9`).
-        pub const CALIBRATION_GAS_NUMBER: u16 = GasCalAttr::CalibrationGasNumber as u16;
+        pub const CALIBRATION_GAS_NUMBER: u16 = GasCalAttr::CalibrationGasNumber.as_u16();
         /// `Gas_Correction_Factor` attribute ID (`10`).
-        pub const GAS_CORRECTION_FACTOR: u16 = GasCalAttr::GasCorrectionFactor as u16;
+        pub const GAS_CORRECTION_FACTOR: u16 = GasCalAttr::GasCorrectionFactor.as_u16();
         /// `Calibration_Pressure` attribute ID (`95`).
-        pub const CALIBRATION_PRESSURE: u16 = GasCalAttr::CalibrationPressure as u16;
+        pub const CALIBRATION_PRESSURE: u16 = GasCalAttr::CalibrationPressure.as_u16();
         /// `Calibration_Temperature` attribute ID (`96`).
-        pub const CALIBRATION_TEMPERATURE: u16 = GasCalAttr::CalibrationTemperature as u16;
+        pub const CALIBRATION_TEMPERATURE: u16 = GasCalAttr::CalibrationTemperature.as_u16();
         /// `Subclass` attribute ID (`99`).
-        pub const SUBCLASS: u16 = GasCalAttr::Subclass as u16;
+        pub const SUBCLASS: u16 = GasCalAttr::Subclass.as_u16();
     }
 }
 
@@ -795,8 +1322,6 @@ pub mod assembly {
     //! Semiconductor Flow Controller Assembly (`0x04`) instance IDs & sizes (CIP Vol. 1 §6-29, §6-39).
     //!
     //! Standard MFC/EMFC Assembly (`0x04`) instance numbers and fixed payload lengths in bytes.
-    //!
-    //! cbindgen:ignore
 
     /// Input Assembly `2`: `INT` Exception Status + Flow (`3` bytes).
     pub const INPUT_2: u16 = 2;
@@ -819,71 +1344,139 @@ pub mod assembly {
     /// Output Assembly `20`: `REAL` Valve Override + Setpoint (`5` bytes).
     pub const OUTPUT_20: u16 = 20;
 
-    /// Byte width of Input Assembly `1`: `INT` Flow (`2` bytes).
-    pub const SIZE_INPUT_1: usize = 2;
-    /// Byte width of Input Assembly `2`: `INT` Status + Flow (`3` bytes).
-    pub const SIZE_INPUT_2: usize = 3;
-    /// Byte width of Input Assembly `3`: `INT` Status + Flow + Valve (`5` bytes).
-    pub const SIZE_INPUT_3: usize = 5;
-    /// Byte width of Input Assembly `4`: `INT` Status + Flow + Setpoint (`5` bytes).
-    pub const SIZE_INPUT_4: usize = 5;
-    /// Byte width of Input Assembly `5`: `INT` Status + Flow + Setpoint + Valve (`7` bytes).
-    pub const SIZE_INPUT_5: usize = 7;
-    /// Byte width of Input Assembly `6`: `INT` Extended (`8` bytes).
-    pub const SIZE_INPUT_6: usize = 8;
-    /// Byte width of Output Assembly `7`: `INT` Setpoint (`2` bytes).
-    pub const SIZE_OUTPUT_7: usize = 2;
-    /// Byte width of Output Assembly `8`: `INT` Override + Setpoint (`3` bytes).
-    pub const SIZE_OUTPUT_8: usize = 3;
-    /// Byte width of Input Assembly `9`: Exception Status (`1` byte).
-    pub const SIZE_INPUT_9: usize = 1;
-    /// Byte width of MFC Input Assembly `10`: Exception Status + Alarm Detail (`8` bytes).
-    pub const SIZE_INPUT_10: usize = 8;
-    /// Byte width of MFC Input Assembly `11`: Exception Status + Warning Detail (`8` bytes).
-    pub const SIZE_INPUT_11: usize = 8;
-    /// Byte width of MFC Input Assembly `12`: Exception Status + Alarm & Warning Details (`15` bytes).
-    pub const SIZE_INPUT_12: usize = 15;
-    /// Byte width of Input Assembly `13`: `REAL` Flow (`4` bytes).
-    pub const SIZE_INPUT_13: usize = 4;
-    /// Byte width of Input Assembly `14`: `REAL` Status + Flow (`5` bytes).
-    pub const SIZE_INPUT_14: usize = 5;
-    /// Byte width of Input Assembly `15`: `REAL` Status + Flow + Valve (`9` bytes).
-    pub const SIZE_INPUT_15: usize = 9;
-    /// Byte width of Input Assembly `16`: `REAL` Status + Flow + Setpoint (`9` bytes).
-    pub const SIZE_INPUT_16: usize = 9;
-    /// Byte width of Input Assembly `17`: `REAL` Status + Flow + Setpoint + Valve (`13` bytes).
-    pub const SIZE_INPUT_17: usize = 13;
-    /// Byte width of Input Assembly `18`: `REAL` Extended (`14` bytes).
-    pub const SIZE_INPUT_18: usize = 14;
-    /// Byte width of Output Assembly `19`: `REAL` Setpoint (`4` bytes).
-    pub const SIZE_OUTPUT_19: usize = 4;
-    /// Byte width of Output Assembly `20`: `REAL` Override + Setpoint (`5` bytes).
-    pub const SIZE_OUTPUT_20: usize = 5;
-    /// Byte width of EMFC Input Assembly `21`: `INT` Status, Flow, Pressure, Temperature (`7` bytes).
-    pub const SIZE_INPUT_21: usize = 7;
-    /// Byte width of EMFC Input Assembly `22`: `INT` Status, Flow, Valve, Pressure, Temperature (`9` bytes).
-    pub const SIZE_INPUT_22: usize = 9;
-    /// Byte width of EMFC Input Assembly `23`: `REAL` Status, Flow, Pressure, Temperature (`13` bytes).
-    pub const SIZE_INPUT_23: usize = 13;
-    /// Byte width of EMFC Input Assembly `24`: `REAL` Status, Flow, Valve, Pressure, Temperature (`17` bytes).
-    pub const SIZE_INPUT_24: usize = 17;
-    /// Byte width of EMFC Input Assembly `25`: Exception Status + Alarm & Warning Details (`17` bytes).
-    pub const SIZE_INPUT_25: usize = 17;
+    pub(crate) const LEN_INPUT_1: u8 = 2;
+    pub(crate) const LEN_INPUT_2: u8 = 3;
+    pub(crate) const LEN_INPUT_3: u8 = 5;
+    pub(crate) const LEN_INPUT_4: u8 = 5;
+    pub(crate) const LEN_INPUT_5: u8 = 7;
+    pub(crate) const LEN_INPUT_6: u8 = 8;
+    pub(crate) const LEN_OUTPUT_7: u8 = 2;
+    pub(crate) const LEN_OUTPUT_8: u8 = 3;
+    pub(crate) const LEN_INPUT_9: u8 = 1;
+    pub(crate) const LEN_INPUT_10: u8 = 8;
+    pub(crate) const LEN_INPUT_11: u8 = 8;
+    pub(crate) const LEN_INPUT_12: u8 = 15;
+    pub(crate) const LEN_INPUT_13: u8 = 4;
+    pub(crate) const LEN_INPUT_14: u8 = 5;
+    pub(crate) const LEN_INPUT_15: u8 = 9;
+    pub(crate) const LEN_INPUT_16: u8 = 9;
+    pub(crate) const LEN_INPUT_17: u8 = 13;
+    pub(crate) const LEN_INPUT_18: u8 = 14;
+    pub(crate) const LEN_OUTPUT_19: u8 = 4;
+    pub(crate) const LEN_OUTPUT_20: u8 = 5;
+    pub(crate) const LEN_INPUT_21: u8 = 7;
+    pub(crate) const LEN_INPUT_22: u8 = 9;
+    pub(crate) const LEN_INPUT_23: u8 = 13;
+    pub(crate) const LEN_INPUT_24: u8 = 17;
+    pub(crate) const LEN_INPUT_25: u8 = 17;
 
-    /// Byte width of default Poll input Assembly `2` as `u8`.
-    pub const SIZE_INPUT_2_U8: u8 = 3;
-    /// Byte width of default Poll output Assembly `7` as `u8`.
-    pub const SIZE_OUTPUT_7_U8: u8 = 2;
+    /// Byte width of Input Assembly `1`: `INT` Flow (`2` bytes).
+    pub const SIZE_INPUT_1: usize = LEN_INPUT_1 as usize;
+    /// Byte width of Input Assembly `2`: `INT` Status + Flow (`3` bytes).
+    pub const SIZE_INPUT_2: usize = LEN_INPUT_2 as usize;
+    /// Byte width of Input Assembly `3`: `INT` Status + Flow + Valve (`5` bytes).
+    pub const SIZE_INPUT_3: usize = LEN_INPUT_3 as usize;
+    /// Byte width of Input Assembly `4`: `INT` Status + Flow + Setpoint (`5` bytes).
+    pub const SIZE_INPUT_4: usize = LEN_INPUT_4 as usize;
+    /// Byte width of Input Assembly `5`: `INT` Status + Flow + Setpoint + Valve (`7` bytes).
+    pub const SIZE_INPUT_5: usize = LEN_INPUT_5 as usize;
+    /// Byte width of Input Assembly `6`: `INT` Extended (`8` bytes).
+    pub const SIZE_INPUT_6: usize = LEN_INPUT_6 as usize;
+    /// Byte width of Output Assembly `7`: `INT` Setpoint (`2` bytes).
+    pub const SIZE_OUTPUT_7: usize = LEN_OUTPUT_7 as usize;
+    /// Byte width of Output Assembly `8`: `INT` Override + Setpoint (`3` bytes).
+    pub const SIZE_OUTPUT_8: usize = LEN_OUTPUT_8 as usize;
+    /// Byte width of Input Assembly `9`: Exception Status (`1` byte).
+    pub const SIZE_INPUT_9: usize = LEN_INPUT_9 as usize;
+    /// Byte width of MFC Input Assembly `10`: Exception Status + Alarm Detail (`8` bytes).
+    pub const SIZE_INPUT_10: usize = LEN_INPUT_10 as usize;
+    /// Byte width of MFC Input Assembly `11`: Exception Status + Warning Detail (`8` bytes).
+    pub const SIZE_INPUT_11: usize = LEN_INPUT_11 as usize;
+    /// Byte width of MFC Input Assembly `12`: Exception Status + Alarm & Warning Details (`15` bytes).
+    pub const SIZE_INPUT_12: usize = LEN_INPUT_12 as usize;
+    /// Byte width of Input Assembly `13`: `REAL` Flow (`4` bytes).
+    pub const SIZE_INPUT_13: usize = LEN_INPUT_13 as usize;
+    /// Byte width of Input Assembly `14`: `REAL` Status + Flow (`5` bytes).
+    pub const SIZE_INPUT_14: usize = LEN_INPUT_14 as usize;
+    /// Byte width of Input Assembly `15`: `REAL` Status + Flow + Valve (`9` bytes).
+    pub const SIZE_INPUT_15: usize = LEN_INPUT_15 as usize;
+    /// Byte width of Input Assembly `16`: `REAL` Status + Flow + Setpoint (`9` bytes).
+    pub const SIZE_INPUT_16: usize = LEN_INPUT_16 as usize;
+    /// Byte width of Input Assembly `17`: `REAL` Status + Flow + Setpoint + Valve (`13` bytes).
+    pub const SIZE_INPUT_17: usize = LEN_INPUT_17 as usize;
+    /// Byte width of Input Assembly `18`: `REAL` Extended (`14` bytes).
+    pub const SIZE_INPUT_18: usize = LEN_INPUT_18 as usize;
+    /// Byte width of Output Assembly `19`: `REAL` Setpoint (`4` bytes).
+    pub const SIZE_OUTPUT_19: usize = LEN_OUTPUT_19 as usize;
+    /// Byte width of Output Assembly `20`: `REAL` Override + Setpoint (`5` bytes).
+    pub const SIZE_OUTPUT_20: usize = LEN_OUTPUT_20 as usize;
+    /// Byte width of EMFC Input Assembly `21`: `INT` Status, Flow, Pressure, Temperature (`7` bytes).
+    pub const SIZE_INPUT_21: usize = LEN_INPUT_21 as usize;
+    /// Byte width of EMFC Input Assembly `22`: `INT` Status, Flow, Valve, Pressure, Temperature (`9` bytes).
+    pub const SIZE_INPUT_22: usize = LEN_INPUT_22 as usize;
+    /// Byte width of EMFC Input Assembly `23`: `REAL` Status, Flow, Pressure, Temperature (`13` bytes).
+    pub const SIZE_INPUT_23: usize = LEN_INPUT_23 as usize;
+    /// Byte width of EMFC Input Assembly `24`: `REAL` Status, Flow, Valve, Pressure, Temperature (`17` bytes).
+    pub const SIZE_INPUT_24: usize = LEN_INPUT_24 as usize;
+    /// Byte width of EMFC Input Assembly `25`: Exception Status + Alarm & Warning Details (`17` bytes).
+    pub const SIZE_INPUT_25: usize = LEN_INPUT_25 as usize;
+
+    /// Byte width of default Poll input Assembly `2` as `u16`.
+    pub const SIZE_INPUT_2_U16: u16 = LEN_INPUT_2 as u16;
+    /// Byte width of default Poll output Assembly `7` as `u16`.
+    pub const SIZE_OUTPUT_7_U16: u16 = LEN_OUTPUT_7 as u16;
+
+    /// Returns the canonical byte width of any standard MFC/EMFC Assembly (`1..=25`) as `u8`.
+    ///
+    /// References CIP Vol. 1 Ed. 3.37 §6-29 Table 6-29.7 and §6-39 Table 6-39.7.
+    #[must_use]
+    pub const fn standard_size_u8(instance: u16) -> Option<u8> {
+        match instance {
+            1 => Some(LEN_INPUT_1),
+            2 => Some(LEN_INPUT_2),
+            3 => Some(LEN_INPUT_3),
+            4 => Some(LEN_INPUT_4),
+            5 => Some(LEN_INPUT_5),
+            6 => Some(LEN_INPUT_6),
+            7 => Some(LEN_OUTPUT_7),
+            8 => Some(LEN_OUTPUT_8),
+            9 => Some(LEN_INPUT_9),
+            10 => Some(LEN_INPUT_10),
+            11 => Some(LEN_INPUT_11),
+            12 => Some(LEN_INPUT_12),
+            13 => Some(LEN_INPUT_13),
+            14 => Some(LEN_INPUT_14),
+            15 => Some(LEN_INPUT_15),
+            16 => Some(LEN_INPUT_16),
+            17 => Some(LEN_INPUT_17),
+            18 => Some(LEN_INPUT_18),
+            19 => Some(LEN_OUTPUT_19),
+            20 => Some(LEN_OUTPUT_20),
+            21 => Some(LEN_INPUT_21),
+            22 => Some(LEN_INPUT_22),
+            23 => Some(LEN_INPUT_23),
+            24 => Some(LEN_INPUT_24),
+            25 => Some(LEN_INPUT_25),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical byte width of any standard MFC/EMFC Assembly (`1..=25`).
+    #[must_use]
+    pub const fn standard_size(instance: u16) -> Option<usize> {
+        match standard_size_u8(instance) {
+            Some(len) => Some(len as usize),
+            None => None,
+        }
+    }
 }
 
 pub mod limits {
     //! Miscellaneous S-series protocol limits and defaults.
     //!
     //! Wire type codes, size limits, and validation bounds shared across S-series handlers.
-    //!
-    //! cbindgen:ignore
 
-    use super::{ActuatorSafeState, SEMI_DIAG_TEST_MFG_MIN};
+    use super::SEMI_DIAG_TEST_MFG_MIN;
 
     /// CIP elementary data type code for `INT` (`0xC3`, signed 16-bit integer).
     pub const DATA_TYPE_INT: u8 = 0xC3;
@@ -900,8 +1493,6 @@ pub mod limits {
     pub const DIAG_INVALID_ID_START: u8 = 1;
     /// Upper bound of disallowed `Perform_Diagnostics` (`0x4E`) test IDs (`128`, exclusive).
     pub const DIAG_INVALID_ID_END_EXCL: u8 = SEMI_DIAG_TEST_MFG_MIN;
-    /// Maximum valid `USINT` value (`3`) for S-Analog Actuator `Safe_State` (`0x32/1/21`).
-    pub const ACTUATOR_MAX_SAFE_ACTION: u8 = ActuatorSafeState::UseSafeValue as u8;
     /// Maximum encoded byte length (`8`) of an EMFC `Exception_Detail` record.
     pub const EXCEPTION_DETAIL_MAX_LEN: usize = 8;
 }

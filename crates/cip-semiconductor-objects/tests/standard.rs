@@ -1,15 +1,20 @@
-use cip_semiconductor_objects::standard::{
-    dispatch_standard, notify_io_closed, notify_io_data, notify_io_opened, standard_declares,
-};
+//! Integration tests for CIP Semiconductor S-Series (`0x30..=0x34`) objects and
+//! [`FlowControllerProfile`] numeric coherence.
+
 use cip_semiconductor_objects::{
-    DataType, DeviceCapabilities, ExceptionDetail, FlowControllerProfile, IntInputs, OutputUpdate,
-    ProfileKind, RealInputs, RealOutputUpdate, SemiconductorDevice, ShortText, StandardValue,
-    SupervisorCommand, SupervisorEvent, SupervisorState,
+    DataType, DeviceCapabilities, ExceptionDetail, ExceptionStatus, FlowControllerProfile,
+    GasCalibrationEntry, IntInputs, IntOutputCommand, RealInputs, RealOutputCommand,
+    SemiconductorDevice, ShortText, StandardValue, SupervisorCommand, SupervisorEvent,
+    SupervisorState,
 };
-use devicenet_core::{CipError, ObjectDictionary, ObjectPath, Request, ResetKind};
+use devicenet_core::{
+    CipError, ExplicitError, IoAssemblyPair, ObjectDictionary, ObjectPath, Request, ResetKind,
+    RoutedDictionary,
+};
 
 struct Plant {
-    caps: DeviceCapabilities,
+    is_emfc: bool,
+    real_enabled: bool,
     state: SupervisorState,
     commands: usize,
     writes: usize,
@@ -26,7 +31,8 @@ struct Plant {
 impl Plant {
     fn idle(caps: DeviceCapabilities) -> Self {
         Self {
-            caps,
+            is_emfc: caps.supports_gas_calibration(),
+            real_enabled: caps.supports_real(),
             state: SupervisorState::Idle,
             commands: 0,
             writes: 0,
@@ -43,43 +49,39 @@ impl Plant {
 }
 
 impl SemiconductorDevice for Plant {
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.caps
-    }
-
-    fn int_inputs(&self) -> IntInputs {
-        IntInputs {
-            status: 0x03,
+    fn int_inputs(&self) -> Result<IntInputs, CipError> {
+        Ok(IntInputs {
+            status: ExceptionStatus::from_bits(0x03),
             flow: 120,
             setpoint: self.int_sp,
             ..IntInputs::default()
-        }
+        })
     }
 
-    fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
-        if let Some(sp) = update.setpoint {
+    fn apply_int_outputs(&mut self, command: IntOutputCommand) -> Result<(), CipError> {
+        if let Some(sp) = command.setpoint() {
             self.int_sp = sp;
         }
         Ok(())
     }
 
     fn real_inputs(&self) -> Result<RealInputs, CipError> {
-        if !self.caps.supports_real() {
+        if !self.real_enabled {
             return Err(CipError::AttributeNotSupported);
         }
         Ok(RealInputs {
-            status: 0x05,
+            status: ExceptionStatus::from_bits(0x05),
             flow: 12.5,
             setpoint: self.real_sp,
             ..RealInputs::default()
         })
     }
 
-    fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
-        if !self.caps.supports_real() {
+    fn apply_real_outputs(&mut self, command: RealOutputCommand) -> Result<(), CipError> {
+        if !self.real_enabled {
             return Err(CipError::AttributeNotSupported);
         }
-        if let Some(sp) = update.setpoint {
+        if let Some(sp) = command.setpoint() {
             self.real_sp = sp;
         }
         Ok(())
@@ -89,13 +91,12 @@ impl SemiconductorDevice for Plant {
         Ok(self.state)
     }
 
-    fn supervisor_event(&mut self, event: SupervisorEvent) -> Result<(), CipError> {
+    fn supervisor_event(&mut self, event: SupervisorEvent) {
         match event {
             SupervisorEvent::IoDataReceived => self.state = SupervisorState::Executing,
             SupervisorEvent::IoClosed => self.state = SupervisorState::Idle,
             _ => {}
         }
-        Ok(())
     }
 
     fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
@@ -139,27 +140,37 @@ impl SemiconductorDevice for Plant {
         Ok(())
     }
 
+    fn visit_gas_calibrations(
+        &self,
+        visit: &mut dyn FnMut(GasCalibrationEntry),
+    ) -> Result<bool, CipError> {
+        if !self.is_emfc {
+            return Ok(false);
+        }
+        visit(GasCalibrationEntry {
+            instance: 1,
+            gas_standard_number: 13,
+            valid_sensor_instance: 1,
+        });
+        Ok(true)
+    }
+
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
         match (path.class, path.instance, path.attribute) {
-            (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::new(
-                if self.caps.supports_gas_calibration() {
-                    "EMFC"
-                } else {
-                    "MFC"
-                },
+            (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::try_new(
+                if self.is_emfc { "EMFC" } else { "MFC" },
             )?)),
-            (0x30, 1, Some(4)) => Ok(StandardValue::ShortString(ShortText::new("E54-0997")?)),
-            (0x30, 1, Some(5)) => Ok(StandardValue::ShortString(ShortText::new("Maker")?)),
+            (0x30, 1, Some(4)) => Ok(StandardValue::ShortString(ShortText::try_new("E54-0997")?)),
+            (0x30, 1, Some(5)) => Ok(StandardValue::ShortString(ShortText::try_new("Maker")?)),
             (0x30, 1, Some(13 | 14)) => Ok(StandardValue::ExceptionDetail(ExceptionDetail::emfc(
                 [2, 0],
                 [1, 0x10],
                 0,
             ))),
-            (0x31, 1, Some(3)) => Ok(StandardValue::Usint(self.nv_data_type.to_raw())),
+            (0x31, 1, Some(3)) => Ok(StandardValue::Usint(self.nv_data_type.as_u8())),
             (0x31, 1, Some(4)) => Ok(StandardValue::Uint(self.units)),
             (0x31, 1, Some(5)) => Ok(StandardValue::Bool(true)),
             (0x31, 1..=3, Some(35)) => Ok(StandardValue::Uint(self.selected)),
-            (0x34, 0, Some(0x4b)) => StandardValue::bytes(&[1, 0, 1, 0, 13, 0, 1, 0]),
             (0x34, 1, Some(3)) => Ok(StandardValue::Uint(13)),
             (0x34, 1, Some(4)) => Ok(StandardValue::Uint(1)),
             _ => Err(CipError::AttributeNotSupported),
@@ -173,7 +184,7 @@ impl SemiconductorDevice for Plant {
         }
         match (path.class, path.instance, path.attribute, value) {
             (0x31, 1, Some(3), StandardValue::Usint(raw)) => {
-                self.nv_data_type = DataType::from_raw(raw)?;
+                self.nv_data_type = DataType::try_from(raw)?;
             }
             (0x31, 1, Some(4), StandardValue::Uint(units)) => {
                 if !self.state.allows_output_write() || self.state != SupervisorState::Idle {
@@ -201,134 +212,100 @@ impl SemiconductorDevice for Plant {
     }
 }
 
-fn req(service: u8, class: u16, instance: u16, attribute: Option<u16>, data: &[u8]) -> Request<'_> {
-    Request {
-        service,
-        path: ObjectPath {
-            class,
-            instance,
-            attribute,
-        },
-        data,
-    }
-}
-
 #[test]
 fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
     // CIP Vol. 1 Ed. 3.37 §§5A-35.4–6, Tables 5A-35.10–12.
-    let mut plant = Plant::idle(DeviceCapabilities::mfc());
-    let sensors = ProfileKind::Mfc.sensors();
+    let caps = DeviceCapabilities::mfc();
+    let mut profile = FlowControllerProfile::<_, 1>::new(Plant::idle(caps), caps);
 
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x07, 0x30, 1, None, &[]), &mut [], sensors),
-        Err(CipError::AlreadyInRequestedMode)
+        profile.dispatch(Request::service(0x07, 0x30, 1, &[]), &mut []),
+        Err(ExplicitError::from(CipError::AlreadyInRequestedMode))
     );
 
-    plant.refuse = true;
+    profile.device_mut().refuse = true;
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
-        Err(CipError::DeviceStateConflict)
+        profile.dispatch(Request::service(0x06, 0x30, 1, &[]), &mut []),
+        Err(ExplicitError::from(CipError::DeviceStateConflict))
     );
-    assert_eq!(plant.state, SupervisorState::Idle);
+    assert_eq!(profile.device().state, SupervisorState::Idle);
 
-    plant.refuse = false;
+    profile.device_mut().refuse = false;
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
+        profile.dispatch(Request::service(0x06, 0x30, 1, &[]), &mut []),
         Ok(0)
     );
-    assert_eq!(plant.state, SupervisorState::Executing);
+    assert_eq!(profile.device().state, SupervisorState::Executing);
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
-        Err(CipError::AlreadyInRequestedMode)
+        profile.dispatch(Request::service(0x06, 0x30, 1, &[]), &mut []),
+        Err(ExplicitError::from(CipError::AlreadyInRequestedMode))
     );
 
-    // PerformDiagnostics (0x4E): IDs 1..=127 rejected with InvalidParameter (0x20),
-    // empty rejected with NotEnoughData, 0 and 128..=255 accepted.
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4e, 0x30, 1, None, &[1]), &mut [], sensors),
-        Err(CipError::InvalidParameter)
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[1]), &mut []),
+        Err(ExplicitError::from(CipError::InvalidParameter))
     );
     assert_eq!(
-        dispatch_standard(
-            &mut plant,
-            req(0x4e, 0x30, 1, None, &[127]),
-            &mut [],
-            sensors
-        ),
-        Err(CipError::InvalidParameter)
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[127]), &mut []),
+        Err(ExplicitError::from(CipError::InvalidParameter))
     );
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4e, 0x30, 1, None, &[]), &mut [], sensors),
-        Err(CipError::NotEnoughData)
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[]), &mut []),
+        Err(ExplicitError::from(CipError::NotEnoughData))
     );
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x4e, 0x30, 1, None, &[0]), &mut [], sensors),
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[0]), &mut []),
         Ok(0)
     );
-    assert_eq!(plant.last_diag, Some(0));
-    assert_eq!(plant.state, SupervisorState::Abort);
+    assert_eq!(profile.device().last_diag, Some(0));
+    assert_eq!(profile.device().state, SupervisorState::Abort);
 
     assert_eq!(
-        dispatch_standard(
-            &mut plant,
-            req(0x4e, 0x30, 1, None, &[128]),
-            &mut [],
-            sensors
-        ),
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[128]), &mut []),
         Ok(0)
     );
-    assert_eq!(plant.last_diag, Some(128));
+    assert_eq!(profile.device().last_diag, Some(128));
 
-    // Reset (0x05) then Recover
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x05, 0x30, 1, None, &[]), &mut [], sensors),
+        profile.dispatch(Request::service(0x05, 0x30, 1, &[]), &mut []),
         Ok(0)
     );
-    assert_eq!(plant.state, SupervisorState::SelfTesting);
+    assert_eq!(profile.device().state, SupervisorState::SelfTesting);
     assert_eq!(
-        dispatch_standard(&mut plant, req(0x06, 0x30, 1, None, &[]), &mut [], sensors),
-        Err(CipError::ObjectStateConflict)
+        profile.dispatch(Request::service(0x06, 0x30, 1, &[]), &mut []),
+        Err(ExplicitError::from(CipError::ObjectStateConflict))
     );
 
-    notify_io_opened(&mut plant);
-    notify_io_data(&mut plant);
-    assert_eq!(plant.state, SupervisorState::Executing);
-    notify_io_closed(&mut plant);
-    assert_eq!(plant.state, SupervisorState::Idle);
+    let pair = IoAssemblyPair::new(Some(2), Some(7));
+    profile.io_connection_opened(pair);
+    profile.io_data_received();
+    assert_eq!(profile.device().state, SupervisorState::Executing);
+    profile.io_connection_closed(pair);
+    assert_eq!(profile.device().state, SupervisorState::Idle);
 }
 
 #[test]
 fn identifies_profiles_and_encodes_manufacturer_and_detail_without_padding() {
     // CIP Vol. 1 Ed. 3.37 §§5A-35.2–3, 6-29.7.1, 6-39.9.1.
-    let mut mfc = Plant::idle(DeviceCapabilities::mfc().with_extended_exception());
-    let mut emfc = Plant::idle(DeviceCapabilities::emfc());
+    let mfc_caps = DeviceCapabilities::mfc().with_extended_exception();
+    let emfc_caps = DeviceCapabilities::emfc();
+    let mut mfc = FlowControllerProfile::<_, 1>::new(Plant::idle(mfc_caps), mfc_caps);
+    let mut emfc = FlowControllerProfile::<_, 3>::new(Plant::idle(emfc_caps), emfc_caps);
     let mut out = [0xcc; 16];
 
-    let n = dispatch_standard(
-        &mut mfc,
-        req(0x0e, 0x30, 1, Some(3), &[]),
-        &mut out,
-        ProfileKind::Mfc.sensors(),
-    )
-    .unwrap();
+    let n = mfc
+        .dispatch(Request::get_attribute(0x30, 1, 3), &mut out)
+        .unwrap();
     assert_eq!(&out[..n], b"\x03MFC");
 
-    let n = dispatch_standard(
-        &mut mfc,
-        req(0x0e, 0x30, 1, Some(5), &[]),
-        &mut out,
-        ProfileKind::Mfc.sensors(),
-    )
-    .unwrap();
+    let n = mfc
+        .dispatch(Request::get_attribute(0x30, 1, 5), &mut out)
+        .unwrap();
     assert_eq!(&out[..n], b"\x05Maker");
 
-    let n = dispatch_standard(
-        &mut mfc,
-        req(0x0e, 0x30, 1, Some(14), &[]),
-        &mut out,
-        ProfileKind::Mfc.sensors(),
-    )
-    .unwrap();
+    let n = mfc
+        .dispatch(Request::get_attribute(0x30, 1, 14), &mut out)
+        .unwrap();
     assert_eq!(&out[..n], &[2, 2, 0, 1, 1, 1, 0]);
 
     for (attr, expected) in [
@@ -336,30 +313,27 @@ fn identifies_profiles_and_encodes_manufacturer_and_detail_without_padding() {
         (4, &b"\x08E54-0997"[..]),
         (14, &[2, 2, 0, 2, 1, 0x10, 1, 0][..]),
     ] {
-        let n = dispatch_standard(
-            &mut emfc,
-            req(0x0e, 0x30, 1, Some(attr), &[]),
-            &mut out,
-            ProfileKind::Emfc.sensors(),
-        )
-        .unwrap();
+        let n = emfc
+            .dispatch(Request::get_attribute(0x30, 1, attr), &mut out)
+            .unwrap();
         assert_eq!(&out[..n], expected);
     }
 
     assert_eq!(
-        ShortText::new(&"a".repeat(ShortText::MAX_LEN + 1)),
+        ShortText::try_new(&"a".repeat(ShortText::MAX_LEN + 1)),
         Err(CipError::InvalidAttributeValue)
     );
 }
 
 #[test]
-fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
-    // CIP Vol. 1 Ed. 3.37 §§5A-36.3.2/11, 5A-36.8, 5A-39.5, 6-39.2/4/9; CIP PCTS §4.33–4.37.
-    let mut p = Plant::idle(DeviceCapabilities::emfc());
-    let sensors = ProfileKind::Emfc.sensors();
+fn class0_attributes_and_routed_declarations_follow_profile_rules() {
+    // CIP Vol. 1 Ed. 3.37 §§5A-36.8, 5A-39.5, 6-39.2/4/9; CIP PCTS §4.33–4.37.
+    let emfc_caps = DeviceCapabilities::emfc();
+    let mfc_caps = DeviceCapabilities::mfc();
+    let mut emfc = FlowControllerProfile::<_, 3>::new(Plant::idle(emfc_caps), emfc_caps);
+    let mfc = FlowControllerProfile::<_, 1>::new(Plant::idle(mfc_caps), mfc_caps);
     let mut out = [0u8; 16];
 
-    // Class 0 attributes across S-series (1=Revision, 2=MaxInstance, 3=NumInstances, 99=Subclass)
     for (class, rev, max_inst) in [
         (0x30u16, 2u16, 1u16),
         (0x31, 1, 3),
@@ -368,156 +342,113 @@ fn sensor_bounds_units_calibration_and_class0_follow_profile_rules() {
         (0x34, 1, 1),
     ] {
         for (attr, expected) in [(1, rev), (2, max_inst), (3, max_inst)] {
-            let n = dispatch_standard(
-                &mut p,
-                req(0x0e, class, 0, Some(attr), &[]),
-                &mut out,
-                sensors,
-            )
-            .unwrap();
+            let n = emfc
+                .dispatch(Request::get_attribute(class, 0, attr), &mut out)
+                .unwrap();
             assert_eq!(n, 2);
             assert_eq!(u16::from_le_bytes([out[0], out[1]]), expected);
         }
         assert_eq!(
-            dispatch_standard(
-                &mut p,
-                req(0x0e, class, 0, Some(99), &[]),
-                &mut out,
-                sensors
-            ),
-            Err(CipError::AttributeNotSupported)
+            emfc.dispatch(Request::get_attribute(class, 0, 99), &mut out),
+            Err(ExplicitError::from(CipError::AttributeNotSupported))
         );
     }
 
-    // Units write and state/value validation
+    assert!(
+        mfc.declares(ObjectPath::attribute(0x31, 1, 99), 0x0e),
+        "MFC declares sensor 1"
+    );
+    assert!(
+        !mfc.declares(ObjectPath::attribute(0x31, 2, 99), 0x0e),
+        "MFC does not declare sensor 2"
+    );
+    assert!(
+        emfc.declares(ObjectPath::attribute(0x31, 2, 99), 0x0e),
+        "EMFC declares sensor 2"
+    );
+    assert!(
+        !mfc.declares(ObjectPath::attribute(0x34, 1, 3), 0x0e),
+        "baseline MFC does not declare gas calibration"
+    );
+}
+
+#[test]
+fn sensor_units_and_gas_calibration_cross_validation_follow_profile_rules() {
+    // CIP Vol. 1 Ed. 3.37 §§5A-36.3.2/11, 5A-39.5; CIP PCTS §4.34, §4.37.
+    let caps = DeviceCapabilities::emfc();
+    let mut emfc = FlowControllerProfile::<_, 3>::new(Plant::idle(caps), caps);
+    let mut out = [0u8; 16];
+
     assert_eq!(
-        dispatch_standard(
-            &mut p,
-            req(0x10, 0x31, 1, Some(4), &0x1400u16.to_le_bytes()),
-            &mut out,
-            sensors
+        emfc.dispatch(
+            Request::set_attribute(0x31, 1, 4, &0x1400u16.to_le_bytes()),
+            &mut out
         ),
         Ok(0)
     );
-    assert_eq!(p.units, 0x1400);
+    assert_eq!(emfc.device().units, 0x1400);
 
-    p.state = SupervisorState::Executing;
+    emfc.device_mut().state = SupervisorState::Executing;
     assert_eq!(
-        dispatch_standard(
-            &mut p,
-            req(0x10, 0x31, 1, Some(4), &0x1001u16.to_le_bytes()),
-            &mut out,
-            sensors
+        emfc.dispatch(
+            Request::set_attribute(0x31, 1, 4, &0x1001u16.to_le_bytes()),
+            &mut out
         ),
-        Err(CipError::ObjectStateConflict)
+        Err(ExplicitError::from(CipError::ObjectStateConflict))
     );
-    p.state = SupervisorState::Idle;
+    emfc.device_mut().state = SupervisorState::Idle;
 
-    p.refuse = true;
+    emfc.device_mut().refuse = true;
     assert_eq!(
-        dispatch_standard(
-            &mut p,
-            req(0x10, 0x31, 1, Some(4), &0x1001u16.to_le_bytes()),
-            &mut out,
-            sensors
+        emfc.dispatch(
+            Request::set_attribute(0x31, 1, 4, &0x1001u16.to_le_bytes()),
+            &mut out
         ),
-        Err(CipError::StoreOperationFailure)
+        Err(ExplicitError::from(CipError::StoreOperationFailure))
     );
-    assert_eq!(p.units, 0x1400);
-    p.refuse = false;
+    assert_eq!(emfc.device().units, 0x1400);
+    emfc.device_mut().refuse = false;
 
-    // Sensor attr 35 cross-validated against 0x34/1/4 (UINT 1)
     assert_eq!(
-        dispatch_standard(
-            &mut p,
-            req(0x10, 0x31, 2, Some(35), &1u16.to_le_bytes()),
-            &mut out,
-            sensors
+        emfc.dispatch(
+            Request::set_attribute(0x31, 2, 35, &1u16.to_le_bytes()),
+            &mut out
         ),
-        Err(CipError::ObjectStateConflict)
+        Err(ExplicitError::from(CipError::ObjectStateConflict))
     );
     assert_eq!(
-        dispatch_standard(
-            &mut p,
-            req(0x10, 0x31, 1, Some(35), &1u16.to_le_bytes()),
-            &mut out,
-            sensors
+        emfc.dispatch(
+            Request::set_attribute(0x31, 1, 35, &1u16.to_le_bytes()),
+            &mut out
         ),
         Ok(0)
     );
-    assert_eq!(p.selected, 1);
+    assert_eq!(emfc.device().selected, 1);
 
-    // 0x34/0 service 0x4B Get_All_Instances
     assert_eq!(
-        dispatch_standard(&mut p, req(0x4b, 0x34, 0, None, &[]), &mut out, sensors),
+        emfc.dispatch(Request::service(0x4b, 0x34, 0, &[]), &mut out),
         Ok(8)
     );
     assert_eq!(&out[..8], &[1, 0, 1, 0, 13, 0, 1, 0]);
-
-    let mfc_caps = DeviceCapabilities::mfc();
-    let emfc_caps = DeviceCapabilities::emfc();
-    assert!(standard_declares(
-        ObjectPath {
-            class: 0x31,
-            instance: 1,
-            attribute: Some(99),
-        },
-        0x0e,
-        mfc_caps,
-        1
-    ));
-    assert!(!standard_declares(
-        ObjectPath {
-            class: 0x31,
-            instance: 2,
-            attribute: Some(99),
-        },
-        0x0e,
-        mfc_caps,
-        1
-    ));
-    assert!(standard_declares(
-        ObjectPath {
-            class: 0x31,
-            instance: 2,
-            attribute: Some(99),
-        },
-        0x0e,
-        emfc_caps,
-        3
-    ));
-    assert!(!standard_declares(
-        ObjectPath {
-            class: 0x34,
-            instance: 1,
-            attribute: Some(3),
-        },
-        0x0e,
-        mfc_caps,
-        1
-    ));
 }
 
 #[test]
 fn flow_controller_profile_coheres_numeric_exception_status_and_reset_kinds() {
-    let mut profile = FlowControllerProfile::<_, 1>::new(Plant::idle(
-        DeviceCapabilities::mfc_with_actuator().with_real(),
-    ));
+    let caps = DeviceCapabilities::mfc_with_actuator().with_real();
+    let mut profile = FlowControllerProfile::<_, 1>::new(Plant::idle(caps), caps);
     let mut out = [0u8; 16];
 
-    // Default representation is INT (0xC3) -> ExceptionStatus 0x03
     assert_eq!(profile.active_representation(), Ok(DataType::Int));
     assert_eq!(
-        profile.dispatch(req(0x0e, 0x30, 1, Some(12), &[]), &mut out),
+        profile.dispatch(Request::get_attribute(0x30, 1, 12), &mut out),
         Ok(1)
     );
     assert_eq!(out[0], 0x03);
 
-    // Changing Data_Type across 0x31..0x33 to REAL switches ExceptionStatus coherently
     for class in [0x31, 0x32, 0x33] {
         assert_eq!(
             profile.dispatch(
-                req(0x10, class, 1, Some(3), &[DataType::Real.to_raw()]),
+                Request::set_attribute(class, 1, 3, &[DataType::Real.as_u8()]),
                 &mut out
             ),
             Ok(0)
@@ -525,12 +456,11 @@ fn flow_controller_profile_coheres_numeric_exception_status_and_reset_kinds() {
     }
     assert_eq!(profile.active_representation(), Ok(DataType::Real));
     assert_eq!(
-        profile.dispatch(req(0x0e, 0x30, 1, Some(12), &[]), &mut out),
+        profile.dispatch(Request::get_attribute(0x30, 1, 12), &mut out),
         Ok(1)
     );
     assert_eq!(out[0], 0x05);
 
-    // Type 0 PowerCycle preserves Data_Type=REAL; Type 1 RestoreDefaults resets to INT
     profile.reset_application(ResetKind::PowerCycle);
     assert_eq!(profile.device().last_reset, Some(ResetKind::PowerCycle));
     assert_eq!(profile.active_representation(), Ok(DataType::Real));

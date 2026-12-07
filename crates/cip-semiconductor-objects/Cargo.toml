@@ -2,6 +2,9 @@
 name = "cip-semiconductor-objects"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "CIP Semiconductor S-Series (0x30-0x34) objects and shared MFC/EMFC flow controller profile"
+license.workspace = true
 
 [features]
 default = []

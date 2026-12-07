@@ -4,28 +4,28 @@
 
 use core::cell::Cell;
 use devicenet_core::{
-    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, ResetKind, TxOutcome,
+    AssemblyEndpoint, CanFrame, CanId, CipError, ExplicitError, IoAssemblyPair, MacId, Node,
+    ObjectDictionary, ObjectPath, Request, ResetKind, TxOutcome,
+};
+use devicenet_emfc::cip_semiconductor_objects::{
+    ExceptionStatus, IntInputs, IntOutputCommand, IntUpstream, RealInputs, RealOutputCommand,
+    RealUpstream, StandardValue, SupervisorState, ValveOverride,
 };
 use devicenet_emfc::{
-    DataType, Device, DeviceCapabilities, DeviceConfig, Emfc, EmfcDevice, IntInputs, IntUpstream,
-    OutputUpdate, RealInputs, RealOutputUpdate, RealUpstream, SemiconductorDevice, StandardValue,
-    SupervisorState, ValveOverride, new_device,
+    DataType, Device, DeviceCapabilities, DeviceConfig, Emfc, EmfcDevice, ProductIdentity,
+    SemiconductorDevice, identity, new_device,
 };
 
 #[derive(Default)]
 struct Plant {
     real_reads: Cell<usize>,
-    last_command: Option<RealOutputUpdate>,
+    last_command: Option<RealOutputCommand>,
     stored: Option<u8>,
     fail_save: bool,
     executing: bool,
 }
 
 impl SemiconductorDevice for Plant {
-    fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities::emfc().with_real()
-    }
-
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
         Ok(if self.executing {
             SupervisorState::Executing
@@ -37,7 +37,7 @@ impl SemiconductorDevice for Plant {
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
         if path.attribute == Some(3) {
             return Ok(StandardValue::Usint(
-                self.stored.unwrap_or(DataType::Int as u8),
+                self.stored.unwrap_or(DataType::Int.as_u8()),
             ));
         }
         Err(CipError::AttributeNotSupported)
@@ -57,9 +57,9 @@ impl SemiconductorDevice for Plant {
         Ok(())
     }
 
-    fn int_inputs(&self) -> IntInputs {
-        IntInputs {
-            status: 1,
+    fn int_inputs(&self) -> Result<IntInputs, CipError> {
+        Ok(IntInputs {
+            status: ExceptionStatus::from_bits(1),
             flow: 1024,
             setpoint: 2048,
             valve: 22,
@@ -68,17 +68,17 @@ impl SemiconductorDevice for Plant {
                 pressure: 12,
                 temperature: 24,
             }),
-        }
+        })
     }
 
-    fn apply_int_outputs(&mut self, _: OutputUpdate) -> Result<(), CipError> {
+    fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
         Ok(())
     }
 
     fn real_inputs(&self) -> Result<RealInputs, CipError> {
         self.real_reads.set(self.real_reads.get() + 1);
         Ok(RealInputs {
-            status: 5,
+            status: ExceptionStatus::from_bits(5),
             flow: 1.25,
             setpoint: -2.5,
             valve: 0.125,
@@ -90,33 +90,31 @@ impl SemiconductorDevice for Plant {
         })
     }
 
-    fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
-        self.last_command = Some(update);
+    fn apply_real_outputs(&mut self, command: RealOutputCommand) -> Result<(), CipError> {
+        self.last_command = Some(command);
         Ok(())
     }
 
     fn reset_application(&mut self, kind: ResetKind) {
         if kind == ResetKind::RestoreDefaults {
-            self.stored = Some(DataType::Int as u8);
+            self.stored = Some(DataType::Int.as_u8());
         }
     }
 }
 
-fn req(class: u16, instance: u16, attr: u16, service: u8, data: &[u8]) -> Request<'_> {
-    Request {
-        path: ObjectPath {
-            class,
-            instance,
-            attribute: Some(attr),
-        },
-        service,
-        data,
-    }
+fn pair(input: u16, output: u16) -> IoAssemblyPair {
+    IoAssemblyPair::new(Some(input), Some(output))
+}
+
+fn frame(id: u16, data: &[u8]) -> CanFrame {
+    CanFrame::new(CanId::try_from(id).expect("valid test CAN ID"), data)
+        .expect("valid test CAN frame")
 }
 
 #[test]
 fn all_required_assemblies_have_the_specified_sizes_and_real_byte_layouts() {
-    let mut profile = Emfc::new(Plant::default());
+    let mut profile =
+        Emfc::with_capabilities(Plant::default(), DeviceCapabilities::emfc().with_real());
     for (i, o, il, ol) in [
         (2, 7, 3, 2),
         (6, 8, 8, 3),
@@ -125,56 +123,77 @@ fn all_required_assemblies_have_the_specified_sizes_and_real_byte_layouts() {
         (18, 20, 14, 5),
         (23, 19, 13, 4),
     ] {
-        let conf = profile.poll_config(i, o).unwrap();
-        assert_eq!((conf.input_size, conf.output_size), (il, ol));
+        let conf = profile.poll_mapping(pair(i, o)).unwrap();
+        assert_eq!(
+            (
+                conf.produced.map(AssemblyEndpoint::size),
+                conf.consumed.map(AssemblyEndpoint::size),
+            ),
+            (Some(il), Some(ol))
+        );
     }
-    assert!(profile.poll_config(2, 19).is_err());
-    assert!(profile.poll_config(23, 8).is_err());
+    assert!(
+        profile.poll_mapping(pair(2, 19)).is_err(),
+        "mixed INT input and REAL output rejected"
+    );
+    assert!(
+        profile.poll_mapping(pair(23, 8)).is_err(),
+        "mixed REAL input and INT output rejected"
+    );
 
     let mut out = [0xcc; 14];
-    assert_eq!(profile.dispatch(req(4, 18, 3, 14, &[]), &mut out), Ok(14));
+    assert_eq!(
+        profile.dispatch(Request::get_attribute(4, 18, 3), &mut out),
+        Ok(14)
+    );
     // [status, flow(4), setpoint(4), valve(4), override(1)]
     assert_eq!(
         out,
         [5, 0, 0, 0xa0, 0x3f, 0, 0, 0x20, 0xc0, 0, 0, 0, 0x3e, 3]
     );
     assert_eq!(profile.app().real_reads.get(), 1);
-    assert_eq!(profile.dispatch(req(4, 23, 3, 14, &[]), &mut out), Ok(13));
+    assert_eq!(
+        profile.dispatch(Request::get_attribute(4, 23, 3), &mut out),
+        Ok(13)
+    );
     assert_eq!(
         &out[..13],
         &[5, 0, 0, 0xa0, 0x3f, 0, 0, 0x14, 0x41, 0, 0, 0x94, 0xc1]
     );
     assert_eq!(
-        profile.dispatch(req(4, 20, 3, 16, &[2, 0, 0, 0x20, 0x40]), &mut []),
+        profile.dispatch(
+            Request::set_attribute(4, 20, 3, &[2, 0, 0, 0x20, 0x40]),
+            &mut [],
+        ),
         Ok(0)
     );
     assert_eq!(
         profile.app().last_command,
-        Some(RealOutputUpdate {
-            override_mode: Some(ValveOverride::Open),
-            setpoint: Some(2.5),
-            valve: None,
+        Some(RealOutputCommand::OverrideAndSetpoint {
+            override_mode: ValveOverride::Open,
+            setpoint: 2.5,
         })
     );
     assert_eq!(
-        profile.dispatch(req(4, 20, 3, 16, &[5, 0, 0, 0, 0]), &mut []),
-        Err(CipError::InvalidAttributeValue)
+        profile.dispatch(Request::set_attribute(4, 20, 3, &[5, 0, 0, 0, 0]), &mut [],),
+        Err(ExplicitError::from(CipError::InvalidAttributeValue))
     );
     assert_eq!(
         profile.app().last_command,
-        Some(RealOutputUpdate {
-            override_mode: Some(ValveOverride::Open),
-            setpoint: Some(2.5),
-            valve: None,
+        Some(RealOutputCommand::OverrideAndSetpoint {
+            override_mode: ValveOverride::Open,
+            setpoint: 2.5,
         })
     );
 }
 
 fn exchange(node: &mut impl Node, id: u16, payload: &[u8], reply: &[u8]) {
-    node.on_frame(&CanFrame::new(id, payload).unwrap()).unwrap();
+    node.on_frame(&frame(id, payload))
+        .expect("node accepts test request frame");
     assert_eq!(
-        node.pending_tx(),
-        Some(&CanFrame::new(0x413, reply).unwrap())
+        node.pending_frame(),
+        Some(&frame(0x413, reply)),
+        "expected explicit reply frame on 0x413"
     );
     node.tx_result(TxOutcome::Sent);
 }
@@ -186,13 +205,20 @@ fn wire_establishment_and_release_control_the_device_wide_format() {
     let mut dut: EmfcDevice<Plant> = new_device(
         DeviceConfig::group2_only(
             MacId::new(2).unwrap(),
-            devicenet_emfc::identity(1, 1, 1, 0, 1),
+            identity(ProductIdentity {
+                vendor_id: 1,
+                product_code: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 1,
+            }),
         ),
         Plant::default(),
+        DeviceCapabilities::emfc().with_real(),
     );
-    dut.select_poll(18, 20).unwrap();
+    dut.select_poll(pair(18, 20)).unwrap();
     let mut out = [0; 8];
-    let flow = req(0x31, 1, 6, 14, &[]);
+    let flow = Request::get_attribute(0x31, 1, 6);
     assert_eq!(dut.dispatch(flow, &mut out), Ok(2));
     dut.tx_result(TxOutcome::Sent);
     dut.on_time(1000);
@@ -207,25 +233,32 @@ fn wire_establishment_and_release_control_the_device_wide_format() {
         &[1, 0x90, 10, 0],
     );
     for (class, inst) in [(0x31, 1), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)] {
-        assert_eq!(dut.dispatch(req(class, inst, 3, 14, &[]), &mut out), Ok(1));
-        assert_eq!(out[0], DataType::Real as u8);
+        assert_eq!(
+            dut.dispatch(Request::get_attribute(class, inst, 3), &mut out),
+            Ok(1)
+        );
+        assert_eq!(out[0], DataType::Real.as_u8());
     }
     assert_eq!(dut.dispatch(flow, &mut out), Ok(4));
     assert_eq!(&out[..4], &1.25f32.to_le_bytes());
     // ExceptionStatus (0x30/1/12) follows REAL active representation
-    assert_eq!(dut.dispatch(req(0x30, 1, 12, 14, &[]), &mut out), Ok(1));
+    assert_eq!(
+        dut.dispatch(Request::get_attribute(0x30, 1, 12), &mut out),
+        Ok(1)
+    );
     assert_eq!(out[0], 5);
     assert_eq!(
-        dut.dictionary().validate_io_assemblies(Some(2), None),
+        dut.dictionary()
+            .validate_io_assemblies(IoAssemblyPair::new(Some(2), None)),
         Err(CipError::ObjectStateConflict)
     );
     assert_eq!(
-        dut.dispatch(req(0x31, 1, 3, 16, &[0xc3]), &mut []),
-        Err(CipError::ObjectStateConflict)
+        dut.dispatch(Request::set_attribute(0x31, 1, 3, &[0xc3]), &mut []),
+        Err(ExplicitError::from(CipError::ObjectStateConflict))
     );
     exchange(&mut dut, 0x416, &[1, 0x4c, 3, 1, 3], &[1, 0xcc]);
     assert_eq!(dut.dispatch(flow, &mut out), Ok(4));
-    dut.select_poll(2, 7).unwrap();
+    dut.select_poll(pair(2, 7)).unwrap();
     assert_eq!(dut.dispatch(flow, &mut out), Ok(4));
     exchange(&mut dut, 0x416, &[1, 0x4b, 3, 1, 3, 1], &[1, 0xcb, 0]);
     exchange(
@@ -236,35 +269,42 @@ fn wire_establishment_and_release_control_the_device_wide_format() {
     );
     assert_eq!(dut.dispatch(flow, &mut out), Ok(2));
     assert_eq!(&out[..2], &1024_i16.to_le_bytes());
-    assert_eq!(dut.dispatch(req(0x30, 1, 12, 14, &[]), &mut out), Ok(1));
+    assert_eq!(
+        dut.dispatch(Request::get_attribute(0x30, 1, 12), &mut out),
+        Ok(1)
+    );
     assert_eq!(out[0], 1);
 }
 
 #[test]
 fn manual_data_type_changes_commit_only_after_idle_and_nv_validation() {
-    let mut profile = Emfc::new(Plant::default());
+    let mut profile =
+        Emfc::with_capabilities(Plant::default(), DeviceCapabilities::emfc().with_real());
     let mut out = [0; 4];
-    let kind = req(0x31, 2, 3, 14, &[]);
+    let kind = Request::get_attribute(0x31, 2, 3);
     assert_eq!(profile.dispatch(kind, &mut out), Ok(1));
     assert_eq!(out[0], 0xc3);
-    let set = req(0x31, 2, 3, 16, &[0xca]);
+    let set = Request::set_attribute(0x31, 2, 3, &[0xca]);
     profile.app_mut().executing = true;
     assert_eq!(
         profile.dispatch(set, &mut []),
-        Err(CipError::ObjectStateConflict)
+        Err(ExplicitError::from(CipError::ObjectStateConflict))
     );
     assert_eq!(profile.app().stored, None);
     profile.app_mut().executing = false;
     profile.app_mut().fail_save = true;
     assert_eq!(
         profile.dispatch(set, &mut []),
-        Err(CipError::StoreOperationFailure)
+        Err(ExplicitError::from(CipError::StoreOperationFailure))
     );
     assert_eq!(profile.dispatch(kind, &mut out), Ok(1));
     assert_eq!(out[0], 0xc3);
     profile.app_mut().fail_save = false;
     assert_eq!(profile.dispatch(set, &mut []), Ok(0));
-    assert_eq!(profile.dispatch(req(0x31, 2, 6, 14, &[]), &mut out), Ok(4));
+    assert_eq!(
+        profile.dispatch(Request::get_attribute(0x31, 2, 6), &mut out),
+        Ok(4)
+    );
     assert_eq!(out, 9.25f32.to_le_bytes());
     profile.reset_application(ResetKind::PowerCycle);
     assert_eq!(profile.dispatch(kind, &mut out), Ok(1));
@@ -272,5 +312,8 @@ fn manual_data_type_changes_commit_only_after_idle_and_nv_validation() {
     profile.reset_application(ResetKind::RestoreDefaults);
     assert_eq!(profile.dispatch(kind, &mut out), Ok(1));
     assert_eq!(out[0], 0xc3);
-    let _ = core::mem::size_of::<Device<Emfc<Plant>>>();
+    assert!(
+        core::mem::size_of::<Device<Emfc<Plant>>>() > 0,
+        "Device<Emfc<Plant>> is sized"
+    );
 }

@@ -2,6 +2,9 @@
 name = "devicenet-mfc"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "CIP Mass Flow Controller (Device Type 0x1A) DeviceNet profile"
+license.workspace = true
 
 [features]
 default = []

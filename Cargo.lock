@@ -27,6 +27,7 @@ dependencies = [
  "cip-semiconductor-objects",
  "devicenet-core",
  "devicenet-device",
+ "devicenet-host",
 ]
 
 [[package]]
@@ -45,10 +46,8 @@ dependencies = [
 name = "devicenet-host"
 version = "0.1.0-DP-6000-test"
 dependencies = [
- "cip-semiconductor-objects",
  "devicenet-core",
  "devicenet-device",
- "devicenet-emfc",
 ]
 
 [[package]]

@@ -2,6 +2,9 @@
 name = "devicenet-emfc"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "CIP Enhanced Mass Flow Controller (Device Type 0x27) DeviceNet profile"
+license.workspace = true
 
 [features]
 default = []
@@ -13,7 +16,8 @@ devicenet-core.workspace = true
 devicenet-device.workspace = true
 
 [dev-dependencies]
-devicenet-device = { workspace = true, features = ["group2-only", "poll"] }
+devicenet-device = { workspace = true, features = ["group2-only", "poll", "ucmm", "bit-strobe", "multicast-poll", "cos", "cyclic"] }
+devicenet-host.workspace = true
 
 [lints]
 workspace = true
