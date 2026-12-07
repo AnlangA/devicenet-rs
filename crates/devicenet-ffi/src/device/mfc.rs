@@ -1,275 +1,204 @@
+//! Mass Flow Controller (`0x1A`) C11 FFI hooks and initialization.
+
 use super::profiles::{
-    ApplyIntOutputsFn, ApplyRealOutputsFn, CalibrationHook, CommonCallbacks, DnFlowIntInputs,
-    DnFlowRealInputs, IdentityStatusFn, ReadStandardFn, ResetApplicationFn, SupervisorCommandFn,
-    SupervisorIoStateFn, SupervisorStateFn, VendorAssemblyTable, WriteStandardFn,
-    application_result,
+    CommonHooks, DnApplyIntOutputsFn, DnApplyRealOutputsFn, DnCalibrateSensorFn, DnFlowIntInputs,
+    DnFlowRealInputs, DnProfileCaps, DnReadStandardFn, DnReadVendorAssemblyFn,
+    DnSupervisorCommandFn, DnSupervisorIoStateFn, DnSupervisorStateFn, DnVendorAssemblySpec,
+    DnVisitGasCalibrationsFn, DnWriteStandardFn, DnWriteVendorAssemblyFn, ProfileBackend,
+    ProfileInputReaders, VendorAssemblyTable, cip_status_result, decode_flow_int, decode_flow_real,
+    validate_capabilities,
 };
-use super::{DnDeviceConfig, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize, valid};
-use crate::DN_INVALID;
-use cip_semiconductor_objects::SensorCalibrationCommand;
-use core::{ffi::c_void, mem};
-use devicenet_core::{CipError, ObjectPath, ResetKind};
-use devicenet_mfc::{
-    DeviceCapabilities, IntInputs, OutputUpdate, RealInputs, RealOutputUpdate, SemiconductorDevice,
-    StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
-    VendorAssemblySpec,
+use super::{
+    DnDeviceConfig, DnDeviceHooks, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize,
+    valid,
 };
+use crate::{DN_INVALID, DnCipStatus, DnStatus};
+use cip_semiconductor_objects::{DeviceCapabilities, IntInputs, RealInputs};
+use core::ffi::c_void;
+use devicenet_core::CipError;
+
+/// Default capability bitmask for a baseline MFC (`0x1A`) device (`0x00`).
+pub const DN_PROFILE_CAP_MFC_DEFAULT: DnProfileCaps = 0x00;
+
+const _: () = assert!(
+    DN_PROFILE_CAP_MFC_DEFAULT == DeviceCapabilities::mfc().bits(),
+    "DN_PROFILE_CAP_MFC_DEFAULT parity"
+);
 
 /// `INT` process inputs for MFC (`0x1A`) devices (`dn_mfc_int_inputs_t`).
 pub type DnMfcIntInputs = DnFlowIntInputs;
 /// `REAL` process inputs for MFC (`0x1A`) devices (`dn_mfc_real_inputs_t`).
 pub type DnMfcRealInputs = DnFlowRealInputs;
 
-type ReadIntInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcIntInputs) -> u8;
-type ReadRealInputsFn = unsafe extern "C" fn(*mut c_void, *mut DnMfcRealInputs) -> u8;
+/// Callback reading an atomic `INT` process input snapshot for an MFC (`0x1A`) device.
+pub type DnReadMfcIntInputsFn =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut DnMfcIntInputs) -> DnCipStatus>;
+/// Callback reading an atomic `REAL` process input snapshot for an MFC (`0x1A`) device.
+pub type DnReadMfcRealInputsFn =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut DnMfcRealInputs) -> DnCipStatus>;
 
-/// Application callback table for MFC (`0x1A`) devices (`dn_mfc_callbacks_t`).
+type RawReadMfcIntInputsFn =
+    unsafe extern "C" fn(ctx: *mut c_void, out: *mut DnMfcIntInputs) -> DnCipStatus;
+
+/// Complete application hook table for MFC (`0x1A`) devices (`dn_mfc_hooks_t`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct DnMfcCallbacks {
-    /// Opaque caller-owned context pointer forwarded unchanged to every callback.
+pub struct DnMfcHooks {
+    /// Opaque caller-owned context pointer forwarded unchanged to every profile hook.
     pub ctx: *mut c_void,
-    /// Required callback that reads current `INT` flow process inputs.
-    pub read_int_inputs: Option<ReadIntInputsFn>,
-    /// Required callback that applies `INT` controller/actuator output updates.
-    pub apply_int_outputs: Option<ApplyIntOutputsFn>,
-    /// Optional callback that reads `REAL` process inputs (must pair with `apply_real_outputs`).
-    pub read_real_inputs: Option<ReadRealInputsFn>,
-    /// Optional callback that applies `REAL` output updates (must pair with `read_real_inputs`).
-    pub apply_real_outputs: Option<ApplyRealOutputsFn>,
-    /// Optional callback that reads standard S-series (`0x30..=0x34`) attributes.
-    pub read_standard: Option<ReadStandardFn>,
-    /// Optional callback that writes standard S-series (`0x30..=0x34`) attributes.
-    pub write_standard: Option<WriteStandardFn>,
-    /// Optional callback returning the current S-Device Supervisor (`0x30`) state.
-    pub supervisor_state: Option<SupervisorStateFn>,
-    /// Optional callback handling S-Device Supervisor (`0x30`) state-transition commands.
-    pub supervisor_command: Option<SupervisorCommandFn>,
-    /// Optional callback notified when I/O connection open/close changes supervisor state.
-    pub supervisor_io_state: Option<SupervisorIoStateFn>,
-    /// Optional callback returning extra CIP Identity Status bits (masked to application bits).
-    pub identity_status: Option<IdentityStatusFn>,
-    /// Optional callback invoked on CIP Identity Reset (`0` = power cycle, `1` = restore defaults).
-    pub reset_application: Option<ResetApplicationFn>,
-    /// Whether S-Analog Actuator (`0x32`) support is advertised (`0` or `1`).
-    pub supports_actuator: u8,
-    /// Whether S-Gas Calibration (`0x34`) support is advertised (`0` or `1`).
-    pub supports_gas_calibration: u8,
+    /// Static capability bitmask (`DN_PROFILE_CAP_*`, default [`DN_PROFILE_CAP_MFC_DEFAULT`]).
+    pub capabilities: DnProfileCaps,
+    /// Required callback reading current `INT` flow process inputs.
+    pub read_int_inputs: DnReadMfcIntInputsFn,
+    /// Required callback applying `INT` controller/actuator output updates.
+    pub apply_int_outputs: DnApplyIntOutputsFn,
+    /// Optional callback reading `REAL` process inputs (must pair with `apply_real_outputs`).
+    pub read_real_inputs: DnReadMfcRealInputsFn,
+    /// Optional callback applying `REAL` output updates (must pair with `read_real_inputs`).
+    pub apply_real_outputs: DnApplyRealOutputsFn,
+    /// Optional callback reading standard S-series (`0x30..=0x34`) attributes.
+    pub read_standard: DnReadStandardFn,
+    /// Optional callback writing standard S-series (`0x30..=0x34`) attributes.
+    pub write_standard: DnWriteStandardFn,
+    /// Optional callback enumerating S-Gas Calibration (`0x34`) slots for `0x34/0/0x4B`.
+    pub visit_gas_calibrations: DnVisitGasCalibrationsFn,
+    /// Optional callback returning the current S-Device Supervisor (`0x30/1/11`) state.
+    pub supervisor_state: DnSupervisorStateFn,
+    /// Optional callback executing S-Device Supervisor (`0x30`) commands (`DN_SEMI_SUP_SVC_*`).
+    pub supervisor_command: DnSupervisorCommandFn,
+    /// Optional callback notified when I/O open/close updates S-Device Supervisor state.
+    pub supervisor_io_state: DnSupervisorIoStateFn,
+    /// Optional callback executing S-Analog Sensor (`0x31`) Zero/Gain calibration services.
+    pub calibrate_sensor: DnCalibrateSensorFn,
+    /// Optional pointer to `vendor_assembly_count` vendor Assembly (`100..=199`) descriptors.
+    pub vendor_assemblies: *const DnVendorAssemblySpec,
+    /// Number of entries in `vendor_assemblies` (`0..=DN_MAX_VENDOR_ASSEMBLIES`).
+    pub vendor_assembly_count: usize,
+    /// Callback reading vendor Assemblies (required when `vendor_assembly_count > 0`).
+    pub read_vendor_assembly: DnReadVendorAssemblyFn,
+    /// Callback writing vendor Output Assemblies (required when any descriptor is an output).
+    pub write_vendor_assembly: DnWriteVendorAssemblyFn,
 }
 
-pub(crate) struct MfcBackend {
-    read_int_inputs: ReadIntInputsFn,
-    read_real_inputs: Option<ReadRealInputsFn>,
-    supports_actuator: bool,
-    supports_gas_calibration: bool,
-    common: CommonCallbacks,
+pub(crate) struct MfcReaders {
+    read_int: RawReadMfcIntInputsFn,
+    read_real: DnReadMfcRealInputsFn,
 }
 
-impl MfcBackend {
-    /// Validates and copies a C `DnMfcCallbacks` table by value.
-    ///
-    /// # Safety
-    /// If non-null and aligned with `bytes == size_of::<DnMfcCallbacks>()`, `ptr` must point to an
-    /// initialized `DnMfcCallbacks` whose non-null callbacks and `ctx` remain valid until deinit.
-    unsafe fn from_ptr(ptr: *const DnMfcCallbacks, bytes: usize) -> Result<Self, i32> {
-        if !valid(ptr) || bytes != mem::size_of::<DnMfcCallbacks>() {
-            return Err(DN_INVALID);
-        }
-        // SAFETY: `ptr` was validated non-null, aligned, and sized for `DnMfcCallbacks`.
-        let cb = unsafe { ptr.read() };
-        let (Some(read_int_inputs), Some(apply_int_outputs)) =
-            (cb.read_int_inputs, cb.apply_int_outputs)
-        else {
-            return Err(DN_INVALID);
-        };
-        if (cb.read_real_inputs.is_some() != cb.apply_real_outputs.is_some())
-            || cb.supports_actuator > 1
-            || cb.supports_gas_calibration > 1
-        {
-            return Err(DN_INVALID);
-        }
-        Ok(Self {
-            read_int_inputs,
-            read_real_inputs: cb.read_real_inputs,
-            supports_actuator: cb.supports_actuator != 0,
-            supports_gas_calibration: cb.supports_gas_calibration != 0,
-            common: CommonCallbacks {
-                ctx: cb.ctx,
-                apply_int_outputs,
-                apply_real_outputs: cb.apply_real_outputs,
-                read_standard: cb.read_standard,
-                write_standard: cb.write_standard,
-                supervisor_state: cb.supervisor_state,
-                supervisor_command: cb.supervisor_command,
-                supervisor_io_state: cb.supervisor_io_state,
-                identity_status: cb.identity_status,
-                reset_application: cb.reset_application,
-                calibration: CalibrationHook::default(),
-                vendor_assemblies: VendorAssemblyTable::default(),
-            },
-        })
-    }
-}
-
-impl SemiconductorDevice for MfcBackend {
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = if self.supports_actuator {
-            DeviceCapabilities::mfc_with_actuator()
-        } else {
-            DeviceCapabilities::mfc()
-        };
-        if self.read_real_inputs.is_some() && self.common.apply_real_outputs.is_some() {
-            caps = caps.with_real();
-        }
-        if self.supports_gas_calibration {
-            caps = caps.with_gas_calibration();
-        }
-        caps
-    }
-
-    fn int_inputs(&self) -> IntInputs {
+impl ProfileInputReaders for MfcReaders {
+    fn read_int(&self, ctx: *mut c_void) -> Result<IntInputs, CipError> {
         let mut raw = DnMfcIntInputs::default();
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `&mut raw` is a valid initialized local struct for the duration of the synchronous call.
-        if unsafe { (self.read_int_inputs)(self.common.ctx, &mut raw) } != 0 {
-            return IntInputs::default();
-        }
-        IntInputs {
-            status: raw.status,
-            flow: raw.flow,
-            setpoint: raw.setpoint,
-            valve: raw.valve,
-            override_mode: ValveOverride::from_raw(raw.override_mode).unwrap_or_default(),
-            upstream: None,
-        }
+        // SAFETY: Callback pointer and `ctx` remain valid until `dn_device_deinit`;
+        // `&raw mut raw` is a valid initialized local struct for the synchronous call.
+        let status = unsafe { (self.read_int)(ctx, &raw mut raw) };
+        cip_status_result(status)?;
+        decode_flow_int(raw)
     }
 
-    fn apply_int_outputs(&mut self, update: OutputUpdate) -> Result<(), CipError> {
-        self.common.apply_int_outputs(update)
-    }
-
-    fn real_inputs(&self) -> Result<RealInputs, CipError> {
-        let read = self
-            .read_real_inputs
-            .ok_or(CipError::AttributeNotSupported)?;
+    fn read_real(&self, ctx: *mut c_void) -> Result<RealInputs, CipError> {
+        let read = self.read_real.ok_or(CipError::AttributeNotSupported)?;
         let mut raw = DnMfcRealInputs::default();
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `&mut raw` is a valid initialized local struct for the duration of the synchronous call.
-        application_result(unsafe { read(self.common.ctx, &mut raw) })?;
-        Ok(RealInputs {
-            status: raw.status,
-            flow: raw.flow,
-            setpoint: raw.setpoint,
-            valve: raw.valve,
-            override_mode: ValveOverride::from_raw(raw.override_mode)?,
-            upstream: None,
-        })
-    }
-
-    fn apply_real_outputs(&mut self, update: RealOutputUpdate) -> Result<(), CipError> {
-        self.common.apply_real_outputs(update)
-    }
-
-    fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
-        self.common.read_standard(path)
-    }
-
-    fn write_standard(&mut self, path: ObjectPath, value: StandardValue) -> Result<(), CipError> {
-        self.common.write_standard(path, value)
-    }
-
-    fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
-        self.common.supervisor_state()
-    }
-
-    fn supervisor_event(&mut self, event: SupervisorEvent) -> Result<(), CipError> {
-        self.common.supervisor_event(event)
-    }
-
-    fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
-        self.common.supervisor_command(command)
-    }
-
-    fn calibrate_sensor(&mut self, command: SensorCalibrationCommand) -> Result<(), CipError> {
-        self.common.calibrate_sensor(command)
-    }
-
-    fn reset_application(&mut self, kind: ResetKind) {
-        self.common.reset_application(kind);
-    }
-
-    fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
-        self.common.vendor_assemblies()
-    }
-
-    fn read_vendor_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
-        self.common.read_vendor_assembly(instance, output)
-    }
-
-    fn write_vendor_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), CipError> {
-        self.common.write_vendor_assembly(instance, data)
+        // SAFETY: Callback pointer and `ctx` remain valid until `dn_device_deinit`;
+        // `&raw mut raw` is a valid initialized local struct for the synchronous call.
+        let status = unsafe { read(ctx, &raw mut raw) };
+        cip_status_result(status)?;
+        decode_flow_real(raw)
     }
 }
 
-impl MfcBackend {
-    pub(crate) fn extra_identity_status(&self) -> u16 {
-        self.common.extra_identity_status()
-    }
-
-    pub(crate) fn set_calibration_hook(&mut self, hook: CalibrationHook) {
-        self.common.set_calibration_hook(hook);
-    }
-
-    pub(crate) fn set_vendor_assemblies(&mut self, table: VendorAssemblyTable) {
-        self.common.set_vendor_assemblies(table);
-    }
-}
+pub(crate) type MfcBackend = ProfileBackend<MfcReaders>;
 
 /// Initializes a Mass Flow Controller (`0x1A`) device in place inside caller-owned static storage.
 ///
-/// Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any pointer is null/misaligned,
-/// `storage_bytes < size_of::<DnDeviceStorage>()`, `callbacks_bytes != size_of::<DnMfcCallbacks>()`,
-/// required `INT` callbacks are null, only one `REAL` callback is set, capability flags exceed `1`,
-/// or `config` fields are invalid, [`DN_BUSY`](crate::DN_BUSY) on reentrant calls,
+/// `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
+/// `profile_hooks` is required and copied by value (including any `vendor_assemblies` descriptors).
+///
+/// Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
+/// null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
+/// invalid, or `config` fields are out of range, [`DN_BUSY`](crate::DN_BUSY) on reentrant calls,
 /// [`DN_STATE`](crate::DN_STATE) if `storage` is already live, or a positive CIP General Status
-/// code (`0x01..=0xFF`) if binding the default Poll assembly fails.
+/// code (`0x01..=0xFF`) if initial NV loading or default Poll binding fails.
 ///
 /// # Safety
 ///
-/// - If non-null and aligned, `storage` must point to caller-owned [`DnDeviceStorage`] of at
-///   least `storage_bytes` bytes that was zero-initialized before first use (or previously
-///   released via [`dn_device_deinit`](crate::dn_device_deinit)).
-/// - If non-null and aligned, `config` must point to an initialized [`DnDeviceConfig`] and
-///   `callbacks` (with `callbacks_bytes == size_of::<DnMfcCallbacks>()`) must point to an
-///   initialized `DnMfcCallbacks`, both disjoint from `storage` for the duration of the call
-///   (`callbacks` is copied by value).
-/// - Every non-null callback pointer in `*callbacks` and `callbacks.ctx` must remain valid until
-///   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously, must
-///   not unwind or `longjmp` across FFI, and any reentrant call on `storage` returns
-///   [`DN_BUSY`](crate::DN_BUSY).
-/// - Once initialized, `storage` must stay at a fixed address with externally serialized access
-///   (including ISR access) until [`dn_device_deinit`](crate::dn_device_deinit) succeeds.
+/// - If non-null and aligned, `storage` must point to zero-initialized caller-owned
+///   [`DnDeviceStorage`] of at least `storage_bytes` bytes (or storage released by
+///   [`dn_device_deinit`](crate::dn_device_deinit)).
+/// - If non-null and aligned, `config` and `profile_hooks` (and optional `device_hooks`) must
+///   point to initialized structs disjoint from `storage` for the duration of the call.
+/// - When `profile_hooks.vendor_assembly_count > 0`, `profile_hooks.vendor_assemblies` must point
+///   to that many initialized [`DnVendorAssemblySpec`] elements readable for the call.
+/// - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
+///   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
+///   not unwind or `longjmp` across FFI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_mfc_init(
     storage: *mut DnDeviceStorage,
     storage_bytes: usize,
     config: *const DnDeviceConfig,
-    callbacks: *const DnMfcCallbacks,
-    callbacks_bytes: usize,
-) -> i32 {
-    // SAFETY: Caller upholds the `dn_mfc_callbacks_t` pointer and lifetime contract.
-    let backend = match unsafe { MfcBackend::from_ptr(callbacks, callbacks_bytes) } {
-        Ok(backend) => backend,
+    device_hooks: *const DnDeviceHooks,
+    profile_hooks: *const DnMfcHooks,
+) -> DnStatus {
+    if !valid(profile_hooks) {
+        return DN_INVALID;
+    }
+    // SAFETY: `profile_hooks` was validated non-null and aligned and points to initialized `DnMfcHooks`.
+    let hooks = unsafe { profile_hooks.read() };
+    let (Some(read_int), Some(apply_int_outputs)) =
+        (hooks.read_int_inputs, hooks.apply_int_outputs)
+    else {
+        return DN_INVALID;
+    };
+    let caps = match validate_capabilities(
+        hooks.capabilities,
+        hooks.read_real_inputs,
+        hooks.apply_real_outputs,
+    ) {
+        Ok(caps) => caps,
         Err(status) => return status,
     };
-    let dictionary = FfiDictionary::new(ProfileDictionary::Mfc(devicenet_mfc::Mfc::new(backend)));
-    // SAFETY: Caller upholds the `dn_mfc_init` storage and config contract.
+    // SAFETY: Caller guarantees `vendor_assemblies` points to `vendor_assembly_count` valid entries.
+    let vendor_assemblies = match unsafe {
+        VendorAssemblyTable::from_raw(
+            hooks.vendor_assemblies,
+            hooks.vendor_assembly_count,
+            hooks.read_vendor_assembly,
+            hooks.write_vendor_assembly,
+        )
+    } {
+        Ok(table) => table,
+        Err(status) => return status,
+    };
+    let backend = MfcBackend {
+        readers: MfcReaders {
+            read_int,
+            read_real: hooks.read_real_inputs,
+        },
+        common: CommonHooks {
+            ctx: hooks.ctx,
+            apply_int_outputs,
+            apply_real_outputs: hooks.apply_real_outputs,
+            read_standard: hooks.read_standard,
+            write_standard: hooks.write_standard,
+            visit_gas_calibrations: hooks.visit_gas_calibrations,
+            supervisor_state: hooks.supervisor_state,
+            supervisor_command: hooks.supervisor_command,
+            supervisor_io_state: hooks.supervisor_io_state,
+            calibrate_sensor: hooks.calibrate_sensor,
+            vendor_assemblies,
+        },
+    };
+    let dictionary = FfiDictionary::new(ProfileDictionary::Mfc(
+        devicenet_mfc::Mfc::with_capabilities(backend, caps),
+    ));
+    // SAFETY: Caller upholds the `dn_mfc_init` storage, config, and optional device_hooks contract.
     unsafe {
         initialize(
             storage,
             storage_bytes,
             config,
             devicenet_mfc::DEVICE_TYPE,
+            device_hooks,
             dictionary,
         )
     }

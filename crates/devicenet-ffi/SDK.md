@@ -1,35 +1,35 @@
 # DeviceNet C11 SDK
 
-本 SDK 提供零堆分配（`#![no_std]`、编译期静态容量）的 DeviceNet C99/C11/C++ 接口，由手写 ABI 头文件、自动生成的标准协议枚举头文件和对应目标静态库组成：
+本 SDK 提供零堆分配（`#![no_std]`、编译期静态容量）的 DeviceNet C99/C11/C++17 接口，由 **7 个全部由 `cbindgen` 自动生成的头文件**（零手写偏移/漂移）和对应目标静态库组成。所有结构体字段与 `extern "C"` 函数签名均使用定宽整数 `typedef`（无裸 C `enum` 参数或字段），在 x86_64、Cortex-M0、Cortex-M4F 及 ARM Compiler 6 `-fshort-enums` 下 ABI 完全一致。
 
-- **`include/devicenet.h`**：核心协议类型（`dn_can_frame_t`、`dn_request_t`、`dn_status_t`、`dn_net_state_t`、`dn_indicator_status_t`、`dn_baud_rate_t`、`dn_reset_type_t`、`dn_switch_config_t`，其中 `dn_switch_config_t switches` 直接内嵌于 `dn_device_config_t`）、编译期协议栈版本查询接口（`dn_stack_version()` 返回静态 NUL 结尾 ASCII 字符串指针、`dn_stack_version_len()` 返回不含 NUL 的字节长度，设备端与主机端构建均无条件可用，支持通过编译环境变量 `DEVICENET_STACK_VERSION` 覆盖）、统一从机生命周期与同步驱动接口（`dn_device_storage_t` 4096 字节，内建 64 字节显式分片与 255 字节 I/O 分片；含 `dn_device_init`、`dn_device_indicator_status`、`dn_device_update_hardware_switches`、`dn_device_mac_id`、`dn_device_baud_rate`、`dn_device_pending_baud_rate`、`dn_device_pending_tx` / `dn_device_tx_complete`）、非易失存储回调（`dn_nv_callbacks_t`）及产品身份扩展（`dn_device_set_product_info`）。自动包含 `devicenet_cip.h`；定义 `DN_ENABLE_MFC` / `DN_ENABLE_EMFC` 时自动包含 `devicenet_profiles.h`；定义 `DN_HOST_ONLY` 或 `DN_ENABLE_HOST` 时自动包含 `devicenet_host.h`。
-- **`include/devicenet_profiles.h`**：统一的 MFC（`0x1A`）与 EMFC（`0x27`）回调表（`dn_mfc_callbacks_t`、`dn_emfc_callbacks_t`）及 S-Analog Sensor 校准钩子（`dn_device_set_sensor_calibration_callback`、`dn_sensor_calibration_t`），通过 `dn_mfc_init` / `dn_emfc_init` 初始化，单表同时支持 INT、Actuator（`0x32`）、REAL（`0xCA`）与 S 系列标准对象（`0x30..=0x34`），且两个 profile 模块完全隔离，可同时开启 `-DDN_ENABLE_MFC -DDN_ENABLE_EMFC` 并在同一事件循环中实例化多个互不干扰的设备。自动包含 `devicenet_semiconductor.h`，并在定义 `DN_ENABLE_MFC` / `DN_ENABLE_EMFC` 时自动包含 `devicenet_mfc.h` / `devicenet_emfc.h`。
-- **`include/devicenet_host.h`**：Node Ping（`dn_host_*`）、独立 Group 2 Only 客户端（`dn_group2_*`，内置 64B 显式分片与 255B Poll 分片）、独立 UCMM 动态显式客户端（`dn_ucmm_*`，含统一 `dn_ucmm_init`，内置 64B 显式分片）以及多节点调度 Scanner + Group 2 Proxy（`dn_scanner_*`，`DN_SCANNER_STORAGE_BYTES = 10240u`，`dn_scanner_pending_tx` / `dn_scanner_tx_complete`）。
-- **标准协议枚举头文件（由 `scripts/gen-headers.ps1` 通过 `cbindgen` CLI 从对应 Rust crate 自动生成，支持独立 `#include` 与 `-std=c99 -pedantic-errors` / `-std=c11 -pedantic-errors` / `-std=c++17`）**：
-  - `include/devicenet_cip.h`（源自 `devicenet-core`）：CIP Vol. 1 & DeviceNet Vol. 3 标准类 ID（`DN_CIP_CLASS_*`）、实例（`DN_CIP_INSTANCE_*`、`DN_DN_CONN_INSTANCE_*`）、服务（`DN_CIP_SVC_*`、`DN_DN_SVC_*`、`DN_DN_UCMM_SVC_*`、`DN_CIP_ACK_SVC_*`）、通用/附加状态码（`DN_CIP_STATUS_*`、`DN_DN_EXT_STATUS_*`）、数据类型（`DN_CIP_TYPE_*`）以及对象 `0x01..=0x05`、`0x2B` 的标准属性与枚举值。
-  - `include/devicenet_semiconductor.h`（源自 `cip-semiconductor-objects`）：CIP Vol. 1 §5A-35..§5A-39 S 系列对象（`0x30..=0x34`）的类 ID（`DN_SEMI_CLASS_*`）、标准服务、标准属性、状态/异常位掩码、Safe State、Control Mode 与 Engineering Unit 分组。
-  - `include/devicenet_mfc.h`（源自 `devicenet-mfc`）：MFC（`0x1A`，CIP Vol. 1 §6-29）设备类型（`DN_DEV_TYPE_MFC`）、传感器/执行器/控制器实例、标准 Assembly ID（`DN_MFC_ASM_*`）、Assembly 字节长度（`DN_MFC_ASM_SIZE_*`）与设备异常位（`DN_MFC_DEV_EXC_*`）。
-  - `include/devicenet_emfc.h`（源自 `devicenet-emfc`）：EMFC（`0x27`，CIP Vol. 1 §6-39）设备类型（`DN_DEV_TYPE_EMFC`）、3 路传感器实例（`DN_EMFC_SENSOR_INSTANCE_{FLOW,PRESSURE,TEMPERATURE}`）、标准 Assembly ID（`DN_EMFC_ASM_*`，含 `14 = REAL Status+Flow (5B)` 与 `21 = INT Flow+Pressure+Temp (7B)`）、Assembly 字节长度（`DN_EMFC_ASM_SIZE_*`）与设备异常字节 0/1 位掩码（`DN_EMFC_DEV_EXC0_*`、`DN_EMFC_DEV_EXC1_*`）。
-  - 重新生成与一致性校验：`pwsh -File scripts/gen-headers.ps1` / `pwsh -File scripts/gen-headers.ps1 -Check`（使用 `cbindgen` CLI，不引入任何 `Cargo.toml` / `Cargo.lock` 第三方依赖）。
+## 头文件清单（均由 `scripts/gen-headers.ps1` 生成）
+
+- **`include/devicenet.h`**：核心协议类型（`dn_can_frame_t`、`dn_request_t`、`dn_status_t`、`dn_cip_status_t`、`dn_tx_token_t`、`dn_net_state_t`、`dn_indicator_status_t`、`dn_baud_rate_t`、`dn_reset_type_t`、`dn_switch_config_t`、`dn_device_config_t`、`dn_device_hooks_t`、`dn_nv_key_t`）、编译期协议栈版本查询（`dn_stack_version()` / `dn_stack_version_len()`，支持 `DEVICENET_STACK_VERSION` 覆盖）、统一从机生命周期与同步驱动接口（`DN_DEVICE_STORAGE_BYTES = 4096`，`DN_DEVICE_STORAGE_WORDS = 512`，8 字节对齐；`dn_device_init`、`dn_device_deinit`、`dn_device_set_hooks`、`dn_device_set_product_name`、`dn_device_boi`、`dn_device_indicator_status`、`dn_device_update_hardware_switches`、`dn_device_mac_id`、`dn_device_baud_rate`、`dn_device_pending_baud_rate`、`dn_device_pending_tx` / `dn_device_tx_complete`）。自动包含 `devicenet_cip.h`；定义 `DN_ENABLE_MFC` / `DN_ENABLE_EMFC` 时自动包含 `devicenet_profiles.h`；定义 `DN_ENABLE_HOST` 时自动包含 `devicenet_host.h`。
+- **`include/devicenet_profiles.h`**：统一的 MFC（`0x1A`）与 EMFC（`0x27`）钩子表（`dn_mfc_hooks_t`、`dn_emfc_hooks_t`、`dn_profile_caps_t`）、紧凑 68 字节标签联合 `dn_standard_value_t`（`val.data.*`）、任意槽位数量 S-Gas Calibration 遍历回调（`visit_gas_calibrations` / `dn_gas_calibration_entry_t`）、S-Analog Sensor 校准参数（`dn_sensor_calibration_t`，使用 CIP 服务码 `service = 0x4B/0x4C`）及厂商自定义 Assembly（`0x04`，实例 `100..=199`，最多 `DN_MAX_VENDOR_ASSEMBLIES = 8`）描述符（`dn_vendor_assembly_spec_t`，`DN_IO_DIR_INPUT`/`DN_IO_DIR_OUTPUT`）。通过 `dn_mfc_init(storage, bytes, config, device_hooks, profile_hooks)` / `dn_emfc_init(...)` 一次性初始化；两类 profile 完全隔离，可同时开启 `-DDN_ENABLE_MFC -DDN_ENABLE_EMFC`。自动包含 `devicenet_semiconductor.h` 及 `devicenet_mfc.h` / `devicenet_emfc.h`。
+- **`include/devicenet_host.h`**：Node Ping（`dn_host_*`，`DN_HOST_CAPACITY = 8`，`DN_HOST_STORAGE_BYTES = 512`）、独立 Group 2 Only 客户端（`dn_group2_*`，`DN_GROUP2_STORAGE_BYTES = 1024`，`DN_SESSION_EXPLICIT_CAP = 64`，`DN_SESSION_IO_CAP = 255`）、独立 UCMM 动态显式客户端（`dn_ucmm_*`，`DN_UCMM_STORAGE_BYTES = 512`），共享统一结果结构 `dn_session_result_t`（含 `body_format` 字段），以及多节点调度 Scanner + Group 2 Proxy（`dn_scanner_*`，`DN_SCANNER_PEERS = 4`，`DN_SCANNER_CHANNELS = 8`，`DN_SCANNER_EXPLICIT_BYTES = 128`，`DN_SCANNER_IO_BYTES = 32`，`DN_SCANNER_ACK_BYTES = 16`，`DN_SCANNER_TOOLS = 2`，`DN_SCANNER_STORAGE_BYTES = 10240`，含 `dn_scanner_write_bit_strobe`、`dn_scanner_set_bit_strobe_idle`、`dn_scanner_take_reset`）。所有 5 类句柄统一采用 token 化发送完成协议（`dn_*_pending_tx(s, frame, token)` + `dn_*_tx_complete(s, token, sent)`）。
+- **标准协议枚举头文件（源自 `crates/devicenet-ffi/src/protocol_enums/*.rs`，支持独立 `#include`）**：
+  - `include/devicenet_cip.h`：CIP Vol. 1 & DeviceNet Vol. 3 类 ID（`DN_CIP_CLASS_*`）、实例、服务、通用/附加状态码（`DN_CIP_STATUS_*`、`DN_DN_EXT_STATUS_*`）、数据类型（`DN_CIP_TYPE_*`）、分配选择位（`DN_DN_ALLOC_*`）、Identity Reset 类型（`DN_CIP_RESET_*`）、BOI（`DN_DN_BOI_*`）与对象 `0x01..=0x05`、`0x2B` 属性。
+  - `include/devicenet_semiconductor.h`：CIP Vol. 1 §5A-35..§5A-39 S 系列对象（`0x30..=0x34`）类 ID、服务（`DN_SEMI_SUP_SVC_*`、`DN_SEMI_SENSOR_SVC_*`）、属性、状态/异常位掩码（`DN_SEMI_DEV_STATUS_*`）、执行器 Override（`DN_SEMI_ACTUATOR_OVERRIDE_*`）与工程单位分组。
+  - `include/devicenet_mfc.h`：MFC（`0x1A`，CIP Vol. 1 §6-29）设备类型、实例计数、Assembly ID/长度与设备异常位（含 `DN_MFC_DEV_EXC_READING_NOT_VALID`）。
+  - `include/devicenet_emfc.h`：EMFC（`0x27`，CIP Vol. 1 §6-39）设备类型、3 路传感器实例、Assembly ID/长度、设备异常位掩码与保留位掩码（`DN_EMFC_EXC_*_RESERVED_*`）。
+  - 重新生成与漂移校验：`pwsh -File scripts/gen-headers.ps1` / `pwsh -File scripts/gen-headers.ps1 -Check`（使用 `cbindgen` CLI，不增加任何 Cargo 依赖）。
 
 ## 生命周期与内存契约
 
-1. **静态零初始化与固定地址**：所有 `*_storage_t` 对象须使用 `DN_STORAGE_INIT` 清零初始化并保持固定地址；所有构造函数在内部就地初始化（zero-stack-spike），避免 Cortex-M4 栈峰值。
-2. **回调表按值拷贝**：`dn_mfc_init`、`dn_emfc_init`、`dn_device_bind_storage` 与 `dn_device_set_product_info` 均校验 `callbacks_bytes == sizeof(*callbacks)` 后将函数指针表与 `ctx` 按值拷贝至实例槽位；调用者只需保证 `ctx` 在 `deinit` 前有效。
+1. **静态零初始化、固定地址与防重入**：所有 5 类 `*_storage_t` 对象均以 `uint64_t words[DN_*_STORAGE_WORDS]` 实现 8 字节自然对齐，由 `slot::FfiSlot` 状态机管理。首次使用前须用 `DN_STORAGE_INIT` 清零并保持固定地址；外部须串行化调用（含 ISR）；在任意同步回调内对同一实例重入调用安全返回 `DN_BUSY`，跨句柄类型误传返回 `DN_STATE`。
+2. **钩子按值拷贝**：`dn_device_init`、`dn_device_set_hooks`、`dn_mfc_init`、`dn_emfc_init` 均将钩子函数指针、`ctx` 以及 `vendor_assemblies` 描述符表按值拷贝至实例槽位；调用者只需保证 `ctx` 及非空回调函数在替换或 `deinit` 完成前有效，且回调函数不得 unwind 或 `longjmp`。
 3. **初始化前置条件**：
-   - `dn_device_bind_storage`：仅可在 `AwaitingIdentity` / `Checking` 阶段（`Online` 及任何 `0x03/1/3` 访问前）绑定一次；违例返回 `DN_STATE`。
-   - `dn_device_set_product_info`：可在通用设备及 MFC/EMFC 设备达到 `Online` / `Fault` 前设置产品名（1..=32 UTF-8 字节）与可选 `status`/`reset(ctx, reset_type)` 回调；`Online` 后返回 `DN_STATE`。
-   - `dn_device_select_predefined`、`dn_device_select_ack`、`dn_device_set_ucmm_body_formats`：仅在对应连接未被打开/占用时允许变更。
-4. **COS 采样周期**：`dn_device_config_t.cos_sample_period_ms` 设为 `0` 时默认采用 `1` ms 采样；运行期可通过 `dn_device_set_cos_sample_period_ms(device, 0)` 关闭周期轮询，并配合 `dn_device_notify_cos_dirty(device)` 仅在过程数据变化时触发 COS 采样与发送。
-5. **身份复位类型**：`dn_device_reset(device, reset_type)` 与总线 `Reset (0x05)` 将 `DN_RESET_POWER_CYCLE (0)` / `DN_RESET_RESTORE_DEFAULTS (1)` 透传至 `reset_application(ctx, reset_type)` 与 `product_callbacks.reset(ctx, reset_type)`；Type 1 同时触发 `nv_callbacks.clear_all(ctx)`（若已提供）。
+   - `dn_device_hooks_t`：可在 `dn_{device,mfc,emfc}_init` 时直接传入，或通过 `dn_device_set_hooks` 在 `Online` 之前安装/更新。NV 回调（`nv_load` + `nv_save`）须成对提供且仅可绑定一次（须在 `Online` / `Fault` 及任何 `0x03/1/3` 访问前）；修改产品名应使用 `dn_device_set_product_name`（1..=32 UTF-8 字节，绝不覆盖已安装的钩子）。
+   - `dn_device_select_predefined`、`dn_device_select_ack`、`dn_device_set_ucmm_body_formats`：仅在对应连接未打开/占用时允许变更；其中 `dn_device_select_predefined` 与 `dn_device_predefined_capability` 统一使用 `DN_DN_ALLOC_*` 位掩码常量。
+4. **COS 采样周期**：`dn_device_config_t.cos_sample_period_ms` 与 `dn_device_set_cos_sample_period_ms` 语义完全统一：`0` 表示仅通知触发（配合 `dn_device_notify_cos_dirty`），`> 0` 表示周期采样毫秒数。
+5. **身份复位与 BOI**：`dn_device_reset(device, reset_type)` 与总线 `Reset (0x05)` 将 `DN_CIP_RESET_POWER_CYCLE (0)` / `DN_CIP_RESET_RESTORE_OUT_OF_BOX (1)` 透传至 `dn_device_hooks_t.on_reset`；Type 1 同时触发 `nv_clear_all`。`dn_device_boi(device, &boi)` 可直接读取当前生效的 BOI 行为而不触发 NV 锁定或构造显式分发请求。
 
 ## 错误码（`dn_status_t`，无冲突编码）
 
 - **通用状态（`0..-6`）**：`DN_OK (0)`、`DN_EMPTY (-1)`、`DN_INVALID (-2)`、`DN_STATE (-3)`、`DN_BUSY (-4)`、`DN_TOO_SMALL (-5)`、`DN_CONFLICT (-6)`。
-- **Node Ping（`-16..-18`）**：`DN_HOST_DUPLICATE (-16)`、`DN_HOST_FULL (-17)`、`DN_HOST_UNKNOWN (-18)`。
-- **客户端 / 会话 / Scanner（`-32..-44`）**：`DN_GROUP2_UCMM_CAPABLE (-32)`、`DN_GROUP2_OPEN_REJECTED (-33)`、`DN_GROUP2_UNEXPECTED_RESPONSE (-34)`、`DN_GROUP2_CLOSE_UNCONFIRMED (-35)`、`DN_TIMEOUT (-36)`、`DN_UNSUPPORTED_FORMAT (-37)`、`DN_FRAGMENTED_RESPONSE (-38)`、`DN_MALFORMED_RESPONSE (-39)`、`DN_REMOTE_ERROR (-40)`、`DN_POLL_NOT_CONFIGURED (-41)`、`DN_LINK_LOST (-42)`、`DN_TOO_LARGE (-43)`、`DN_COMPETING_CONTROLLER (-44)`。
-- **本地对象分发正返回值（`0x01..=0xFF`）**：CIP 通用状态码。
-- **应用回调返回值**：`DN_APP_OK (0)`、`DN_APP_UNAVAILABLE (1)`、`DN_APP_INVALID_VALUE (2)`、`DN_APP_CIP_STATUS(code)`。
+- **Node Ping / Scanner 表项（`-16..-18`）**：`DN_HOST_DUPLICATE (-16)`、`DN_HOST_FULL (-17)`、`DN_HOST_UNKNOWN (-18)`。
+- **客户端 / 会话 / Scanner 协议错误（`-32..-45`）**：`DN_COMPETING_CONTROLLER (-32)`、`DN_GROUP2_UCMM_CAPABLE (-33)`、`DN_GROUP2_OPEN_REJECTED (-34)`、`DN_GROUP2_UNEXPECTED_RESPONSE (-35)`、`DN_GROUP2_CLOSE_UNCONFIRMED (-36)`、`DN_POLL_NOT_CONFIGURED (-37)`、`DN_UNSUPPORTED_FORMAT (-38)`、`DN_FRAGMENTED_RESPONSE (-39)`、`DN_MALFORMED_RESPONSE (-40)`、`DN_TIMEOUT (-41)`、`DN_LINK_LOST (-42)`、`DN_REMOTE_ERROR (-43)`、`DN_TOO_LARGE (-44)`、`DN_FRAGMENT_REJECTED (-45)`。
+- **CIP 通用状态码（`dn_cip_status_t`，`0x00..=0xFF`）**：所有 profile 应用回调直接返回标准 CIP 通用状态码（`DN_CIP_STATUS_SUCCESS = 0x00`，其余 `0x01..=0xFF` 透传为正值 `dn_status_t` 或 CIP Error Response）。
 
 ## 构建与链接命令
 
@@ -43,7 +43,22 @@ clang -std=c11 -Wall -Wextra -Werror -Icrates/devicenet-ffi/include -DDN_ENABLE_
 ### Cortex-M4F（`thumbv7em-none-eabihf` 裸机无堆链接）
 
 ```powershell
+# 全特性静态库（MFC + EMFC + UCMM + 全 I/O + Host）
 cargo rustc --locked -p devicenet-ffi --release --all-features --target thumbv7em-none-eabihf --crate-type staticlib -- --cfg devicenet_staticlib
-clang -std=c11 -Wall -Wextra -Werror -Icrates/devicenet-ffi/include -DDN_ENABLE_MFC -DDN_ENABLE_EMFC -DDN_ENABLE_HOST --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffreestanding -fno-builtin -Os -c <app.c> -o app.o
+
+# 按需裁剪示例：仅 Group 2 Only + Poll + EMFC（如 DP-6000 / BD_H06 固件）
+cargo rustc --locked -p devicenet-ffi --release --no-default-features --features "group2-only,poll,emfc" --target thumbv7em-none-eabihf --crate-type staticlib -- --cfg devicenet_staticlib
+
+# 按需裁剪示例：独立 Host / Scanner（配合 -DDN_HOST_ONLY）
+cargo rustc --locked -p devicenet-ffi --release --no-default-features --features host --target thumbv7em-none-eabihf --crate-type staticlib -- --cfg devicenet_staticlib
+
+clang -std=c11 -Wall -Wextra -Werror -Icrates/devicenet-ffi/include -DDN_ENABLE_MFC -DDN_ENABLE_EMFC -DDN_ENABLE_HOST --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -fshort-enums -ffreestanding -fno-builtin -Os -c <app.c> -o app.o
 ld.lld --gc-sections --no-undefined --entry=main app.o target/thumbv7em-none-eabihf/release/libdevicenet_ffi.a -o app.elf
+```
+
+### 自动化回归（头文件校验 + Windows C11 + Cortex-M0/M4F 零堆检查）
+
+```powershell
+pwsh -File scripts/gen-headers.ps1 -Check
+pwsh -File scripts/test-ffi.ps1 -CortexM0
 ```

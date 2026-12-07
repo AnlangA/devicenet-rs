@@ -24,19 +24,19 @@ static void reset(void *p, uint8_t reset_type) {
 }
 
 #ifdef DN_ENABLE_MFC
-static uint8_t mfc_read(void *ctx, dn_mfc_int_inputs_t *out) {
+static dn_cip_status_t mfc_read(void *ctx, dn_mfc_int_inputs_t *out) {
     (void)ctx;
     out->status = 0;
-    out->override_mode = DN_OVERRIDE_NORMAL;
+    out->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     out->flow = 100;
     out->setpoint = 0;
     out->valve = 0;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
-static uint8_t mfc_write(void *ctx, const dn_int_output_update_t *u) {
+static dn_cip_status_t mfc_write(void *ctx, const dn_int_output_update_t *u) {
     (void)ctx;
     (void)u;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 #endif
 
@@ -47,40 +47,44 @@ static int test_generic(void) {
         .serial_number = 0x44332211, .vendor_id = 7,
         .product_code = 23, .major_revision = 1, .minor_revision = 2, .mac_id = 3
     };
-    dn_product_callbacks_t cb = {&st, status, reset};
+    dn_device_hooks_t hooks = {
+        .ctx = &st,
+        .identity_status = status,
+        .on_reset = reset,
+    };
     uint8_t bytes[48];
     size_t written;
     const uint8_t name[] = {'D', 'U', 'T'};
     dn_request_t req = {.class_id = 1, .instance_id = 1, .service = 1};
 
-    CHECK(dn_device_init(&device, sizeof device, &config, 0x1a) == DN_OK);
-    CHECK(dn_device_set_product_info(&device, name, sizeof name, &cb, sizeof cb) == DN_OK);
+    CHECK(dn_device_init(&device, sizeof device, &config, 0x1a, &hooks) == DN_OK);
+    CHECK(dn_device_set_product_name(&device, name, sizeof name) == DN_OK);
     CHECK(dn_device_dispatch(&device, &req, NULL, 0, bytes, sizeof bytes, &written) == DN_OK);
     CHECK(written == 18 && bytes[0] == 7 && bytes[2] == 0x1a && bytes[4] == 23 &&
           bytes[6] == 1 && bytes[7] == 2);
     CHECK(bytes[8] == 4 && bytes[9] == 1 && bytes[10] == 0x11 && bytes[13] == 0x44 &&
           bytes[14] == 3 && bytes[17] == 'T');
     CHECK(st.status_reads == 1);
-    CHECK(dn_device_dispatch(&device, &req, NULL, 0, bytes, 17, &written) == 0x11 &&
-          st.status_reads == 1);
+    CHECK(dn_device_dispatch(&device, &req, NULL, 0, bytes, 17, &written) ==
+          DN_CIP_STATUS_REPLY_DATA_TOO_LARGE);
 
     req.has_attribute = 1; req.attribute_id = 5; req.service = 0x10;
-    CHECK(dn_device_dispatch(&device, &req, NULL, 0, NULL, 0, &written) == 0x08 &&
-          st.status_reads == 1);
+    CHECK(dn_device_dispatch(&device, &req, NULL, 0, NULL, 0, &written) ==
+          DN_CIP_STATUS_SERVICE_NOT_SUPPORTED);
 
     req.has_attribute = 0; req.service = 5;
     const uint8_t bad_reset = 3;
-    const uint8_t reset_t1 = DN_RESET_RESTORE_DEFAULTS;
+    const uint8_t reset_t1 = DN_CIP_RESET_RESTORE_OUT_OF_BOX;
     CHECK(dn_device_dispatch(&device, &req, &bad_reset, 1, NULL, 0, &written) == 0x20 &&
           st.resets == 0);
     CHECK(dn_device_dispatch(&device, &req, NULL, 0, NULL, 0, &written) == DN_OK &&
-          st.resets == 1 && st.last_reset_type == DN_RESET_POWER_CYCLE);
+          st.resets == 1 && st.last_reset_type == DN_CIP_RESET_POWER_CYCLE);
     CHECK(dn_device_dispatch(&device, &req, &reset_t1, 1, NULL, 0, &written) == DN_OK &&
-          st.resets == 2 && st.last_reset_type == DN_RESET_RESTORE_DEFAULTS);
+          st.resets == 2 && st.last_reset_type == DN_CIP_RESET_RESTORE_OUT_OF_BOX);
 
     CHECK(dn_device_deinit(&device) == DN_OK);
-    CHECK(dn_device_init(&device, sizeof device, &config, 0x1a) == DN_OK);
-    CHECK(dn_device_set_product_info(&device, name, sizeof name, NULL, 0) == DN_OK);
+    CHECK(dn_device_init(&device, sizeof device, &config, 0x1a, NULL) == DN_OK);
+    CHECK(dn_device_set_product_name(&device, name, sizeof name) == DN_OK);
     req.service = 1;
     CHECK(dn_device_dispatch(&device, &req, NULL, 0, bytes, sizeof bytes, &written) == DN_OK);
     CHECK(written == 18 && bytes[14] == 3 && bytes[17] == 'T');
@@ -96,25 +100,29 @@ static int test_mfc(void) {
         .serial_number = 0x11223344, .vendor_id = 9,
         .product_code = 42, .major_revision = 2, .minor_revision = 5, .mac_id = 4
     };
-    dn_mfc_callbacks_t mfc_cb = {
+    dn_device_hooks_t dev_hooks = {
         .ctx = &st,
+        .on_reset = reset,
+    };
+    dn_mfc_hooks_t mfc_hooks = {
+        .ctx = &st,
+        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
         .read_int_inputs = mfc_read,
         .apply_int_outputs = mfc_write,
-        .reset_application = reset,
     };
     const uint8_t name[] = {'M', 'F', 'C', '-', '1'};
     uint8_t bytes[48];
     size_t written;
     dn_request_t req = {.class_id = 1, .instance_id = 1, .service = 1};
-    const uint8_t reset_t1 = DN_RESET_RESTORE_DEFAULTS;
+    const uint8_t reset_t1 = DN_CIP_RESET_RESTORE_OUT_OF_BOX;
 
-    CHECK(dn_mfc_init(&device, sizeof device, &config, &mfc_cb, sizeof mfc_cb) == DN_OK);
-    CHECK(dn_device_set_product_info(&device, name, sizeof name, NULL, 0) == DN_OK);
+    CHECK(dn_mfc_init(&device, sizeof device, &config, &dev_hooks, &mfc_hooks) == DN_OK);
+    CHECK(dn_device_set_product_name(&device, name, sizeof name) == DN_OK);
     CHECK(dn_device_dispatch(&device, &req, NULL, 0, bytes, sizeof bytes, &written) == DN_OK);
     CHECK(written == 20 && bytes[0] == 9 && bytes[2] == 0x1a && bytes[14] == 5 && bytes[19] == '1');
     req.service = 5;
     CHECK(dn_device_dispatch(&device, &req, &reset_t1, 1, NULL, 0, &written) == DN_OK);
-    CHECK(st.resets == 1 && st.last_reset_type == DN_RESET_RESTORE_DEFAULTS);
+    CHECK(st.resets == 1 && st.last_reset_type == DN_CIP_RESET_RESTORE_OUT_OF_BOX);
     CHECK(dn_device_deinit(&device) == DN_OK);
     return 0;
 }

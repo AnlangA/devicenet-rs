@@ -44,6 +44,17 @@ _Static_assert(DN_EMFC_ASM_INPUT_FLOW_PRESSURE_TEMP == 21, "EMFC asm 21 is INT F
 _Static_assert(DN_EMFC_ASM_SIZE_INPUT_21 == 7, "EMFC asm 21 size is 7B");
 _Static_assert(DN_EMFC_ASM_INPUT_REAL_FLOW_PRESSURE_TEMP == 23, "EMFC asm 23 is REAL Flow+Pressure+Temp");
 _Static_assert(DN_EMFC_ASM_SIZE_INPUT_23 == 13, "EMFC asm 23 size is 13B");
+
+_Static_assert(DN_CIP_ID_EXT_MAJOR_FAULT == 5, "Identity ext status major fault");
+_Static_assert(DN_CIP_ID_EXT_NOT_APPLICABLE == 8, "Identity ext status not applicable");
+_Static_assert(DN_MFC_DEV_EXC_READING_NOT_VALID == 0x01, "MFC reading not valid bit");
+_Static_assert(DN_DN_EXT_STATUS_MULTICAST_NO_CONSUMED_ID == 5, "DeviceNet multicast ext status");
+_Static_assert(DN_DN_EXT_STATUS_PIT_EXCEEDS_EPR == 0x11, "DeviceNet PIT exceeds EPR");
+_Static_assert(sizeof(dn_can_frame_t) == 12u, "dn_can_frame_t layout");
+_Static_assert(sizeof(dn_request_t) == 8u, "dn_request_t layout");
+_Static_assert(sizeof(dn_nv_key_t) == 6u, "dn_nv_key_t layout");
+_Static_assert(sizeof(dn_indicator_status_t) == 5u, "dn_indicator_status_t layout");
+_Static_assert(sizeof(dn_standard_value_t) == 68u, "dn_standard_value_t layout");
 #endif
 
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
@@ -52,27 +63,27 @@ typedef struct {
     uint8_t data_type;
 } enum_plant_t;
 
-static uint8_t mfc_read_int(void *ctx, dn_mfc_int_inputs_t *out) {
+static dn_cip_status_t mfc_read_int(void *ctx, dn_mfc_int_inputs_t *out) {
     (void)ctx;
     out->status = DN_SEMI_EXC_STATUS_ALARM_COMMON;
     out->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     out->flow = 100;
     out->setpoint = 200;
     out->valve = 300;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t mfc_read_real(void *ctx, dn_mfc_real_inputs_t *out) {
+static dn_cip_status_t mfc_read_real(void *ctx, dn_mfc_real_inputs_t *out) {
     (void)ctx;
     out->status = DN_SEMI_EXC_STATUS_WARNING_DEVICE;
     out->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     out->flow = 1.5f;
     out->setpoint = 2.5f;
     out->valve = 0.5f;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t emfc_read_int(void *ctx, dn_emfc_int_inputs_t *out) {
+static dn_cip_status_t emfc_read_int(void *ctx, dn_emfc_int_inputs_t *out) {
     (void)ctx;
     out->base.status = DN_SEMI_EXC_STATUS_ALARM_DEVICE;
     out->base.override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
@@ -81,10 +92,10 @@ static uint8_t emfc_read_int(void *ctx, dn_emfc_int_inputs_t *out) {
     out->base.valve = 789;
     out->pressure = 101;
     out->temperature = 25;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t emfc_read_real(void *ctx, dn_emfc_real_inputs_t *out) {
+static dn_cip_status_t emfc_read_real(void *ctx, dn_emfc_real_inputs_t *out) {
     (void)ctx;
     out->base.status = DN_SEMI_EXC_STATUS_WARNING_COMMON;
     out->base.override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
@@ -93,31 +104,31 @@ static uint8_t emfc_read_real(void *ctx, dn_emfc_real_inputs_t *out) {
     out->base.valve = 0.25f;
     out->pressure = 14.7f;
     out->temperature = 22.5f;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t apply_int_stub(void *ctx, const dn_int_output_update_t *u) {
+static dn_cip_status_t apply_int_stub(void *ctx, const dn_int_output_update_t *u) {
     (void)ctx;
     (void)u;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t apply_real_stub(void *ctx, const dn_real_output_update_t *u) {
+static dn_cip_status_t apply_real_stub(void *ctx, const dn_real_output_update_t *u) {
     (void)ctx;
     (void)u;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t read_std(void *ctx, dn_standard_key_t key, dn_standard_value_t *val) {
+static dn_cip_status_t read_std(void *ctx, dn_standard_key_t key, dn_standard_value_t *val) {
     const enum_plant_t *p = (const enum_plant_t *)ctx;
     if (key.class_id == DN_SEMI_CLASS_SENSOR &&
         key.instance_id == DN_EMFC_SENSOR_INSTANCE_FLOW &&
         key.attribute_id == DN_SEMI_SENSOR_ATTR_DATA_TYPE) {
         val->kind = DN_STANDARD_USINT;
-        val->number = p->data_type;
-        return DN_APP_OK;
+        val->data.usint_val = p->data_type;
+        return DN_CIP_STATUS_SUCCESS;
     }
-    return DN_APP_CIP_STATUS(DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED);
+    return DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED;
 }
 
 static int test_mfc_standard_enums(void) {
@@ -132,19 +143,19 @@ static int test_mfc_standard_enums(void) {
         .mac_id = 2u,
         .baud_rate = DN_BAUD_500K
     };
-    const dn_mfc_callbacks_t cb = {
+    const dn_mfc_hooks_t hooks = {
         .ctx = &plant,
+        .capabilities = DN_PROFILE_CAP_ACTUATOR | DN_PROFILE_CAP_REAL,
         .read_int_inputs = mfc_read_int,
         .apply_int_outputs = apply_int_stub,
         .read_real_inputs = mfc_read_real,
         .apply_real_outputs = apply_real_stub,
         .read_standard = read_std,
-        .supports_actuator = 1u
     };
     uint8_t buf[32];
     size_t written = 0u;
 
-    CHECK(dn_mfc_init(&mfc, sizeof mfc, &cfg, &cb, sizeof cb) == DN_OK);
+    CHECK(dn_mfc_init(&mfc, sizeof mfc, &cfg, NULL, &hooks) == DN_OK);
 
     {
         const dn_request_t req_dev_type = {
@@ -187,20 +198,19 @@ static int test_emfc_standard_enums(void) {
         .mac_id = 3u,
         .baud_rate = DN_BAUD_500K
     };
-    const dn_emfc_callbacks_t cb = {
+    const dn_emfc_hooks_t hooks = {
         .ctx = &plant,
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT | DN_PROFILE_CAP_REAL,
         .read_int_inputs = emfc_read_int,
         .apply_int_outputs = apply_int_stub,
         .read_real_inputs = emfc_read_real,
         .apply_real_outputs = apply_real_stub,
         .read_standard = read_std,
-        .supports_actuator = 1u,
-        .supports_gas_calibration = 1u
     };
     uint8_t buf[32];
     size_t written = 0u;
 
-    CHECK(dn_emfc_init(&emfc, sizeof emfc, &cfg, &cb, sizeof cb) == DN_OK);
+    CHECK(dn_emfc_init(&emfc, sizeof emfc, &cfg, NULL, &hooks) == DN_OK);
 
     /* Identity Device Type == 0x27 */
     {

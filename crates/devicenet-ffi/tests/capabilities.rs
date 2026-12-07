@@ -1,9 +1,13 @@
+//! Integration tests for `dn_device_predefined_capability` across Cargo feature sets.
+
 #![cfg(feature = "device")]
 
 use core::{mem::MaybeUninit, ptr};
+use devicenet_ffi::protocol_enums::cip::DeviceNetAllocFlag;
 use devicenet_ffi::{
-    DN_INVALID, DN_OK, DN_STATE, DnDeviceConfig, DnDeviceStorage, DnSwitchConfig, dn_device_deinit,
-    dn_device_init, dn_device_predefined_capability,
+    DN_CAP_ALLOCATABLE, DN_CAP_DISABLED, DN_CAP_UNAVAILABLE, DN_INVALID, DN_MODE_DEFAULT, DN_OK,
+    DN_STATE, DnDeviceConfig, DnDeviceStorage, DnPredefinedCapability, DnSwitchConfig,
+    dn_device_deinit, dn_device_init, dn_device_predefined_capability,
 };
 
 fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
@@ -24,19 +28,23 @@ fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
         dn_device_init(
             storage.as_mut_ptr(),
             size_of::<DnDeviceStorage>(),
-            &config,
+            &raw const config,
             0,
+            ptr::null(),
         )
     };
-    assert_eq!(status, DN_OK);
+    assert_eq!(status, DN_OK, "dn_device_init must succeed");
 }
 
-fn capability(storage: &mut MaybeUninit<DnDeviceStorage>, choice: u8) -> u8 {
+fn capability(storage: &mut MaybeUninit<DnDeviceStorage>, choice: u8) -> DnPredefinedCapability {
     let mut value = 0xff;
     // SAFETY: `storage` is live and disjoint from stack-owned `value`.
     let status =
-        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), choice, &mut value) };
-    assert_eq!(status, DN_OK);
+        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), choice, &raw mut value) };
+    assert_eq!(
+        status, DN_OK,
+        "dn_device_predefined_capability must succeed for valid choice 0x{choice:02x}"
+    );
     value
 }
 
@@ -44,69 +52,107 @@ fn capability(storage: &mut MaybeUninit<DnDeviceStorage>, choice: u8) -> u8 {
 fn generic_device_reports_compiled_choices_and_its_missing_poll_bindings() {
     // Choice bits follow Vol. 3 Ed. 1.16 §3-5.1.1, table 3-5.2.
     let mut storage = MaybeUninit::zeroed();
-    init(&mut storage, 0);
+    init(&mut storage, DN_MODE_DEFAULT);
 
     let explicit = if cfg!(any(feature = "group2-only", feature = "ucmm")) {
-        3
+        DN_CAP_ALLOCATABLE
     } else {
-        0
+        DN_CAP_DISABLED
     };
-    let poll = if cfg!(feature = "poll") { 2 } else { 0 };
-    assert_eq!(capability(&mut storage, 1), explicit);
-    assert_eq!(capability(&mut storage, 2), poll);
+    let poll = if cfg!(feature = "poll") {
+        DN_CAP_UNAVAILABLE
+    } else {
+        DN_CAP_DISABLED
+    };
+    assert_eq!(
+        capability(&mut storage, DeviceNetAllocFlag::Explicit as u8),
+        explicit,
+        "predefined explicit capability mismatch"
+    );
+    assert_eq!(
+        capability(&mut storage, DeviceNetAllocFlag::Poll as u8),
+        poll,
+        "generic device Poll capability must be Unavailable when poll feature enabled"
+    );
     for (choice, selected) in [
-        (4, cfg!(feature = "bit-strobe")),
-        (8, cfg!(feature = "multicast-poll")),
-        (16, cfg!(feature = "cos")),
-        (32, cfg!(feature = "cyclic")),
+        (
+            DeviceNetAllocFlag::BitStrobe as u8,
+            cfg!(feature = "bit-strobe"),
+        ),
+        (
+            DeviceNetAllocFlag::MulticastPoll as u8,
+            cfg!(feature = "multicast-poll"),
+        ),
+        (DeviceNetAllocFlag::Cos as u8, cfg!(feature = "cos")),
+        (DeviceNetAllocFlag::Cyclic as u8, cfg!(feature = "cyclic")),
     ] {
         assert_eq!(
             capability(&mut storage, choice),
-            if selected { 2 } else { 0 }
+            if selected {
+                DN_CAP_UNAVAILABLE
+            } else {
+                DN_CAP_DISABLED
+            },
+            "choice 0x{choice:02x} capability mismatch"
         );
     }
     // SAFETY: `storage` holds a live device initialized by `init`.
-    assert_eq!(unsafe { dn_device_deinit(storage.as_mut_ptr()) }, DN_OK);
+    let rc_deinit = unsafe { dn_device_deinit(storage.as_mut_ptr()) };
+    assert_eq!(rc_deinit, DN_OK, "deinit must succeed");
 }
 
 #[cfg(all(feature = "ucmm", feature = "group2-only"))]
 #[test]
 fn predefined_explicit_is_natively_allocatable_on_ucmm_mode() {
     let mut storage = MaybeUninit::zeroed();
-    init(&mut storage, 2);
-    assert_eq!(capability(&mut storage, 1), 3);
+    init(&mut storage, devicenet_ffi::DN_MODE_UCMM);
+    assert_eq!(
+        capability(&mut storage, DeviceNetAllocFlag::Explicit as u8),
+        DN_CAP_ALLOCATABLE,
+        "UCMM device still allows predefined Explicit allocation"
+    );
     // SAFETY: `storage` holds a live device initialized by `init`.
-    assert_eq!(unsafe { dn_device_deinit(storage.as_mut_ptr()) }, DN_OK);
+    let rc_deinit = unsafe { dn_device_deinit(storage.as_mut_ptr()) };
+    assert_eq!(rc_deinit, DN_OK, "deinit must succeed");
 }
 
 #[test]
 fn query_rejects_invalid_choices_and_inactive_storage() {
     let mut storage = MaybeUninit::zeroed();
     let mut out = 0xff;
+    // SAFETY: `storage` is zero-initialized and disjoint from `out`.
+    let rc_inactive =
+        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, &raw mut out) };
     assert_eq!(
-        // SAFETY: `storage` is zero-initialized and disjoint from `out`.
-        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, &mut out) },
-        DN_STATE
+        rc_inactive, DN_STATE,
+        "inactive storage must return DN_STATE"
     );
-    init(&mut storage, 0);
+    init(&mut storage, DN_MODE_DEFAULT);
     for choice in [0, 3, 0x40, 0x80] {
+        // SAFETY: `storage` is live and disjoint from `out`.
+        let rc_bad =
+            unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), choice, &raw mut out) };
         assert_eq!(
-            // SAFETY: `storage` is live and disjoint from `out`.
-            unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), choice, &mut out) },
-            DN_INVALID
+            rc_bad, DN_INVALID,
+            "choice 0x{choice:02x} must return DN_INVALID"
         );
     }
-    assert_eq!(
-        // SAFETY: `storage` is live; null `out` is tested for `DN_INVALID`.
-        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, ptr::null_mut()) },
-        DN_INVALID
-    );
+    // SAFETY: `storage` is live; null `out` is tested for `DN_INVALID`.
+    let rc_null =
+        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, ptr::null_mut()) };
+    assert_eq!(rc_null, DN_INVALID, "null out must return DN_INVALID");
     // SAFETY: `storage` holds a live device.
-    assert_eq!(unsafe { dn_device_deinit(storage.as_mut_ptr()) }, DN_OK);
+    let rc_deinit = unsafe { dn_device_deinit(storage.as_mut_ptr()) };
+    assert_eq!(rc_deinit, DN_OK, "deinit must succeed");
+    // SAFETY: `storage` was deinitialized and is disjoint from `out`.
+    let rc_after =
+        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, &raw mut out) };
     assert_eq!(
-        // SAFETY: `storage` was deinitialized and is disjoint from `out`.
-        unsafe { dn_device_predefined_capability(storage.as_mut_ptr(), 1, &mut out) },
-        DN_STATE
+        rc_after, DN_STATE,
+        "deinitialized storage must return DN_STATE"
     );
-    assert_eq!(out, 0xff);
+    assert_eq!(
+        out, 0xff,
+        "failed capability queries must never overwrite out"
+    );
 }

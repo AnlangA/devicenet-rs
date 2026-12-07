@@ -1,4 +1,4 @@
-# Generates standard CIP, Semiconductor, MFC, and EMFC C enum headers via cbindgen CLI.
+# Generates all 7 public C headers (protocol enums + core/profiles/host ABI) via cbindgen CLI.
 # Requires cbindgen >= 0.29.0 (`cargo install cbindgen`).
 param([switch]$Check)
 $ErrorActionPreference = 'Stop'
@@ -11,10 +11,13 @@ try {
     }
 
     $targets = @(
-        @{ Crate = 'crates/devicenet-core'; Config = 'crates/devicenet-ffi/cbindgen/cip.toml'; Output = 'crates/devicenet-ffi/include/devicenet_cip.h' },
-        @{ Crate = 'crates/cip-semiconductor-objects'; Config = 'crates/devicenet-ffi/cbindgen/semiconductor.toml'; Output = 'crates/devicenet-ffi/include/devicenet_semiconductor.h' },
-        @{ Crate = 'crates/devicenet-mfc'; Config = 'crates/devicenet-ffi/cbindgen/mfc.toml'; Output = 'crates/devicenet-ffi/include/devicenet_mfc.h' },
-        @{ Crate = 'crates/devicenet-emfc'; Config = 'crates/devicenet-ffi/cbindgen/emfc.toml'; Output = 'crates/devicenet-ffi/include/devicenet_emfc.h' }
+        @{ Input = 'crates/devicenet-ffi/src/protocol_enums/cip.rs'; Config = 'crates/devicenet-ffi/cbindgen/cip.toml'; Output = 'crates/devicenet-ffi/include/devicenet_cip.h'; NeedsMeta = $false },
+        @{ Input = 'crates/devicenet-ffi/src/protocol_enums/semiconductor.rs'; Config = 'crates/devicenet-ffi/cbindgen/semiconductor.toml'; Output = 'crates/devicenet-ffi/include/devicenet_semiconductor.h'; NeedsMeta = $false },
+        @{ Input = 'crates/devicenet-ffi/src/protocol_enums/mfc.rs'; Config = 'crates/devicenet-ffi/cbindgen/mfc.toml'; Output = 'crates/devicenet-ffi/include/devicenet_mfc.h'; NeedsMeta = $false },
+        @{ Input = 'crates/devicenet-ffi/src/protocol_enums/emfc.rs'; Config = 'crates/devicenet-ffi/cbindgen/emfc.toml'; Output = 'crates/devicenet-ffi/include/devicenet_emfc.h'; NeedsMeta = $false },
+        @{ Input = 'crates/devicenet-ffi'; Config = 'crates/devicenet-ffi/cbindgen/core.toml'; Output = 'crates/devicenet-ffi/include/devicenet.h'; NeedsMeta = $true },
+        @{ Input = 'crates/devicenet-ffi'; Config = 'crates/devicenet-ffi/cbindgen/profiles.toml'; Output = 'crates/devicenet-ffi/include/devicenet_profiles.h'; NeedsMeta = $true },
+        @{ Input = 'crates/devicenet-ffi'; Config = 'crates/devicenet-ffi/cbindgen/host.toml'; Output = 'crates/devicenet-ffi/include/devicenet_host.h'; NeedsMeta = $true }
     )
 
     $metadataJson = (& cargo metadata --no-deps --format-version 1 --locked) | Out-String
@@ -26,9 +29,13 @@ try {
     [IO.File]::WriteAllText($metaTmp, $metadataJson, [Text.UTF8Encoding]::new($false))
     try {
         foreach ($t in $targets) {
-            $raw = & cbindgen --quiet --config $t.Config --lockfile Cargo.lock --metadata $metaTmp $t.Crate
+            if ($t.NeedsMeta) {
+                $raw = & cbindgen --quiet --config $t.Config --lockfile Cargo.lock --metadata $metaTmp $t.Input
+            } else {
+                $raw = & cbindgen --quiet --config $t.Config $t.Input
+            }
             if ($LASTEXITCODE -ne 0) {
-                throw "cbindgen failed for $($t.Crate) with exit code $LASTEXITCODE"
+                throw "cbindgen failed for $($t.Output) with exit code $LASTEXITCODE"
             }
             $normalized = ($raw -join "`n") -replace "`r`n", "`n"
             # Remove trailing commas in C enum declarations for maximum C89/C99/C11 pedantic hygiene.

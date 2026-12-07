@@ -2,6 +2,9 @@
 name = "devicenet-ffi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+description = "No-std C99/C11/C++ ABI for statically allocated DeviceNet devices, semiconductor profiles, and hosts"
+license.workspace = true
 
 [features]
 default = ["group2-only", "poll"]
@@ -32,10 +35,6 @@ required-features = ["device"]
 [[test]]
 name = "header_enums"
 required-features = ["mfc", "emfc"]
-
-[[test]]
-name = "virtual_bus"
-required-features = ["host", "group2-only", "ucmm"]
 
 [lints]
 workspace = true

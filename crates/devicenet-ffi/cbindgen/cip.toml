@@ -13,42 +13,31 @@ include = [
     "CipInstanceId",
     "PredefinedConnectionInstance",
     "CipService",
+    "CIP_SVC_REPLY_BIT",
     "DeviceNetService",
     "UcmmService",
     "AckHandlerService",
-    "CipGeneralStatus",
+    "CipGeneralStatusAbi",
     "DeviceNetAdditionalStatus",
-    "CipDataType",
+    "CipDataTypeAbi",
     "CipClassAttr",
     "IdentityAttr",
     "IdentityStatusBit",
-    "IDENTITY_STATUS_EXT_SHIFT",
-    "IdentityExtStatus",
+    "CIP_ID_STATUS_EXT_SHIFT",
+    "IdentityExtStatusAbi",
     "IdentityResetType",
     "MessageRouterAttr",
     "DeviceNetAttr",
     "DeviceNetBoi",
     "DeviceNetAllocFlag",
-    "DEVICENET_MAC_ID_MAX",
-    "DEVICENET_MAC_ID_OUT_OF_BOX",
+    "DN_MAC_ID_MAX",
+    "DN_MAC_ID_OUT_OF_BOX",
     "AssemblyAttr",
     "ConnectionAttr",
-    "ConnectionState",
+    "ConnectionStateAbi",
     "ConnectionInstanceType",
-    "ConnectionWatchdogAction",
+    "ConnectionWatchdogActionAbi",
     "AckHandlerAttr",
-]
-exclude = [
-    "CipError",
-    "ResetKind",
-    "BaudRate",
-    "State",
-    "ExplicitGroup",
-    "MessageBodyFormat",
-    "NetworkState",
-    "FrameError",
-    "ReceiveBusy",
-    "UCMM_INSTANCE",
 ]
 
 [export.rename]
@@ -56,29 +45,30 @@ exclude = [
 "CipInstanceId" = "DN_CIP_INSTANCE"
 "PredefinedConnectionInstance" = "DN_DN_CONN_INSTANCE"
 "CipService" = "DN_CIP_SVC"
+"CIP_SVC_REPLY_BIT" = "DN_CIP_SVC_REPLY_BIT"
 "DeviceNetService" = "DN_DN_SVC"
 "UcmmService" = "DN_DN_UCMM_SVC"
 "AckHandlerService" = "DN_CIP_ACK_SVC"
-"CipGeneralStatus" = "DN_CIP_STATUS"
+"CipGeneralStatusAbi" = "DN_CIP_STATUS"
 "DeviceNetAdditionalStatus" = "DN_DN_EXT_STATUS"
-"CipDataType" = "DN_CIP_TYPE"
+"CipDataTypeAbi" = "DN_CIP_TYPE"
 "CipClassAttr" = "DN_CIP_CLASS_ATTR"
 "IdentityAttr" = "DN_CIP_ID_ATTR"
 "IdentityStatusBit" = "DN_CIP_ID_STATUS"
-"IDENTITY_STATUS_EXT_SHIFT" = "DN_CIP_ID_STATUS_EXT_SHIFT"
-"IdentityExtStatus" = "DN_CIP_ID_EXT"
+"CIP_ID_STATUS_EXT_SHIFT" = "DN_CIP_ID_STATUS_EXT_SHIFT"
+"IdentityExtStatusAbi" = "DN_CIP_ID_EXT"
 "IdentityResetType" = "DN_CIP_RESET"
 "MessageRouterAttr" = "DN_CIP_MR_ATTR"
 "DeviceNetAttr" = "DN_DN_ATTR"
 "DeviceNetBoi" = "DN_DN_BOI"
 "DeviceNetAllocFlag" = "DN_DN_ALLOC"
-"DEVICENET_MAC_ID_MAX" = "DN_DN_MAC_ID_MAX"
-"DEVICENET_MAC_ID_OUT_OF_BOX" = "DN_DN_MAC_ID_OUT_OF_BOX"
+"DN_MAC_ID_MAX" = "DN_DN_MAC_ID_MAX"
+"DN_MAC_ID_OUT_OF_BOX" = "DN_DN_MAC_ID_OUT_OF_BOX"
 "AssemblyAttr" = "DN_CIP_ASM_ATTR"
 "ConnectionAttr" = "DN_CIP_CONN_ATTR"
-"ConnectionState" = "DN_CIP_CONN_STATE"
+"ConnectionStateAbi" = "DN_CIP_CONN_STATE"
 "ConnectionInstanceType" = "DN_CIP_CONN_TYPE"
-"ConnectionWatchdogAction" = "DN_CIP_CONN_WTA"
+"ConnectionWatchdogActionAbi" = "DN_CIP_CONN_WTA"
 "AckHandlerAttr" = "DN_CIP_ACK_ATTR"
 
 [enum]

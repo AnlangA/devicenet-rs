@@ -1,4 +1,4 @@
-//! Build script that embeds the compiled DeviceNet stack version string.
+//! Build script that embeds the compiled `DeviceNet` stack version string.
 //!
 //! Populates the `DEVICENET_STACK_VERSION` compile-time environment variable exposed by
 //! `dn_stack_version()` from an explicit `DEVICENET_STACK_VERSION` override, or otherwise from
@@ -47,6 +47,10 @@ fn emit_git_rerun_hints(git_dir: &Path) {
         return;
     }
     println!("cargo:rerun-if-changed={}", head.display());
+    let index = git_dir.join("index");
+    if index.exists() {
+        println!("cargo:rerun-if-changed={}", index.display());
+    }
     if let Ok(content) = fs::read_to_string(&head)
         && let Some(ref_path) = content.trim().strip_prefix("ref:")
     {
@@ -97,8 +101,10 @@ fn read_head_short_sha(git_dir: &Path) -> Option<String> {
         trimmed.to_owned()
     };
     let clean = sanitize_ascii(&full);
-    if clean.len() >= 7 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(clean[..7].to_owned())
+    if let Some(short) = clean.get(..7)
+        && clean.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Some(short.to_owned())
     } else {
         None
     }
@@ -116,20 +122,9 @@ fn collect_features() -> String {
     features.dedup();
 
     // `device` is an internal umbrella feature implied by every concrete device/profile feature.
-    let has_specific_device_feature = features.iter().any(|f| {
-        matches!(
-            f.as_str(),
-            "group2-only"
-                | "poll"
-                | "ucmm"
-                | "bit-strobe"
-                | "multicast-poll"
-                | "cos"
-                | "cyclic"
-                | "mfc"
-                | "emfc"
-        )
-    });
+    let has_specific_device_feature = features
+        .iter()
+        .any(|f| !matches!(f.as_str(), "device" | "host"));
     if has_specific_device_feature {
         features.retain(|f| f != "device");
     }
@@ -164,6 +159,17 @@ fn main() {
     let git_suffix = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .and_then(|manifest_dir| {
+            let src_dir = manifest_dir.join("src");
+            if src_dir.exists() {
+                println!("cargo:rerun-if-changed={}", src_dir.display());
+            }
+            if let Some(lockfile) = manifest_dir
+                .ancestors()
+                .map(|dir| dir.join("Cargo.lock"))
+                .find(|path| path.is_file())
+            {
+                println!("cargo:rerun-if-changed={}", lockfile.display());
+            }
             let git_dir = find_git_dir(&manifest_dir)?;
             emit_git_rerun_hints(&git_dir);
             let (sha, dirty) = git_short_sha_and_dirty(&manifest_dir, &git_dir)?;

@@ -41,7 +41,12 @@ static int32_t clear_all(void *ctx) {
 }
 
 static dn_device_storage_t storage = DN_STORAGE_INIT;
-static const dn_nv_callbacks_t nv = { &memory, load, save, clear_all };
+static const dn_device_hooks_t nv_hooks = {
+    .ctx = &memory,
+    .nv_load = load,
+    .nv_save = save,
+    .nv_clear_all = clear_all,
+};
 static const dn_device_config_t config = {
     .serial_number = 1, .vendor_id = 1, .mac_id = 2
 };
@@ -49,35 +54,36 @@ static const dn_device_config_t config = {
 int main(void) {
     dn_request_t boi = {.class_id = 3, .instance_id = 1, .attribute_id = 3,
                         .service = 0x10, .has_attribute = 1};
-    uint8_t data = 2, stored = 0;
+    uint8_t data = 2, stored = 0, queried_boi = 0xff;
     size_t written;
-    uint32_t old, fresh;
+    dn_tx_token_t old, fresh;
     dn_can_frame_t frame;
 
-    CHECK(dn_device_init(&storage, sizeof(storage), &config, 0) == DN_OK);
-    CHECK(dn_device_bind_storage(&storage, &nv, sizeof(nv) - 1) == DN_INVALID);
-    CHECK(dn_device_bind_storage(&storage, &nv, sizeof(nv)) == DN_OK);
-    CHECK(dn_device_bind_storage(&storage, &nv, sizeof(nv)) == DN_STATE);
-    CHECK(dn_device_dispatch(&storage, &boi, &data, 1, NULL, 0, &written) == 0x09);
+    CHECK(dn_device_init(&storage, sizeof(storage), &config, 0, NULL) == DN_OK);
+    CHECK(dn_device_set_hooks(&storage, NULL) == DN_INVALID);
+    CHECK(dn_device_set_hooks(&storage, &nv_hooks) == DN_OK);
+    CHECK(dn_device_set_hooks(&storage, &nv_hooks) == DN_STATE);
+    CHECK(dn_device_dispatch(&storage, &boi, &data, 1, NULL, 0, &written) == DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE);
     CHECK(memory.saves == 0);
     data = 1;
     CHECK(dn_device_dispatch(&storage, &boi, &data, 1, NULL, 0, &written) == DN_OK);
     CHECK(memory.saves == 1);
+    CHECK(dn_device_boi(&storage, &queried_boi) == DN_OK && queried_boi == 1);
     memory.fail = 1;
     data = 0;
-    CHECK(dn_device_dispatch(&storage, &boi, &data, 1, NULL, 0, &written) == 0x19);
+    CHECK(dn_device_dispatch(&storage, &boi, &data, 1, NULL, 0, &written) == DN_CIP_STATUS_STORE_OPERATION_FAILURE);
     CHECK(dn_device_deinit(&storage) == DN_OK);
 
     memory.fail = 0;
-    CHECK(dn_device_init(&storage, sizeof(storage), &config, 0) == DN_OK);
-    CHECK(dn_device_bind_storage(&storage, &nv, sizeof(nv)) == DN_OK);
+    CHECK(dn_device_init(&storage, sizeof(storage), &config, 0, &nv_hooks) == DN_OK);
+    CHECK(dn_device_boi(&storage, &queried_boi) == DN_OK && queried_boi == 1);
     boi.service = 0x0e;
     CHECK(dn_device_dispatch(&storage, &boi, NULL, 0, &stored, 1, &written) == DN_OK);
     CHECK(written == 1 && stored == 1 && memory.saves == 1);
 
     /* Reset Type 0 retains NV BOI and invalidates stale TX tokens. */
     CHECK(dn_device_pending_tx(&storage, &frame, &old) == DN_OK);
-    CHECK(dn_device_reset(&storage, DN_RESET_POWER_CYCLE) == DN_OK);
+    CHECK(dn_device_reset(&storage, DN_CIP_RESET_POWER_CYCLE) == DN_OK);
     CHECK(dn_device_pending_tx(&storage, &frame, &fresh) == DN_OK && fresh != old);
     CHECK(dn_device_tx_complete(&storage, old, 1) == DN_STATE);
     CHECK(dn_device_tx_complete(&storage, fresh, 1) == DN_OK);
@@ -87,8 +93,9 @@ int main(void) {
     CHECK(written == 1 && stored == 1);
 
     /* Reset Type 1 clears NV storage and restores BOI = 0. */
-    CHECK(dn_device_reset(&storage, DN_RESET_RESTORE_DEFAULTS) == DN_OK);
+    CHECK(dn_device_reset(&storage, DN_CIP_RESET_RESTORE_OUT_OF_BOX) == DN_OK);
     CHECK(memory.clears == 1 && memory.valid == 0);
+    CHECK(dn_device_boi(&storage, &queried_boi) == DN_OK && queried_boi == 0);
     CHECK(dn_device_dispatch(&storage, &boi, NULL, 0, &stored, 1, &written) == DN_OK);
     CHECK(written == 1 && stored == 0);
 

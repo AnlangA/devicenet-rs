@@ -1,35 +1,73 @@
 //! Multi-peer scheduled scanner and configuration-tool proxy ABI.
-use super::session::DnSessionResult;
+
+use super::{
+    DN_FRAGMENT_REJECTED, DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN, DN_REMOTE_ERROR,
+    session::DnSessionResult,
+};
 use crate::{
-    DN_BUSY, DN_CONFLICT, DN_EMPTY, DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN, DN_INVALID,
-    DN_NET_AWAITING_IDENTITY, DN_NET_CHECKING, DN_NET_FAULT, DN_NET_ONLINE, DN_OK, DN_STATE,
-    DN_TOO_SMALL, DnCanFrame, DnRequest, OutputBuffer, read_input_slice, valid,
+    DN_BUSY, DN_CONFLICT, DN_EMPTY, DN_INVALID, DN_NET_AWAITING_IDENTITY, DN_NET_CHECKING,
+    DN_NET_FAULT, DN_NET_ONLINE, DN_OK, DN_STATE, DN_TOO_LARGE, DN_TOO_SMALL, DnCanFrame,
+    DnNetState, DnRequest, DnStatus, DnTxToken, OutputBuffer, read_input_slice, slot::FfiSlot,
+    valid,
 };
-use core::{
-    cell::UnsafeCell,
-    fmt,
-    mem::{self, MaybeUninit},
+use core::fmt;
+use devicenet_core::protocol::{connection, identity_status};
+use devicenet_core::{
+    Identity, MacId, NetworkState, Node, ObjectPath, Request, TxCompletion, TxOutcome, TxToken,
 };
-use devicenet_core::{MacId, Node, ObjectPath, Request, TxOutcome};
 use devicenet_host::{
     ClientError, LinkState,
-    io::{IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoStatus},
+    io::{
+        AckPolicy, AckSizes, IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoStatus,
+        StrobeOutput, TriggerDirection,
+    },
     scanner::{PeerConfig, PeerStatus, Scanner, ScannerError},
 };
 
-const SCANNER_EXPLICIT_CAP: usize = 128;
-type Engine = Scanner<4, 8, SCANNER_EXPLICIT_CAP, 32, 2, 16>;
-const CAPACITY: usize = 10240;
+/// Maximum managed remote peers per [`DnScannerStorage`] instance (`4`).
+pub const DN_SCANNER_PEERS: usize = 4;
+/// Maximum scheduled I/O channels per [`DnScannerStorage`] instance (`8`).
+pub const DN_SCANNER_CHANNELS: usize = 8;
+/// Maximum explicit message body bytes per scanner endpoint (`128`).
+pub const DN_SCANNER_EXPLICIT_BYTES: usize = 128;
+/// Maximum I/O image bytes per scanner channel (`32`).
+pub const DN_SCANNER_IO_BYTES: usize = 32;
+/// Maximum concurrent configuration-tool proxy sessions per owned Group 2 peer (`2`).
+pub const DN_SCANNER_TOOLS: usize = 2;
+/// Maximum COS/Cyclic acknowledgement payload bytes per channel (`16`).
+pub const DN_SCANNER_ACK_BYTES: usize = 16;
+
+type Engine = Scanner<
+    DN_SCANNER_PEERS,
+    DN_SCANNER_CHANNELS,
+    DN_SCANNER_EXPLICIT_BYTES,
+    DN_SCANNER_IO_BYTES,
+    DN_SCANNER_TOOLS,
+    DN_SCANNER_ACK_BYTES,
+>;
+
+/// Byte size of [`DnScannerStorage`] (`10240` bytes, 8-byte aligned).
+pub const DN_SCANNER_STORAGE_BYTES: usize = 10240;
+/// Backing `uint64_t` word count of [`DnScannerStorage`] (`1280`).
+pub const DN_SCANNER_STORAGE_WORDS: usize = 1280;
+
+const _: () = assert!(
+    DN_SCANNER_STORAGE_WORDS * 8 == DN_SCANNER_STORAGE_BYTES,
+    "DN_SCANNER_STORAGE_WORDS * 8 must equal DN_SCANNER_STORAGE_BYTES"
+);
+
 const LIVE: u32 = u32::from_le_bytes(*b"DNSC");
 
 /// Opaque, 8-byte-aligned caller-owned storage for the multi-peer `Scanner` (`dn_scanner_storage_t`).
 ///
-/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `size_of::<DnScannerStorage>()` to
+/// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_scanner_storage_t)` to
 /// [`dn_scanner_init`], keep at a fixed address while live, and serialize all calls until
 /// [`dn_scanner_deinit`] returns [`DN_OK`].
-#[repr(C, align(8))]
+#[repr(C)]
 pub struct DnScannerStorage {
-    bytes: [u8; CAPACITY],
+    /// Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
+    /// read or modify directly while live.
+    pub words: [u64; DN_SCANNER_STORAGE_WORDS],
 }
 
 impl fmt::Debug for DnScannerStorage {
@@ -38,21 +76,51 @@ impl fmt::Debug for DnScannerStorage {
     }
 }
 
-#[repr(C)]
-struct ScannerSlot {
-    marker: UnsafeCell<u32>,
-    engine: MaybeUninit<Engine>,
-}
+type ScannerSlot = FfiSlot<Engine, LIVE>;
 
-const _: () = assert!(
-    mem::size_of::<ScannerSlot>() <= CAPACITY
-        && mem::align_of::<ScannerSlot>() <= mem::align_of::<DnScannerStorage>()
-        && !mem::needs_drop::<Engine>()
-);
+const _: () = ScannerSlot::assert_fits::<DnScannerStorage>();
+
+/// COS/Cyclic I/O flag: require explicit acknowledgements (`0x01`).
+pub const DN_IO_FLAG_ACKNOWLEDGED: u8 = 1;
+/// COS/Cyclic I/O flag: scanner produces Instance 2 outputs in addition to consuming inputs (`0x02`).
+pub const DN_IO_FLAG_PRODUCE: u8 = 2;
+const DN_IO_FLAGS_MASK: u8 = DN_IO_FLAG_ACKNOWLEDGED | DN_IO_FLAG_PRODUCE;
+
+/// Managed peer lifecycle state code (`dn_peer_state_t`, `DN_PEER_*`).
+pub type DnPeerState = u8;
+
+/// Peer has not started discovery or link is offline (`0`).
+pub const DN_PEER_OFFLINE: DnPeerState = 0;
+/// Probing peer via UCMM Open to classify UCMM vs. Group 2 Only (`1`).
+pub const DN_PEER_DISCOVERING: DnPeerState = 1;
+/// Allocating predefined master/slave connection set (`2`).
+pub const DN_PEER_ALLOCATING: DnPeerState = 2;
+/// Configuring initial Connection Object attributes (EPR, inhibit, multicast ID) (`3`).
+pub const DN_PEER_CONFIGURING: DnPeerState = 3;
+/// Peer is online via Group 2 Only predefined connections (`4`).
+pub const DN_PEER_GROUP2_ONLINE: DnPeerState = 4;
+/// Peer is online via dynamic UCMM explicit connection (`5`).
+pub const DN_PEER_UCMM_ONLINE: DnPeerState = 5;
+/// Peer faulted and is releasing or waiting to retry (`6`).
+pub const DN_PEER_RECOVERING: DnPeerState = 6;
+/// Graceful peer removal is in progress (`7`).
+pub const DN_PEER_REMOVING: DnPeerState = 7;
+
+/// Scheduled I/O channel health state code (`dn_io_state_t`, `DN_IO_STATE_*`).
+pub type DnIoState = u8;
+
+/// Channel is actively scheduled and healthy (`0`).
+pub const DN_IO_STATE_ACTIVE: DnIoState = 0;
+/// Channel is suspended while the peer recovers or link is offline (`1`).
+pub const DN_IO_STATE_SUSPENDED: DnIoState = 1;
+/// Consumed input watchdog expired (`2`).
+pub const DN_IO_STATE_INPUT_TIMEOUT: DnIoState = 2;
+/// Poll, Bit-Strobe, or COS/Cyclic acknowledgement response timed out (`3`).
+pub const DN_IO_STATE_RESPONSE_TIMEOUT: DnIoState = 3;
 
 /// Scheduled I/O channel configuration (`dn_io_config_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnIoConfig {
     /// Scheduled Poll/Cyclic production interval in milliseconds.
     pub interval_ms: u32,
@@ -68,22 +136,22 @@ pub struct DnIoConfig {
     pub output_size: u16,
     /// Target remote peer MAC ID (`0..=63`).
     pub remote: u8,
-    /// I/O mode bit (`2` Poll, `4` Bit-Strobe, `8` Multicast Poll, `16` COS, `32` Cyclic).
+    /// Predefined I/O allocation choice bit (`DN_DN_ALLOC_POLL`, `DN_DN_ALLOC_BIT_STROBE`,
+    /// `DN_DN_ALLOC_MULTICAST_POLL`, `DN_DN_ALLOC_COS`, or `DN_DN_ALLOC_CYCLIC`).
     pub mode: u8,
-    /// Optional COS/Cyclic bitmask (`1` = acknowledged, `2` = scanner produces; unused bits must be `0`).
+    /// Optional COS/Cyclic bitmask (`DN_IO_FLAG_ACKNOWLEDGED | DN_IO_FLAG_PRODUCE`).
     pub flags: u8,
-    /// Multicast Poll group MAC ID (`0..=63`); used when `mode` is Multicast Poll (`8`).
+    /// Multicast Poll group MAC ID (`0..=63`); used when `mode == DN_DN_ALLOC_MULTICAST_POLL`.
     pub multicast_group: u8,
     /// Maximum retransmission retries for acknowledged COS/Cyclic productions.
     pub ack_retries: u8,
 }
 
-fn mac(v: u8) -> Result<MacId, i32> {
+fn mac(v: u8) -> Result<MacId, DnStatus> {
     MacId::new(v).ok_or(DN_INVALID)
 }
 
-fn kind(v: u8) -> Result<IoKind, i32> {
-    use devicenet_core::protocol::connection;
+fn kind(v: u8) -> Result<IoKind, DnStatus> {
     match v {
         connection::ALLOC_POLL => Ok(IoKind::Poll),
         connection::ALLOC_BIT_STROBE => Ok(IoKind::BitStrobe),
@@ -94,45 +162,31 @@ fn kind(v: u8) -> Result<IoKind, i32> {
     }
 }
 
-const DN_IO_ACKNOWLEDGED: u8 = 1;
-const DN_IO_PRODUCE: u8 = 2;
-const DN_IO_FLAGS_MASK: u8 = DN_IO_ACKNOWLEDGED | DN_IO_PRODUCE;
-
-const DN_PEER_OFFLINE: u8 = 0;
-const DN_PEER_DISCOVERING: u8 = 1;
-const DN_PEER_ALLOCATING: u8 = 2;
-const DN_PEER_CONFIGURING: u8 = 3;
-const DN_PEER_GROUP2_ONLINE: u8 = 4;
-const DN_PEER_UCMM_ONLINE: u8 = 5;
-const DN_PEER_RECOVERING: u8 = 6;
-const DN_PEER_REMOVING: u8 = 7;
-
-const DN_IO_ACTIVE: u8 = 0;
-const DN_IO_SUSPENDED: u8 = 1;
-const DN_IO_INPUT_TIMEOUT: u8 = 2;
-const DN_IO_RESPONSE_TIMEOUT: u8 = 3;
-
 impl DnIoConfig {
-    fn decode(&self) -> Result<IoChannelConfig, i32> {
+    fn decode(self) -> Result<IoChannelConfig, DnStatus> {
         if self.flags & !DN_IO_FLAGS_MASK != 0 {
             return Err(DN_INVALID);
         }
-        let acknowledged = self.flags & DN_IO_ACKNOWLEDGED != 0;
-        let produce = self.flags & DN_IO_PRODUCE != 0;
+        let ack = if self.flags & DN_IO_FLAG_ACKNOWLEDGED != 0 {
+            AckPolicy::Acknowledged {
+                retries: self.ack_retries,
+            }
+        } else {
+            AckPolicy::Unacknowledged
+        };
+        let direction = if self.flags & DN_IO_FLAG_PRODUCE != 0 {
+            TriggerDirection::Bidirectional
+        } else {
+            TriggerDirection::InputOnly
+        };
         let mode = match kind(self.mode)? {
             IoKind::Poll => IoMode::Poll,
             IoKind::BitStrobe => IoMode::BitStrobe,
             IoKind::MulticastPoll => IoMode::MulticastPoll {
                 group: mac(self.multicast_group)?,
             },
-            IoKind::ChangeOfState => IoMode::ChangeOfState {
-                acknowledged,
-                produce,
-            },
-            IoKind::Cyclic => IoMode::Cyclic {
-                acknowledged,
-                produce,
-            },
+            IoKind::ChangeOfState => IoMode::ChangeOfState { ack, direction },
+            IoKind::Cyclic => IoMode::Cyclic { ack, direction },
         };
         Ok(IoChannelConfig {
             remote: mac(self.remote)?,
@@ -143,31 +197,31 @@ impl DnIoConfig {
             inhibit_ms: self.inhibit_ms,
             reply_timeout_ms: self.reply_timeout_ms,
             input_watchdog_ms: self.input_watchdog_ms,
-            ack_retries: self.ack_retries,
         })
     }
 }
 
 /// Explicit response or error metadata (`dn_scanner_result_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnScannerResult {
     /// Payload bytes copied on [`DN_OK`], or required byte count on [`DN_TOO_SMALL`].
     pub length: u16,
-    /// CIP General Status byte when the remote returned a CIP Error Response (`DN_REMOTE_ERROR`).
+    /// CIP General Status byte on [`DN_REMOTE_ERROR`], or fragment ACK status on
+    /// [`DN_FRAGMENT_REJECTED`].
     pub general: u8,
-    /// First CIP Additional Status byte on `DN_REMOTE_ERROR` (`0` if absent).
+    /// First CIP Additional Status byte on [`DN_REMOTE_ERROR`] (`0` if absent).
     pub additional: u8,
 }
 
-fn status(err: ScannerError) -> i32 {
+fn status(err: ScannerError) -> DnStatus {
     match err {
         ScannerError::Full => DN_HOST_FULL,
         ScannerError::Duplicate => DN_HOST_DUPLICATE,
         ScannerError::Unknown => DN_HOST_UNKNOWN,
         ScannerError::Busy => DN_BUSY,
         ScannerError::Offline => DN_STATE,
-        ScannerError::TooSmall => DN_TOO_SMALL,
+        ScannerError::BufferTooSmall { .. } => DN_TOO_SMALL,
         ScannerError::Io(e) => match e {
             IoError::Full => DN_HOST_FULL,
             IoError::Conflict => DN_CONFLICT,
@@ -187,29 +241,17 @@ fn status(err: ScannerError) -> i32 {
 /// before first use and accessed serially per `include/devicenet_host.h`.
 unsafe fn engine(
     s: *mut DnScannerStorage,
-    call: impl FnOnce(&mut Engine) -> Result<(), i32>,
-) -> i32 {
-    if !valid(s) {
-        return DN_INVALID;
-    }
-    let slot = s.cast::<ScannerSlot>();
-    // SAFETY: `s` is non-null, aligned, and valid for `ScannerSlot`.
-    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
-    // SAFETY: `marker` is initialized (zeroed before first use or maintained by this module).
-    if unsafe { marker.read() } != LIVE {
-        return DN_STATE;
-    }
-    // SAFETY: `marker == LIVE` guarantees `engine` was initialized in `dn_scanner_init` and not
-    // yet deinitialized; projecting `(*slot).engine` leaves `marker` unborrowed.
-    let engine = unsafe { (*slot).engine.assume_init_mut() };
-    call(engine).map_or_else(|e| e, |()| DN_OK)
+    call: impl FnOnce(&mut Engine) -> Result<(), DnStatus>,
+) -> DnStatus {
+    // SAFETY: Caller upholds the `DnScannerStorage` lifecycle and serialization contract.
+    unsafe { ScannerSlot::with(s, |engine| call(engine).map_or_else(|e| e, |()| DN_OK)) }
 }
 
 /// Converts a C caller input buffer pointer and length into an immutable byte slice.
 ///
 /// # Safety
 /// Whenever `len > 0`, `p` must point to `len` initialized readable bytes valid for lifetime `'a`.
-unsafe fn input<'a>(p: *const u8, len: u16) -> Result<&'a [u8], i32> {
+unsafe fn input<'a>(p: *const u8, len: u16) -> Result<&'a [u8], DnStatus> {
     // SAFETY: Caller upholds the `read_input_slice` readability contract.
     unsafe { read_input_slice(p, usize::from(len)) }
 }
@@ -228,25 +270,16 @@ unsafe fn input<'a>(p: *const u8, len: u16) -> Result<&'a [u8], i32> {
 /// - Once initialized, `s` must stay at a fixed address and all calls targeting it must be
 ///   externally serialized (including ISR access) until [`dn_scanner_deinit`] succeeds.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_init(s: *mut DnScannerStorage, bytes: usize, local: u8) -> i32 {
-    if !valid(s) || bytes < mem::size_of::<DnScannerStorage>() {
-        return DN_INVALID;
-    }
+pub unsafe extern "C" fn dn_scanner_init(
+    s: *mut DnScannerStorage,
+    bytes: usize,
+    local: u8,
+) -> DnStatus {
     let Ok(local) = mac(local) else {
         return DN_INVALID;
     };
-    let slot = s.cast::<ScannerSlot>();
-    // SAFETY: `s` is non-null, aligned, and sized for `ScannerSlot`.
-    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
-    // SAFETY: Caller zero-initialized `s` before first use.
-    if unsafe { marker.read() } != 0 {
-        return DN_STATE;
-    }
-    // SAFETY: `marker == 0` and access is serialized; `engine` is disjoint from `marker`.
-    Scanner::init_in_place(unsafe { &mut (*slot).engine }, local);
-    // SAFETY: `engine` is now initialized and its borrow has ended.
-    unsafe { marker.write(LIVE) };
-    DN_OK
+    // SAFETY: Caller upholds the `DnScannerStorage` zero-initialization and serialization contract.
+    unsafe { ScannerSlot::init_in_place(s, bytes, |slot| Scanner::init_in_place(slot, local)) }
 }
 
 /// Deinitializes a live `Scanner` instance and marks its storage reusable.
@@ -256,60 +289,42 @@ pub unsafe extern "C" fn dn_scanner_init(s: *mut DnScannerStorage, bytes: usize,
 ///
 /// # Safety
 ///
-/// - If non-null and aligned, `s` must point to caller-owned [`DnScannerStorage`] whose lifecycle
-///   marker is initialized (zeroed before first use or managed by this crate).
+/// - If non-null and aligned, `s` must point to caller-owned [`DnScannerStorage`] whose
+///   lifecycle marker is initialized (zeroed before first use or managed by this crate).
 /// - Access to `s` must be externally serialized (no concurrent calls across threads/ISRs).
 /// - Pending CAN driver transmit completions must be retired before deinitializing or reusing `s`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_deinit(s: *mut DnScannerStorage) -> i32 {
-    if !valid(s) {
-        return DN_INVALID;
-    }
-    let slot = s.cast::<ScannerSlot>();
-    // SAFETY: `s` is non-null, aligned, and valid for `ScannerSlot`.
-    let marker = UnsafeCell::raw_get(unsafe { &raw const (*slot).marker });
-    // SAFETY: `marker` is initialized and never borrowed by `&mut`.
-    if unsafe { marker.read() } != LIVE {
-        return DN_STATE;
-    }
-    // SAFETY: `marker == LIVE` guarantees `engine` is initialized; drop disjointly from `marker`.
-    unsafe {
-        (*slot).engine.assume_init_drop();
-        marker.write(0);
-    }
-    DN_OK
+pub unsafe extern "C" fn dn_scanner_deinit(s: *mut DnScannerStorage) -> DnStatus {
+    // SAFETY: Caller upholds the `DnScannerStorage` lifecycle and serialization contract.
+    unsafe { ScannerSlot::deinit(s) }
 }
 
 /// Sets whether the scanner's local CAN link is admitted online (`1`) or offline (`0`).
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `online` is not `0`/`1` or `s` is
-/// null/misaligned, or [`DN_STATE`] if `s` is inactive.
+/// null/misaligned, [`DN_BUSY`] if built-in duplicate-MAC admission via
+/// [`dn_scanner_start_network`] is active, or [`DN_STATE`] if `s` is inactive.
 ///
 /// # Safety
 ///
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_link(s: *mut DnScannerStorage, online: u8) -> i32 {
+pub unsafe extern "C" fn dn_scanner_link(s: *mut DnScannerStorage, online: u8) -> DnStatus {
     let state = match online {
         0 => LinkState::Offline,
         1 => LinkState::Online,
         _ => return DN_INVALID,
     };
     // SAFETY: Caller upholds the live, serialized `s` contract.
-    unsafe {
-        engine(s, |e| {
-            e.set_link_state(state);
-            Ok(())
-        })
-    }
+    unsafe { engine(s, |e| e.set_link_state(state).map_err(status)) }
 }
 
 /// Adds a remote peer to the scanner's managed scan list.
 ///
-/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `remote > 63`, equals local MAC, or `s` is
-/// null/misaligned, [`DN_STATE`] if `s` is inactive, [`DN_HOST_DUPLICATE`] if `remote` is already
-/// present, or [`DN_HOST_FULL`] if the 4-peer scan list is full.
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `remote > 63`, equals local MAC, timers are
+/// zero, or `s` is null/misaligned, [`DN_STATE`] if `s` is inactive, [`DN_HOST_DUPLICATE`] if
+/// `remote` is already present, or [`DN_HOST_FULL`] if the 4-peer scan list is full.
 ///
 /// # Safety
 ///
@@ -321,12 +336,18 @@ pub unsafe extern "C" fn dn_scanner_add(
     remote: u8,
     retry_ms: u32,
     heartbeat_ms: u16,
-) -> i32 {
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
+    if retry_ms == 0 || heartbeat_ms == 0 {
+        return DN_INVALID;
+    }
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
             e.add(
-                mac(remote)?,
+                remote,
                 PeerConfig {
                     retry_ms,
                     heartbeat_ms,
@@ -340,19 +361,23 @@ pub unsafe extern "C" fn dn_scanner_add(
 /// Schedules graceful removal of `remote` from the scanner's scan list.
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `remote > 63` or `s` is null/misaligned,
-/// [`DN_STATE`] if `s` is inactive, or [`DN_HOST_UNKNOWN`] if `remote` is not registered.
+/// [`DN_STATE`] if `s` is inactive, [`DN_HOST_UNKNOWN`] if `remote` is not registered, or
+/// [`DN_CONFLICT`] if other peers still depend on a multicast anchor at `remote`.
 ///
 /// # Safety
 ///
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_remove(s: *mut DnScannerStorage, remote: u8) -> i32 {
+pub unsafe extern "C" fn dn_scanner_remove(s: *mut DnScannerStorage, remote: u8) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
     // SAFETY: Caller upholds the live, serialized `s` contract.
-    unsafe { engine(s, |e| e.remove(mac(remote)?).map_err(status)) }
+    unsafe { engine(s, |e| e.remove(remote).map_err(status)) }
 }
 
-/// Queries the lifecycle status (`DN_PEER_*`) of managed peer `remote`.
+/// Queries the lifecycle status ([`DnPeerState`], `DN_PEER_*`) of managed peer `remote`.
 ///
 /// Writes `0` (Offline) through `7` (Removing) to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if
 /// `remote > 63` or `s`/`out` is null/misaligned, [`DN_STATE`] if `s` is inactive, or
@@ -362,42 +387,46 @@ pub unsafe extern "C" fn dn_scanner_remove(s: *mut DnScannerStorage, remote: u8)
 ///
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
-/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
-///   disjoint from `s` for the duration of the call.
+/// - If non-null and aligned, `out` must point to a writable [`DnPeerState`] (may be uninitialized
+///   on entry) disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_status(
     s: *mut DnScannerStorage,
     remote: u8,
-    out: *mut u8,
-) -> i32 {
+    out: *mut DnPeerState,
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
     if !valid(out) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out` contract.
-    unsafe {
-        engine(s, |e| {
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(match e.status(mac(remote)?).ok_or(DN_HOST_UNKNOWN)? {
-                PeerStatus::Offline => DN_PEER_OFFLINE,
-                PeerStatus::Discovering => DN_PEER_DISCOVERING,
-                PeerStatus::Allocating => DN_PEER_ALLOCATING,
-                PeerStatus::Configuring => DN_PEER_CONFIGURING,
-                PeerStatus::OnlineGroup2 => DN_PEER_GROUP2_ONLINE,
-                PeerStatus::OnlineUcmm => DN_PEER_UCMM_ONLINE,
-                PeerStatus::Recovering => DN_PEER_RECOVERING,
-                PeerStatus::Removing => DN_PEER_REMOVING,
-            });
-            Ok(())
-        })
-    }
+    let op = |e: &mut Engine| {
+        let code = match e.status(remote).ok_or(DN_HOST_UNKNOWN)? {
+            PeerStatus::Offline => DN_PEER_OFFLINE,
+            PeerStatus::Discovering => DN_PEER_DISCOVERING,
+            PeerStatus::Allocating => DN_PEER_ALLOCATING,
+            PeerStatus::Configuring => DN_PEER_CONFIGURING,
+            PeerStatus::OnlineGroup2 => DN_PEER_GROUP2_ONLINE,
+            PeerStatus::OnlineUcmm => DN_PEER_UCMM_ONLINE,
+            PeerStatus::Recovering => DN_PEER_RECOVERING,
+            PeerStatus::Removing => DN_PEER_REMOVING,
+            _ => return Err(DN_INVALID),
+        };
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out.write(code) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Configures a scheduled I/O channel (`Poll`, `Bit-Strobe`, `Multicast Poll`, `COS`, or `Cyclic`).
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`cfg` is null/misaligned or any config
 /// field is out of range, [`DN_STATE`] if `s` is inactive, [`DN_HOST_UNKNOWN`] if `cfg.remote` is
-/// not managed, [`DN_HOST_FULL`] if the 8-channel table is full, [`DN_CONFLICT`] on conflicting
-/// channel configuration, or [`DN_BUSY`] if the channel cannot be reconfigured right now.
+/// not managed, [`DN_HOST_FULL`] if the 8-channel table is full, [`DN_CONFLICT`]/[`DN_HOST_DUPLICATE`]
+/// on conflicting channel configuration, or [`DN_BUSY`] if the peer is already allocating or online.
 ///
 /// # Safety
 ///
@@ -409,19 +438,22 @@ pub unsafe extern "C" fn dn_scanner_status(
 pub unsafe extern "C" fn dn_scanner_configure_io(
     s: *mut DnScannerStorage,
     cfg: *const DnIoConfig,
-) -> i32 {
+) -> DnStatus {
     if !valid(cfg) {
         return DN_INVALID;
     }
     // SAFETY: `cfg` was validated non-null and aligned and points to an initialized `DnIoConfig`.
-    let cfg = unsafe { cfg.read() };
+    let decoded = match unsafe { cfg.read() }.decode() {
+        Ok(decoded) => decoded,
+        Err(err) => return err,
+    };
     // SAFETY: Caller upholds the live, serialized `s` contract.
-    unsafe { engine(s, |e| e.configure_io(cfg.decode()?).map_err(status)) }
+    unsafe { engine(s, |e| e.configure_io(decoded).map_err(status)) }
 }
 
-/// Queries the status (`DN_IO_*`) of an I/O channel for `remote` and `mode`.
+/// Queries the status ([`DnIoState`], `DN_IO_STATE_*`) of an I/O channel for `remote` and `mode`.
 ///
-/// Writes `0` (Active), `1` (Suspended), `2` (InputTimeout), or `3` (ResponseTimeout) to `*out`
+/// Writes `0` (Active), `1` (Suspended), `2` (`InputTimeout`), or `3` (`ResponseTimeout`) to `*out`
 /// on [`DN_OK`]. Returns [`DN_INVALID`] if `s`/`out` is null/misaligned or `remote`/`mode` is
 /// invalid, [`DN_STATE`] if `s` is inactive, or [`DN_HOST_UNKNOWN`] if no matching channel exists.
 ///
@@ -429,39 +461,41 @@ pub unsafe extern "C" fn dn_scanner_configure_io(
 ///
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
-/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
-///   disjoint from `s` for the duration of the call.
+/// - If non-null and aligned, `out` must point to a writable [`DnIoState`] (may be uninitialized
+///   on entry) disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_io_status(
     s: *mut DnScannerStorage,
     remote: u8,
     mode: u8,
-    out: *mut u8,
-) -> i32 {
+    out: *mut DnIoState,
+) -> DnStatus {
+    let (Ok(remote), Ok(io_kind)) = (mac(remote), kind(mode)) else {
+        return DN_INVALID;
+    };
     if !valid(out) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out` contract.
-    unsafe {
-        engine(s, |e| {
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(
-                match e
-                    .io_status(mac(remote)?, kind(mode)?)
-                    .ok_or(DN_HOST_UNKNOWN)?
-                {
-                    IoStatus::Active => DN_IO_ACTIVE,
-                    IoStatus::Suspended => DN_IO_SUSPENDED,
-                    IoStatus::TimedOut(IoFault::InputTimeout) => DN_IO_INPUT_TIMEOUT,
-                    IoStatus::TimedOut(IoFault::ResponseTimeout) => DN_IO_RESPONSE_TIMEOUT,
-                },
-            );
-            Ok(())
-        })
-    }
+    let op = |e: &mut Engine| {
+        let code = match e.io_status(remote, io_kind).ok_or(DN_HOST_UNKNOWN)? {
+            IoStatus::Active => DN_IO_STATE_ACTIVE,
+            IoStatus::Suspended => DN_IO_STATE_SUSPENDED,
+            IoStatus::TimedOut(IoFault::InputTimeout) => DN_IO_STATE_INPUT_TIMEOUT,
+            IoStatus::TimedOut(IoFault::ResponseTimeout) => DN_IO_STATE_RESPONSE_TIMEOUT,
+            _ => return Err(DN_INVALID),
+        };
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out.write(code) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Updates the produced I/O output image for `remote` and `mode`.
+///
+/// For Bit-Strobe members, use [`dn_scanner_write_bit_strobe`] and
+/// [`dn_scanner_set_bit_strobe_idle`].
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, `remote`/`mode` is
 /// invalid, `data` is null with `len > 0`, or `len` does not match the configured output size,
@@ -481,23 +515,78 @@ pub unsafe extern "C" fn dn_scanner_write_output(
     mode: u8,
     data: *const u8,
     len: u16,
-) -> i32 {
-    // SAFETY: Caller upholds the live, serialized `s` and readable `data[..len]` contract.
+) -> DnStatus {
+    let (Ok(remote), Ok(io_kind)) = (mac(remote), kind(mode)) else {
+        return DN_INVALID;
+    };
+    // SAFETY: Caller guarantees `data` is readable for `len` bytes when `len > 0`.
+    let payload = match unsafe { input(data, len) } {
+        Ok(slice) => slice,
+        Err(err) => return err,
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
-            e.write_output(mac(remote)?, kind(mode)?, input(data, len)?)
-                .map_err(status)
+            e.write_output(remote, io_kind, payload).map_err(status)
+        })
+    }
+}
+
+/// Stages one Bit-Strobe member's single-bit output (`0` = inactive, `1` = active).
+///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, `remote > 63`, or
+/// `active` is not `0`/`1`, [`DN_STATE`] if `s` is inactive, or [`DN_HOST_UNKNOWN`] if `remote`
+/// has no established Bit-Strobe channel.
+///
+/// # Safety
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_scanner_write_bit_strobe(
+    s: *mut DnScannerStorage,
+    remote: u8,
+    active: u8,
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
+    let state = match active {
+        0 => StrobeOutput::Inactive,
+        1 => StrobeOutput::Active,
+        _ => return DN_INVALID,
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, |e| e.write_bit_strobe(remote, state).map_err(status)) }
+}
+
+/// Places the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
+///
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// is inactive.
+///
+/// # Safety
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_scanner_set_bit_strobe_idle(s: *mut DnScannerStorage) -> DnStatus {
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe {
+        engine(s, |e| {
+            e.set_bit_strobe_idle();
+            Ok(())
         })
     }
 }
 
 /// Copies the latest consumed I/O input image for `remote` and `mode` into `data`.
 ///
-/// On [`DN_OK`], copies the input image into `data[..*written]` and sets `*written`. Returns
-/// [`DN_EMPTY`] if no input image is available, [`DN_TOO_SMALL`] if `len` is smaller than the
-/// input image, [`DN_INVALID`] if `s`/`written` is null/misaligned, `remote`/`mode` is invalid,
-/// or `data` is null with `len > 0`, or [`DN_STATE`] if `s` is inactive (without modifying
-/// `*written` or `data`).
+/// On [`DN_OK`], copies the input image into `data[..*written]` and sets `*written`. On
+/// [`DN_TOO_SMALL`], writes the required byte length into `*written` without modifying `data`.
+/// Returns [`DN_EMPTY`] if no input image is available, [`DN_INVALID`] if `s`/`written` is
+/// null/misaligned, `remote`/`mode` is invalid, or `data` is null with `len > 0`, or
+/// [`DN_STATE`] if `s` is inactive (without modifying `*written` or `data`).
 ///
 /// # Safety
 ///
@@ -517,7 +606,10 @@ pub unsafe extern "C" fn dn_scanner_read_input(
     data: *mut u8,
     len: u16,
     written: *mut u16,
-) -> i32 {
+) -> DnStatus {
+    let (Ok(remote), Ok(io_kind)) = (mac(remote), kind(mode)) else {
+        return DN_INVALID;
+    };
     if !valid(written) {
         return DN_INVALID;
     }
@@ -525,19 +617,22 @@ pub unsafe extern "C" fn dn_scanner_read_input(
         Ok(buf) => buf,
         Err(err) => return err,
     };
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `written`/`data` contract.
-    unsafe {
-        engine(s, |e| {
+    let op = |e: &mut Engine| {
+        let bytes = e.input(remote, io_kind).ok_or(DN_EMPTY)?;
+        let required = u16::try_from(bytes.len()).map_err(|_err| DN_TOO_LARGE)?;
+        if bytes.len() > out_buf.len() {
             // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `s`.
-            written.write(0);
-            let bytes = e.input(mac(remote)?, kind(mode)?).ok_or(DN_EMPTY)?;
-            // SAFETY: `out_buf` is valid for `len` writable bytes and disjoint from `s`.
-            let copied = out_buf.write_from(bytes)?;
-            // SAFETY: `written` is valid, aligned, writable, and disjoint from `s`.
-            written.write(copied as u16);
-            Ok(())
-        })
-    }
+            unsafe { written.write(required) };
+            return Err(DN_TOO_SMALL);
+        }
+        // SAFETY: `bytes.len() <= out_buf.len()` and `out_buf` is disjoint from `s`.
+        let _ = unsafe { out_buf.write_from(bytes) }?;
+        // SAFETY: `written` is valid, aligned, writable, and disjoint from `s`.
+        unsafe { written.write(required) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Queues a connected explicit request to managed peer `remote`.
@@ -546,7 +641,7 @@ pub unsafe extern "C" fn dn_scanner_read_input(
 /// `remote > 63`, `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`,
 /// [`DN_STATE`] if `s` is inactive or `remote` is offline, [`DN_HOST_UNKNOWN`] if `remote` is not
 /// managed, [`DN_BUSY`] if an explicit transaction is already in flight for `remote`, or a
-/// `DN_*` client error (such as [`DN_TOO_LARGE`](crate::DN_TOO_LARGE)).
+/// `DN_*` client error (such as [`DN_TOO_LARGE`]).
 ///
 /// # Safety
 ///
@@ -563,32 +658,36 @@ pub unsafe extern "C" fn dn_scanner_explicit(
     request: *const DnRequest,
     data: *const u8,
     len: u16,
-) -> i32 {
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
     if !valid(request) {
         return DN_INVALID;
     }
     // SAFETY: `request` was validated non-null and aligned and points to an initialized `DnRequest`.
     let r = unsafe { request.read() };
-    // SAFETY: Caller upholds the live, serialized `s` and readable `data[..len]` contract.
-    unsafe {
-        engine(s, |e| {
-            let attribute = match r.has_attribute {
-                0 => None,
-                1 => Some(r.attribute_id),
-                _ => return Err(DN_INVALID),
-            };
-            let req = Request {
-                service: r.service,
-                path: ObjectPath {
-                    class: r.class_id,
-                    instance: r.instance_id,
-                    attribute,
-                },
-                data: input(data, len)?,
-            };
-            e.explicit(mac(remote)?, req).map_err(status)
-        })
-    }
+    let attribute = match r.has_attribute {
+        0 => None,
+        1 => Some(r.attribute_id),
+        _ => return DN_INVALID,
+    };
+    // SAFETY: Caller guarantees `data` is readable for `len` bytes when `len > 0`.
+    let payload = match unsafe { input(data, len) } {
+        Ok(slice) => slice,
+        Err(err) => return err,
+    };
+    let req = Request {
+        service: r.service,
+        path: ObjectPath {
+            class: r.class_id,
+            instance: r.instance_id,
+            attribute,
+        },
+        data: payload,
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, |e| e.explicit(remote, req).map_err(status)) }
 }
 
 /// Peeks the payload byte length of a completed explicit response for `remote`.
@@ -608,33 +707,36 @@ pub unsafe extern "C" fn dn_scanner_peek_response_len(
     s: *mut DnScannerStorage,
     remote: u8,
     out_len: *mut u16,
-) -> i32 {
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
     if !valid(out_len) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out_len` contract.
-    unsafe {
-        engine(s, |e| {
-            let remote = mac(remote)?;
-            if e.status(remote).is_none() {
-                return Err(DN_HOST_UNKNOWN);
-            }
-            let len = e.peek_response_len(remote).ok_or(DN_EMPTY)?;
-            // SAFETY: `out_len` was validated non-null and aligned and is writable and disjoint from `s`.
-            out_len.write(len as u16);
-            Ok(())
-        })
-    }
+    let op = |e: &mut Engine| {
+        if e.status(remote).is_none() {
+            return Err(DN_HOST_UNKNOWN);
+        }
+        let len = e.peek_response_len(remote).ok_or(DN_EMPTY)?;
+        let len = u16::try_from(len).map_err(|_err| DN_TOO_LARGE)?;
+        // SAFETY: `out_len` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out_len.write(len) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Consumes a completed explicit response for `remote` into `data` and `out`.
 ///
-/// Returns [`DN_OK`] on success with `data[..out.length]` populated, [`DN_EMPTY`] if no response
-/// is ready, [`DN_TOO_SMALL`] with `out.length` set to the required size without consuming the
+/// Returns [`DN_OK`] on success with `data[..out->length]` populated, [`DN_EMPTY`] if no response
+/// is ready, [`DN_TOO_SMALL`] with `out->length` set to the required size without consuming the
 /// response, [`DN_INVALID`] if `s`/`out` is null/misaligned, `remote > 63`, or `data` is null
 /// with `len > 0`, [`DN_STATE`] if `s` is inactive (without modifying `*out` or `data`),
 /// [`DN_HOST_UNKNOWN`] if `remote` is not managed, or a negative `DN_*` protocol error (populating
-/// `out.general` and `out.additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR)).
+/// `out->general`/`out->additional` on [`DN_REMOTE_ERROR`] or `out->general` on
+/// [`DN_FRAGMENT_REJECTED`]).
 ///
 /// # Safety
 ///
@@ -653,7 +755,10 @@ pub unsafe extern "C" fn dn_scanner_take_response(
     data: *mut u8,
     len: u16,
     out: *mut DnScannerResult,
-) -> i32 {
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
     if !valid(out) {
         return DN_INVALID;
     }
@@ -661,52 +766,66 @@ pub unsafe extern "C" fn dn_scanner_take_response(
         Ok(buf) => buf,
         Err(err) => return err,
     };
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out`/`data` contract.
-    unsafe {
-        engine(s, |e| {
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(DnScannerResult::default());
-            let remote = mac(remote)?;
-            let mut stage = [0u8; SCANNER_EXPLICIT_CAP];
-            let cap = out_buf.len().min(stage.len());
-            match e.take_response(remote, &mut stage[..cap]) {
-                Ok(Some(n)) => {
-                    // SAFETY: `n <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
-                    let _ = out_buf.write_from(&stage[..n]);
-                    // SAFETY: `out` is valid, aligned, writable, and disjoint from `s`.
-                    out.write(DnScannerResult {
-                        length: n as u16,
-                        ..DnScannerResult::default()
-                    });
-                    Ok(())
-                }
-                Ok(None) => Err(DN_EMPTY),
-                Err(ScannerError::TooSmall) => {
-                    // SAFETY: `out` is valid, aligned, writable, and disjoint from `s`.
-                    out.write(DnScannerResult {
-                        length: e.peek_response_len(remote).unwrap_or(0) as u16,
-                        ..DnScannerResult::default()
-                    });
-                    Err(DN_TOO_SMALL)
-                }
-                Err(error) => {
-                    if let ScannerError::Protocol(ClientError::Remote {
-                        general,
-                        additional,
-                    }) = error
-                    {
-                        // SAFETY: `out` is valid, aligned, writable, and disjoint from `s`.
-                        out.write(DnScannerResult {
-                            length: 0,
-                            general,
-                            additional,
-                        });
-                    }
-                    Err(status(error))
-                }
+    let op = |e: &mut Engine| {
+        let mut stage = [0u8; DN_SCANNER_EXPLICIT_BYTES];
+        let cap = out_buf.len().min(stage.len());
+        let stage_slice = stage.get_mut(..cap).ok_or(DN_INVALID)?;
+        match e.take_response(remote, stage_slice) {
+            Ok(Some(n)) => {
+                let src = stage.get(..n).ok_or(DN_TOO_LARGE)?;
+                // SAFETY: `n <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
+                let _ = unsafe { out_buf.write_from(src) }?;
+                let meta = DnScannerResult {
+                    length: u16::try_from(n).unwrap_or(u16::MAX),
+                    ..DnScannerResult::default()
+                };
+                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+                unsafe { out.write(meta) };
+                Ok(())
             }
-        })
-    }
+            Ok(None) => Err(DN_EMPTY),
+            Err(ScannerError::BufferTooSmall { required }) => {
+                let meta = DnScannerResult {
+                    length: required,
+                    ..DnScannerResult::default()
+                };
+                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+                unsafe { out.write(meta) };
+                Err(DN_TOO_SMALL)
+            }
+            Err(ScannerError::Unknown) => Err(DN_HOST_UNKNOWN),
+            Err(ScannerError::Protocol(ClientError::Remote(remote_err))) => {
+                let (general, additional) = remote_err.codes();
+                let meta = DnScannerResult {
+                    length: 0,
+                    general,
+                    additional,
+                };
+                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+                unsafe { out.write(meta) };
+                Err(DN_REMOTE_ERROR)
+            }
+            Err(ScannerError::Protocol(ClientError::FragmentRejected {
+                status: frag_status,
+            })) => {
+                let meta = DnScannerResult {
+                    length: 0,
+                    general: frag_status,
+                    additional: 0,
+                };
+                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+                unsafe { out.write(meta) };
+                Err(DN_FRAGMENT_REJECTED)
+            }
+            Err(error) => {
+                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+                unsafe { out.write(DnScannerResult::default()) };
+                Err(status(error))
+            }
+        }
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Delivers one received classic CAN frame to the scanner.
@@ -726,14 +845,14 @@ pub unsafe extern "C" fn dn_scanner_take_response(
 pub unsafe extern "C" fn dn_scanner_on_frame(
     s: *mut DnScannerStorage,
     frame: *const DnCanFrame,
-) -> i32 {
-    // SAFETY: Caller upholds the live, serialized `s` and readable `frame` contract.
-    unsafe {
-        engine(s, |e| {
-            let frame = DnCanFrame::read_from(frame)?;
-            e.on_frame(&frame).map_err(|_| DN_BUSY)
-        })
-    }
+) -> DnStatus {
+    // SAFETY: Caller guarantees `frame` is readable for `id`, `len`, and `data[..len]` if non-null.
+    let frame = match unsafe { DnCanFrame::read_from(frame) } {
+        Ok(frame) => frame,
+        Err(err) => return err,
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, |e| e.on_frame(&frame).map_err(|_busy| DN_BUSY)) }
 }
 
 /// Advances scanner timers to the monotonic millisecond timestamp `now`.
@@ -746,7 +865,7 @@ pub unsafe extern "C" fn dn_scanner_on_frame(
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_on_time(s: *mut DnScannerStorage, now: u64) -> i32 {
+pub unsafe extern "C" fn dn_scanner_on_time(s: *mut DnScannerStorage, now: u64) -> DnStatus {
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
@@ -768,18 +887,21 @@ pub unsafe extern "C" fn dn_scanner_on_time(s: *mut DnScannerStorage, now: u64) 
 /// - If non-null and aligned, `out` must point to a writable `u64` (may be uninitialized on entry)
 ///   disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_next_deadline(s: *mut DnScannerStorage, out: *mut u64) -> i32 {
+pub unsafe extern "C" fn dn_scanner_next_deadline(
+    s: *mut DnScannerStorage,
+    out: *mut u64,
+) -> DnStatus {
     if !valid(out) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out` contract.
-    unsafe {
-        engine(s, |e| {
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(e.next_deadline().ok_or(DN_EMPTY)?);
-            Ok(())
-        })
-    }
+    let op = |e: &mut Engine| {
+        let deadline = e.next_deadline().ok_or(DN_EMPTY)?;
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out.write(deadline) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Queries the last protocol error recorded for managed peer `remote`.
@@ -787,7 +909,8 @@ pub unsafe extern "C" fn dn_scanner_next_deadline(s: *mut DnScannerStorage, out:
 /// Returns [`DN_EMPTY`] when no error is recorded for `remote`, [`DN_HOST_UNKNOWN`] if `remote`
 /// is not managed, [`DN_INVALID`] if `s`/`out` is null/misaligned or `remote > 63`, [`DN_STATE`]
 /// if `s` is inactive (without touching `*out`), or the negative `DN_*` protocol error code
-/// (populating `out.general` and `out.additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR)).
+/// (populating `out->general`/`out->additional` on [`DN_REMOTE_ERROR`] or `out->general` on
+/// [`DN_FRAGMENT_REJECTED`]).
 ///
 /// # Safety
 ///
@@ -800,35 +923,42 @@ pub unsafe extern "C" fn dn_scanner_last_error(
     s: *mut DnScannerStorage,
     remote: u8,
     out: *mut DnScannerResult,
-) -> i32 {
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
     if !valid(out) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out` contract.
-    unsafe {
-        engine(s, |e| {
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(DnScannerResult::default());
-            let remote = mac(remote)?;
-            if e.status(remote).is_none() {
-                return Err(DN_HOST_UNKNOWN);
-            }
-            let error = e.last_error(remote).ok_or(DN_EMPTY)?;
-            if let ClientError::Remote {
-                general,
-                additional,
-            } = error
-            {
-                // SAFETY: `out` is valid, aligned, writable, and disjoint from `s`.
-                out.write(DnScannerResult {
+    let op = |e: &mut Engine| {
+        if e.status(remote).is_none() {
+            return Err(DN_HOST_UNKNOWN);
+        }
+        let error = e.last_error(remote).ok_or(DN_EMPTY)?;
+        let meta = match error {
+            ClientError::Remote(remote_err) => {
+                let (general, additional) = remote_err.codes();
+                DnScannerResult {
                     length: 0,
                     general,
                     additional,
-                });
+                }
             }
-            Err(status(ScannerError::Protocol(error)))
-        })
-    }
+            ClientError::FragmentRejected {
+                status: frag_status,
+            } => DnScannerResult {
+                length: 0,
+                general: frag_status,
+                additional: 0,
+            },
+            _ => DnScannerResult::default(),
+        };
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out.write(meta) };
+        Err(status(ScannerError::Protocol(error)))
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Starts the scanner's built-in Duplicate MAC ID network-access state machine.
@@ -845,7 +975,7 @@ pub unsafe extern "C" fn dn_scanner_start_network(
     s: *mut DnScannerStorage,
     vendor: u16,
     serial: u32,
-) -> i32 {
+) -> DnStatus {
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
@@ -855,7 +985,7 @@ pub unsafe extern "C" fn dn_scanner_start_network(
     }
 }
 
-/// Queries the scanner's network-access state (`DN_NET_*`).
+/// Queries the scanner's network-access state ([`DnNetState`], `DN_NET_*`).
 ///
 /// Writes `0` (`AwaitingIdentity`), `1` (`Checking`), `2` (`Online`), or `3`
 /// (`CommunicationFault`) to `*out` on [`DN_OK`]. Returns [`DN_EMPTY`] if the built-in network
@@ -866,27 +996,29 @@ pub unsafe extern "C" fn dn_scanner_start_network(
 ///
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
-/// - If non-null and aligned, `out` must point to a writable `u8` (may be uninitialized on entry)
-///   disjoint from `s` for the duration of the call.
+/// - If non-null and aligned, `out` must point to a writable [`DnNetState`] (may be uninitialized
+///   on entry) disjoint from `s` for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_network_state(s: *mut DnScannerStorage, out: *mut u8) -> i32 {
-    use devicenet_core::NetworkState;
+pub unsafe extern "C" fn dn_scanner_network_state(
+    s: *mut DnScannerStorage,
+    out: *mut DnNetState,
+) -> DnStatus {
     if !valid(out) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `out` contract.
-    unsafe {
-        engine(s, |e| {
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(match e.network_state().ok_or(DN_EMPTY)? {
-                NetworkState::AwaitingIdentity => DN_NET_AWAITING_IDENTITY,
-                NetworkState::Checking => DN_NET_CHECKING,
-                NetworkState::Online => DN_NET_ONLINE,
-                NetworkState::CommunicationFault => DN_NET_FAULT,
-            });
-            Ok(())
-        })
-    }
+    let op = |e: &mut Engine| {
+        let code = match e.network_state().ok_or(DN_EMPTY)? {
+            NetworkState::AwaitingIdentity => DN_NET_AWAITING_IDENTITY,
+            NetworkState::Checking => DN_NET_CHECKING,
+            NetworkState::Online => DN_NET_ONLINE,
+            NetworkState::CommunicationFault => DN_NET_FAULT,
+        };
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out.write(code) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Notifies the scanner that its local CAN controller entered bus-off.
@@ -899,7 +1031,7 @@ pub unsafe extern "C" fn dn_scanner_network_state(s: *mut DnScannerStorage, out:
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_bus_off(s: *mut DnScannerStorage) -> i32 {
+pub unsafe extern "C" fn dn_scanner_bus_off(s: *mut DnScannerStorage) -> DnStatus {
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
@@ -919,7 +1051,7 @@ pub unsafe extern "C" fn dn_scanner_bus_off(s: *mut DnScannerStorage) -> i32 {
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
 ///   contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dn_scanner_reset_network(s: *mut DnScannerStorage) -> i32 {
+pub unsafe extern "C" fn dn_scanner_reset_network(s: *mut DnScannerStorage) -> DnStatus {
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
@@ -927,6 +1059,36 @@ pub unsafe extern "C" fn dn_scanner_reset_network(s: *mut DnScannerStorage) -> i
             Ok(())
         })
     }
+}
+
+/// Consumes a latched CIP Identity Reset (`0x05`) request received by the scanner's local server.
+///
+/// Writes `1` to `*out_requested` if a reset reply left the bus since the previous call, or `0`
+/// otherwise. Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`out_requested` is
+/// null/misaligned, or [`DN_STATE`] if `s` is inactive.
+///
+/// # Safety
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
+///   contract.
+/// - If non-null and aligned, `out_requested` must point to a writable `u8` (may be uninitialized
+///   on entry) disjoint from `s` for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_scanner_take_reset(
+    s: *mut DnScannerStorage,
+    out_requested: *mut u8,
+) -> DnStatus {
+    if !valid(out_requested) {
+        return DN_INVALID;
+    }
+    let op = |e: &mut Engine| {
+        let requested = u8::from(e.take_reset());
+        // SAFETY: `out_requested` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out_requested.write(requested) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Configures produced and consumed acknowledgement payload sizes for COS/Cyclic I/O.
@@ -946,11 +1108,14 @@ pub unsafe extern "C" fn dn_scanner_configure_ack(
     mode: u8,
     produced: u16,
     consumed: u16,
-) -> i32 {
+) -> DnStatus {
+    let (Ok(remote), Ok(io_kind)) = (mac(remote), kind(mode)) else {
+        return DN_INVALID;
+    };
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
-            e.configure_ack_sizes(mac(remote)?, kind(mode)?, produced, consumed)
+            e.configure_ack_sizes(remote, io_kind, AckSizes { produced, consumed })
                 .map_err(status)
         })
     }
@@ -976,23 +1141,26 @@ pub unsafe extern "C" fn dn_scanner_write_ack(
     mode: u8,
     data: *const u8,
     len: u16,
-) -> i32 {
-    // SAFETY: Caller upholds the live, serialized `s` and readable `data[..len]` contract.
-    unsafe {
-        engine(s, |e| {
-            e.write_ack(mac(remote)?, kind(mode)?, input(data, len)?)
-                .map_err(status)
-        })
-    }
+) -> DnStatus {
+    let (Ok(remote), Ok(io_kind)) = (mac(remote), kind(mode)) else {
+        return DN_INVALID;
+    };
+    // SAFETY: Caller guarantees `data` is readable for `len` bytes when `len > 0`.
+    let payload = match unsafe { input(data, len) } {
+        Ok(slice) => slice,
+        Err(err) => return err,
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, |e| e.write_ack(remote, io_kind, payload).map_err(status)) }
 }
 
 /// Copies the latest received acknowledgement payload for `remote` and `mode` into `data`.
 ///
 /// On [`DN_OK`], copies the acknowledgement payload into `data[..*written]` and sets `*written`.
-/// Returns [`DN_EMPTY`] if no acknowledgement payload has arrived, [`DN_TOO_SMALL`] if `len` is
-/// too small, [`DN_INVALID`] if `s`/`written` is null/misaligned, `remote`/`mode` is invalid, or
-/// `data` is null with `len > 0`, or [`DN_STATE`] if `s` is inactive (without modifying `*written`
-/// or `data`).
+/// On [`DN_TOO_SMALL`], writes the required byte length into `*written` without modifying `data`.
+/// Returns [`DN_EMPTY`] if no acknowledgement payload has arrived, [`DN_INVALID`] if `s`/`written`
+/// is null/misaligned, `remote`/`mode` is invalid, or `data` is null with `len > 0`, or
+/// [`DN_STATE`] if `s` is inactive (without modifying `*written` or `data`).
 ///
 /// # Safety
 ///
@@ -1012,7 +1180,10 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
     data: *mut u8,
     len: u16,
     written: *mut u16,
-) -> i32 {
+) -> DnStatus {
+    let (Ok(remote), Ok(io_kind)) = (mac(remote), kind(mode)) else {
+        return DN_INVALID;
+    };
     if !valid(written) {
         return DN_INVALID;
     }
@@ -1020,19 +1191,22 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
         Ok(buf) => buf,
         Err(err) => return err,
     };
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint `written`/`data` contract.
-    unsafe {
-        engine(s, |e| {
+    let op = |e: &mut Engine| {
+        let bytes = e.ack_input(remote, io_kind).ok_or(DN_EMPTY)?;
+        let required = u16::try_from(bytes.len()).map_err(|_err| DN_TOO_LARGE)?;
+        if bytes.len() > out_buf.len() {
             // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `s`.
-            written.write(0);
-            let bytes = e.ack_input(mac(remote)?, kind(mode)?).ok_or(DN_EMPTY)?;
-            // SAFETY: `out_buf` is valid for `len` writable bytes and disjoint from `s`.
-            let copied = out_buf.write_from(bytes)?;
-            // SAFETY: `written` is valid, aligned, writable, and disjoint from `s`.
-            written.write(copied as u16);
-            Ok(())
-        })
-    }
+            unsafe { written.write(required) };
+            return Err(DN_TOO_SMALL);
+        }
+        // SAFETY: `bytes.len() <= out_buf.len()` and `out_buf` is disjoint from `s`.
+        let _ = unsafe { out_buf.write_from(bytes) }?;
+        // SAFETY: `written` is valid, aligned, writable, and disjoint from `s`.
+        unsafe { written.write(required) };
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Peeks the next pending outbound CAN frame and transmission completion token.
@@ -1048,32 +1222,33 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
 ///   contract.
 /// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
 ///   on entry).
-/// - If non-null and aligned, `token` must point to a writable `u32` (may be uninitialized on
-///   entry); pass null if completion tokens are not tracked.
+/// - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
+///   on entry); pass null if completion tokens are not tracked.
 /// - `s`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of the
 ///   call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_pending_tx(
     s: *mut DnScannerStorage,
     out: *mut DnCanFrame,
-    token: *mut u32,
-) -> i32 {
+    token: *mut DnTxToken,
+) -> DnStatus {
     if !valid(out) || (!token.is_null() && !valid(token)) {
         return DN_INVALID;
     }
-    // SAFETY: Caller upholds the live, serialized `s` and writable, disjoint output contract.
-    unsafe {
-        engine(s, |e| {
-            let (id, frame) = e.pending_transmission().ok_or(DN_EMPTY)?;
-            // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-            out.write(frame.into());
-            if !token.is_null() {
-                // SAFETY: `token` is non-null, aligned, writable, and disjoint from `s` and `out`.
-                token.write(id);
-            }
-            Ok(())
-        })
-    }
+    let op = |e: &mut Engine| {
+        let pending = e.pending_tx().ok_or(DN_EMPTY)?;
+        let frame = DnCanFrame::from(pending.frame);
+        let tok = pending.token.raw();
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
+        unsafe { out.write(frame) };
+        if !token.is_null() {
+            // SAFETY: `token` is non-null, aligned, writable, and disjoint from `s` and `out`.
+            unsafe { token.write(tok) };
+        }
+        Ok(())
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
+    unsafe { engine(s, op) }
 }
 
 /// Reports completion or cancellation of the pending scanner transmission identified by `token`.
@@ -1089,9 +1264,9 @@ pub unsafe extern "C" fn dn_scanner_pending_tx(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_scanner_tx_complete(
     s: *mut DnScannerStorage,
-    token: u32,
+    token: DnTxToken,
     sent: u8,
-) -> i32 {
+) -> DnStatus {
     let outcome = match sent {
         0 => TxOutcome::Retry,
         1 => TxOutcome::Sent,
@@ -1100,10 +1275,9 @@ pub unsafe extern "C" fn dn_scanner_tx_complete(
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |e| {
-            if e.complete_transmission(token, outcome) {
-                Ok(())
-            } else {
-                Err(DN_STATE)
+            match e.complete_tx(TxToken::from_raw(token), outcome) {
+                TxCompletion::Applied => Ok(()),
+                TxCompletion::Stale => Err(DN_STATE),
             }
         })
     }
@@ -1111,7 +1285,7 @@ pub unsafe extern "C" fn dn_scanner_tx_complete(
 
 /// Local CIP Identity metadata for the scanner's local responder (`dn_scanner_identity_t`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnScannerIdentity {
     /// Scanner CIP Identity Serial Number (`0x01/1/6`).
     pub serial_number: u32,
@@ -1130,8 +1304,9 @@ pub struct DnScannerIdentity {
 /// Configures the scanner's local CIP Identity attributes for configuration-tool access.
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`identity` is null/misaligned,
-/// `name_len > 32`, `name` is null with `name_len > 0`, or `name[..name_len]` is not valid UTF-8,
-/// or [`DN_STATE`] if `s` is inactive.
+/// `name_len > 32`, `name` is null with `name_len > 0`, `name[..name_len]` is not valid UTF-8, or
+/// `vendor_id`/`serial_number` conflicts with an active managed network, or [`DN_STATE`] if `s`
+/// is inactive.
 ///
 /// # Safety
 ///
@@ -1147,28 +1322,34 @@ pub unsafe extern "C" fn dn_scanner_set_identity(
     identity: *const DnScannerIdentity,
     name: *const u8,
     name_len: u8,
-) -> i32 {
-    use devicenet_core::protocol::identity_status;
-    use devicenet_host::local::LocalIdentity;
+) -> DnStatus {
     if !valid(identity) || usize::from(name_len) > identity_status::MAX_PRODUCT_NAME_LEN {
         return DN_INVALID;
     }
+    // SAFETY: Caller guarantees `name` is readable for `name_len` bytes when `name_len > 0`.
+    let raw_name = match unsafe { input(name, u16::from(name_len)) } {
+        Ok(slice) => slice,
+        Err(err) => return err,
+    };
+    let Ok(name_str) = core::str::from_utf8(raw_name) else {
+        return DN_INVALID;
+    };
     // SAFETY: `identity` was validated non-null and aligned and points to an initialized `DnScannerIdentity`.
     let c = unsafe { identity.read() };
-    // SAFETY: Caller upholds the live, serialized `s` and readable `name[..name_len]` contract.
+    let local_identity = Identity {
+        serial_number: c.serial_number,
+        vendor_id: c.vendor_id,
+        device_type: c.device_type,
+        product_code: c.product_code,
+        major_revision: c.major_revision,
+        minor_revision: c.minor_revision,
+    };
+    // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe {
         engine(s, |scanner| {
-            let identity = LocalIdentity {
-                serial_number: c.serial_number,
-                vendor_id: c.vendor_id,
-                device_type: c.device_type,
-                product_code: c.product_code,
-                major_revision: c.major_revision,
-                minor_revision: c.minor_revision,
-            };
-            let name =
-                core::str::from_utf8(input(name, u16::from(name_len))?).map_err(|_| DN_INVALID)?;
-            scanner.configure_local(identity, name).map_err(status)
+            scanner
+                .configure_local(local_identity, name_str)
+                .map_err(status)
         })
     }
 }
@@ -1176,98 +1357,200 @@ pub unsafe extern "C" fn dn_scanner_set_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::{self, MaybeUninit};
 
-    #[test]
-    fn scanner_slot_fits_10k_and_tagged_tx_and_peek_len_work() {
-        assert!(mem::size_of::<ScannerSlot>() <= CAPACITY);
-        assert!(mem::align_of::<ScannerSlot>() <= mem::align_of::<DnScannerStorage>());
-
-        let mut storage = DnScannerStorage {
-            bytes: [0; CAPACITY],
-        };
-        let mut frame = DnCanFrame {
-            id: 0,
-            len: 0,
-            data: [0; 8],
-        };
-        let mut token = 0u32;
-        let mut len = 0u16;
-        // SAFETY: All storage and output pointers are stack-owned, aligned, and disjoint.
-        unsafe {
-            assert_eq!(dn_scanner_init(&mut storage, CAPACITY, 1), DN_OK);
-            assert_eq!(
-                dn_scanner_start_network(&mut storage, 0x1234, 0x5678_9abc),
-                DN_OK
-            );
-            assert_eq!(
-                dn_scanner_pending_tx(&mut storage, &mut frame, &mut token),
-                DN_OK
-            );
-            assert_eq!(dn_scanner_add(&mut storage, 2, 100, 500), DN_OK);
-            assert_eq!(
-                dn_scanner_peek_response_len(&mut storage, 2, &mut len),
-                DN_EMPTY
-            );
-            assert_eq!(
-                dn_scanner_peek_response_len(&mut storage, 3, &mut len),
-                DN_HOST_UNKNOWN
-            );
-            // Reset network retires old token
-            assert_eq!(dn_scanner_reset_network(&mut storage), DN_OK);
-            assert_eq!(dn_scanner_tx_complete(&mut storage, token, 1), DN_STATE);
-            assert_eq!(dn_scanner_deinit(&mut storage), DN_OK);
+    const fn empty_scanner() -> DnScannerStorage {
+        DnScannerStorage {
+            words: [0; DN_SCANNER_STORAGE_BYTES / 8],
         }
     }
 
     #[test]
-    fn scanner_output_apis_reject_inactive_storage_without_touching_outputs() {
-        let mut storage = DnScannerStorage {
-            bytes: [0; CAPACITY],
-        };
+    fn scanner_slot_fits_10k_and_tagged_tx_and_peek_len_work() {
+        assert!(
+            mem::size_of::<ScannerSlot>() <= DN_SCANNER_STORAGE_BYTES,
+            "ScannerSlot must fit in DN_SCANNER_STORAGE_BYTES"
+        );
+        assert!(
+            mem::align_of::<ScannerSlot>() <= mem::align_of::<DnScannerStorage>(),
+            "DnScannerStorage alignment must cover ScannerSlot"
+        );
+
+        let mut storage = empty_scanner();
+        let s = &raw mut storage;
+        let mut frame = DnCanFrame::default();
+        let mut token = 0u32;
+        let mut len = 0u16;
+
+        // SAFETY: `s` is zero-initialized and stack-owned.
+        let rc = unsafe { dn_scanner_init(s, DN_SCANNER_STORAGE_BYTES, 1) };
+        assert_eq!(rc, DN_OK, "scanner init must succeed");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_start_network(s, 0x1234, 0x5678_9abc) };
+        assert_eq!(rc, DN_OK, "start_network must succeed");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_link(s, 1) };
+        assert_eq!(
+            rc, DN_BUSY,
+            "manual dn_scanner_link must return DN_BUSY while managed network is active"
+        );
+        // SAFETY: `s`, `frame`, and `token` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_pending_tx(s, &raw mut frame, &raw mut token) };
+        assert_eq!(rc, DN_OK, "duplicate-MAC check frame must be pending");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_add(s, 2, 100, 500) };
+        assert_eq!(rc, DN_OK, "adding peer 2 must succeed");
+        // SAFETY: `s` and `len` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_peek_response_len(s, 2, &raw mut len) };
+        assert_eq!(rc, DN_EMPTY, "peer 2 has no response yet");
+        // SAFETY: `s` and `len` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_peek_response_len(s, 3, &raw mut len) };
+        assert_eq!(
+            rc, DN_HOST_UNKNOWN,
+            "unregistered peer 3 must return DN_HOST_UNKNOWN"
+        );
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_reset_network(s) };
+        assert_eq!(rc, DN_OK, "reset_network must succeed");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_tx_complete(s, token, 1) };
+        assert_eq!(
+            rc, DN_STATE,
+            "stale token after reset_network must return DN_STATE"
+        );
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_deinit(s) };
+        assert_eq!(rc, DN_OK, "scanner deinit must succeed");
+    }
+
+    #[test]
+    fn scanner_validates_arguments_before_slot_state_and_preserves_outputs() {
+        let mut storage = empty_scanner();
+        let s = &raw mut storage;
         let mut uninit_buf = MaybeUninit::<[u8; 64]>::uninit();
+        let buf_ptr = uninit_buf.as_mut_ptr().cast::<u8>();
         let mut written = 0x55aa_u16;
         let mut res = DnScannerResult {
             length: 42,
             general: 7,
             additional: 9,
         };
-        // SAFETY: Inactive storage must return `DN_STATE` without writing `written`, `res`, or `uninit_buf`.
-        unsafe {
-            assert_eq!(
-                dn_scanner_read_input(
-                    &mut storage,
-                    2,
-                    2,
-                    uninit_buf.as_mut_ptr().cast(),
-                    64,
-                    &mut written,
-                ),
-                DN_STATE
-            );
-            assert_eq!(
-                dn_scanner_read_ack(
-                    &mut storage,
-                    2,
-                    16,
-                    uninit_buf.as_mut_ptr().cast(),
-                    64,
-                    &mut written,
-                ),
-                DN_STATE
-            );
-            assert_eq!(
-                dn_scanner_take_response(
-                    &mut storage,
-                    2,
-                    uninit_buf.as_mut_ptr().cast(),
-                    64,
-                    &mut res,
-                ),
-                DN_STATE
-            );
-            assert_eq!(dn_scanner_last_error(&mut storage, 2, &mut res), DN_STATE);
-        }
-        assert_eq!(written, 0x55aa);
-        assert_eq!((res.length, res.general, res.additional), (42, 7, 9));
+        let bad_utf8 = [0xff_u8, 0xfe];
+        let ident = DnScannerIdentity::default();
+
+        // SAFETY: Invalid MAC must be rejected before checking slot state.
+        let rc = unsafe { dn_scanner_add(s, 99, 100, 500) };
+        assert_eq!(rc, DN_INVALID, "invalid MAC -> DN_INVALID");
+        // SAFETY: Invalid MAC must return DN_INVALID without writing outputs.
+        let rc = unsafe {
+            dn_scanner_read_input(s, 99, connection::ALLOC_POLL, buf_ptr, 64, &raw mut written)
+        };
+        assert_eq!(rc, DN_INVALID, "invalid remote MAC -> DN_INVALID");
+        // SAFETY: Invalid UTF-8 product name must return DN_INVALID before DN_STATE.
+        let rc = unsafe { dn_scanner_set_identity(s, &raw const ident, bad_utf8.as_ptr(), 2) };
+        assert_eq!(rc, DN_INVALID, "invalid UTF-8 -> DN_INVALID");
+        // SAFETY: Inactive storage must return DN_STATE without writing outputs.
+        let rc = unsafe {
+            dn_scanner_read_input(s, 2, connection::ALLOC_POLL, buf_ptr, 64, &raw mut written)
+        };
+        assert_eq!(rc, DN_STATE, "inactive read_input -> DN_STATE");
+        // SAFETY: Inactive storage must return DN_STATE without writing outputs.
+        let rc = unsafe {
+            dn_scanner_read_ack(s, 2, connection::ALLOC_COS, buf_ptr, 64, &raw mut written)
+        };
+        assert_eq!(rc, DN_STATE, "inactive read_ack -> DN_STATE");
+        // SAFETY: Inactive storage must return DN_STATE without writing outputs.
+        let rc = unsafe { dn_scanner_take_response(s, 2, buf_ptr, 64, &raw mut res) };
+        assert_eq!(rc, DN_STATE, "inactive take_response -> DN_STATE");
+        // SAFETY: Inactive storage must return DN_STATE without writing outputs.
+        let rc = unsafe { dn_scanner_last_error(s, 2, &raw mut res) };
+        assert_eq!(rc, DN_STATE, "inactive last_error -> DN_STATE");
+
+        assert_eq!(
+            written, 0x55aa,
+            "failed read_input/ack must not touch written"
+        );
+        assert_eq!(
+            (res.length, res.general, res.additional),
+            (42, 7, 9),
+            "failed take_response/last_error must not touch res"
+        );
+    }
+
+    fn complete_scanner_tx(s: *mut DnScannerStorage) {
+        let mut frame = DnCanFrame::default();
+        let mut token = 0u32;
+        // SAFETY: `s`, `frame`, and `token` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_pending_tx(s, &raw mut frame, &raw mut token) };
+        assert_eq!(rc, DN_OK, "pending scanner TX must exist");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_tx_complete(s, token, 1) };
+        assert_eq!(rc, DN_OK, "completing scanner TX must succeed");
+    }
+
+    #[test]
+    fn scanner_take_reset_reports_manual_identity_reset() {
+        let mut storage = empty_scanner();
+        let s = &raw mut storage;
+        let ident = DnScannerIdentity {
+            serial_number: 42,
+            vendor_id: 0x1234,
+            device_type: 12,
+            product_code: 1,
+            major_revision: 1,
+            minor_revision: 0,
+        };
+        let name = b"Scanner";
+        let open = DnCanFrame {
+            id: 0x78a,
+            len: 4,
+            data: [1, 0x4b, 0, 0x30, 0, 0, 0, 0],
+        };
+        let reset = DnCanFrame {
+            id: 0x60a,
+            len: 5,
+            data: [1, 0x05, 1, 1, 0, 0, 0, 0],
+        };
+        let mut requested = 99u8;
+
+        // SAFETY: `s` is zero-initialized and stack-owned.
+        let rc = unsafe { dn_scanner_init(s, DN_SCANNER_STORAGE_BYTES, 1) };
+        assert_eq!(rc, DN_OK, "scanner init");
+        // SAFETY: `s`, `ident`, and `name` are stack-owned and disjoint.
+        let rc = unsafe {
+            dn_scanner_set_identity(
+                s,
+                &raw const ident,
+                name.as_ptr(),
+                u8::try_from(name.len()).expect("7 fits in u8"),
+            )
+        };
+        assert_eq!(rc, DN_OK, "set_identity");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_link(s, 1) };
+        assert_eq!(rc, DN_OK, "link online");
+        // SAFETY: `s` and `open` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_on_frame(s, &raw const open) };
+        assert_eq!(rc, DN_OK, "tool UCMM Open");
+        complete_scanner_tx(s);
+        // SAFETY: `s` and `reset` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_on_frame(s, &raw const reset) };
+        assert_eq!(rc, DN_OK, "CIP Identity Reset");
+        // SAFETY: `s` and `requested` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_take_reset(s, &raw mut requested) };
+        assert_eq!(rc, DN_OK, "take_reset before reply sent");
+        assert_eq!(requested, 0, "reset must not fire before reply leaves bus");
+        complete_scanner_tx(s);
+        // SAFETY: `s` and `requested` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_take_reset(s, &raw mut requested) };
+        assert_eq!(rc, DN_OK, "take_reset after reply sent");
+        assert_eq!(requested, 1, "manual scanner must latch CIP Identity Reset");
+        // SAFETY: `s` and `requested` are stack-owned and disjoint.
+        let rc = unsafe { dn_scanner_take_reset(s, &raw mut requested) };
+        assert_eq!(rc, DN_OK, "second take_reset");
+        assert_eq!(requested, 0, "take_reset must clear the latched flag");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_scanner_deinit(s) };
+        assert_eq!(rc, DN_OK, "scanner deinit");
     }
 }

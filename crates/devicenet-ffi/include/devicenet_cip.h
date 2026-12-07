@@ -11,12 +11,17 @@
 #define DN_CIP_ID_STATUS_EXT_SHIFT 4
 
 /**
- * Maximum valid DeviceNet MAC ID (`0..=63`, Vol. 3 §2-2).
+ * Reply bit bitwise-ORed with a CIP request service code in positive responses (`0x80`).
+ */
+#define DN_CIP_SVC_REPLY_BIT 128
+
+/**
+ * Maximum valid `DeviceNet` MAC ID (`0..=63`, Vol. 3 §2-2).
  */
 #define DN_DN_MAC_ID_MAX 63
 
 /**
- * Standard DeviceNet out-of-box default MAC ID (`63`, Vol. 3 §5-4.2.1).
+ * Standard `DeviceNet` out-of-box default MAC ID (`63`, Vol. 3 §5-4.2.1).
  */
 #define DN_DN_MAC_ID_OUT_OF_BOX 63
 
@@ -37,7 +42,7 @@ enum DN_CIP_CLASS
    */
   DN_CIP_CLASS_MESSAGE_ROUTER = 2,
   /**
-   * DeviceNet Object (DeviceNet Vol. 3 §5-4).
+   * `DeviceNet` Object (`DeviceNet` Vol. 3 §5-4).
    */
   DN_CIP_CLASS_DEVICE_NET = 3,
   /**
@@ -91,7 +96,7 @@ typedef uint16_t DN_CIP_INSTANCE;
 #endif // __cplusplus
 
 /**
- * DeviceNet Predefined Master-Slave Connection Object (`0x05`) instance IDs (Vol. 3 §3-8.1 Table 3-8.1).
+ * Predefined Master/Slave Connection Object (`0x05`) Instance IDs (`DeviceNet` Vol. 3 §3-5).
  */
 enum DN_DN_CONN_INSTANCE
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -99,23 +104,23 @@ enum DN_DN_CONN_INSTANCE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Explicit Messaging connection (`1`).
+   * Predefined Explicit Messaging connection (`1`).
    */
   DN_DN_CONN_INSTANCE_EXPLICIT = 1,
   /**
-   * Poll I/O connection (`2`).
+   * Predefined Polled I/O connection (`2`).
    */
   DN_DN_CONN_INSTANCE_POLL = 2,
   /**
-   * Bit-Strobe I/O connection (`3`).
+   * Predefined Bit-Strobe I/O connection (`3`).
    */
   DN_DN_CONN_INSTANCE_BIT_STROBE = 3,
   /**
-   * Change-of-State / Cyclic I/O connection (`4`).
+   * Predefined Change-of-State / Cyclic I/O connection (`4`).
    */
   DN_DN_CONN_INSTANCE_COS_CYCLIC = 4,
   /**
-   * Multicast Poll I/O connection (`5`).
+   * Predefined Multicast Polled I/O connection (`5`).
    */
   DN_DN_CONN_INSTANCE_MULTICAST_POLL = 5
 };
@@ -128,7 +133,7 @@ typedef uint16_t DN_DN_CONN_INSTANCE;
 #endif // __cplusplus
 
 /**
- * Standard CIP Common Service codes and DeviceNet reply markers (CIP Vol. 1 Appendix A Table A-3.1, Vol. 3 §2-7.3).
+ * Standard CIP Common Service codes (CIP Vol. 1 Ed. 3.37 Appendix A Table A-3.1).
  */
 enum DN_CIP_SVC
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -136,107 +141,103 @@ enum DN_CIP_SVC
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Get_Attributes_All (CIP Vol. 1 §A-4.1).
+   * `Get_Attributes_All` (`0x01`).
    */
   DN_CIP_SVC_GET_ATTRIBUTES_ALL = 1,
   /**
-   * Set_Attributes_All (CIP Vol. 1 §A-4.2).
+   * `Set_Attributes_All` (`0x02`).
    */
   DN_CIP_SVC_SET_ATTRIBUTES_ALL = 2,
   /**
-   * Get_Attribute_List (CIP Vol. 1 §A-4.3).
+   * `Get_Attribute_List` (`0x03`).
    */
   DN_CIP_SVC_GET_ATTRIBUTE_LIST = 3,
   /**
-   * Set_Attribute_List (CIP Vol. 1 §A-4.4).
+   * `Set_Attribute_List` (`0x04`).
    */
   DN_CIP_SVC_SET_ATTRIBUTE_LIST = 4,
   /**
-   * Reset (CIP Vol. 1 §A-4.5).
+   * `Reset` (`0x05`).
    */
   DN_CIP_SVC_RESET = 5,
   /**
-   * Start (CIP Vol. 1 §A-4.6).
+   * `Start` (`0x06`).
    */
   DN_CIP_SVC_START = 6,
   /**
-   * Stop (CIP Vol. 1 §A-4.7).
+   * `Stop` (`0x07`).
    */
   DN_CIP_SVC_STOP = 7,
   /**
-   * Create (CIP Vol. 1 §A-4.8).
+   * `Create` (`0x08`).
    */
   DN_CIP_SVC_CREATE = 8,
   /**
-   * Delete (CIP Vol. 1 §A-4.9).
+   * `Delete` (`0x09`).
    */
   DN_CIP_SVC_DELETE = 9,
   /**
-   * Multiple_Service_Packet (CIP Vol. 1 §A-4.10).
+   * `Multiple_Service_Packet` (`0x0A`).
    */
   DN_CIP_SVC_MULTIPLE_SERVICE_PACKET = 10,
   /**
-   * Apply_Attributes (CIP Vol. 1 §A-4.11).
+   * `Apply_Attributes` (`0x0D`).
    */
   DN_CIP_SVC_APPLY_ATTRIBUTES = 13,
   /**
-   * Get_Attribute_Single (CIP Vol. 1 §A-4.12).
+   * `Get_Attribute_Single` (`0x0E`).
    */
   DN_CIP_SVC_GET_ATTRIBUTE_SINGLE = 14,
   /**
-   * Set_Attribute_Single (CIP Vol. 1 §A-4.13).
+   * `Set_Attribute_Single` (`0x10`).
    */
   DN_CIP_SVC_SET_ATTRIBUTE_SINGLE = 16,
   /**
-   * Find_Next_Object_Instance (CIP Vol. 1 §A-4.14).
+   * `Find_Next_Object_Instance` (`0x11`).
    */
   DN_CIP_SVC_FIND_NEXT_OBJECT_INSTANCE = 17,
   /**
-   * Error_Response unshifted service base (`0x14`, DeviceNet Vol. 3 §2-7.3.4).
+   * Unshifted `Error_Response` base service (`0x14`).
    */
   DN_CIP_SVC_ERROR_RESPONSE_BASE = 20,
   /**
-   * Restore (CIP Vol. 1 §A-4.15).
+   * `Restore` (`0x15`).
    */
   DN_CIP_SVC_RESTORE = 21,
   /**
-   * Save (CIP Vol. 1 §A-4.16).
+   * `Save` (`0x16`).
    */
   DN_CIP_SVC_SAVE = 22,
   /**
-   * No_Operation (CIP Vol. 1 §A-4.17).
+   * `No_Operation` (`0x17`).
    */
   DN_CIP_SVC_NOP = 23,
   /**
-   * Get_Member (CIP Vol. 1 §A-4.18).
+   * `Get_Member` (`0x18`).
    */
   DN_CIP_SVC_GET_MEMBER = 24,
   /**
-   * Set_Member (CIP Vol. 1 §A-4.19).
+   * `Set_Member` (`0x19`).
    */
   DN_CIP_SVC_SET_MEMBER = 25,
   /**
-   * Insert_Member (CIP Vol. 1 §A-4.20).
+   * `Insert_Member` (`0x1A`).
    */
   DN_CIP_SVC_INSERT_MEMBER = 26,
   /**
-   * Remove_Member (CIP Vol. 1 §A-4.21).
+   * `Remove_Member` (`0x1B`).
    */
   DN_CIP_SVC_REMOVE_MEMBER = 27,
   /**
-   * Group_Sync (CIP Vol. 1 §A-4.22).
+   * `Group_Sync` (`0x1C`).
    */
   DN_CIP_SVC_GROUP_SYNC = 28,
   /**
-   * Get_Connection_Point_Member_List (CIP Vol. 1 §A-4.23).
+   * `Get_Connection_Point_Member_List` (`0x1D`).
    */
   DN_CIP_SVC_GET_CONN_POINT_MEMBER_LIST = 29,
   /**
-   * Reply bit ORed onto the request service code in CIP responses (`0x80`, Vol. 3 §2-7.3.3).
-   */
-  DN_CIP_SVC_REPLY_BIT = 128,
-  /**
-   * Error_Response service code (`0x14 | 0x80`, Vol. 3 §2-7.3.4).
+   * `Error_Response` reply service (`0x94`).
    */
   DN_CIP_SVC_ERROR_RESPONSE = 148
 };
@@ -249,7 +250,7 @@ typedef uint8_t DN_CIP_SVC;
 #endif // __cplusplus
 
 /**
- * DeviceNet Object (`0x03`) specific service codes (Vol. 3 §5-4.4 Table 5-4.10).
+ * `DeviceNet` Object (`0x03`) specific service codes (`DeviceNet` Vol. 3 §3-5, §5-4.4).
  */
 enum DN_DN_SVC
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -257,15 +258,15 @@ enum DN_DN_SVC
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Allocate_Master/Slave_Connection_Set (`0x4B`, Vol. 3 §3-5.1).
+   * `Allocate_Master/Slave_Connection_Set` (`0x4B`).
    */
   DN_DN_SVC_ALLOCATE_MASTER_SLAVE = 75,
   /**
-   * Release_Group_2_Identifier_Set (`0x4C`, Vol. 3 §3-5.3).
+   * `Release_Group_2_Identifier_Set` (`0x4C`).
    */
   DN_DN_SVC_RELEASE_MASTER_SLAVE = 76,
   /**
-   * Clear_Diagnostics (`0x4D`, Vol. 3 §5-4.4).
+   * `Clear_Diagnostics` (`0x4D`).
    */
   DN_DN_SVC_CLEAR_DIAGNOSTICS = 77
 };
@@ -278,7 +279,7 @@ typedef uint8_t DN_DN_SVC;
 #endif // __cplusplus
 
 /**
- * DeviceNet UCMM Management service codes (Vol. 3 §2-7.2).
+ * `DeviceNet` UCMM explicit management service codes (`DeviceNet` Vol. 3 §2-7.2).
  */
 enum DN_DN_UCMM_SVC
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -286,19 +287,19 @@ enum DN_DN_UCMM_SVC
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * UCMM Open Request (`0x4B`, Vol. 3 §2-7.2.1).
+   * UCMM Open Request (`0x4B`).
    */
   DN_DN_UCMM_SVC_OPEN = 75,
   /**
-   * UCMM Close Request (`0x4C`, Vol. 3 §2-7.2.4).
+   * UCMM Close Request (`0x4C`).
    */
   DN_DN_UCMM_SVC_CLOSE = 76,
   /**
-   * Positive UCMM Open Reply (`0xCB`, Vol. 3 §2-7.2.2).
+   * Positive UCMM Open Reply (`0xCB`).
    */
   DN_DN_UCMM_SVC_OPEN_REPLY = 203,
   /**
-   * Positive UCMM Close Reply (`0xCC`, Vol. 3 §2-7.2.5).
+   * Positive UCMM Close Reply (`0xCC`).
    */
   DN_DN_UCMM_SVC_CLOSE_REPLY = 204
 };
@@ -311,7 +312,7 @@ typedef uint8_t DN_DN_UCMM_SVC;
 #endif // __cplusplus
 
 /**
- * Acknowledge Handler Object (`0x2B`) specific service codes (CIP Vol. 1 §5A-31.5 Table 5A-31.5).
+ * Acknowledge Handler Object (`0x2B`) specific service codes (CIP Vol. 1 §5A-31.4).
  */
 enum DN_CIP_ACK_SVC
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -319,11 +320,11 @@ enum DN_CIP_ACK_SVC
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Add_AckData_Path (`0x4B`).
+   * `Add_AckData_Path` (`0x4B`).
    */
   DN_CIP_ACK_SVC_ADD_ACKDATA_PATH = 75,
   /**
-   * Remove_AckData_Path (`0x4C`).
+   * `Remove_AckData_Path` (`0x4C`).
    */
   DN_CIP_ACK_SVC_REMOVE_ACKDATA_PATH = 76
 };
@@ -348,187 +349,187 @@ enum DN_CIP_STATUS
    */
   DN_CIP_STATUS_SUCCESS = 0,
   /**
-   * Connection-related service failed along the connection path (`0x01`).
+   * Connection failure (`0x01`).
    */
   DN_CIP_STATUS_CONNECTION_FAILURE = 1,
   /**
-   * Resources needed to perform the requested service were unavailable (`0x02`).
+   * Resource unavailable (`0x02`).
    */
   DN_CIP_STATUS_RESOURCE_UNAVAILABLE = 2,
   /**
-   * Invalid parameter value detected in the service request (`0x03`).
+   * Invalid parameter value (`0x03`).
    */
   DN_CIP_STATUS_INVALID_PARAMETER_VALUE = 3,
   /**
-   * Path segment identifier or syntax was not understood (`0x04`).
+   * Path segment error (`0x04`).
    */
   DN_CIP_STATUS_PATH_SEGMENT_ERROR = 4,
   /**
-   * Path referenced an unknown object class, instance, or element (`0x05`).
+   * Path destination unknown (`0x05`).
    */
   DN_CIP_STATUS_PATH_DESTINATION_UNKNOWN = 5,
   /**
-   * Only part of the expected data was transferred (`0x06`).
+   * Partial transfer (`0x06`).
    */
   DN_CIP_STATUS_PARTIAL_TRANSFER = 6,
   /**
-   * Messaging connection was lost (`0x07`).
+   * Connection lost (`0x07`).
    */
   DN_CIP_STATUS_CONNECTION_LOST = 7,
   /**
-   * Requested service is not implemented or defined for this class or instance (`0x08`).
+   * Service not supported (`0x08`).
    */
   DN_CIP_STATUS_SERVICE_NOT_SUPPORTED = 8,
   /**
-   * Invalid attribute data was detected (`0x09`).
+   * Invalid attribute value (`0x09`).
    */
   DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE = 9,
   /**
-   * An attribute in a Get/Set Attribute List response had a non-zero status (`0x0A`).
+   * Attribute list error (`0x0A`).
    */
   DN_CIP_STATUS_ATTRIBUTE_LIST_ERROR = 10,
   /**
-   * Object is already in the mode or state requested by the service (`0x0B`).
+   * Already in requested mode/state (`0x0B`).
    */
   DN_CIP_STATUS_ALREADY_IN_REQUESTED_MODE = 11,
   /**
-   * Object cannot perform the requested service in its current state (`0x0C`).
+   * Object state conflict (`0x0C`).
    */
   DN_CIP_STATUS_OBJECT_STATE_CONFLICT = 12,
   /**
-   * Requested object instance already exists (`0x0D`).
+   * Object already exists (`0x0D`).
    */
   DN_CIP_STATUS_OBJECT_ALREADY_EXISTS = 13,
   /**
-   * Request attempted to modify a non-modifiable attribute (`0x0E`).
+   * Attribute not settable (`0x0E`).
    */
   DN_CIP_STATUS_ATTRIBUTE_NOT_SETTABLE = 14,
   /**
-   * Permission or privilege check failed (`0x0F`).
+   * Privilege violation (`0x0F`).
    */
   DN_CIP_STATUS_PRIVILEGE_VIOLATION = 15,
   /**
-   * Device's current mode or state prohibits executing the requested service (`0x10`).
+   * Device state conflict (`0x10`).
    */
   DN_CIP_STATUS_DEVICE_STATE_CONFLICT = 16,
   /**
-   * Response data exceeds the allocated reply buffer capacity (`0x11`).
+   * Reply data too large (`0x11`).
    */
   DN_CIP_STATUS_REPLY_DATA_TOO_LARGE = 17,
   /**
-   * Service specified an operation that would fragment a primitive value (`0x12`).
+   * Fragmentation of a primitive value (`0x12`).
    */
   DN_CIP_STATUS_FRAGMENTATION_OF_PRIMITIVE = 18,
   /**
-   * Request did not supply enough data to perform the specified operation (`0x13`).
+   * Not enough data (`0x13`).
    */
   DN_CIP_STATUS_NOT_ENOUGH_DATA = 19,
   /**
-   * Attribute specified in the request is not supported (`0x14`).
+   * Attribute not supported (`0x14`).
    */
   DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED = 20,
   /**
-   * Request supplied more data than expected (`0x15`).
+   * Too much data (`0x15`).
    */
   DN_CIP_STATUS_TOO_MUCH_DATA = 21,
   /**
-   * Specified object instance does not exist in the device (`0x16`).
+   * Object does not exist (`0x16`).
    */
   DN_CIP_STATUS_OBJECT_DOES_NOT_EXIST = 22,
   /**
-   * Fragmentation sequence for this service is not currently active (`0x17`).
+   * Service fragmentation sequence not in progress (`0x17`).
    */
   DN_CIP_STATUS_FRAGMENTATION_OUT_OF_SEQ = 23,
   /**
-   * Attribute data was not saved prior to the requested service (`0x18`).
+   * No stored attribute data (`0x18`).
    */
   DN_CIP_STATUS_NO_STORED_ATTRIBUTE_DATA = 24,
   /**
-   * Non-volatile attribute storage failed before the service completed (`0x19`).
+   * Store operation failure (`0x19`).
    */
   DN_CIP_STATUS_STORE_OPERATION_FAILURE = 25,
   /**
-   * Request packet was too large for the destination network (`0x1A`).
+   * Routing failure: request packet too large (`0x1A`).
    */
   DN_CIP_STATUS_ROUTING_REQ_TOO_LARGE = 26,
   /**
-   * Response packet was too large for the originating network (`0x1B`).
+   * Routing failure: response packet too large (`0x1B`).
    */
   DN_CIP_STATUS_ROUTING_RSP_TOO_LARGE = 27,
   /**
-   * Attribute list did not contain a required attribute (`0x1C`).
+   * Missing attribute list entry data (`0x1C`).
    */
   DN_CIP_STATUS_MISSING_ATTR_LIST_ENTRY = 28,
   /**
-   * Service is returning the list of attributes supplied with status information (`0x1D`).
+   * Invalid attribute value list (`0x1D`).
    */
   DN_CIP_STATUS_INVALID_ATTR_VALUE_LIST = 29,
   /**
-   * An embedded service returned an error (`0x1E`).
+   * Embedded service error (`0x1E`).
    */
   DN_CIP_STATUS_EMBEDDED_SERVICE_ERROR = 30,
   /**
-   * Vendor-specific error occurred; see additional status for details (`0x1F`).
+   * Vendor-specific error (`0x1F`).
    */
   DN_CIP_STATUS_VENDOR_SPECIFIC_ERROR = 31,
   /**
-   * Parameter associated with the request was invalid (`0x20`).
+   * Invalid parameter (`0x20`).
    */
   DN_CIP_STATUS_INVALID_PARAMETER = 32,
   /**
-   * Write-once value or medium has already been written (`0x21`).
+   * Write-once value or medium already written (`0x21`).
    */
   DN_CIP_STATUS_WRITE_ONCE_ALREADY_WRITTEN = 33,
   /**
-   * Invalid reply received; e.g., reply service code does not match request (`0x22`).
+   * Invalid reply received (`0x22`).
    */
   DN_CIP_STATUS_INVALID_REPLY_RECEIVED = 34,
   /**
-   * Received message exceeded the destination buffer size (`0x23`).
+   * Buffer overflow (`0x23`).
    */
   DN_CIP_STATUS_BUFFER_OVERFLOW = 35,
   /**
-   * Format of the received message is not supported (`0x24`).
+   * Message format error (`0x24`).
    */
   DN_CIP_STATUS_MESSAGE_FORMAT_ERROR = 36,
   /**
-   * Electronic key segment included in the path did not match (`0x25`).
+   * Key failure in path (`0x25`).
    */
   DN_CIP_STATUS_KEY_FAILURE_IN_PATH = 37,
   /**
-   * Path size does not match the path segments supplied (`0x26`).
+   * Path size invalid (`0x26`).
    */
   DN_CIP_STATUS_PATH_SIZE_INVALID = 38,
   /**
-   * Attempt to set an attribute that is not settable at this time (`0x27`).
+   * Unexpected attribute in list (`0x27`).
    */
   DN_CIP_STATUS_UNEXPECTED_ATTR_IN_LIST = 39,
   /**
-   * Member ID specified in the request does not exist (`0x28`).
+   * Invalid member ID (`0x28`).
    */
   DN_CIP_STATUS_INVALID_MEMBER_ID = 40,
   /**
-   * Request attempted to modify a non-modifiable member (`0x29`).
+   * Member not settable (`0x29`).
    */
   DN_CIP_STATUS_MEMBER_NOT_SETTABLE = 41,
   /**
-   * General failure reported by a Group 2 Only server (`0x2A`).
+   * Group 2 Only server general failure (`0x2A`).
    */
   DN_CIP_STATUS_GROUP2_ONLY_GENERAL_FAILURE = 42,
   /**
-   * CIP-to-Modbus translator received an unknown Modbus exception code (`0x2B`).
+   * Unknown Modbus error (`0x2B`).
    */
   DN_CIP_STATUS_UNKNOWN_MODBUS_ERROR = 43,
   /**
-   * Request attempted to read a non-readable attribute (`0x2C`).
+   * Attribute not gettable (`0x2C`).
    */
   DN_CIP_STATUS_ATTRIBUTE_NOT_GETTABLE = 44,
   /**
-   * Requested object instance cannot be deleted (`0x2D`).
+   * Instance not deletable (`0x2D`).
    */
   DN_CIP_STATUS_INSTANCE_NOT_DELETABLE = 45,
   /**
-   * Service is supported by the object, but not for the specified path (`0x2E`).
+   * Service not supported for specified path (`0x2E`).
    */
   DN_CIP_STATUS_SVC_NOT_SUPPORTED_FOR_PATH = 46
 };
@@ -541,7 +542,7 @@ typedef uint8_t DN_CIP_STATUS;
 #endif // __cplusplus
 
 /**
- * DeviceNet Group 2 allocation / response Additional Status codes (Vol. 3 §3-5.5 Table 3-5.6, Vol. 1 B-1).
+ * `DeviceNet` additional status codes (`DeviceNet` Vol. 3 §2-7.3.4, §3-5.5, CIP Vol. 1 §3-4).
  */
 enum DN_DN_EXT_STATUS
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -549,23 +550,31 @@ enum DN_DN_EXT_STATUS
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Allocation conflict / invalid allocation choice (`0x01`).
+   * Predefined set allocated to another master / unsupported group (`0x01`).
    */
   DN_DN_EXT_STATUS_ALLOC_CONFLICT = 1,
   /**
-   * Invalid choice / already allocated (`0x02`).
+   * Invalid/unsupported/already-allocated choice (`0x02`).
    */
   DN_DN_EXT_STATUS_INVALID_CHOICE = 2,
   /**
-   * Group 2 Only invalid MsgID 6 / no more identifiers (`0x03`).
+   * Group 2 Only unsupported service / no identifiers (`0x03`).
    */
   DN_DN_EXT_STATUS_G2O_INVALID_MSG6 = 3,
   /**
-   * Resource unavailable / cooldown (`0x04`).
+   * Connection instance conflict / duplicate open (`0x04`).
    */
   DN_DN_EXT_STATUS_RESOURCE_UNAVAILABLE = 4,
   /**
-   * No additional status (`0xFF`).
+   * Multicast Poll `Consumed_Connection_ID` not configured (`0x05`).
+   */
+  DN_DN_EXT_STATUS_MULTICAST_NO_CONSUMED_ID = 5,
+  /**
+   * `Production_Inhibit_Time` exceeds `Expected_Packet_Rate` (`0x11`).
+   */
+  DN_DN_EXT_STATUS_PIT_EXCEEDS_EPR = 17,
+  /**
+   * Sentinel additional status when no extended code applies (`0xFF`).
    */
   DN_DN_EXT_STATUS_NONE = 255
 };
@@ -586,59 +595,59 @@ enum DN_CIP_TYPE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * 64-bit unsigned time value in microseconds (`0xC0`).
+   * 64-bit unsigned time in microseconds (`0xC0`).
    */
   DN_CIP_TYPE_UTIME = 192,
   /**
-   * Logical boolean (`0` = false, `1` = true, `0xC1`).
+   * Boolean (`0xC1`).
    */
   DN_CIP_TYPE_BOOL = 193,
   /**
-   * Signed 8-bit integer (`i8`, `0xC2`).
+   * Signed 8-bit integer (`0xC2`).
    */
   DN_CIP_TYPE_SINT = 194,
   /**
-   * Signed 16-bit little-endian integer (`i16`, `0xC3`).
+   * Signed 16-bit integer (`0xC3`).
    */
   DN_CIP_TYPE_INT = 195,
   /**
-   * Signed 32-bit little-endian integer (`i32`, `0xC4`).
+   * Signed 32-bit integer (`0xC4`).
    */
   DN_CIP_TYPE_DINT = 196,
   /**
-   * Signed 64-bit little-endian integer (`i64`, `0xC5`).
+   * Signed 64-bit integer (`0xC5`).
    */
   DN_CIP_TYPE_LINT = 197,
   /**
-   * Unsigned 8-bit integer (`u8`, `0xC6`).
+   * Unsigned 8-bit integer (`0xC6`).
    */
   DN_CIP_TYPE_USINT = 198,
   /**
-   * Unsigned 16-bit little-endian integer (`u16`, `0xC7`).
+   * Unsigned 16-bit integer (`0xC7`).
    */
   DN_CIP_TYPE_UINT = 199,
   /**
-   * Unsigned 32-bit little-endian integer (`u32`, `0xC8`).
+   * Unsigned 32-bit integer (`0xC8`).
    */
   DN_CIP_TYPE_UDINT = 200,
   /**
-   * Unsigned 64-bit little-endian integer (`u64`, `0xC9`).
+   * Unsigned 64-bit integer (`0xC9`).
    */
   DN_CIP_TYPE_ULINT = 201,
   /**
-   * 32-bit IEEE 754 single-precision floating point (`f32`, `0xCA`).
+   * 32-bit IEEE 754 float (`0xCA`).
    */
   DN_CIP_TYPE_REAL = 202,
   /**
-   * 64-bit IEEE 754 double-precision floating point (`f64`, `0xCB`).
+   * 64-bit IEEE 754 double (`0xCB`).
    */
   DN_CIP_TYPE_LREAL = 203,
   /**
-   * Synchronous time information (`0xCC`).
+   * Synchronous time (`0xCC`).
    */
   DN_CIP_TYPE_STIME = 204,
   /**
-   * Date value (`0xCD`).
+   * Date (`0xCD`).
    */
   DN_CIP_TYPE_DATE = 205,
   /**
@@ -646,11 +655,11 @@ enum DN_CIP_TYPE
    */
   DN_CIP_TYPE_TIME_OF_DAY = 206,
   /**
-   * Combined date and time (`0xCF`).
+   * Date and time (`0xCF`).
    */
   DN_CIP_TYPE_DATE_AND_TIME = 207,
   /**
-   * Character string with 2-byte length prefix (`0xD0`).
+   * 2-byte-prefixed string (`0xD0`).
    */
   DN_CIP_TYPE_STRING = 208,
   /**
@@ -670,35 +679,35 @@ enum DN_CIP_TYPE
    */
   DN_CIP_TYPE_LWORD = 212,
   /**
-   * 2-byte-per-character string (`0xD5`).
+   * 2-byte-per-char string (`0xD5`).
    */
   DN_CIP_TYPE_STRING2 = 213,
   /**
-   * High-resolution duration in microseconds (`0xD6`).
+   * High-resolution duration (`0xD6`).
    */
   DN_CIP_TYPE_FTIME = 214,
   /**
-   * Medium-resolution duration in nanoseconds (`0xD7`).
+   * Medium-resolution duration (`0xD7`).
    */
   DN_CIP_TYPE_LTIME = 215,
   /**
-   * Short-duration signed time value (`0xD8`).
+   * Short signed duration (`0xD8`).
    */
   DN_CIP_TYPE_ITIME = 216,
   /**
-   * N-byte-per-character string (`0xD9`).
+   * N-byte-per-char string (`0xD9`).
    */
   DN_CIP_TYPE_STRING_N = 217,
   /**
-   * Character string with 1-byte length prefix (`0xDA`).
+   * 1-byte-prefixed short string (`0xDA`).
    */
   DN_CIP_TYPE_SHORT_STRING = 218,
   /**
-   * Signed 32-bit duration in milliseconds (`0xDB`).
+   * Signed 32-bit millisecond duration (`0xDB`).
    */
   DN_CIP_TYPE_TIME = 219,
   /**
-   * CIP encoded path segments (`0xDC`).
+   * Encoded CIP path segments (`0xDC`).
    */
   DN_CIP_TYPE_EPATH = 220,
   /**
@@ -706,11 +715,11 @@ enum DN_CIP_TYPE
    */
   DN_CIP_TYPE_ENGUNIT = 221,
   /**
-   * International character string (`0xDE`).
+   * International string (`0xDE`).
    */
   DN_CIP_TYPE_STRING_I = 222,
   /**
-   * 64-bit signed time in nanoseconds (`0xDF`).
+   * 64-bit nanosecond time (`0xDF`).
    */
   DN_CIP_TYPE_NTIME = 223
 };
@@ -723,7 +732,7 @@ typedef uint8_t DN_CIP_TYPE;
 #endif // __cplusplus
 
 /**
- * Standard CIP Class (Instance `0`) attribute IDs (CIP Vol. 1 Ed. 3.37 §4-4.1 Table 4-4.2).
+ * Standard CIP Class-Level (Instance `0`) attribute IDs (CIP Vol. 1 §4-4.1).
  */
 enum DN_CIP_CLASS_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -731,39 +740,39 @@ enum DN_CIP_CLASS_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Revision of this CIP object class (`1`).
+   * Class Revision (`1`).
    */
   DN_CIP_CLASS_ATTR_REVISION = 1,
   /**
-   * Largest instance number currently created in this class (`2`).
+   * Max Instance (`2`).
    */
   DN_CIP_CLASS_ATTR_MAX_INSTANCE = 2,
   /**
-   * Number of object instances currently existing in this class (`3`).
+   * Number of Instances (`3`).
    */
   DN_CIP_CLASS_ATTR_NUM_INSTANCES = 3,
   /**
-   * List of optional instance attributes implemented (`4`).
+   * Optional Attribute List (`4`).
    */
   DN_CIP_CLASS_ATTR_OPTIONAL_ATTR_LIST = 4,
   /**
-   * List of optional services implemented (`5`).
+   * Optional Service List (`5`).
    */
   DN_CIP_CLASS_ATTR_OPTIONAL_SVC_LIST = 5,
   /**
-   * Highest class attribute ID implemented (`6`).
+   * Maximum ID Number Class Attributes (`6`).
    */
   DN_CIP_CLASS_ATTR_MAX_CLASS_ATTR_ID = 6,
   /**
-   * Highest instance attribute ID implemented (`7`).
+   * Maximum ID Number Instance Attributes (`7`).
    */
   DN_CIP_CLASS_ATTR_MAX_INSTANCE_ATTR_ID = 7,
   /**
-   * Largest 32-bit instance number currently created (`200`).
+   * Max Instance `UDINT` (`200`).
    */
   DN_CIP_CLASS_ATTR_MAX_INSTANCE_UDINT = 200,
   /**
-   * 32-bit count of object instances currently existing (`201`).
+   * Number of Instances `UDINT` (`201`).
    */
   DN_CIP_CLASS_ATTR_NUM_INSTANCES_UDINT = 201
 };
@@ -776,7 +785,7 @@ typedef uint16_t DN_CIP_CLASS_ATTR;
 #endif // __cplusplus
 
 /**
- * Identity Object (`0x01`) standard instance attribute IDs (CIP Vol. 1 §5A-2.3 Table 5A-2.3).
+ * Identity Object (`0x01`) instance attribute IDs (CIP Vol. 1 §5A-2.3).
  */
 enum DN_CIP_ID_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -784,75 +793,75 @@ enum DN_CIP_ID_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * ODVA-assigned Vendor ID (`UINT`, attr `1`).
+   * Vendor ID (`1`).
    */
   DN_CIP_ID_ATTR_VENDOR_ID = 1,
   /**
-   * CIP general device type code (`UINT`, attr `2`).
+   * Device Type (`2`).
    */
   DN_CIP_ID_ATTR_DEVICE_TYPE = 2,
   /**
-   * Vendor-assigned product identifier within the device type (`UINT`, attr `3`).
+   * Product Code (`3`).
    */
   DN_CIP_ID_ATTR_PRODUCT_CODE = 3,
   /**
-   * Major and minor revision bytes (`USINT`, `USINT`, attr `4`).
+   * Revision (`4`).
    */
   DN_CIP_ID_ATTR_REVISION = 4,
   /**
-   * 16-bit summary of device status and fault flags (`WORD`, attr `5`).
+   * Status word (`5`).
    */
   DN_CIP_ID_ATTR_STATUS = 5,
   /**
-   * 32-bit device serial number (`UDINT`, attr `6`).
+   * Serial Number (`6`).
    */
   DN_CIP_ID_ATTR_SERIAL_NUMBER = 6,
   /**
-   * Human-readable product name (`SHORT_STRING`, max 32 bytes, attr `7`).
+   * Product Name (`7`).
    */
   DN_CIP_ID_ATTR_PRODUCT_NAME = 7,
   /**
-   * Present device state enumeration (`USINT`, attr `8`).
+   * State (`8`).
    */
   DN_CIP_ID_ATTR_STATE = 8,
   /**
-   * Configuration consistency value (`UINT`, attr `9`).
+   * Configuration Consistency Value (`9`).
    */
   DN_CIP_ID_ATTR_CONFIG_CONSISTENCY = 9,
   /**
-   * Device heartbeat interval in seconds (`USINT`, attr `10`).
+   * Heartbeat Interval (`10`).
    */
   DN_CIP_ID_ATTR_HEARTBEAT_INTERVAL = 10,
   /**
-   * Currently active human-interface language (`STRUCT`, attr `11`).
+   * Active Language (`11`).
    */
   DN_CIP_ID_ATTR_ACTIVE_LANGUAGE = 11,
   /**
-   * List of supported human-interface languages (`ARRAY`, attr `12`).
+   * Supported Language List (`12`).
    */
   DN_CIP_ID_ATTR_SUPPORTED_LANGUAGES = 12,
   /**
-   * Internationalized product name (`STRINGI`, attr `13`).
+   * International Product Name (`13`).
    */
   DN_CIP_ID_ATTR_INTL_PRODUCT_NAME = 13,
   /**
-   * Concurrency access semaphore (`STRUCT`, attr `14`).
+   * Semaphore (`14`).
    */
   DN_CIP_ID_ATTR_SEMAPHORE = 14,
   /**
-   * User-assigned device name (`STRINGI`, attr `15`).
+   * Assigned Name (`15`).
    */
   DN_CIP_ID_ATTR_ASSIGNED_NAME = 15,
   /**
-   * User-assigned device description (`STRINGI`, attr `16`).
+   * Assigned Description (`16`).
    */
   DN_CIP_ID_ATTR_ASSIGNED_DESCRIPTION = 16,
   /**
-   * User-assigned physical location string (`STRINGI`, attr `17`).
+   * Geographic Location (`17`).
    */
   DN_CIP_ID_ATTR_GEOGRAPHIC_LOCATION = 17,
   /**
-   * Device protection mode selector (`UINT`, attr `19`).
+   * Protection Mode (`19`).
    */
   DN_CIP_ID_ATTR_PROTECTION_MODE = 19
 };
@@ -865,7 +874,7 @@ typedef uint16_t DN_CIP_ID_ATTR;
 #endif // __cplusplus
 
 /**
- * Identity Object (`0x01/1/5`) Status word bitmasks (CIP Vol. 1 §5A-2.3.5 Table 5A-2.5).
+ * Identity Object (`0x01/1/5`) Status word bitmasks (CIP Vol. 1 §5A-2.3.5).
  */
 enum DN_CIP_ID_STATUS
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -873,31 +882,31 @@ enum DN_CIP_ID_STATUS
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Bit `0`: device currently has an owner (master allocation).
+   * Bit `0`: Owned (`0x0001`).
    */
   DN_CIP_ID_STATUS_OWNED = 1,
   /**
-   * Bit `2`: application has been configured beyond out-of-box defaults.
+   * Bit `2`: Configured (`0x0004`).
    */
   DN_CIP_ID_STATUS_CONFIGURED = 4,
   /**
-   * Bits `4..=7`: mask for the Extended Device Status field.
+   * Bits `4..=7`: Extended Device Status mask (`0x00F0`).
    */
   DN_CIP_ID_STATUS_EXT_MASK = 240,
   /**
-   * Bit `8`: minor recoverable fault detected.
+   * Bit `8`: Minor Recoverable Fault (`0x0100`).
    */
   DN_CIP_ID_STATUS_MINOR_RECOV_FAULT = 256,
   /**
-   * Bit `9`: minor unrecoverable fault detected.
+   * Bit `9`: Minor Unrecoverable Fault (`0x0200`).
    */
   DN_CIP_ID_STATUS_MINOR_UNRECOV_FAULT = 512,
   /**
-   * Bit `10`: major recoverable fault detected.
+   * Bit `10`: Major Recoverable Fault (`0x0400`).
    */
   DN_CIP_ID_STATUS_MAJOR_RECOV_FAULT = 1024,
   /**
-   * Bit `11`: major unrecoverable fault detected.
+   * Bit `11`: Major Unrecoverable Fault (`0x0800`).
    */
   DN_CIP_ID_STATUS_MAJOR_UNRECOV_FAULT = 2048
 };
@@ -934,25 +943,25 @@ enum DN_CIP_ID_EXT
    */
   DN_CIP_ID_EXT_NO_IO = 3,
   /**
-   * Non-volatile configuration is invalid (`4`).
+   * Non-volatile configuration invalid (`4`).
    */
   DN_CIP_ID_EXT_NVM_INVALID = 4,
   /**
-   * Major fault — either bit 10 or bit 11 is set (`5`).
+   * Major fault — bit 10 or bit 11 set (`5`).
    */
-  DN_CIP_ID_EXT_MINOR_FAULT = 5,
+  DN_CIP_ID_EXT_MAJOR_FAULT = 5,
   /**
    * At least one I/O connection in run mode (`6`).
    */
   DN_CIP_ID_EXT_IO_RUN = 6,
   /**
-   * At least one I/O connection established, all in idle mode (`7`).
+   * At least one I/O connection established, all idle (`7`).
    */
   DN_CIP_ID_EXT_IO_IDLE = 7,
   /**
    * Reserved / not applicable (`8`).
    */
-  DN_CIP_ID_EXT_NA = 8
+  DN_CIP_ID_EXT_NOT_APPLICABLE = 8
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -963,7 +972,7 @@ typedef uint16_t DN_CIP_ID_EXT;
 #endif // __cplusplus
 
 /**
- * Identity Reset (`0x05`) service Type parameter values (CIP Vol. 1 §5A-2.4.1, Vol. 3 Table 5-4.9).
+ * Identity Object (`0x01`) Reset (`0x05`) service type codes (CIP Vol. 1 §5A-2.4.1).
  */
 enum DN_CIP_RESET
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -971,15 +980,15 @@ enum DN_CIP_RESET
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Emulate cycling power as closely as possible (`0`).
+   * Type `0`: emulate power cycle (`0`).
    */
   DN_CIP_RESET_POWER_CYCLE = 0,
   /**
-   * Restore out-of-box configuration and then emulate cycling power (`1`).
+   * Type `1`: return to out-of-box factory defaults (`1`).
    */
   DN_CIP_RESET_RESTORE_OUT_OF_BOX = 1,
   /**
-   * Restore defaults except communication parameters, then emulate cycling power (`2`).
+   * Type `2`: restore defaults while preserving communication parameters (`2`).
    */
   DN_CIP_RESET_RESTORE_KEEP_NET = 2
 };
@@ -992,7 +1001,7 @@ typedef uint8_t DN_CIP_RESET;
 #endif // __cplusplus
 
 /**
- * Message Router Object (`0x02`) standard instance attribute IDs (CIP Vol. 1 §5A-3.2 Table 5A-3.2).
+ * Message Router Object (`0x02`) instance attribute IDs (CIP Vol. 1 §5A-3.3).
  */
 enum DN_CIP_MR_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1000,19 +1009,19 @@ enum DN_CIP_MR_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * List of supported CIP object class IDs (attr `1`).
+   * Supported class ID list (`1`).
    */
   DN_CIP_MR_ATTR_OBJECT_LIST = 1,
   /**
-   * Maximum number of connections supported by the Message Router (attr `2`).
+   * Maximum available connections (`2`).
    */
   DN_CIP_MR_ATTR_NUMBER_AVAILABLE = 2,
   /**
-   * Number of currently active connections (attr `3`).
+   * Number of currently active connections (`3`).
    */
   DN_CIP_MR_ATTR_NUMBER_ACTIVE = 3,
   /**
-   * List of currently active connection instance IDs (attr `4`).
+   * Active connection instance list (`4`).
    */
   DN_CIP_MR_ATTR_ACTIVE_CONNECTIONS = 4
 };
@@ -1025,7 +1034,7 @@ typedef uint16_t DN_CIP_MR_ATTR;
 #endif // __cplusplus
 
 /**
- * DeviceNet Object (`0x03`) standard instance attribute IDs (Vol. 3 §5-4.2 Table 5-4.3).
+ * `DeviceNet` Object (`0x03`) instance attribute IDs (`DeviceNet` Vol. 3 §5-4.2).
  */
 enum DN_DN_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1033,51 +1042,51 @@ enum DN_DN_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Node MAC ID (`0..=63`, `USINT`, attr `1`).
+   * Node MAC ID (`1`).
    */
   DN_DN_ATTR_MAC_ID = 1,
   /**
-   * CAN bit rate code (`0` = 125k, `1` = 250k, `2` = 500k, `USINT`, attr `2`).
+   * CAN bit rate (`2`).
    */
   DN_DN_ATTR_BAUD_RATE = 2,
   /**
-   * Bus-Off Interrupt behavior (`0` = hold, `1` = reset and resume, `BOOL`, attr `3`).
+   * Bus-Off Interrupt behavior (`3`).
    */
   DN_DN_ATTR_BOI = 3,
   /**
-   * Count of times the CAN controller entered bus-off (`USINT`, attr `4`).
+   * Bus-Off Counter (`4`).
    */
   DN_DN_ATTR_BUS_OFF_COUNTER = 4,
   /**
-   * Active Master/Slave allocation choice byte and master MAC ID (`STRUCT`, attr `5`).
+   * Master/Slave Allocation Information (`5`).
    */
   DN_DN_ATTR_ALLOCATION_INFO = 5,
   /**
-   * Whether the MAC ID switch changed since power-up (`BOOL`, attr `6`).
+   * MAC ID Switch Changed (`6`).
    */
   DN_DN_ATTR_MAC_SWITCH_CHANGED = 6,
   /**
-   * Whether the baud-rate switch changed since power-up (`BOOL`, attr `7`).
+   * Baud Rate Switch Changed (`7`).
    */
   DN_DN_ATTR_BAUD_SWITCH_CHANGED = 7,
   /**
-   * Live reading of the MAC ID hardware switch (`USINT`, attr `8`).
+   * MAC ID Switch Value (`8`).
    */
   DN_DN_ATTR_MAC_SWITCH_VALUE = 8,
   /**
-   * Live reading of the baud-rate hardware switch (`USINT`, attr `9`).
+   * Baud Rate Switch Value (`9`).
    */
   DN_DN_ATTR_BAUD_SWITCH_VALUE = 9,
   /**
-   * QuickConnect enable flag (`BOOL`, attr `10`).
+   * `QuickConnect` (`10`).
    */
   DN_DN_ATTR_QUICK_CONNECT = 10,
   /**
-   * DeviceNet diagnostic counters structure (attr `12`).
+   * Diagnostic Counters (`12`).
    */
   DN_DN_ATTR_DIAGNOSTIC_COUNTERS = 12,
   /**
-   * 64-bit active node table bitmap (attr `13`).
+   * Active Node Table (`13`).
    */
   DN_DN_ATTR_ACTIVE_NODE_TABLE = 13
 };
@@ -1090,7 +1099,7 @@ typedef uint16_t DN_DN_ATTR;
 #endif // __cplusplus
 
 /**
- * DeviceNet Object (`0x03/1/3`) Bus-Off Interrupt (`BOI`) values (Vol. 3 Table 5-4.5).
+ * `DeviceNet` Object (`0x03/1/3`) Bus-Off Interrupt (BOI) values (Vol. 3 §5-4.2.3).
  */
 enum DN_DN_BOI
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1098,11 +1107,11 @@ enum DN_DN_BOI
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Hold CAN controller in bus-off reset until cleared (`0`).
+   * Hold CAN controller in bus-off reset state (`0`).
    */
   DN_DN_BOI_HOLD = 0,
   /**
-   * Automatically reset CAN controller and resume communication (`1`).
+   * Reset CAN controller and resume communication (`1`).
    */
   DN_DN_BOI_RESET_AND_RESUME = 1
 };
@@ -1115,7 +1124,7 @@ typedef uint8_t DN_DN_BOI;
 #endif // __cplusplus
 
 /**
- * DeviceNet Allocation Choice (`0x4B`/`0x4C` and `0x03/1/5`) bitflags (Vol. 3 Table 3-5.2).
+ * `DeviceNet` Allocation Choice bitflags (`0x4B`/`0x4C` and `0x03/1/5`, Vol. 3 Table 3-5.2).
  */
 enum DN_DN_ALLOC
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1123,31 +1132,31 @@ enum DN_DN_ALLOC
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Bit `0`: Predefined Explicit Messaging connection (`0x01`).
+   * Bit `0`: Predefined Explicit Messaging (`0x01`).
    */
   DN_DN_ALLOC_EXPLICIT = 1,
   /**
-   * Bit `1`: Predefined Polled I/O connection (`0x02`).
+   * Bit `1`: Predefined Polled I/O (`0x02`).
    */
   DN_DN_ALLOC_POLL = 2,
   /**
-   * Bit `2`: Predefined Bit-Strobe I/O connection (`0x04`).
+   * Bit `2`: Predefined Bit-Strobe I/O (`0x04`).
    */
   DN_DN_ALLOC_BIT_STROBE = 4,
   /**
-   * Bit `3`: Predefined Multicast Polled I/O connection (`0x08`).
+   * Bit `3`: Predefined Multicast Polled I/O (`0x08`).
    */
   DN_DN_ALLOC_MULTICAST_POLL = 8,
   /**
-   * Bit `4`: Predefined Change-of-State I/O connection (`0x10`).
+   * Bit `4`: Predefined Change-of-State I/O (`0x10`).
    */
   DN_DN_ALLOC_COS = 16,
   /**
-   * Bit `5`: Predefined Cyclic I/O connection (`0x20`).
+   * Bit `5`: Predefined Cyclic I/O (`0x20`).
    */
   DN_DN_ALLOC_CYCLIC = 32,
   /**
-   * Bit `6`: Suppress acknowledgment on COS/Cyclic I/O connection (`0x40`).
+   * Bit `6`: Suppress COS/Cyclic acknowledgments (`0x40`).
    */
   DN_DN_ALLOC_ACK_SUPPRESS = 64
 };
@@ -1160,7 +1169,7 @@ typedef uint8_t DN_DN_ALLOC;
 #endif // __cplusplus
 
 /**
- * Assembly Object (`0x04`) standard instance attribute IDs (CIP Vol. 1 §5A-5.2 Table 5A-5.4).
+ * Assembly Object (`0x04`) instance attribute IDs (CIP Vol. 1 §5A-5.3).
  */
 enum DN_CIP_ASM_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1168,23 +1177,23 @@ enum DN_CIP_ASM_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Number of members in the assembly member list (attr `1`).
+   * Number of Members in List (`1`).
    */
   DN_CIP_ASM_ATTR_NUM_MEMBERS = 1,
   /**
-   * Array of member bit-size and EPATH descriptors (attr `2`).
+   * Member List (`2`).
    */
   DN_CIP_ASM_ATTR_MEMBER_LIST = 2,
   /**
-   * Packed I/O assembly payload bytes (attr `3`).
+   * Packed Assembly Data (`3`).
    */
   DN_CIP_ASM_ATTR_DATA = 3,
   /**
-   * Byte length of the assembly `Data` attribute (attr `4`).
+   * Data Byte Size (`4`).
    */
   DN_CIP_ASM_ATTR_SIZE = 4,
   /**
-   * Integrity signature of the assembly member list (attr `5`).
+   * Member List Signature (`5`).
    */
   DN_CIP_ASM_ATTR_MEMBER_LIST_SIGNATURE = 5
 };
@@ -1197,7 +1206,7 @@ typedef uint16_t DN_CIP_ASM_ATTR;
 #endif // __cplusplus
 
 /**
- * Connection Object (`0x05`) standard instance attribute IDs (CIP Vol. 1 §3-4.5 Table 3-4.10).
+ * Connection Object (`0x05`) instance attribute IDs (CIP Vol. 1 §3-4.3).
  */
 enum DN_CIP_CONN_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1205,79 +1214,79 @@ enum DN_CIP_CONN_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Current connection state (`USINT`, attr `1`).
+   * Connection State (`1`).
    */
   DN_CIP_CONN_ATTR_STATE = 1,
   /**
-   * Connection instance type — Explicit, I/O, or CIP Bridged (`USINT`, attr `2`).
+   * Instance Type (`2`).
    */
   DN_CIP_CONN_ATTR_INSTANCE_TYPE = 2,
   /**
-   * Direction, production trigger, and transport class (`BYTE`, attr `3`).
+   * Transport Class & Trigger (`3`).
    */
   DN_CIP_CONN_ATTR_TRANSPORT_CLASS_TRIGGER = 3,
   /**
-   * 11-bit CAN identifier produced by this connection (`UINT`, attr `4`).
+   * Produced Connection ID (`4`).
    */
   DN_CIP_CONN_ATTR_PRODUCED_CONN_ID = 4,
   /**
-   * 11-bit CAN identifier consumed by this connection (`UINT`, attr `5`).
+   * Consumed Connection ID (`5`).
    */
   DN_CIP_CONN_ATTR_CONSUMED_CONN_ID = 5,
   /**
-   * Initial communication characteristics specifying message groups (`BYTE`, attr `6`).
+   * Initial Comm Characteristics (`6`).
    */
   DN_CIP_CONN_ATTR_INITIAL_COMM_CHAR = 6,
   /**
-   * Maximum number of bytes produced across this connection (`UINT`, attr `7`).
+   * Produced Connection Size (`7`).
    */
   DN_CIP_CONN_ATTR_PRODUCED_CONN_SIZE = 7,
   /**
-   * Maximum number of bytes consumed across this connection (`UINT`, attr `8`).
+   * Consumed Connection Size (`8`).
    */
   DN_CIP_CONN_ATTR_CONSUMED_CONN_SIZE = 8,
   /**
-   * Expected Packet Rate (EPR) in milliseconds (`UINT`, attr `9`).
+   * Expected Packet Rate (`9`).
    */
   DN_CIP_CONN_ATTR_EXPECTED_PACKET_RATE = 9,
   /**
-   * 32-bit CIP produced connection identifier (`UDINT`, attr `10`).
+   * CIP Produced Connection ID (`10`).
    */
   DN_CIP_CONN_ATTR_CIP_PRODUCED_CONN_ID = 10,
   /**
-   * 32-bit CIP consumed connection identifier (`UDINT`, attr `11`).
+   * CIP Consumed Connection ID (`11`).
    */
   DN_CIP_CONN_ATTR_CIP_CONSUMED_CONN_ID = 11,
   /**
-   * Action taken when the inactivity/watchdog timer expires (`USINT`, attr `12`).
+   * Watchdog Timeout Action (`12`).
    */
   DN_CIP_CONN_ATTR_WATCHDOG_TIMEOUT_ACTION = 12,
   /**
-   * Byte length of `produced_connection_path` (`UINT`, attr `13`).
+   * Produced Connection Path Length (`13`).
    */
   DN_CIP_CONN_ATTR_PRODUCED_CONN_PATH_LEN = 13,
   /**
-   * EPATH specifying the data source for produced frames (`EPATH`, attr `14`).
+   * Produced Connection Path (`14`).
    */
   DN_CIP_CONN_ATTR_PRODUCED_CONN_PATH = 14,
   /**
-   * Byte length of `consumed_connection_path` (`UINT`, attr `15`).
+   * Consumed Connection Path Length (`15`).
    */
   DN_CIP_CONN_ATTR_CONSUMED_CONN_PATH_LEN = 15,
   /**
-   * EPATH specifying the data sink for consumed frames (`EPATH`, attr `16`).
+   * Consumed Connection Path (`16`).
    */
   DN_CIP_CONN_ATTR_CONSUMED_CONN_PATH = 16,
   /**
-   * Minimum interval in milliseconds between consecutive productions (`UINT`, attr `17`).
+   * Production Inhibit Time (`17`).
    */
   DN_CIP_CONN_ATTR_PRODUCTION_INHIBIT_TIME = 17,
   /**
-   * Connection timeout multiplier (`USINT`, attr `18`).
+   * Connection Timeout Multiplier (`18`).
    */
   DN_CIP_CONN_ATTR_TIMEOUT_MULTIPLIER = 18,
   /**
-   * List of connection instances bound to this connection (attr `19`).
+   * Connection Binding List (`19`).
    */
   DN_CIP_CONN_ATTR_BINDING_LIST = 19
 };
@@ -1298,31 +1307,31 @@ enum DN_CIP_CONN_STATE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Connection instance has not been allocated (`0`).
+   * Non-existent (`0`).
    */
   DN_CIP_CONN_STATE_NON_EXISTENT = 0,
   /**
-   * Connection is allocated and awaiting configuration parameters (`1`).
+   * Configuring (`1`).
    */
   DN_CIP_CONN_STATE_CONFIGURING = 1,
   /**
-   * Connection is waiting for a transport connection ID (`2`).
+   * Waiting for connection ID (`2`).
    */
   DN_CIP_CONN_STATE_WAITING_FOR_ID = 2,
   /**
-   * Connection is configured and actively exchanging messages (`3`).
+   * Established (`3`).
    */
   DN_CIP_CONN_STATE_ESTABLISHED = 3,
   /**
-   * Connection inactivity/watchdog timer has expired (`4`).
+   * Timed out (`4`).
    */
   DN_CIP_CONN_STATE_TIMED_OUT = 4,
   /**
-   * Explicit connection awaiting deletion after associated I/O closes (`5`).
+   * Deferred delete (`5`).
    */
   DN_CIP_CONN_STATE_DEFERRED_DELETE = 5,
   /**
-   * Connection is in the process of closing (`6`).
+   * Closing (`6`).
    */
   DN_CIP_CONN_STATE_CLOSING = 6
 };
@@ -1343,15 +1352,15 @@ enum DN_CIP_CONN_TYPE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Explicit Messaging connection (`0`).
+   * Explicit Messaging (`0`).
    */
   DN_CIP_CONN_TYPE_EXPLICIT = 0,
   /**
-   * I/O Messaging connection (`1`).
+   * I/O Messaging (`1`).
    */
   DN_CIP_CONN_TYPE_IO = 1,
   /**
-   * CIP Bridged connection (`2`).
+   * CIP Bridged (`2`).
    */
   DN_CIP_CONN_TYPE_CIP_BRIDGED = 2
 };
@@ -1372,19 +1381,19 @@ enum DN_CIP_CONN_WTA
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Transition connection state to Timed Out (`0`).
+   * Transition to Timed Out (`0`).
    */
   DN_CIP_CONN_WTA_TIMED_OUT = 0,
   /**
-   * Automatically delete the connection instance on timeout (`1`).
+   * Auto-delete (`1`).
    */
   DN_CIP_CONN_WTA_AUTO_DELETE = 1,
   /**
-   * Automatically reset the watchdog timer and remain Established (`2`).
+   * Auto-reset (`2`).
    */
   DN_CIP_CONN_WTA_AUTO_RESET = 2,
   /**
-   * Defer deletion until all associated I/O connections close (`3`).
+   * Deferred delete (`3`).
    */
   DN_CIP_CONN_WTA_DEFERRED_DELETE = 3
 };
@@ -1397,7 +1406,7 @@ typedef uint8_t DN_CIP_CONN_WTA;
 #endif // __cplusplus
 
 /**
- * Acknowledge Handler Object (`0x2B`) standard instance attribute IDs (CIP Vol. 1 §5A-31.3 Table 5A-31.3).
+ * Acknowledge Handler Object (`0x2B`) instance attribute IDs (CIP Vol. 1 §5A-31.3).
  */
 enum DN_CIP_ACK_ATTR
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -1405,31 +1414,31 @@ enum DN_CIP_ACK_ATTR
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Time in milliseconds to wait for an acknowledgment before retrying (`UINT`, attr `1`).
+   * Acknowledge Timer (`1`).
    */
   DN_CIP_ACK_ATTR_ACK_TIMER = 1,
   /**
-   * Maximum number of retry transmissions before faulting (`USINT`, attr `2`).
+   * Retry Limit (`2`).
    */
   DN_CIP_ACK_ATTR_RETRY_LIMIT = 2,
   /**
-   * Connection instance ID of the associated COS/Cyclic producer (`UINT`, attr `3`).
+   * COS Producing Connection Instance (`3`).
    */
   DN_CIP_ACK_ATTR_COS_PRODUCING_CONN_INST = 3,
   /**
-   * Maximum number of entries in `ack_list` (`USINT`, attr `4`).
+   * Ack List Size (`4`).
    */
   DN_CIP_ACK_ATTR_ACK_LIST_SIZE = 4,
   /**
-   * List of pending acknowledgment entries (attr `5`).
+   * Ack List (`5`).
    */
   DN_CIP_ACK_ATTR_ACK_LIST = 5,
   /**
-   * Maximum number of entries in `data_with_ack_path_list` (`USINT`, attr `6`).
+   * Data With Ack Path List Size (`6`).
    */
   DN_CIP_ACK_ATTR_DATA_WITH_ACK_PATH_LIST_SIZE = 6,
   /**
-   * List of paths for data-with-acknowledgment messages (attr `7`).
+   * Data With Ack Path List (`7`).
    */
   DN_CIP_ACK_ATTR_DATA_WITH_ACK_PATH_LIST = 7
 };

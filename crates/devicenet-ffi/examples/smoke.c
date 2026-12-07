@@ -70,14 +70,14 @@ struct process {
     uint8_t write_result;
 };
 
-static uint8_t apply_outputs(void *ctx, const dn_int_output_update_t *update)
+static dn_cip_status_t apply_outputs(void *ctx, const dn_int_output_update_t *update)
 {
     struct process *process = ctx;
     uint8_t state;
     if (update->fields != DN_OUTPUT_SETPOINT || dn_device_network_state(process->node, &state) != DN_BUSY)
-        return DN_APP_INVALID_VALUE;
+        return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     ++process->writes;
-    if (process->write_result == DN_APP_OK)
+    if (process->write_result == DN_CIP_STATUS_SUCCESS)
         process->setpoint = update->setpoint;
     return process->write_result;
 }
@@ -126,40 +126,40 @@ static int exercise_profile(dn_device_storage_t *node, struct process *process)
     CHECK(exchange(node, &set_poll_rate, &poll_rate));
     CHECK(exchange(node, &poll, &poll_response));
     CHECK(process->writes == 2 && process->reads == 3 && process->setpoint == 0x4321);
-    process->write_result = DN_APP_UNAVAILABLE;
-    CHECK(dn_device_dispatch(node, &setpoint, command, 2, NULL, 0, &written) == 0x02);
+    process->write_result = DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
+    CHECK(dn_device_dispatch(node, &setpoint, command, 2, NULL, 0, &written) == DN_CIP_STATUS_RESOURCE_UNAVAILABLE);
     CHECK(process->writes == 3 && process->setpoint == 0x4321);
     return 0;
 }
 #endif
 
 #ifdef DN_ENABLE_MFC
-static uint8_t read_mfc(void *ctx, dn_mfc_int_inputs_t *inputs)
+static dn_cip_status_t read_mfc(void *ctx, dn_mfc_int_inputs_t *inputs)
 {
     struct process *process = ctx;
     ++process->reads;
     inputs->flow = process->flow;
     inputs->status = process->status;
-    inputs->override_mode = DN_OVERRIDE_NORMAL;
+    inputs->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     inputs->setpoint = process->setpoint;
     inputs->valve = 0;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 #endif
 
 #ifdef DN_ENABLE_EMFC
-static uint8_t read_emfc(void *ctx, dn_emfc_int_inputs_t *inputs)
+static dn_cip_status_t read_emfc(void *ctx, dn_emfc_int_inputs_t *inputs)
 {
     struct process *process = ctx;
     ++process->reads;
     inputs->base.flow = process->flow;
     inputs->base.status = process->status;
-    inputs->base.override_mode = DN_OVERRIDE_NORMAL;
+    inputs->base.override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     inputs->base.setpoint = process->setpoint;
     inputs->base.valve = 0;
     inputs->pressure = 1000;
     inputs->temperature = 25;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 #endif
 
@@ -170,8 +170,8 @@ int main(void)
     const dn_can_frame_t vendor = {.id = 0x413, .len = 4, .data = {1, 0x8e, 0x34, 0x12}};
     uint8_t state;
     int result;
-    CHECK(dn_device_init(&generic, 1, &config, 0) == DN_INVALID);
-    CHECK(dn_device_init(&generic, sizeof(generic), &config, 0) == DN_OK);
+    CHECK(dn_device_init(&generic, 1, &config, 0, NULL) == DN_INVALID);
+    CHECK(dn_device_init(&generic, sizeof(generic), &config, 0, NULL) == DN_OK);
     result = open_group2(&generic, 1); /* Allocate explicit only. */
     if (result != 0)
         return result;
@@ -179,29 +179,31 @@ int main(void)
     CHECK(dn_device_network_state(&generic, &state) == DN_OK && state == DN_NET_ONLINE);
     CHECK(dn_device_bus_off(&generic) == DN_OK);
     CHECK(dn_device_network_state(&generic, &state) == DN_OK && state == DN_NET_FAULT);
-    CHECK(dn_device_reset(&generic, DN_RESET_POWER_CYCLE) == DN_OK);
+    CHECK(dn_device_reset(&generic, DN_CIP_RESET_POWER_CYCLE) == DN_OK);
     CHECK(dn_device_network_state(&generic, &state) == DN_OK && state == DN_NET_CHECKING);
     CHECK(dn_device_deinit(&generic) == DN_OK);
 
 #ifdef DN_ENABLE_MFC
     static dn_device_storage_t mfc = DN_STORAGE_INIT;
     static struct process mfc_data = {.node = &mfc, .status = 1, .flow = 0x1234};
-    const dn_mfc_callbacks_t mfc_callbacks = {
+    const dn_mfc_hooks_t mfc_hooks = {
         .ctx = &mfc_data,
+        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
         .read_int_inputs = read_mfc,
         .apply_int_outputs = apply_outputs,
     };
-    CHECK(dn_mfc_init(&mfc, sizeof(mfc), &config, &mfc_callbacks, sizeof(mfc_callbacks)) == DN_OK);
+    CHECK(dn_mfc_init(&mfc, sizeof(mfc), &config, NULL, &mfc_hooks) == DN_OK);
 #endif
 #ifdef DN_ENABLE_EMFC
     static dn_device_storage_t emfc = DN_STORAGE_INIT;
     static struct process emfc_data = {.node = &emfc, .status = 2, .flow = -100};
-    const dn_emfc_callbacks_t emfc_callbacks = {
+    const dn_emfc_hooks_t emfc_hooks = {
         .ctx = &emfc_data,
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT,
         .read_int_inputs = read_emfc,
         .apply_int_outputs = apply_outputs,
     };
-    CHECK(dn_emfc_init(&emfc, sizeof(emfc), &config, &emfc_callbacks, sizeof(emfc_callbacks)) == DN_OK);
+    CHECK(dn_emfc_init(&emfc, sizeof(emfc), &config, NULL, &emfc_hooks) == DN_OK);
 #endif
 #ifdef DN_ENABLE_MFC
     result = exercise_profile(&mfc, &mfc_data);

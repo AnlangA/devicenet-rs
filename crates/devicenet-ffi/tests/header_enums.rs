@@ -1,35 +1,44 @@
+//! Integration tests verifying all 7 `cbindgen`-generated C headers match `devicenet-ffi`.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use cip_semiconductor_objects::DataType;
-use cip_semiconductor_objects::protocol::{
-    ActuatorAttr, ActuatorOverride, ActuatorSafeState, ActuatorStatusBit, CommonException0Bit,
-    CommonException1Bit, ControllerAttr, ControllerControlMode, ControllerSafeState,
-    ControllerStatusBit, EngineeringUnitGroup, ExceptionStatusBit, GasCalAttr, GasCalService,
-    GasCalSubclass, SEMI_ATTR_SUBCLASS, SEMI_DEFAULT_CLASS_REVISION, SEMI_DIAG_TEST_DEVICE_MAX,
-    SEMI_DIAG_TEST_DEVICE_MIN, SEMI_DIAG_TEST_MFG_MAX, SEMI_DIAG_TEST_MFG_MIN,
-    SEMI_DIAG_TEST_STANDARD, SEMI_GAS_CAL_FULL_SCALE_BYTES, SEMI_GAS_CAL_LIST_ENTRY_BYTES,
-    SEMI_SUP_CLASS_REVISION, SemiClassId, SensorAttr, SensorSafeState, SensorService,
-    SensorStatusBit, SensorSubclass, SupervisorAttr, SupervisorDeviceStatus, SupervisorService,
+use devicenet_ffi::protocol_enums::cip::{
+    AckHandlerAttr, AckHandlerService, AssemblyAttr, CIP_ID_STATUS_EXT_SHIFT, CIP_SVC_REPLY_BIT,
+    CipClassAttr, CipClassId, CipDataTypeAbi, CipGeneralStatusAbi, CipInstanceId, CipService,
+    ConnectionAttr, ConnectionInstanceType, ConnectionStateAbi, ConnectionWatchdogActionAbi,
+    DN_MAC_ID_MAX, DN_MAC_ID_OUT_OF_BOX, DeviceNetAdditionalStatus, DeviceNetAllocFlag,
+    DeviceNetAttr, DeviceNetBoi, DeviceNetService, IdentityAttr, IdentityExtStatusAbi,
+    IdentityResetType, IdentityStatusBit, MessageRouterAttr, PredefinedConnectionInstance,
+    UcmmService,
 };
-use devicenet_core::protocol::{
-    AckHandlerAttr, AckHandlerService, AssemblyAttr, CipClassAttr, CipClassId, CipDataType,
-    CipGeneralStatus, CipInstanceId, CipService, ConnectionAttr, ConnectionInstanceType,
-    ConnectionState, ConnectionWatchdogAction, DEVICENET_MAC_ID_MAX, DEVICENET_MAC_ID_OUT_OF_BOX,
-    DeviceNetAdditionalStatus, DeviceNetAllocFlag, DeviceNetAttr, DeviceNetBoi, DeviceNetService,
-    IDENTITY_STATUS_EXT_SHIFT, IdentityAttr, IdentityExtStatus, IdentityResetType,
-    IdentityStatusBit, MessageRouterAttr, PredefinedConnectionInstance, UcmmService,
+use devicenet_ffi::protocol_enums::emfc::{
+    C_EMFC_DEVICE_TYPE, C_EMFC_EXC_COMMON_RESERVED_0, C_EMFC_EXC_COMMON_RESERVED_1,
+    C_EMFC_EXC_DEVICE_RESERVED_0, C_EMFC_EXC_DEVICE_RESERVED_1, C_EMFC_SENSOR_COUNT,
+    C_EMFC_SIZE_INPUT_14, C_EMFC_SIZE_INPUT_21, C_EMFC_SIZE_INPUT_23, C_EMFC_SIZE_INPUT_25,
+    EmfcActuatorInstanceAbi, EmfcAssemblyAbi, EmfcControllerInstanceAbi,
+    EmfcDeviceException0BitAbi, EmfcDeviceException1BitAbi, EmfcDeviceTypeAbi,
+    EmfcSensorInstanceAbi,
 };
-use devicenet_emfc::{
-    DEVICE_TYPE as EMFC_DEVICE_TYPE, EmfcActuatorInstance, EmfcAssembly, EmfcControllerInstance,
-    EmfcDeviceException0Bit, EmfcDeviceException1Bit, EmfcDeviceType, EmfcSensorInstance,
-    SENSOR_INSTANCES as EMFC_SENSOR_COUNT, assembly_size as emfc_size,
+use devicenet_ffi::protocol_enums::mfc::{
+    C_MFC_DEVICE_TYPE, C_MFC_SENSOR_COUNT, C_MFC_SIZE_INPUT_2, C_MFC_SIZE_INPUT_6,
+    C_MFC_SIZE_INPUT_14, C_MFC_SIZE_INPUT_18, C_MFC_SIZE_OUTPUT_7, C_MFC_SIZE_OUTPUT_8,
+    C_MFC_SIZE_OUTPUT_19, C_MFC_SIZE_OUTPUT_20, MfcActuatorInstanceAbi, MfcAssemblyAbi,
+    MfcControllerInstanceAbi, MfcDeviceExceptionBitAbi, MfcDeviceTypeAbi, MfcSensorInstanceAbi,
 };
-use devicenet_mfc::{
-    DEVICE_TYPE as MFC_DEVICE_TYPE, MfcActuatorInstance, MfcAssembly, MfcControllerInstance,
-    MfcDeviceExceptionBit, MfcDeviceType, MfcSensorInstance, SENSOR_COUNT as MFC_SENSOR_COUNT,
-    assembly_size as mfc_size,
+use devicenet_ffi::protocol_enums::semiconductor::{
+    C_SEMI_ATTR_SUBCLASS, C_SEMI_DEFAULT_CLASS_REVISION, C_SEMI_DIAG_TEST_DEVICE_MAX,
+    C_SEMI_DIAG_TEST_DEVICE_MIN, C_SEMI_DIAG_TEST_MFG_MAX, C_SEMI_DIAG_TEST_MFG_MIN,
+    C_SEMI_DIAG_TEST_STANDARD, C_SEMI_GAS_CAL_FULL_SCALE_BYTES, C_SEMI_GAS_CAL_LIST_ENTRY_BYTES,
+    C_SEMI_SUP_CLASS_REVISION, SemiActuatorAttrAbi, SemiActuatorOverrideAbi,
+    SemiActuatorSafeStateAbi, SemiActuatorStatusBitAbi, SemiClassIdAbi, SemiCommonException0BitAbi,
+    SemiCommonException1BitAbi, SemiControllerAttrAbi, SemiControllerControlModeAbi,
+    SemiControllerSafeStateAbi, SemiControllerStatusBitAbi, SemiDataTypeAbi,
+    SemiEngineeringUnitGroupAbi, SemiExceptionStatusBitAbi, SemiGasCalAttrAbi,
+    SemiGasCalServiceAbi, SemiGasCalSubclassAbi, SemiSensorAttrAbi, SemiSensorSafeStateAbi,
+    SemiSensorServiceAbi, SemiSensorStatusBitAbi, SemiSensorSubclassAbi, SemiSupervisorAttrAbi,
+    SemiSupervisorDeviceStatusAbi, SemiSupervisorServiceAbi,
 };
 
 fn parse_c_constants(path: &Path) -> BTreeMap<String, i64> {
@@ -93,17 +102,24 @@ fn parse_c_int(s: &str) -> Result<i64, String> {
     }
 }
 
-fn header_path(name: &str) -> std::path::PathBuf {
+fn header_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("include")
         .join(name)
 }
 
-#[test]
-fn devicenet_cip_header_matches_rust_enums() {
-    let c = parse_c_constants(&header_path("devicenet_cip.h"));
+fn usize_i64(val: usize) -> i64 {
+    i64::try_from(val).expect("constant fits in i64")
+}
 
-    let expected: Vec<(&str, i64)> = vec![
+fn assert_entries(actual: &BTreeMap<String, i64>, expected: &[(&str, i64)]) {
+    for &(name, val) in expected {
+        assert_eq!(actual.get(name).copied(), Some(val), "mismatch for {name}");
+    }
+}
+
+fn cip_class_and_service_expected() -> Vec<(&'static str, i64)> {
+    vec![
         ("DN_CIP_CLASS_IDENTITY", CipClassId::Identity as i64),
         (
             "DN_CIP_CLASS_MESSAGE_ROUTER",
@@ -144,31 +160,6 @@ fn devicenet_cip_header_matches_rust_enums() {
             CipService::GetAttributesAll as i64,
         ),
         (
-            "DN_CIP_SVC_SET_ATTRIBUTES_ALL",
-            CipService::SetAttributesAll as i64,
-        ),
-        (
-            "DN_CIP_SVC_GET_ATTRIBUTE_LIST",
-            CipService::GetAttributeList as i64,
-        ),
-        (
-            "DN_CIP_SVC_SET_ATTRIBUTE_LIST",
-            CipService::SetAttributeList as i64,
-        ),
-        ("DN_CIP_SVC_RESET", CipService::Reset as i64),
-        ("DN_CIP_SVC_START", CipService::Start as i64),
-        ("DN_CIP_SVC_STOP", CipService::Stop as i64),
-        ("DN_CIP_SVC_CREATE", CipService::Create as i64),
-        ("DN_CIP_SVC_DELETE", CipService::Delete as i64),
-        (
-            "DN_CIP_SVC_MULTIPLE_SERVICE_PACKET",
-            CipService::MultipleServicePacket as i64,
-        ),
-        (
-            "DN_CIP_SVC_APPLY_ATTRIBUTES",
-            CipService::ApplyAttributes as i64,
-        ),
-        (
             "DN_CIP_SVC_GET_ATTRIBUTE_SINGLE",
             CipService::GetAttributeSingle as i64,
         ),
@@ -176,27 +167,8 @@ fn devicenet_cip_header_matches_rust_enums() {
             "DN_CIP_SVC_SET_ATTRIBUTE_SINGLE",
             CipService::SetAttributeSingle as i64,
         ),
-        (
-            "DN_CIP_SVC_FIND_NEXT_OBJECT_INSTANCE",
-            CipService::FindNextObjectInstance as i64,
-        ),
-        (
-            "DN_CIP_SVC_ERROR_RESPONSE_BASE",
-            CipService::ErrorResponseBase as i64,
-        ),
-        ("DN_CIP_SVC_RESTORE", CipService::Restore as i64),
-        ("DN_CIP_SVC_SAVE", CipService::Save as i64),
-        ("DN_CIP_SVC_NOP", CipService::Nop as i64),
-        ("DN_CIP_SVC_GET_MEMBER", CipService::GetMember as i64),
-        ("DN_CIP_SVC_SET_MEMBER", CipService::SetMember as i64),
-        ("DN_CIP_SVC_INSERT_MEMBER", CipService::InsertMember as i64),
-        ("DN_CIP_SVC_REMOVE_MEMBER", CipService::RemoveMember as i64),
-        ("DN_CIP_SVC_GROUP_SYNC", CipService::GroupSync as i64),
-        (
-            "DN_CIP_SVC_GET_CONN_POINT_MEMBER_LIST",
-            CipService::GetConnPointMemberList as i64,
-        ),
-        ("DN_CIP_SVC_REPLY_BIT", CipService::ReplyBit as i64),
+        ("DN_CIP_SVC_RESET", CipService::Reset as i64),
+        ("DN_CIP_SVC_REPLY_BIT", i64::from(CIP_SVC_REPLY_BIT)),
         (
             "DN_CIP_SVC_ERROR_RESPONSE",
             CipService::ErrorResponse as i64,
@@ -208,10 +180,6 @@ fn devicenet_cip_header_matches_rust_enums() {
         (
             "DN_DN_SVC_RELEASE_MASTER_SLAVE",
             DeviceNetService::ReleaseMasterSlave as i64,
-        ),
-        (
-            "DN_DN_SVC_CLEAR_DIAGNOSTICS",
-            DeviceNetService::ClearDiagnostics as i64,
         ),
         ("DN_DN_UCMM_SVC_OPEN", UcmmService::Open as i64),
         ("DN_DN_UCMM_SVC_CLOSE", UcmmService::Close as i64),
@@ -225,18 +193,23 @@ fn devicenet_cip_header_matches_rust_enums() {
             "DN_CIP_ACK_SVC_REMOVE_ACKDATA_PATH",
             AckHandlerService::RemoveAckdataPath as i64,
         ),
-        ("DN_CIP_STATUS_SUCCESS", CipGeneralStatus::Success as i64),
+    ]
+}
+
+fn cip_status_expected() -> Vec<(&'static str, i64)> {
+    vec![
+        ("DN_CIP_STATUS_SUCCESS", CipGeneralStatusAbi::Success as i64),
         (
             "DN_CIP_STATUS_CONNECTION_FAILURE",
-            CipGeneralStatus::ConnectionFailure as i64,
+            CipGeneralStatusAbi::ConnectionFailure as i64,
         ),
         (
             "DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED",
-            CipGeneralStatus::AttributeNotSupported as i64,
+            CipGeneralStatusAbi::AttributeNotSupported as i64,
         ),
         (
             "DN_CIP_STATUS_SVC_NOT_SUPPORTED_FOR_PATH",
-            CipGeneralStatus::SvcNotSupportedForPath as i64,
+            CipGeneralStatusAbi::SvcNotSupportedForPath as i64,
         ),
         (
             "DN_DN_EXT_STATUS_ALLOC_CONFLICT",
@@ -251,50 +224,47 @@ fn devicenet_cip_header_matches_rust_enums() {
             DeviceNetAdditionalStatus::G2oInvalidMsg6 as i64,
         ),
         (
-            "DN_DN_EXT_STATUS_RESOURCE_UNAVAILABLE",
-            DeviceNetAdditionalStatus::ResourceUnavailable as i64,
+            "DN_DN_EXT_STATUS_MULTICAST_NO_CONSUMED_ID",
+            DeviceNetAdditionalStatus::MulticastNoConsumedId as i64,
+        ),
+        (
+            "DN_DN_EXT_STATUS_PIT_EXCEEDS_EPR",
+            DeviceNetAdditionalStatus::PitExceedsEpr as i64,
         ),
         (
             "DN_DN_EXT_STATUS_NONE",
             DeviceNetAdditionalStatus::None as i64,
         ),
-        ("DN_CIP_TYPE_UTIME", CipDataType::Utime as i64),
-        ("DN_CIP_TYPE_INT", CipDataType::Int as i64),
-        ("DN_CIP_TYPE_REAL", CipDataType::Real as i64),
-        ("DN_CIP_TYPE_SHORT_STRING", CipDataType::ShortString as i64),
-        ("DN_CIP_TYPE_NTIME", CipDataType::Ntime as i64),
+        ("DN_CIP_TYPE_INT", CipDataTypeAbi::Int as i64),
+        ("DN_CIP_TYPE_REAL", CipDataTypeAbi::Real as i64),
+        (
+            "DN_CIP_TYPE_SHORT_STRING",
+            CipDataTypeAbi::ShortString as i64,
+        ),
+    ]
+}
+
+fn cip_attr_expected() -> Vec<(&'static str, i64)> {
+    vec![
         ("DN_CIP_CLASS_ATTR_REVISION", CipClassAttr::Revision as i64),
-        (
-            "DN_CIP_CLASS_ATTR_NUM_INSTANCES_UDINT",
-            CipClassAttr::NumInstancesUdint as i64,
-        ),
         ("DN_CIP_ID_ATTR_VENDOR_ID", IdentityAttr::VendorId as i64),
-        (
-            "DN_CIP_ID_ATTR_PROTECTION_MODE",
-            IdentityAttr::ProtectionMode as i64,
-        ),
         ("DN_CIP_ID_STATUS_OWNED", IdentityStatusBit::Owned as i64),
         (
-            "DN_CIP_ID_STATUS_CONFIGURED",
-            IdentityStatusBit::Configured as i64,
-        ),
-        (
-            "DN_CIP_ID_STATUS_EXT_MASK",
-            IdentityStatusBit::ExtMask as i64,
-        ),
-        (
             "DN_CIP_ID_STATUS_EXT_SHIFT",
-            i64::from(IDENTITY_STATUS_EXT_SHIFT),
-        ),
-        (
-            "DN_CIP_ID_STATUS_MAJOR_UNRECOV_FAULT",
-            IdentityStatusBit::MajorUnrecovFault as i64,
+            i64::from(CIP_ID_STATUS_EXT_SHIFT),
         ),
         (
             "DN_CIP_ID_EXT_SELF_TESTING",
-            IdentityExtStatus::SelfTesting as i64,
+            IdentityExtStatusAbi::SelfTesting as i64,
         ),
-        ("DN_CIP_ID_EXT_NA", IdentityExtStatus::Na as i64),
+        (
+            "DN_CIP_ID_EXT_MAJOR_FAULT",
+            IdentityExtStatusAbi::MajorFault as i64,
+        ),
+        (
+            "DN_CIP_ID_EXT_NOT_APPLICABLE",
+            IdentityExtStatusAbi::NotApplicable as i64,
+        ),
         (
             "DN_CIP_RESET_POWER_CYCLE",
             IdentityResetType::PowerCycle as i64,
@@ -311,15 +281,7 @@ fn devicenet_cip_header_matches_rust_enums() {
             "DN_CIP_MR_ATTR_OBJECT_LIST",
             MessageRouterAttr::ObjectList as i64,
         ),
-        (
-            "DN_CIP_MR_ATTR_ACTIVE_CONNECTIONS",
-            MessageRouterAttr::ActiveConnections as i64,
-        ),
         ("DN_DN_ATTR_MAC_ID", DeviceNetAttr::MacId as i64),
-        (
-            "DN_DN_ATTR_ACTIVE_NODE_TABLE",
-            DeviceNetAttr::ActiveNodeTable as i64,
-        ),
         ("DN_DN_BOI_HOLD", DeviceNetBoi::Hold as i64),
         (
             "DN_DN_BOI_RESET_AND_RESUME",
@@ -330,257 +292,351 @@ fn devicenet_cip_header_matches_rust_enums() {
             "DN_DN_ALLOC_ACK_SUPPRESS",
             DeviceNetAllocFlag::AckSuppress as i64,
         ),
-        ("DN_DN_MAC_ID_MAX", i64::from(DEVICENET_MAC_ID_MAX)),
-        (
-            "DN_DN_MAC_ID_OUT_OF_BOX",
-            i64::from(DEVICENET_MAC_ID_OUT_OF_BOX),
-        ),
+        ("DN_DN_MAC_ID_MAX", i64::from(DN_MAC_ID_MAX)),
+        ("DN_DN_MAC_ID_OUT_OF_BOX", i64::from(DN_MAC_ID_OUT_OF_BOX)),
         ("DN_CIP_ASM_ATTR_DATA", AssemblyAttr::Data as i64),
-        ("DN_CIP_ASM_ATTR_SIZE", AssemblyAttr::Size as i64),
         ("DN_CIP_CONN_ATTR_STATE", ConnectionAttr::State as i64),
         (
-            "DN_CIP_CONN_ATTR_BINDING_LIST",
-            ConnectionAttr::BindingList as i64,
-        ),
-        (
             "DN_CIP_CONN_STATE_NON_EXISTENT",
-            ConnectionState::NonExistent as i64,
+            ConnectionStateAbi::NonExistent as i64,
         ),
-        (
-            "DN_CIP_CONN_STATE_WAITING_FOR_ID",
-            ConnectionState::WaitingForId as i64,
-        ),
-        ("DN_CIP_CONN_STATE_CLOSING", ConnectionState::Closing as i64),
         (
             "DN_CIP_CONN_TYPE_EXPLICIT",
             ConnectionInstanceType::Explicit as i64,
         ),
         (
-            "DN_CIP_CONN_TYPE_CIP_BRIDGED",
-            ConnectionInstanceType::CipBridged as i64,
-        ),
-        (
             "DN_CIP_CONN_WTA_TIMED_OUT",
-            ConnectionWatchdogAction::TimedOut as i64,
-        ),
-        (
-            "DN_CIP_CONN_WTA_DEFERRED_DELETE",
-            ConnectionWatchdogAction::DeferredDelete as i64,
+            ConnectionWatchdogActionAbi::TimedOut as i64,
         ),
         ("DN_CIP_ACK_ATTR_ACK_TIMER", AckHandlerAttr::AckTimer as i64),
-        (
-            "DN_CIP_ACK_ATTR_DATA_WITH_ACK_PATH_LIST_SIZE",
-            AckHandlerAttr::DataWithAckPathListSize as i64,
-        ),
-        (
-            "DN_CIP_ACK_ATTR_DATA_WITH_ACK_PATH_LIST",
-            AckHandlerAttr::DataWithAckPathList as i64,
-        ),
-    ];
+    ]
+}
 
-    for (name, val) in expected {
-        assert_eq!(c.get(name).copied(), Some(val), "mismatch for {name}");
-    }
+#[test]
+fn devicenet_cip_header_matches_rust_enums() {
+    let c = parse_c_constants(&header_path("devicenet_cip.h"));
+    assert_entries(&c, &cip_class_and_service_expected());
+    assert_entries(&c, &cip_status_expected());
+    assert_entries(&c, &cip_attr_expected());
     assert!(
         !c.keys().any(|k| k.contains("MASTER_MAC")),
         "non-standard MASTER_MAC must not exist in devicenet_cip.h"
     );
 }
 
-#[test]
-fn devicenet_semiconductor_header_matches_rust_enums() {
-    let c = parse_c_constants(&header_path("devicenet_semiconductor.h"));
-
-    let expected: Vec<(&str, i64)> = vec![
-        ("DN_SEMI_CLASS_SUPERVISOR", SemiClassId::Supervisor as i64),
-        ("DN_SEMI_CLASS_SENSOR", SemiClassId::Sensor as i64),
-        ("DN_SEMI_CLASS_ACTUATOR", SemiClassId::Actuator as i64),
-        ("DN_SEMI_CLASS_CONTROLLER", SemiClassId::Controller as i64),
+fn semi_supervisor_expected() -> Vec<(&'static str, i64)> {
+    vec![
+        (
+            "DN_SEMI_CLASS_SUPERVISOR",
+            SemiClassIdAbi::Supervisor as i64,
+        ),
+        ("DN_SEMI_CLASS_SENSOR", SemiClassIdAbi::Sensor as i64),
+        ("DN_SEMI_CLASS_ACTUATOR", SemiClassIdAbi::Actuator as i64),
+        (
+            "DN_SEMI_CLASS_CONTROLLER",
+            SemiClassIdAbi::Controller as i64,
+        ),
         (
             "DN_SEMI_CLASS_GAS_CALIBRATION",
-            SemiClassId::GasCalibration as i64,
+            SemiClassIdAbi::GasCalibration as i64,
         ),
-        ("DN_SEMI_ATTR_SUBCLASS", i64::from(SEMI_ATTR_SUBCLASS)),
+        ("DN_SEMI_ATTR_SUBCLASS", i64::from(C_SEMI_ATTR_SUBCLASS)),
         (
             "DN_SEMI_SUP_CLASS_REVISION",
-            i64::from(SEMI_SUP_CLASS_REVISION),
+            i64::from(C_SEMI_SUP_CLASS_REVISION),
         ),
         (
             "DN_SEMI_DEFAULT_CLASS_REVISION",
-            i64::from(SEMI_DEFAULT_CLASS_REVISION),
+            i64::from(C_SEMI_DEFAULT_CLASS_REVISION),
         ),
-        ("DN_SEMI_DATA_TYPE_INT", DataType::Int as i64),
-        ("DN_SEMI_DATA_TYPE_REAL", DataType::Real as i64),
-        ("DN_SEMI_SUP_SVC_RESET", SupervisorService::Reset as i64),
+        ("DN_SEMI_DATA_TYPE_INT", SemiDataTypeAbi::Int as i64),
+        ("DN_SEMI_DATA_TYPE_REAL", SemiDataTypeAbi::Real as i64),
+        (
+            "DN_SEMI_SUP_SVC_RESET",
+            SemiSupervisorServiceAbi::Reset as i64,
+        ),
         (
             "DN_SEMI_SUP_SVC_PERFORM_DIAGNOSTICS",
-            SupervisorService::PerformDiagnostics as i64,
+            SemiSupervisorServiceAbi::PerformDiagnostics as i64,
         ),
         (
             "DN_SEMI_DIAG_TEST_STANDARD",
-            i64::from(SEMI_DIAG_TEST_STANDARD),
+            i64::from(C_SEMI_DIAG_TEST_STANDARD),
         ),
         (
             "DN_SEMI_DIAG_TEST_DEVICE_MIN",
-            i64::from(SEMI_DIAG_TEST_DEVICE_MIN),
+            i64::from(C_SEMI_DIAG_TEST_DEVICE_MIN),
         ),
         (
             "DN_SEMI_DIAG_TEST_DEVICE_MAX",
-            i64::from(SEMI_DIAG_TEST_DEVICE_MAX),
+            i64::from(C_SEMI_DIAG_TEST_DEVICE_MAX),
         ),
         (
             "DN_SEMI_DIAG_TEST_MFG_MIN",
-            i64::from(SEMI_DIAG_TEST_MFG_MIN),
+            i64::from(C_SEMI_DIAG_TEST_MFG_MIN),
         ),
         (
             "DN_SEMI_DIAG_TEST_MFG_MAX",
-            i64::from(SEMI_DIAG_TEST_MFG_MAX),
+            i64::from(C_SEMI_DIAG_TEST_MFG_MAX),
         ),
         (
             "DN_SEMI_SUP_ATTR_DEVICE_STATUS",
-            SupervisorAttr::DeviceStatus as i64,
-        ),
-        ("DN_SEMI_SUP_ATTR_RECIPE", SupervisorAttr::Recipe as i64),
-        (
-            "DN_SEMI_DEV_STATUS_UNDEFINED",
-            SupervisorDeviceStatus::Undefined as i64,
+            SemiSupervisorAttrAbi::DeviceStatus as i64,
         ),
         (
             "DN_SEMI_DEV_STATUS_CRITICAL_FAULT",
-            SupervisorDeviceStatus::CriticalFault as i64,
+            SemiSupervisorDeviceStatusAbi::CriticalFault as i64,
         ),
         (
             "DN_SEMI_EXC_STATUS_ALARM_COMMON",
-            ExceptionStatusBit::AlarmCommon as i64,
-        ),
-        (
-            "DN_SEMI_EXC_STATUS_EXPANDED",
-            ExceptionStatusBit::Expanded as i64,
+            SemiExceptionStatusBitAbi::AlarmCommon as i64,
         ),
         (
             "DN_SEMI_COMMON_EXC0_DIAGNOSTIC",
-            CommonException0Bit::Diagnostic as i64,
+            SemiCommonException0BitAbi::Diagnostic as i64,
         ),
         (
             "DN_SEMI_COMMON_EXC1_RESET",
-            CommonException1Bit::Reset as i64,
+            SemiCommonException1BitAbi::Reset as i64,
         ),
+    ]
+}
+
+fn semi_objects_expected() -> Vec<(&'static str, i64)> {
+    vec![
         (
             "DN_SEMI_SENSOR_SVC_ZERO_ADJUST",
-            SensorService::ZeroAdjust as i64,
+            SemiSensorServiceAbi::ZeroAdjust as i64,
         ),
         (
             "DN_SEMI_SENSOR_SVC_GAIN_ADJUST",
-            SensorService::GainAdjust as i64,
-        ),
-        (
-            "DN_SEMI_SENSOR_ATTR_CALIBRATION_INSTANCE",
-            SensorAttr::CalibrationInstance as i64,
+            SemiSensorServiceAbi::GainAdjust as i64,
         ),
         (
             "DN_SEMI_SENSOR_ATTR_FLOW_TOTALIZER",
-            SensorAttr::FlowTotalizer as i64,
+            SemiSensorAttrAbi::FlowTotalizer as i64,
         ),
         (
             "DN_SEMI_SENSOR_STATUS_HIGH_ALARM",
-            SensorStatusBit::HighAlarm as i64,
+            SemiSensorStatusBitAbi::HighAlarm as i64,
         ),
         (
             "DN_SEMI_SENSOR_SAFE_STATE_CONTINUE_SENSING",
-            SensorSafeState::ContinueSensing as i64,
+            SemiSensorSafeStateAbi::ContinueSensing as i64,
         ),
         (
             "DN_SEMI_SENSOR_SUBCLASS_FLOW_DIAGNOSTICS",
-            SensorSubclass::FlowDiagnostics as i64,
-        ),
-        (
-            "DN_SEMI_ACTUATOR_ATTR_ALARM_ENABLE",
-            ActuatorAttr::AlarmEnable as i64,
-        ),
-        (
-            "DN_SEMI_ACTUATOR_ATTR_WARNING_ENABLE",
-            ActuatorAttr::WarningEnable as i64,
+            SemiSensorSubclassAbi::FlowDiagnostics as i64,
         ),
         (
             "DN_SEMI_ACTUATOR_ATTR_SAFE_STATE",
-            ActuatorAttr::SafeState as i64,
+            SemiActuatorAttrAbi::SafeState as i64,
         ),
         (
             "DN_SEMI_ACTUATOR_STATUS_LOW_WARNING",
-            ActuatorStatusBit::LowWarning as i64,
+            SemiActuatorStatusBitAbi::LowWarning as i64,
         ),
         (
             "DN_SEMI_ACTUATOR_OVERRIDE_SAFE_STATE",
-            ActuatorOverride::SafeState as i64,
+            SemiActuatorOverrideAbi::SafeState as i64,
         ),
         (
             "DN_SEMI_ACTUATOR_SAFE_STATE_USE_SAFE_VALUE",
-            ActuatorSafeState::UseSafeValue as i64,
-        ),
-        (
-            "DN_SEMI_CONTROLLER_ATTR_CV_DATA_TYPE",
-            ControllerAttr::CvDataType as i64,
+            SemiActuatorSafeStateAbi::UseSafeValue as i64,
         ),
         (
             "DN_SEMI_CONTROLLER_ATTR_CONTROL_VARIABLE",
-            ControllerAttr::ControlVariable as i64,
+            SemiControllerAttrAbi::ControlVariable as i64,
         ),
         (
             "DN_SEMI_CONTROLLER_STATUS_WARNING_EXCEPTION",
-            ControllerStatusBit::WarningException as i64,
+            SemiControllerStatusBitAbi::WarningException as i64,
         ),
         (
             "DN_SEMI_CONTROLLER_MODE_SAFE_STATE",
-            ControllerControlMode::SafeState as i64,
+            SemiControllerControlModeAbi::SafeState as i64,
         ),
         (
             "DN_SEMI_CONTROLLER_SAFE_STATE_USE_SAFE_VALUE",
-            ControllerSafeState::UseSafeValue as i64,
+            SemiControllerSafeStateAbi::UseSafeValue as i64,
         ),
         (
             "DN_SEMI_GAS_CAL_SVC_GET_ALL_INSTANCES",
-            GasCalService::GetAllInstances as i64,
+            SemiGasCalServiceAbi::GetAllInstances as i64,
         ),
         (
             "DN_SEMI_GAS_CAL_ATTR_GAS_STD_NUMBER",
-            GasCalAttr::GasStdNumber as i64,
-        ),
-        (
-            "DN_SEMI_GAS_CAL_ATTR_CALIBRATION_TEMPERATURE",
-            GasCalAttr::CalibrationTemperature as i64,
+            SemiGasCalAttrAbi::GasStdNumber as i64,
         ),
         (
             "DN_SEMI_GAS_CAL_SUBCLASS_STD_TP",
-            GasCalSubclass::StdTp as i64,
+            SemiGasCalSubclassAbi::StdTp as i64,
         ),
         (
             "DN_SEMI_GAS_CAL_FULL_SCALE_BYTES",
-            SEMI_GAS_CAL_FULL_SCALE_BYTES as i64,
+            usize_i64(C_SEMI_GAS_CAL_FULL_SCALE_BYTES),
         ),
         (
             "DN_SEMI_GAS_CAL_LIST_ENTRY_BYTES",
-            SEMI_GAS_CAL_LIST_ENTRY_BYTES as i64,
+            usize_i64(C_SEMI_GAS_CAL_LIST_ENTRY_BYTES),
         ),
         (
             "DN_SEMI_ENGUNIT_GROUP_FLOW",
-            EngineeringUnitGroup::Flow as i64,
+            SemiEngineeringUnitGroupAbi::Flow as i64,
         ),
         (
             "DN_SEMI_ENGUNIT_GROUP_VOLTAGE",
-            EngineeringUnitGroup::Voltage as i64,
+            SemiEngineeringUnitGroupAbi::Voltage as i64,
         ),
-    ];
+    ]
+}
 
-    for (name, val) in expected {
-        assert_eq!(c.get(name).copied(), Some(val), "mismatch for {name}");
-    }
+#[test]
+fn devicenet_semiconductor_header_matches_rust_enums() {
+    let c = parse_c_constants(&header_path("devicenet_semiconductor.h"));
+    assert_entries(&c, &semi_supervisor_expected());
+    assert_entries(&c, &semi_objects_expected());
     assert!(
         c.keys().all(|k| k.starts_with("DN_SEMI_")),
-        "unexpected non-DN_SEMI_* symbol in devicenet_semiconductor.h: {:?}",
-        c.keys()
-            .filter(|k| !k.starts_with("DN_SEMI_"))
-            .collect::<Vec<_>>()
+        "unexpected non-DN_SEMI_* symbol in devicenet_semiconductor.h"
     );
+}
+
+fn mfc_expected() -> Vec<(&'static str, i64)> {
+    vec![
+        ("DN_DEV_TYPE_MFC", i64::from(C_MFC_DEVICE_TYPE)),
+        ("DN_MFC_DEVICE_TYPE_MFC", MfcDeviceTypeAbi::Mfc as i64),
+        ("DN_MFC_SENSOR_COUNT", i64::from(C_MFC_SENSOR_COUNT)),
+        (
+            "DN_MFC_SENSOR_INSTANCE_FLOW",
+            MfcSensorInstanceAbi::Flow as i64,
+        ),
+        (
+            "DN_MFC_ACTUATOR_INSTANCE_VALVE",
+            MfcActuatorInstanceAbi::Valve as i64,
+        ),
+        (
+            "DN_MFC_CONTROLLER_INSTANCE_FLOW",
+            MfcControllerInstanceAbi::Flow as i64,
+        ),
+        ("DN_MFC_ASM_INPUT_FLOW", MfcAssemblyAbi::InputFlow as i64),
+        (
+            "DN_MFC_ASM_INPUT_STATUS_FLOW",
+            MfcAssemblyAbi::InputStatusFlow as i64,
+        ),
+        (
+            "DN_MFC_ASM_INPUT_EXTENDED",
+            MfcAssemblyAbi::InputExtended as i64,
+        ),
+        (
+            "DN_MFC_ASM_OUTPUT_SETPOINT",
+            MfcAssemblyAbi::OutputSetpoint as i64,
+        ),
+        (
+            "DN_MFC_ASM_OUTPUT_OVERRIDE_SETPOINT",
+            MfcAssemblyAbi::OutputOverrideSetpoint as i64,
+        ),
+        (
+            "DN_MFC_ASM_INPUT_REAL_STATUS_FLOW",
+            MfcAssemblyAbi::InputRealStatusFlow as i64,
+        ),
+        (
+            "DN_MFC_ASM_INPUT_REAL_EXTENDED",
+            MfcAssemblyAbi::InputRealExtended as i64,
+        ),
+        (
+            "DN_MFC_ASM_OUTPUT_REAL_SETPOINT",
+            MfcAssemblyAbi::OutputRealSetpoint as i64,
+        ),
+        (
+            "DN_MFC_ASM_OUTPUT_REAL_OVERRIDE_SETPOINT",
+            MfcAssemblyAbi::OutputRealOverrideSetpoint as i64,
+        ),
+        ("DN_MFC_ASM_SIZE_INPUT_2", usize_i64(C_MFC_SIZE_INPUT_2)),
+        ("DN_MFC_ASM_SIZE_INPUT_6", usize_i64(C_MFC_SIZE_INPUT_6)),
+        ("DN_MFC_ASM_SIZE_OUTPUT_7", usize_i64(C_MFC_SIZE_OUTPUT_7)),
+        ("DN_MFC_ASM_SIZE_OUTPUT_8", usize_i64(C_MFC_SIZE_OUTPUT_8)),
+        ("DN_MFC_ASM_SIZE_INPUT_14", usize_i64(C_MFC_SIZE_INPUT_14)),
+        ("DN_MFC_ASM_SIZE_INPUT_18", usize_i64(C_MFC_SIZE_INPUT_18)),
+        ("DN_MFC_ASM_SIZE_OUTPUT_19", usize_i64(C_MFC_SIZE_OUTPUT_19)),
+        ("DN_MFC_ASM_SIZE_OUTPUT_20", usize_i64(C_MFC_SIZE_OUTPUT_20)),
+        (
+            "DN_MFC_DEV_EXC_READING_NOT_VALID",
+            MfcDeviceExceptionBitAbi::ReadingNotValid as i64,
+        ),
+        (
+            "DN_MFC_DEV_EXC_VALVE_HIGH",
+            MfcDeviceExceptionBitAbi::ValveHigh as i64,
+        ),
+    ]
+}
+
+fn emfc_expected() -> Vec<(&'static str, i64)> {
+    vec![
+        ("DN_DEV_TYPE_EMFC", i64::from(C_EMFC_DEVICE_TYPE)),
+        ("DN_EMFC_DEVICE_TYPE_EMFC", EmfcDeviceTypeAbi::Emfc as i64),
+        ("DN_EMFC_SENSOR_COUNT", i64::from(C_EMFC_SENSOR_COUNT)),
+        (
+            "DN_EMFC_EXC_COMMON_RESERVED_0",
+            i64::from(C_EMFC_EXC_COMMON_RESERVED_0),
+        ),
+        (
+            "DN_EMFC_EXC_COMMON_RESERVED_1",
+            i64::from(C_EMFC_EXC_COMMON_RESERVED_1),
+        ),
+        (
+            "DN_EMFC_EXC_DEVICE_RESERVED_0",
+            i64::from(C_EMFC_EXC_DEVICE_RESERVED_0),
+        ),
+        (
+            "DN_EMFC_EXC_DEVICE_RESERVED_1",
+            i64::from(C_EMFC_EXC_DEVICE_RESERVED_1),
+        ),
+        (
+            "DN_EMFC_SENSOR_INSTANCE_FLOW",
+            EmfcSensorInstanceAbi::Flow as i64,
+        ),
+        (
+            "DN_EMFC_SENSOR_INSTANCE_PRESSURE",
+            EmfcSensorInstanceAbi::Pressure as i64,
+        ),
+        (
+            "DN_EMFC_SENSOR_INSTANCE_TEMPERATURE",
+            EmfcSensorInstanceAbi::Temperature as i64,
+        ),
+        (
+            "DN_EMFC_ACTUATOR_INSTANCE_VALVE",
+            EmfcActuatorInstanceAbi::Valve as i64,
+        ),
+        (
+            "DN_EMFC_CONTROLLER_INSTANCE_FLOW",
+            EmfcControllerInstanceAbi::Flow as i64,
+        ),
+        (
+            "DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW",
+            EmfcAssemblyAbi::InputRealStatusFlow as i64,
+        ),
+        (
+            "DN_EMFC_ASM_INPUT_FLOW_PRESSURE_TEMP",
+            EmfcAssemblyAbi::InputFlowPressureTemp as i64,
+        ),
+        (
+            "DN_EMFC_ASM_INPUT_REAL_FLOW_PRESSURE_TEMP",
+            EmfcAssemblyAbi::InputRealFlowPressureTemp as i64,
+        ),
+        ("DN_EMFC_ASM_SIZE_INPUT_14", usize_i64(C_EMFC_SIZE_INPUT_14)),
+        ("DN_EMFC_ASM_SIZE_INPUT_21", usize_i64(C_EMFC_SIZE_INPUT_21)),
+        ("DN_EMFC_ASM_SIZE_INPUT_23", usize_i64(C_EMFC_SIZE_INPUT_23)),
+        ("DN_EMFC_ASM_SIZE_INPUT_25", usize_i64(C_EMFC_SIZE_INPUT_25)),
+        (
+            "DN_EMFC_DEV_EXC0_FLOW_NOT_READING_VALID",
+            EmfcDeviceException0BitAbi::FlowNotReadingValid as i64,
+        ),
+        (
+            "DN_EMFC_DEV_EXC1_TEMP_NOT_READING_VALID",
+            EmfcDeviceException1BitAbi::TempNotReadingValid as i64,
+        ),
+    ]
 }
 
 #[test]
@@ -590,136 +646,30 @@ fn devicenet_mfc_and_emfc_headers_match_rust_enums_and_have_no_collisions() {
     let mfc = parse_c_constants(&header_path("devicenet_mfc.h"));
     let emfc = parse_c_constants(&header_path("devicenet_emfc.h"));
 
-    let mfc_expected = [
-        ("DN_DEV_TYPE_MFC", i64::from(MFC_DEVICE_TYPE)),
-        ("DN_MFC_DEVICE_TYPE_MFC", MfcDeviceType::Mfc as i64),
-        ("DN_MFC_SENSOR_COUNT", i64::from(MFC_SENSOR_COUNT)),
-        (
-            "DN_MFC_SENSOR_INSTANCE_FLOW",
-            MfcSensorInstance::Flow as i64,
-        ),
-        (
-            "DN_MFC_ACTUATOR_INSTANCE_VALVE",
-            MfcActuatorInstance::Valve as i64,
-        ),
-        (
-            "DN_MFC_CONTROLLER_INSTANCE_FLOW",
-            MfcControllerInstance::Flow as i64,
-        ),
-        ("DN_MFC_ASM_INPUT_FLOW", MfcAssembly::InputFlow as i64),
-        (
-            "DN_MFC_ASM_INPUT_STATUS_FLOW",
-            MfcAssembly::InputStatusFlow as i64,
-        ),
-        (
-            "DN_MFC_ASM_INPUT_EXTENDED",
-            MfcAssembly::InputExtended as i64,
-        ),
-        (
-            "DN_MFC_ASM_OUTPUT_SETPOINT",
-            MfcAssembly::OutputSetpoint as i64,
-        ),
-        (
-            "DN_MFC_ASM_OUTPUT_OVERRIDE_SETPOINT",
-            MfcAssembly::OutputOverrideSetpoint as i64,
-        ),
-        (
-            "DN_MFC_ASM_INPUT_REAL_STATUS_FLOW",
-            MfcAssembly::InputRealStatusFlow as i64,
-        ),
-        (
-            "DN_MFC_ASM_INPUT_REAL_EXTENDED",
-            MfcAssembly::InputRealExtended as i64,
-        ),
-        (
-            "DN_MFC_ASM_OUTPUT_REAL_SETPOINT",
-            MfcAssembly::OutputRealSetpoint as i64,
-        ),
-        (
-            "DN_MFC_ASM_OUTPUT_REAL_OVERRIDE_SETPOINT",
-            MfcAssembly::OutputRealOverrideSetpoint as i64,
-        ),
-        ("DN_MFC_ASM_SIZE_INPUT_2", mfc_size::SIZE_INPUT_2 as i64),
-        ("DN_MFC_ASM_SIZE_INPUT_6", mfc_size::SIZE_INPUT_6 as i64),
-        ("DN_MFC_ASM_SIZE_OUTPUT_7", mfc_size::SIZE_OUTPUT_7 as i64),
-        ("DN_MFC_ASM_SIZE_OUTPUT_8", mfc_size::SIZE_OUTPUT_8 as i64),
-        ("DN_MFC_ASM_SIZE_INPUT_14", mfc_size::SIZE_INPUT_14 as i64),
-        ("DN_MFC_ASM_SIZE_INPUT_18", mfc_size::SIZE_INPUT_18 as i64),
-        ("DN_MFC_ASM_SIZE_OUTPUT_19", mfc_size::SIZE_OUTPUT_19 as i64),
-        ("DN_MFC_ASM_SIZE_OUTPUT_20", mfc_size::SIZE_OUTPUT_20 as i64),
-        (
-            "DN_MFC_DEV_EXC_READING_VALID",
-            MfcDeviceExceptionBit::ReadingValid as i64,
-        ),
-        (
-            "DN_MFC_DEV_EXC_VALVE_HIGH",
-            MfcDeviceExceptionBit::ValveHigh as i64,
-        ),
-    ];
-    for (name, val) in mfc_expected {
-        assert_eq!(mfc.get(name).copied(), Some(val), "mismatch for {name}");
-    }
+    assert_entries(&mfc, &mfc_expected());
+    assert_entries(&emfc, &emfc_expected());
 
-    let emfc_expected = [
-        ("DN_DEV_TYPE_EMFC", i64::from(EMFC_DEVICE_TYPE)),
-        ("DN_EMFC_DEVICE_TYPE_EMFC", EmfcDeviceType::Emfc as i64),
-        ("DN_EMFC_SENSOR_COUNT", i64::from(EMFC_SENSOR_COUNT)),
-        (
-            "DN_EMFC_SENSOR_INSTANCE_FLOW",
-            EmfcSensorInstance::Flow as i64,
-        ),
-        (
-            "DN_EMFC_SENSOR_INSTANCE_PRESSURE",
-            EmfcSensorInstance::Pressure as i64,
-        ),
-        (
-            "DN_EMFC_SENSOR_INSTANCE_TEMPERATURE",
-            EmfcSensorInstance::Temperature as i64,
-        ),
-        (
-            "DN_EMFC_ACTUATOR_INSTANCE_VALVE",
-            EmfcActuatorInstance::Valve as i64,
-        ),
-        (
-            "DN_EMFC_CONTROLLER_INSTANCE_FLOW",
-            EmfcControllerInstance::Flow as i64,
-        ),
-        (
-            "DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW",
-            EmfcAssembly::InputRealStatusFlow as i64,
-        ),
-        (
-            "DN_EMFC_ASM_INPUT_FLOW_PRESSURE_TEMP",
-            EmfcAssembly::InputFlowPressureTemp as i64,
-        ),
-        (
-            "DN_EMFC_ASM_INPUT_REAL_FLOW_PRESSURE_TEMP",
-            EmfcAssembly::InputRealFlowPressureTemp as i64,
-        ),
-        ("DN_EMFC_ASM_SIZE_INPUT_14", emfc_size::SIZE_INPUT_14 as i64),
-        ("DN_EMFC_ASM_SIZE_INPUT_21", emfc_size::SIZE_INPUT_21 as i64),
-        ("DN_EMFC_ASM_SIZE_INPUT_23", emfc_size::SIZE_INPUT_23 as i64),
-        ("DN_EMFC_ASM_SIZE_INPUT_25", emfc_size::SIZE_INPUT_25 as i64),
-        (
-            "DN_EMFC_DEV_EXC0_FLOW_NOT_READING_VALID",
-            EmfcDeviceException0Bit::FlowNotReadingValid as i64,
-        ),
-        (
-            "DN_EMFC_DEV_EXC1_TEMP_NOT_READING_VALID",
-            EmfcDeviceException1Bit::TempNotReadingValid as i64,
-        ),
-    ];
-    for (name, val) in emfc_expected {
-        assert_eq!(emfc.get(name).copied(), Some(val), "mismatch for {name}");
-    }
+    assert_eq!(
+        emfc.get("DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW").copied(),
+        Some(14),
+        "Assembly 14 ID must be 14"
+    );
+    assert_eq!(
+        emfc.get("DN_EMFC_ASM_SIZE_INPUT_14").copied(),
+        Some(5),
+        "Assembly 14 size must be 5"
+    );
+    assert_eq!(
+        emfc.get("DN_EMFC_ASM_INPUT_FLOW_PRESSURE_TEMP").copied(),
+        Some(21),
+        "Assembly 21 ID must be 21"
+    );
+    assert_eq!(
+        emfc.get("DN_EMFC_ASM_SIZE_INPUT_21").copied(),
+        Some(7),
+        "Assembly 21 size must be 7"
+    );
 
-    // Verify Assembly 14 (5B REAL) vs Assembly 21 (7B INT) are strictly spec-accurate.
-    assert_eq!(emfc["DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW"], 14);
-    assert_eq!(emfc["DN_EMFC_ASM_SIZE_INPUT_14"], 5);
-    assert_eq!(emfc["DN_EMFC_ASM_INPUT_FLOW_PRESSURE_TEMP"], 21);
-    assert_eq!(emfc["DN_EMFC_ASM_SIZE_INPUT_21"], 7);
-
-    // Ensure expected prefix discipline and zero symbol collisions across all 4 generated headers.
     assert!(
         cip.keys()
             .all(|k| k.starts_with("DN_CIP_") || k.starts_with("DN_DN_")),
@@ -745,7 +695,7 @@ fn devicenet_mfc_and_emfc_headers_match_rust_enums_and_have_no_collisions() {
         for key in map.keys() {
             assert!(
                 seen.insert(key.as_str()),
-                "duplicate symbol {key} across generated headers"
+                "duplicate symbol {key} across generated protocol headers"
             );
             assert!(
                 !key.contains("USER_FULL_SCALE")
@@ -754,5 +704,194 @@ fn devicenet_mfc_and_emfc_headers_match_rust_enums_and_have_no_collisions() {
                 "non-standard symbol {key} leaked into generated header"
             );
         }
+    }
+}
+
+fn collect_rust_exported_fns(dir: &Path, out: &mut BTreeSet<String>) {
+    for entry in fs::read_dir(dir).expect("read src dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rust_exported_fns(&path, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read rust source");
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let after = trimmed
+                .strip_prefix("pub unsafe extern \"C\" fn ")
+                .or_else(|| trimmed.strip_prefix("pub extern \"C\" fn "));
+            if let Some(rest) = after
+                && let Some(name) = rest.split('(').next()
+            {
+                assert!(
+                    out.insert(name.trim().to_string()),
+                    "duplicate extern C fn {name} in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+fn header_declares_fn(header_text: &str, name: &str) -> bool {
+    let needle = format!(" {name}(");
+    let ptr_needle = format!("*{name}(");
+    header_text.lines().any(|line| {
+        let t = line.trim();
+        !t.starts_with('*')
+            && !t.starts_with("/*")
+            && !t.starts_with("//")
+            && (t.contains(&needle) || t.contains(&ptr_needle))
+    })
+}
+
+#[test]
+fn all_seven_generated_headers_are_hygienic_and_partition_every_extern_c_symbol() {
+    let headers = [
+        "devicenet_cip.h",
+        "devicenet_semiconductor.h",
+        "devicenet_mfc.h",
+        "devicenet_emfc.h",
+        "devicenet.h",
+        "devicenet_profiles.h",
+        "devicenet_host.h",
+    ];
+    let mut texts = BTreeMap::new();
+    for name in headers {
+        let text = fs::read_to_string(header_path(name)).expect("read generated header");
+        assert!(
+            !text.contains("Option<"),
+            "Rust Option<...> leaked into {name}"
+        );
+        assert!(
+            !text.contains("uintptr_t"),
+            "uintptr_t leaked into {name} (usize_is_size_t must emit size_t)"
+        );
+        texts.insert(name, text);
+    }
+
+    // ABI headers must never put bare C `enum` types in structs or signatures (-fshort-enums safety).
+    for api_header in ["devicenet.h", "devicenet_profiles.h", "devicenet_host.h"] {
+        let text = &texts[api_header];
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("/*") || t.starts_with('*') || t.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !t.starts_with("enum ") && !t.contains(" enum "),
+                "bare C enum found in ABI header {api_header}: `{t}`"
+            );
+        }
+    }
+
+    // Every exported `extern "C" fn` in `crates/devicenet-ffi/src/` must appear in exactly one API header.
+    let mut rust_fns = BTreeSet::new();
+    collect_rust_exported_fns(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut rust_fns,
+    );
+    assert!(
+        !rust_fns.is_empty(),
+        "expected exported extern C functions in src/"
+    );
+    for fn_name in &rust_fns {
+        let matches: Vec<&str> = ["devicenet.h", "devicenet_profiles.h", "devicenet_host.h"]
+            .into_iter()
+            .filter(|h| header_declares_fn(&texts[*h], fn_name))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "extern C function `{fn_name}` must appear in exactly 1 API header, found in {matches:?}"
+        );
+    }
+
+    // Verify core + profile ABI constants match Rust exports.
+    let core = parse_c_constants(&header_path("devicenet.h"));
+    assert_entries(
+        &core,
+        &[
+            ("DN_OK", i64::from(devicenet_ffi::DN_OK)),
+            ("DN_EMPTY", i64::from(devicenet_ffi::DN_EMPTY)),
+            ("DN_INVALID", i64::from(devicenet_ffi::DN_INVALID)),
+            ("DN_STATE", i64::from(devicenet_ffi::DN_STATE)),
+            ("DN_BUSY", i64::from(devicenet_ffi::DN_BUSY)),
+            ("DN_TOO_SMALL", i64::from(devicenet_ffi::DN_TOO_SMALL)),
+            ("DN_CONFLICT", i64::from(devicenet_ffi::DN_CONFLICT)),
+            (
+                "DN_DEVICE_STORAGE_BYTES",
+                usize_i64(devicenet_ffi::DN_DEVICE_STORAGE_BYTES),
+            ),
+            (
+                "DN_DEVICE_STORAGE_WORDS",
+                usize_i64(devicenet_ffi::DN_DEVICE_STORAGE_WORDS),
+            ),
+            ("DN_CAP_DISABLED", i64::from(devicenet_ffi::DN_CAP_DISABLED)),
+            (
+                "DN_CAP_UNAVAILABLE",
+                i64::from(devicenet_ffi::DN_CAP_UNAVAILABLE),
+            ),
+            (
+                "DN_CAP_ALLOCATABLE",
+                i64::from(devicenet_ffi::DN_CAP_ALLOCATABLE),
+            ),
+        ],
+    );
+
+    let prof = parse_c_constants(&header_path("devicenet_profiles.h"));
+    assert_entries(
+        &prof,
+        &[
+            (
+                "DN_PROFILE_CAP_MFC_DEFAULT",
+                i64::from(devicenet_ffi::DN_PROFILE_CAP_MFC_DEFAULT),
+            ),
+            (
+                "DN_PROFILE_CAP_EMFC_DEFAULT",
+                i64::from(devicenet_ffi::DN_PROFILE_CAP_EMFC_DEFAULT),
+            ),
+            (
+                "DN_STANDARD_GAS_FULL_SCALE",
+                i64::from(devicenet_ffi::DN_STANDARD_GAS_FULL_SCALE),
+            ),
+            (
+                "DN_STANDARD_BYTES",
+                i64::from(devicenet_ffi::DN_STANDARD_BYTES),
+            ),
+        ],
+    );
+
+    #[cfg(feature = "host")]
+    {
+        let host = parse_c_constants(&header_path("devicenet_host.h"));
+        assert_entries(
+            &host,
+            &[
+                (
+                    "DN_HOST_STORAGE_BYTES",
+                    usize_i64(devicenet_ffi::DN_HOST_STORAGE_BYTES),
+                ),
+                (
+                    "DN_GROUP2_STORAGE_BYTES",
+                    usize_i64(devicenet_ffi::DN_GROUP2_STORAGE_BYTES),
+                ),
+                (
+                    "DN_UCMM_STORAGE_BYTES",
+                    usize_i64(devicenet_ffi::DN_UCMM_STORAGE_BYTES),
+                ),
+                (
+                    "DN_SCANNER_STORAGE_BYTES",
+                    usize_i64(devicenet_ffi::DN_SCANNER_STORAGE_BYTES),
+                ),
+                (
+                    "DN_FRAGMENT_REJECTED",
+                    i64::from(devicenet_ffi::DN_FRAGMENT_REJECTED),
+                ),
+            ],
+        );
     }
 }

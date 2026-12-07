@@ -12,35 +12,35 @@ struct process {
     unsigned updates;
 };
 
-static uint8_t read_inputs(void *ctx, dn_mfc_int_inputs_t *inputs)
+static dn_cip_status_t read_inputs(void *ctx, dn_mfc_int_inputs_t *inputs)
 {
     const struct process *process = ctx;
     inputs->status = 0;
-    inputs->override_mode = DN_OVERRIDE_NORMAL;
+    inputs->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     inputs->flow = 1234;
     inputs->setpoint = process->setpoint;
     inputs->valve = 0;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t apply_outputs(void *ctx, const dn_int_output_update_t *update)
+static dn_cip_status_t apply_outputs(void *ctx, const dn_int_output_update_t *update)
 {
     struct process *process = ctx;
     if (update->fields != DN_OUTPUT_SETPOINT)
-        return DN_APP_INVALID_VALUE;
+        return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     process->setpoint = update->setpoint;
     ++process->updates;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
 /* Transfer a confirmed client TX to the device, then any device response. */
 static int exchange(void)
 {
     dn_can_frame_t frame;
-    uint32_t token = 0;
-    int32_t status;
-    CHECK(dn_group2_pending_tx(&client, &frame) == DN_OK);
-    CHECK(dn_group2_tx_result(&client, 1) == DN_OK);
+    dn_tx_token_t token = 0;
+    dn_status_t status;
+    CHECK(dn_group2_pending_tx(&client, &frame, &token) == DN_OK);
+    CHECK(dn_group2_tx_complete(&client, token, 1) == DN_OK);
     CHECK(dn_device_on_frame(&device, &frame) == DN_OK);
     status = dn_device_pending_tx(&device, &frame, &token);
     if (status == DN_EMPTY)
@@ -58,8 +58,9 @@ int main(void)
         .mac_id = 2, .vendor_id = 0x1234,
         .product_code = 1, .major_revision = 1, .serial_number = 123,
     };
-    const dn_mfc_callbacks_t callbacks = {
+    const dn_mfc_hooks_t hooks = {
         .ctx = &process,
+        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
         .read_int_inputs = read_inputs,
         .apply_int_outputs = apply_outputs,
     };
@@ -69,13 +70,13 @@ int main(void)
     };
     const uint8_t output[2] = {0x34, 0x12};
     uint8_t buf[DN_SESSION_EXPLICIT_CAP];
-    dn_group2_result_t result;
+    dn_session_result_t result;
     dn_can_frame_t frame;
-    uint32_t token = 0;
+    dn_tx_token_t token = 0;
     uint64_t now = 0;
     uint8_t state;
 
-    CHECK(dn_mfc_init(&device, sizeof device, &config, &callbacks, sizeof callbacks) == DN_OK);
+    CHECK(dn_mfc_init(&device, sizeof device, &config, NULL, &hooks) == DN_OK);
     /* Vol. 3 Ed. 1.16 §2-3. There are no other nodes claiming MAC 2. */
     for (unsigned check = 0; check < 2; ++check) {
         CHECK(dn_device_pending_tx(&device, &frame, &token) == DN_OK && frame.id == 0x417);
@@ -90,13 +91,13 @@ int main(void)
     CHECK(dn_group2_init(&client, sizeof client, 1, 2) == DN_OK);
     CHECK(dn_group2_on_time(&client, now) == DN_OK);
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        CHECK(dn_group2_pending_tx(&client, &frame) == DN_OK && frame.id == 0x781);
+        CHECK(dn_group2_pending_tx(&client, &frame, NULL) == DN_OK && frame.id == 0x781);
         CHECK(exchange() == 0);
         CHECK(dn_group2_next_deadline(&client, &now) == DN_OK);
         CHECK(dn_device_on_time(&device, now) == DN_OK);
         CHECK(dn_group2_on_time(&client, now) == DN_OK);
     }
-    CHECK(dn_group2_pending_tx(&client, &frame) == DN_OK && frame.id == 0x416);
+    CHECK(dn_group2_pending_tx(&client, &frame, NULL) == DN_OK && frame.id == 0x416);
     CHECK(exchange() == 0);
     CHECK(dn_group2_take_result(&client, buf, sizeof buf, &result) == DN_OK &&
           result.status == DN_OK && result.service == 0xcb);

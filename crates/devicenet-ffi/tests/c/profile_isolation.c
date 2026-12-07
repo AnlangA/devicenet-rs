@@ -15,23 +15,23 @@ typedef struct {
     uint8_t last_reset;
 } slot_ctx_t;
 
-static uint8_t mfc_read(void *ctx, dn_mfc_int_inputs_t *out) {
+static dn_cip_status_t mfc_read(void *ctx, dn_mfc_int_inputs_t *out) {
     slot_ctx_t *s = ctx;
-    if (!s || s->magic != 0x11112222u) return DN_APP_INVALID_VALUE;
+    if (!s || s->magic != 0x11112222u) return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     out->status = 1;
-    out->override_mode = DN_OVERRIDE_NORMAL;
+    out->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     out->flow = s->flow;
     out->setpoint = s->setpoint;
     out->valve = 10;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t mfc_apply(void *ctx, const dn_int_output_update_t *u) {
+static dn_cip_status_t mfc_apply(void *ctx, const dn_int_output_update_t *u) {
     slot_ctx_t *s = ctx;
     if (!s || s->magic != 0x11112222u || !(u->fields & DN_OUTPUT_SETPOINT))
-        return DN_APP_INVALID_VALUE;
+        return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     s->setpoint = u->setpoint;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
 static void mfc_reset(void *ctx, uint8_t reset_type) {
@@ -42,25 +42,25 @@ static void mfc_reset(void *ctx, uint8_t reset_type) {
     }
 }
 
-static uint8_t emfc_read(void *ctx, dn_emfc_int_inputs_t *out) {
+static dn_cip_status_t emfc_read(void *ctx, dn_emfc_int_inputs_t *out) {
     slot_ctx_t *s = ctx;
-    if (!s || s->magic != 0x33334444u) return DN_APP_INVALID_VALUE;
+    if (!s || s->magic != 0x33334444u) return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     out->base.status = 2;
-    out->base.override_mode = DN_OVERRIDE_HOLD;
+    out->base.override_mode = DN_SEMI_ACTUATOR_OVERRIDE_HOLD;
     out->base.flow = s->flow;
     out->base.setpoint = s->setpoint;
     out->base.valve = 20;
     out->pressure = s->pressure;
     out->temperature = 300;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t emfc_apply(void *ctx, const dn_int_output_update_t *u) {
+static dn_cip_status_t emfc_apply(void *ctx, const dn_int_output_update_t *u) {
     slot_ctx_t *s = ctx;
     if (!s || s->magic != 0x33334444u || !(u->fields & DN_OUTPUT_SETPOINT))
-        return DN_APP_INVALID_VALUE;
+        return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     s->setpoint = u->setpoint;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
 static void emfc_reset(void *ctx, uint8_t reset_type) {
@@ -107,26 +107,33 @@ int main(void) {
     const dn_device_config_t emfc_cfg = {
         .mac_id = 3, .vendor_id = 0x2222, .serial_number = 2,
     };
-    const dn_mfc_callbacks_t mfc_cb = {
+    const dn_device_hooks_t mfc_dev_hooks = {
         .ctx = &mfc_ctx,
+        .on_reset = mfc_reset,
+    };
+    const dn_device_hooks_t emfc_dev_hooks = {
+        .ctx = &emfc_ctx,
+        .on_reset = emfc_reset,
+    };
+    const dn_mfc_hooks_t mfc_hooks = {
+        .ctx = &mfc_ctx,
+        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
         .read_int_inputs = mfc_read,
         .apply_int_outputs = mfc_apply,
-        .reset_application = mfc_reset,
     };
-    const dn_emfc_callbacks_t emfc_cb = {
+    const dn_emfc_hooks_t emfc_hooks = {
         .ctx = &emfc_ctx,
+        .capabilities = DN_PROFILE_CAP_ACTUATOR,
         .read_int_inputs = emfc_read,
         .apply_int_outputs = emfc_apply,
-        .reset_application = emfc_reset,
-        .supports_actuator = 1,
     };
 
-    CHECK(dn_mfc_init(&mfc_dev, sizeof mfc_dev, &mfc_cfg, &mfc_cb, sizeof mfc_cb) == DN_OK);
-    CHECK(dn_emfc_init(&emfc_dev, sizeof emfc_dev, &emfc_cfg, &emfc_cb, sizeof emfc_cb) == DN_OK);
-    CHECK(dn_device_set_product_info(&mfc_dev, (const uint8_t *)"MFC-A", 5, NULL, 0) == DN_OK);
-    CHECK(dn_device_set_product_info(&emfc_dev, (const uint8_t *)"EMFC-B", 6, NULL, 0) == DN_OK);
-    CHECK(dn_device_select_predefined(&mfc_dev, DN_CONNECTION_POLL, 2, 7) == DN_OK);
-    CHECK(dn_device_select_predefined(&emfc_dev, DN_CONNECTION_POLL, 21, 7) == DN_OK);
+    CHECK(dn_mfc_init(&mfc_dev, sizeof mfc_dev, &mfc_cfg, &mfc_dev_hooks, &mfc_hooks) == DN_OK);
+    CHECK(dn_emfc_init(&emfc_dev, sizeof emfc_dev, &emfc_cfg, &emfc_dev_hooks, &emfc_hooks) == DN_OK);
+    CHECK(dn_device_set_product_name(&mfc_dev, (const uint8_t *)"MFC-A", 5) == DN_OK);
+    CHECK(dn_device_set_product_name(&emfc_dev, (const uint8_t *)"EMFC-B", 6) == DN_OK);
+    CHECK(dn_device_select_predefined(&mfc_dev, DN_DN_ALLOC_POLL, 2, 7) == DN_OK);
+    CHECK(dn_device_select_predefined(&emfc_dev, DN_DN_ALLOC_POLL, 21, 7) == DN_OK);
 
     if (bring_online_poll(&mfc_dev, 2) != 0) return __LINE__;
     if (bring_online_poll(&emfc_dev, 3) != 0) return __LINE__;
@@ -151,10 +158,10 @@ int main(void) {
 
     /* Independent Identity Reset on EMFC only touches emfc_ctx */
     const dn_request_t reset_req = {1, 1, 0, 5, 0};
-    const uint8_t t1 = DN_RESET_RESTORE_DEFAULTS;
+    const uint8_t t1 = DN_CIP_RESET_RESTORE_OUT_OF_BOX;
     size_t written = 0;
     CHECK(dn_device_dispatch(&emfc_dev, &reset_req, &t1, 1, NULL, 0, &written) == DN_OK);
-    CHECK(emfc_ctx.resets == 1 && emfc_ctx.last_reset == DN_RESET_RESTORE_DEFAULTS &&
+    CHECK(emfc_ctx.resets == 1 && emfc_ctx.last_reset == DN_CIP_RESET_RESTORE_OUT_OF_BOX &&
           mfc_ctx.resets == 0);
 
     CHECK(dn_device_deinit(&mfc_dev) == DN_OK);

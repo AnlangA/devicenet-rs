@@ -14,7 +14,7 @@ struct process {
     int32_t reentry;
 };
 
-static uint8_t sample(void *ctx, dn_mfc_int_inputs_t *out)
+static dn_cip_status_t sample(void *ctx, dn_mfc_int_inputs_t *out)
 {
     struct process *process = ctx;
     uint8_t state;
@@ -25,18 +25,18 @@ static uint8_t sample(void *ctx, dn_mfc_int_inputs_t *out)
     out->flow = 0x1234;
     out->setpoint = process->setpoint;
     out->valve = 0x2345;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t apply(void *ctx, const dn_int_output_update_t *update)
+static dn_cip_status_t apply(void *ctx, const dn_int_output_update_t *update)
 {
     struct process *process = ctx;
     if (update->fields != (DN_OUTPUT_OVERRIDE | DN_OUTPUT_SETPOINT))
-        return DN_APP_INVALID_VALUE;
+        return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     ++process->writes;
     process->override_mode = update->override_mode;
     process->setpoint = update->setpoint;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
 static uint32_t last_tx_token;
@@ -75,11 +75,11 @@ int main(void)
         .serial_number = 1, .vendor_id = 0x1234, .mac_id = 2
     };
     struct process process = {.device = &device, .setpoint = 0x4567, .override_mode = 2};
-    const dn_mfc_callbacks_t callbacks = {
+    const dn_mfc_hooks_t hooks = {
         .ctx = &process,
+        .capabilities = DN_PROFILE_CAP_ACTUATOR,
         .read_int_inputs = sample,
         .apply_int_outputs = apply,
-        .supports_actuator = 1,
     };
     const dn_can_frame_t get = {0x414, 5, {1, 0x0e, 4, 6, 3}};
     const dn_request_t capacity = {
@@ -102,7 +102,7 @@ int main(void)
     size_t written;
     int result;
 
-    CHECK(dn_mfc_init(&device, sizeof(device), &config, &callbacks, sizeof(callbacks)) == DN_OK);
+    CHECK(dn_mfc_init(&device, sizeof(device), &config, NULL, &hooks) == DN_OK);
     result = start(&device);
     if (result != 0) return result;
     CHECK(dn_device_dispatch(&device, &capacity, NULL, 0, size, sizeof(size), &written) == DN_OK);
@@ -144,7 +144,7 @@ int main(void)
     CHECK(dn_device_on_frame(&device, &get) == DN_OK);
     CHECK(dn_device_pending_tx(&device, &frame, &token) == DN_OK);
     CHECK(dn_device_bus_off(&device) == DN_OK);
-    CHECK(dn_device_reset(&device, DN_RESET_POWER_CYCLE) == DN_OK);
+    CHECK(dn_device_reset(&device, DN_CIP_RESET_POWER_CYCLE) == DN_OK);
     CHECK(dn_device_tx_complete(&device, token, 1) == DN_STATE);
     CHECK(dn_device_pending_tx(&device, &frame, NULL) == DN_OK && frame.id == 0x417);
     CHECK(dn_device_deinit(&device) == DN_OK);

@@ -16,32 +16,32 @@ typedef struct {
     uint8_t override_mode;
 } plant_t;
 
-static uint8_t read_int(void *ctx, dn_mfc_int_inputs_t *out) {
+static dn_cip_status_t read_int(void *ctx, dn_mfc_int_inputs_t *out) {
     (void)ctx;
     *out = (dn_mfc_int_inputs_t){.status = 1, .flow = 100};
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t apply_int(void *ctx, const dn_int_output_update_t *u) {
+static dn_cip_status_t apply_int(void *ctx, const dn_int_output_update_t *u) {
     (void)ctx; (void)u;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t read_real(void *ctx, dn_mfc_real_inputs_t *out) {
+static dn_cip_status_t read_real(void *ctx, dn_mfc_real_inputs_t *out) {
     const plant_t *p = ctx;
     out->status = 3;
     out->override_mode = p->override_mode;
     out->flow = p->flow;
     out->setpoint = p->setpoint;
     out->valve = p->valve;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
-static uint8_t apply_real(void *ctx, const dn_real_output_update_t *u) {
+static dn_cip_status_t apply_real(void *ctx, const dn_real_output_update_t *u) {
     plant_t *p = ctx;
     if (u->fields & DN_OUTPUT_SETPOINT) p->setpoint = u->setpoint;
     if (u->fields & DN_OUTPUT_OVERRIDE) p->override_mode = u->override_mode;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
 static int equal_bytes(const uint8_t *a, const uint8_t *b, size_t len) {
@@ -67,10 +67,10 @@ static int pump_group2(dn_group2_storage_t *g2, dn_device_storage_t *dev, uint64
                        unsigned *c2d_frames, unsigned *d2c_frames) {
     for (unsigned round = 0; round < 64; ++round) {
         dn_can_frame_t f;
-        uint32_t tok = 0;
+        dn_tx_token_t tok = 0;
         int moved = 0;
-        while (dn_group2_pending_tx(g2, &f) == DN_OK) {
-            CHECK(dn_group2_tx_result(g2, 1) == DN_OK);
+        while (dn_group2_pending_tx(g2, &f, &tok) == DN_OK) {
+            CHECK(dn_group2_tx_complete(g2, tok, 1) == DN_OK);
             CHECK(dn_device_on_frame(dev, &f) == DN_OK);
             if (c2d_frames) (*c2d_frames)++;
             moved = 1;
@@ -100,10 +100,10 @@ static int pump_ucmm(dn_ucmm_storage_t *ucmm, dn_device_storage_t *dev,
                      unsigned *c2d_frames, unsigned *d2c_frames) {
     for (unsigned round = 0; round < 64; ++round) {
         dn_can_frame_t f;
-        uint32_t tok = 0;
+        dn_tx_token_t tok = 0;
         int moved = 0;
-        while (dn_ucmm_pending_tx(ucmm, &f) == DN_OK) {
-            CHECK(dn_ucmm_tx_result(ucmm, 1) == DN_OK);
+        while (dn_ucmm_pending_tx(ucmm, &f, &tok) == DN_OK) {
+            CHECK(dn_ucmm_tx_complete(ucmm, tok, 1) == DN_OK);
             CHECK(dn_device_on_frame(dev, &f) == DN_OK);
             if (c2d_frames) (*c2d_frames)++;
             moved = 1;
@@ -126,7 +126,8 @@ static int check_distinct_error_codes(void) {
         DN_COMPETING_CONTROLLER, DN_GROUP2_UCMM_CAPABLE, DN_GROUP2_OPEN_REJECTED,
         DN_GROUP2_UNEXPECTED_RESPONSE, DN_GROUP2_CLOSE_UNCONFIRMED,
         DN_POLL_NOT_CONFIGURED, DN_UNSUPPORTED_FORMAT, DN_FRAGMENTED_RESPONSE,
-        DN_MALFORMED_RESPONSE, DN_TIMEOUT, DN_LINK_LOST, DN_REMOTE_ERROR, DN_TOO_LARGE,
+        DN_MALFORMED_RESPONSE, DN_TIMEOUT, DN_LINK_LOST, DN_REMOTE_ERROR,
+        DN_TOO_LARGE, DN_FRAGMENT_REJECTED,
     };
     const size_t n = sizeof(codes) / sizeof(codes[0]);
     for (size_t i = 0; i < n; ++i)
@@ -139,32 +140,35 @@ static int test_group2_fragments(void) {
     static dn_device_storage_t dev = DN_STORAGE_INIT;
     static dn_group2_storage_t g2 = DN_STORAGE_INIT;
     static const uint8_t long_name[] = "MFC-Fragmented-Session-Device-28";
-    plant_t plant = {.flow = 2.5f, .setpoint = 1.25f, .valve = 0.5f, .override_mode = DN_OVERRIDE_HOLD};
+    plant_t plant = {.flow = 2.5f, .setpoint = 1.25f, .valve = 0.5f, .override_mode = DN_SEMI_ACTUATOR_OVERRIDE_HOLD};
     const dn_device_config_t cfg = {
         .mac_id = 2, .mode = DN_MODE_GROUP2_ONLY,
         .vendor_id = 0x1234, .product_code = 77, .serial_number = 0x99887766,
     };
-    const dn_mfc_callbacks_t cb = {
-        .ctx = &plant, .read_int_inputs = read_int, .apply_int_outputs = apply_int,
-        .read_real_inputs = read_real, .apply_real_outputs = apply_real,
-        .supports_actuator = 1,
+    const dn_mfc_hooks_t hooks = {
+        .ctx = &plant,
+        .capabilities = DN_PROFILE_CAP_ACTUATOR | DN_PROFILE_CAP_REAL,
+        .read_int_inputs = read_int,
+        .apply_int_outputs = apply_int,
+        .read_real_inputs = read_real,
+        .apply_real_outputs = apply_real,
     };
     uint8_t buf[DN_SESSION_EXPLICIT_CAP];
-    dn_group2_result_t res;
+    dn_session_result_t res;
     uint64_t now = 0;
     uint16_t peek = 0;
     unsigned tx_f = 0, rx_f = 0;
 
-    CHECK(dn_mfc_init(&dev, sizeof dev, &cfg, &cb, sizeof cb) == DN_OK);
-    CHECK(dn_device_set_product_info(&dev, long_name, sizeof long_name - 1, NULL, 0) == DN_OK);
-    CHECK(dn_device_select_predefined(&dev, DN_CONNECTION_POLL, 18, 20) == DN_OK);
+    CHECK(dn_mfc_init(&dev, sizeof dev, &cfg, NULL, &hooks) == DN_OK);
+    CHECK(dn_device_set_product_name(&dev, long_name, sizeof long_name - 1) == DN_OK);
+    CHECK(dn_device_select_predefined(&dev, DN_DN_ALLOC_POLL, 18, 20) == DN_OK);
     if (bring_device_online(&dev, &now)) return __LINE__;
 
     CHECK(dn_group2_init(&g2, sizeof g2, 1, 2) == DN_OK);
     CHECK(dn_group2_on_time(&g2, now) == DN_OK);
     if (pump_group2(&g2, &dev, &now, NULL, NULL)) return __LINE__;
     CHECK(dn_group2_take_result(&g2, buf, sizeof buf, &res) == DN_OK &&
-          res.status == DN_OK && res.service == 0xcb);
+          res.status == DN_OK && res.service == 0xcb && res.length == 0);
 
     /* Fragmented response: Product Name (1 + 32 = 33 bytes), verify DN_TOO_SMALL retry */
     const dn_request_t get_name = {1, 1, 7, 0x0e, 1};
@@ -191,7 +195,7 @@ static int test_group2_fragments(void) {
     CHECK(dn_group2_take_result(&g2, buf, sizeof buf, &res) == DN_OK && res.status == DN_OK);
     CHECK(dn_group2_set_poll_sizes(&g2, 14, 5) == DN_OK);
 
-    const uint8_t poll_out[5] = {DN_OVERRIDE_OPEN, 0x00, 0x00, 0x80, 0x3f}; /* 1.0f */
+    const uint8_t poll_out[5] = {DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM, 0x00, 0x00, 0x80, 0x3f}; /* 1.0f */
     tx_f = 0; rx_f = 0;
     CHECK(dn_group2_poll(&g2, poll_out, sizeof poll_out) == DN_OK);
     if (pump_group2(&g2, &dev, &now, &tx_f, &rx_f)) return __LINE__;
@@ -199,8 +203,8 @@ static int test_group2_fragments(void) {
     CHECK(dn_group2_take_result(&g2, buf, 4, &res) == DN_TOO_SMALL && res.length == 14);
     CHECK(dn_group2_take_result(&g2, buf, sizeof buf, &res) == DN_OK &&
           res.status == DN_OK && res.length == 14 && res.service == 0);
-    CHECK(plant.setpoint == 1.0f && plant.override_mode == DN_OVERRIDE_OPEN);
-    CHECK(buf[0] == 3 && buf[13] == DN_OVERRIDE_OPEN);
+    CHECK(plant.setpoint == 1.0f && plant.override_mode == DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM);
+    CHECK(buf[0] == 3 && buf[13] == DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM);
 
     CHECK(dn_group2_deinit(&g2) == DN_OK);
     CHECK(dn_device_deinit(&dev) == DN_OK);
@@ -216,13 +220,13 @@ static int test_ucmm_fragments(void) {
         .vendor_id = 0x5678, .product_code = 99, .serial_number = 0x11223344,
     };
     uint8_t buf[DN_SESSION_EXPLICIT_CAP];
-    dn_ucmm_result_t res;
+    dn_session_result_t res;
     uint64_t now = 0;
     uint16_t peek = 0;
     unsigned tx_f = 0, rx_f = 0;
 
-    CHECK(dn_device_init(&dev, sizeof dev, &cfg, 12) == DN_OK);
-    CHECK(dn_device_set_product_info(&dev, long_name, sizeof long_name - 1, NULL, 0) == DN_OK);
+    CHECK(dn_device_init(&dev, sizeof dev, &cfg, 12, NULL) == DN_OK);
+    CHECK(dn_device_set_product_name(&dev, long_name, sizeof long_name - 1) == DN_OK);
     if (bring_device_online(&dev, &now)) return __LINE__;
 
     CHECK(dn_ucmm_init(&ucmm, sizeof ucmm, 3, 12, 3, 2) == DN_OK);

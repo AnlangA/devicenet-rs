@@ -36,22 +36,22 @@ static unsigned duplicate_checks;
 static uint32_t tx_token[COUNT], retired_token;
 static const uint8_t product_name[] = "Group 2 mass flow controller";
 
-static uint8_t read_flow(void *ctx, dn_mfc_int_inputs_t *inputs)
+static dn_cip_status_t read_flow(void *ctx, dn_mfc_int_inputs_t *inputs)
 {
     inputs->flow = *(const int16_t *)ctx;
     inputs->status = 1;
-    inputs->override_mode = DN_OVERRIDE_NORMAL;
+    inputs->override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL;
     inputs->setpoint = inputs->flow;
     inputs->valve = 0;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
-static uint8_t apply_flow(void *ctx, const dn_int_output_update_t *update)
+static dn_cip_status_t apply_flow(void *ctx, const dn_int_output_update_t *update)
 {
     if (update->fields != DN_OUTPUT_SETPOINT)
-        return DN_APP_INVALID_VALUE;
+        return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     *(int16_t *)ctx = update->setpoint;
     ++writes;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
 static dn_device_storage_t *device(unsigned i) { return i == GROUP2 ? &group2 : &dynamic; }
 static int32_t tick(unsigned i)
@@ -75,7 +75,7 @@ static int32_t pending(unsigned i, dn_can_frame_t *f)
     if (i == SCANNER)
         return dn_scanner_pending_tx(&scanner, f, &tx_token[i]);
     if (i == TOOL)
-        return dn_ucmm_pending_tx(&tool, f);
+        return dn_ucmm_pending_tx(&tool, f, &tx_token[i]);
     return dn_device_pending_tx(device(i), f, &tx_token[i]);
 }
 static int32_t confirm(unsigned i)
@@ -83,7 +83,7 @@ static int32_t confirm(unsigned i)
     if (i == SCANNER)
         return dn_scanner_tx_complete(&scanner, tx_token[i], 1);
     if (i == TOOL)
-        return dn_ucmm_tx_result(&tool, 1);
+        return dn_ucmm_tx_complete(&tool, tx_token[i], 1);
     return dn_device_tx_complete(device(i), tx_token[i], 1);
 }
 
@@ -177,14 +177,14 @@ static int init_group2(void)
                                   .product_code = 7,
                                   .serial_number = GROUP2_MAC,
                                   .major_revision = 1};
-    static const dn_mfc_callbacks_t io = {
+    static const dn_mfc_hooks_t io = {
         .ctx = &setpoint,
+        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
         .read_int_inputs = read_flow,
         .apply_int_outputs = apply_flow,
     };
-    CHECK(dn_mfc_init(&group2, sizeof group2, &c, &io, sizeof io) == DN_OK);
-    CHECK(dn_device_set_product_info(&group2, product_name, sizeof product_name - 1, NULL, 0) ==
-          DN_OK);
+    CHECK(dn_mfc_init(&group2, sizeof group2, &c, NULL, &io) == DN_OK);
+    CHECK(dn_device_set_product_name(&group2, product_name, sizeof product_name - 1) == DN_OK);
     active[GROUP2] = 1;
     return 0;
 }
@@ -209,7 +209,7 @@ int main(void)
                                   .serial_number = DYNAMIC_MAC,
                                   .major_revision = 1};
     const dn_io_config_t channel = {.remote = GROUP2_MAC,
-                                    .mode = DN_IO_POLL,
+                                    .mode = DN_DN_ALLOC_POLL,
                                     .input_size = 3,
                                     .output_size = 2,
                                     .interval_ms = 25,
@@ -218,11 +218,11 @@ int main(void)
     const dn_request_t get_vendor = {1, 1, 1, 0x0e, 1};
     const dn_request_t get_product_code = {1, 1, 3, 0x0e, 1};
     dn_scanner_result_t result;
-    dn_ucmm_result_t tool_result;
+    dn_session_result_t tool_result;
     uint8_t bytes[DN_SESSION_EXPLICIT_CAP], state;
     uint16_t size;
     TRY(init_group2());
-    CHECK(dn_device_init(&dynamic, sizeof dynamic, &c, 12) == DN_OK);
+    CHECK(dn_device_init(&dynamic, sizeof dynamic, &c, 12, NULL) == DN_OK);
     active[DYNAMIC] = 1;
     CHECK(dn_scanner_init(&scanner, sizeof scanner, LOCAL_MAC) == DN_OK);
     const dn_scanner_identity_t scanner_identity = {
@@ -265,12 +265,12 @@ int main(void)
     CHECK(request_fragments >= 2 && result.general == 0x15);
 
     const uint8_t command[] = {0x34, 0x12};
-    CHECK(dn_scanner_write_output(&scanner, GROUP2_MAC, DN_IO_POLL, command, sizeof command) ==
+    CHECK(dn_scanner_write_output(&scanner, GROUP2_MAC, DN_DN_ALLOC_POLL, command, sizeof command) ==
           DN_OK);
     TRY(advance(26));
-    CHECK(dn_scanner_io_status(&scanner, GROUP2_MAC, DN_IO_POLL, &state) == DN_OK &&
-          state == DN_IO_ACTIVE);
-    CHECK(dn_scanner_read_input(&scanner, GROUP2_MAC, DN_IO_POLL, bytes, sizeof bytes, &size) ==
+    CHECK(dn_scanner_io_status(&scanner, GROUP2_MAC, DN_DN_ALLOC_POLL, &state) == DN_OK &&
+          state == DN_IO_STATE_ACTIVE);
+    CHECK(dn_scanner_read_input(&scanner, GROUP2_MAC, DN_DN_ALLOC_POLL, bytes, sizeof bytes, &size) ==
           DN_OK);
     CHECK(size == 3 && bytes[1] == 0x34 && bytes[2] == 0x12 && setpoint == 0x1234 && writes > 0);
 

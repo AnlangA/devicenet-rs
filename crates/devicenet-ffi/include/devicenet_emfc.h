@@ -7,127 +7,147 @@
 #include "devicenet_semiconductor.h"
 
 /**
- * CIP Device Type for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 Ed. 3.37 §6-39).
+ * CIP Device Type for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 §6-39).
  */
 #define DN_DEV_TYPE_EMFC 39
 
 /**
- * Number of S-Analog Sensor (`0x31`) instances required for EMFC (`3`, CIP Vol. 1 §6-39.4).
+ * Number of S-Analog Sensor (`0x31`) instances for EMFC (`3`).
  */
 #define DN_EMFC_SENSOR_COUNT 3
 
 /**
- * Byte length of [`EmfcAssembly::InputFlow`](super::EmfcAssembly::InputFlow) (`2`).
+ * Reserved bit mask for EMFC Common Exception Detail byte 0 (CIP Vol. 1 Table 6-39.10).
+ */
+#define DN_EMFC_EXC_COMMON_RESERVED_0 160
+
+/**
+ * Reserved bit mask for EMFC Common Exception Detail byte 1 (CIP Vol. 1 Table 6-39.10).
+ */
+#define DN_EMFC_EXC_COMMON_RESERVED_1 130
+
+/**
+ * Reserved bit mask for EMFC Device Exception Detail byte 0 (CIP Vol. 1 Table 6-39.10).
+ */
+#define DN_EMFC_EXC_DEVICE_RESERVED_0 192
+
+/**
+ * Reserved bit mask for EMFC Device Exception Detail byte 1 (CIP Vol. 1 Table 6-39.10).
+ */
+#define DN_EMFC_EXC_DEVICE_RESERVED_1 192
+
+/**
+ * Byte width of EMFC Input Assembly `1` (`2`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_1 2
 
 /**
- * Byte length of [`EmfcAssembly::InputStatusFlow`](super::EmfcAssembly::InputStatusFlow) (`3`).
+ * Byte width of EMFC Input Assembly `2` (`3`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_2 3
 
 /**
- * Byte length of [`EmfcAssembly::InputStatusFlowValve`](super::EmfcAssembly::InputStatusFlowValve) (`5`).
+ * Byte width of EMFC Input Assembly `3` (`5`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_3 5
 
 /**
- * Byte length of [`EmfcAssembly::InputStatusFlowSp`](super::EmfcAssembly::InputStatusFlowSp) (`5`).
+ * Byte width of EMFC Input Assembly `4` (`5`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_4 5
 
 /**
- * Byte length of [`EmfcAssembly::InputStatusFlowSpValve`](super::EmfcAssembly::InputStatusFlowSpValve) (`7`).
+ * Byte width of EMFC Input Assembly `5` (`7`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_5 7
 
 /**
- * Byte length of [`EmfcAssembly::InputExtended`](super::EmfcAssembly::InputExtended) (`8`).
+ * Byte width of EMFC Input Assembly `6` (`8`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_6 8
 
 /**
- * Byte length of [`EmfcAssembly::OutputSetpoint`](super::EmfcAssembly::OutputSetpoint) (`2`).
+ * Byte width of EMFC Output Assembly `7` (`2`).
  */
 #define DN_EMFC_ASM_SIZE_OUTPUT_7 2
 
 /**
- * Byte length of [`EmfcAssembly::OutputOverrideSetpoint`](super::EmfcAssembly::OutputOverrideSetpoint) (`3`).
+ * Byte width of EMFC Output Assembly `8` (`3`).
  */
 #define DN_EMFC_ASM_SIZE_OUTPUT_8 3
 
 /**
- * Byte length of [`EmfcAssembly::InputStatus`](super::EmfcAssembly::InputStatus) (`1`).
+ * Byte width of EMFC Input Assembly `9` (`1`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_9 1
 
 /**
- * Byte length of [`EmfcAssembly::InputRealFlow`](super::EmfcAssembly::InputRealFlow) (`4`).
+ * Byte width of EMFC Input Assembly `13` (`4`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_13 4
 
 /**
- * Byte length of [`EmfcAssembly::InputRealStatusFlow`](super::EmfcAssembly::InputRealStatusFlow) (`5`).
+ * Byte width of EMFC Input Assembly `14` (`5`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_14 5
 
 /**
- * Byte length of [`EmfcAssembly::InputRealStatusFlowValve`](super::EmfcAssembly::InputRealStatusFlowValve) (`9`).
+ * Byte width of EMFC Input Assembly `15` (`9`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_15 9
 
 /**
- * Byte length of [`EmfcAssembly::InputRealStatusFlowSp`](super::EmfcAssembly::InputRealStatusFlowSp) (`9`).
+ * Byte width of EMFC Input Assembly `16` (`9`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_16 9
 
 /**
- * Byte length of [`EmfcAssembly::InputRealStatusFlowSpValve`](super::EmfcAssembly::InputRealStatusFlowSpValve) (`13`).
+ * Byte width of EMFC Input Assembly `17` (`13`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_17 13
 
 /**
- * Byte length of [`EmfcAssembly::InputRealExtended`](super::EmfcAssembly::InputRealExtended) (`14`).
+ * Byte width of EMFC Input Assembly `18` (`14`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_18 14
 
 /**
- * Byte length of [`EmfcAssembly::OutputRealSetpoint`](super::EmfcAssembly::OutputRealSetpoint) (`4`).
+ * Byte width of EMFC Output Assembly `19` (`4`).
  */
 #define DN_EMFC_ASM_SIZE_OUTPUT_19 4
 
 /**
- * Byte length of [`EmfcAssembly::OutputRealOverrideSetpoint`](super::EmfcAssembly::OutputRealOverrideSetpoint) (`5`).
+ * Byte width of EMFC Output Assembly `20` (`5`).
  */
 #define DN_EMFC_ASM_SIZE_OUTPUT_20 5
 
 /**
- * Byte length of [`EmfcAssembly::InputFlowPressureTemp`](super::EmfcAssembly::InputFlowPressureTemp) (`7`).
+ * Byte width of EMFC Input Assembly `21` (`7`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_21 7
 
 /**
- * Byte length of [`EmfcAssembly::InputFlowValvePressureTemp`](super::EmfcAssembly::InputFlowValvePressureTemp) (`9`).
+ * Byte width of EMFC Input Assembly `22` (`9`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_22 9
 
 /**
- * Byte length of [`EmfcAssembly::InputRealFlowPressureTemp`](super::EmfcAssembly::InputRealFlowPressureTemp) (`13`).
+ * Byte width of EMFC Input Assembly `23` (`13`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_23 13
 
 /**
- * Byte length of [`EmfcAssembly::InputRealFlowValvePressureTemp`](super::EmfcAssembly::InputRealFlowValvePressureTemp) (`17`).
+ * Byte width of EMFC Input Assembly `24` (`17`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_24 17
 
 /**
- * Byte length of [`EmfcAssembly::InputExcAlarmWarning`](super::EmfcAssembly::InputExcAlarmWarning) (`17`).
+ * Byte width of EMFC Input Assembly `25` (`17`).
  */
 #define DN_EMFC_ASM_SIZE_INPUT_25 17
 
 /**
- * CIP Device Type for Enhanced Mass Flow Controller (`0x27`, Vol. 1 Ed. 3.37 §6-39).
+ * CIP Device Type enum for EMFC (`0x27`).
  */
 enum DN_EMFC_DEVICE_TYPE
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -135,7 +155,7 @@ enum DN_EMFC_DEVICE_TYPE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Enhanced Mass Flow Controller (`0x27` = `39`).
+   * Enhanced Mass Flow Controller (`39`).
    */
   DN_EMFC_DEVICE_TYPE_EMFC = 39
 };
@@ -148,7 +168,7 @@ typedef uint16_t DN_EMFC_DEVICE_TYPE;
 #endif // __cplusplus
 
 /**
- * S-Analog Sensor (`0x31`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
+ * EMFC S-Analog Sensor (`0x31`) instance IDs.
  */
 enum DN_EMFC_SENSOR_INSTANCE
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -156,15 +176,15 @@ enum DN_EMFC_SENSOR_INSTANCE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Primary mass flow sensor (Instance `1`).
+   * Primary mass flow sensor (`1`).
    */
   DN_EMFC_SENSOR_INSTANCE_FLOW = 1,
   /**
-   * Upstream gas pressure sensor (Instance `2`).
+   * Upstream gas pressure sensor (`2`).
    */
   DN_EMFC_SENSOR_INSTANCE_PRESSURE = 2,
   /**
-   * Upstream gas temperature sensor (Instance `3`).
+   * Upstream gas temperature sensor (`3`).
    */
   DN_EMFC_SENSOR_INSTANCE_TEMPERATURE = 3
 };
@@ -177,7 +197,7 @@ typedef uint16_t DN_EMFC_SENSOR_INSTANCE;
 #endif // __cplusplus
 
 /**
- * S-Analog Actuator (`0x32`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
+ * EMFC S-Analog Actuator (`0x32`) instance IDs.
  */
 enum DN_EMFC_ACTUATOR_INSTANCE
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -185,7 +205,7 @@ enum DN_EMFC_ACTUATOR_INSTANCE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Control valve actuator (Instance `1`).
+   * Control valve actuator (`1`).
    */
   DN_EMFC_ACTUATOR_INSTANCE_VALVE = 1
 };
@@ -198,7 +218,7 @@ typedef uint16_t DN_EMFC_ACTUATOR_INSTANCE;
 #endif // __cplusplus
 
 /**
- * S-Single-Stage Controller (`0x33`) instance IDs for EMFC (CIP Vol. 1 §6-39.2 Table 6-39.1).
+ * EMFC S-Single-Stage Controller (`0x33`) instance IDs.
  */
 enum DN_EMFC_CONTROLLER_INSTANCE
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -206,7 +226,7 @@ enum DN_EMFC_CONTROLLER_INSTANCE
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Mass flow closed-loop controller (Instance `1`).
+   * Mass flow closed-loop controller (`1`).
    */
   DN_EMFC_CONTROLLER_INSTANCE_FLOW = 1
 };
@@ -219,10 +239,7 @@ typedef uint16_t DN_EMFC_CONTROLLER_INSTANCE;
 #endif // __cplusplus
 
 /**
- * Standard EMFC Assembly (`0x04`) instance IDs (CIP Vol. 1 Ed. 3.37 §6-39.7 Table 6-39.6/6-39.7).
- *
- * Note: Assembly `14` (`0x0E`) is `FP - Status and Flow` (`5B` REAL) and Assembly `21` (`0x15`)
- * is `Status, Flow, Pressure and Temperature` (`7B` INT).
+ * Standard EMFC Assembly (`0x04`) instance IDs (CIP Vol. 1 §6-39 Tables 6-39.6/7).
  */
 enum DN_EMFC_ASM
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -230,91 +247,91 @@ enum DN_EMFC_ASM
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Input Assembly `1`: Flow (`INT`, 2 bytes).
+   * Input `1`: `INT` Flow (`2 B`).
    */
   DN_EMFC_ASM_INPUT_FLOW = 1,
   /**
-   * Input Assembly `2` (default): Exception Status and Flow (`INT`, 3 bytes).
+   * Input `2`: `INT` Exception Status + Flow (`3 B`).
    */
   DN_EMFC_ASM_INPUT_STATUS_FLOW = 2,
   /**
-   * Input Assembly `3`: Exception Status, Flow, and Valve (`INT`, 5 bytes).
+   * Input `3`: `INT` Exception Status + Flow + Valve (`5 B`).
    */
   DN_EMFC_ASM_INPUT_STATUS_FLOW_VALVE = 3,
   /**
-   * Input Assembly `4`: Exception Status, Flow, and Setpoint (`INT`, 5 bytes).
+   * Input `4`: `INT` Exception Status + Flow + Setpoint (`5 B`).
    */
   DN_EMFC_ASM_INPUT_STATUS_FLOW_SP = 4,
   /**
-   * Input Assembly `5`: Exception Status, Flow, Setpoint, and Valve (`INT`, 7 bytes).
+   * Input `5`: `INT` Exception Status + Flow + Setpoint + Valve (`7 B`).
    */
   DN_EMFC_ASM_INPUT_STATUS_FLOW_SP_VALVE = 5,
   /**
-   * Input Assembly `6`: Exception Status, Flow, Setpoint, Valve, and Override (`INT`, 8 bytes).
+   * Input `6`: `INT` Extended (`8 B`).
    */
   DN_EMFC_ASM_INPUT_EXTENDED = 6,
   /**
-   * Output Assembly `7` (default): Setpoint (`INT`, 2 bytes).
+   * Output `7`: `INT` Setpoint (`2 B`).
    */
   DN_EMFC_ASM_OUTPUT_SETPOINT = 7,
   /**
-   * Output Assembly `8`: Valve Override and Setpoint (`INT`, 3 bytes).
+   * Output `8`: `INT` Override + Setpoint (`3 B`).
    */
   DN_EMFC_ASM_OUTPUT_OVERRIDE_SETPOINT = 8,
   /**
-   * Input Assembly `9`: Exception Status only (1 byte).
+   * Input `9`: Exception Status (`1 B`).
    */
   DN_EMFC_ASM_INPUT_STATUS = 9,
   /**
-   * Input Assembly `13`: Floating-point Flow (`REAL`, 4 bytes).
+   * Input `13`: `REAL` Flow (`4 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_FLOW = 13,
   /**
-   * Input Assembly `14`: Floating-point Exception Status and Flow (`REAL`, 5 bytes).
+   * Input `14`: `REAL` Exception Status + Flow (`5 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW = 14,
   /**
-   * Input Assembly `15`: Floating-point Exception Status, Flow, and Valve (`REAL`, 9 bytes).
+   * Input `15`: `REAL` Exception Status + Flow + Valve (`9 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW_VALVE = 15,
   /**
-   * Input Assembly `16`: Floating-point Exception Status, Flow, and Setpoint (`REAL`, 9 bytes).
+   * Input `16`: `REAL` Exception Status + Flow + Setpoint (`9 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW_SP = 16,
   /**
-   * Input Assembly `17`: Floating-point Exception Status, Flow, Setpoint, and Valve (`REAL`, 13 bytes).
+   * Input `17`: `REAL` Exception Status + Flow + Setpoint + Valve (`13 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_STATUS_FLOW_SP_VALVE = 17,
   /**
-   * Input Assembly `18`: Floating-point Exception Status, Flow, Setpoint, Valve, and Override (`REAL`, 14 bytes).
+   * Input `18`: `REAL` Extended (`14 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_EXTENDED = 18,
   /**
-   * Output Assembly `19`: Floating-point Setpoint (`REAL`, 4 bytes).
+   * Output `19`: `REAL` Setpoint (`4 B`).
    */
   DN_EMFC_ASM_OUTPUT_REAL_SETPOINT = 19,
   /**
-   * Output Assembly `20`: Valve Override and floating-point Setpoint (`REAL`, 5 bytes).
+   * Output `20`: `REAL` Override + Setpoint (`5 B`).
    */
   DN_EMFC_ASM_OUTPUT_REAL_OVERRIDE_SETPOINT = 20,
   /**
-   * Input Assembly `21`: Exception Status, Flow, Pressure, and Temperature (`INT`, 7 bytes).
+   * Input `21`: `INT` Status + Flow + Pressure + Temperature (`7 B`).
    */
   DN_EMFC_ASM_INPUT_FLOW_PRESSURE_TEMP = 21,
   /**
-   * Input Assembly `22`: Exception Status, Flow, Valve, Pressure, and Temperature (`INT`, 9 bytes).
+   * Input `22`: `INT` Status + Flow + Valve + Pressure + Temperature (`9 B`).
    */
   DN_EMFC_ASM_INPUT_FLOW_VALVE_PRESSURE_TEMP = 22,
   /**
-   * Input Assembly `23`: Floating-point Exception Status, Flow, Pressure, and Temperature (`REAL`, 13 bytes).
+   * Input `23`: `REAL` Status + Flow + Pressure + Temperature (`13 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_FLOW_PRESSURE_TEMP = 23,
   /**
-   * Input Assembly `24`: Floating-point Exception Status, Flow, Valve, Pressure, and Temperature (`REAL`, 17 bytes).
+   * Input `24`: `REAL` Status + Flow + Valve + Pressure + Temperature (`17 B`).
    */
   DN_EMFC_ASM_INPUT_REAL_FLOW_VALVE_PRESSURE_TEMP = 24,
   /**
-   * Input Assembly `25`: Exception Detail Alarm and Warning (17 bytes).
+   * Input `25`: Exception Status + Alarm & Warning Details (`17 B`).
    */
   DN_EMFC_ASM_INPUT_EXC_ALARM_WARNING = 25
 };
@@ -327,7 +344,7 @@ typedef uint16_t DN_EMFC_ASM;
 #endif // __cplusplus
 
 /**
- * EMFC Device Exception Detail Byte 0 bitmasks (CIP Vol. 1 §6-39.9.1 Table 6-39.10).
+ * EMFC Device Exception Detail Byte 0 bitflags (CIP Vol. 1 Table 6-39.10).
  */
 enum DN_EMFC_DEV_EXC0
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -335,27 +352,27 @@ enum DN_EMFC_DEV_EXC0
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Bit 0 (`0x01`): Flow sensor (`0x31/1`) reading not valid (Warning Detail only; always `0` in Alarm).
+   * Bit `0`: Flow sensor reading not valid (`0x01`).
    */
   DN_EMFC_DEV_EXC0_FLOW_NOT_READING_VALID = 1,
   /**
-   * Bit 1 (`0x02`): Flow sensor (`0x31/1`) reading below low threshold.
+   * Bit `1`: Flow below low threshold (`0x02`).
    */
   DN_EMFC_DEV_EXC0_FLOW_LOW = 2,
   /**
-   * Bit 2 (`0x04`): Flow sensor (`0x31/1`) reading above high threshold.
+   * Bit `2`: Flow above high threshold (`0x04`).
    */
   DN_EMFC_DEV_EXC0_FLOW_HIGH = 4,
   /**
-   * Bit 3 (`0x08`): S-Single-Stage Controller (`0x33/1`) flow control error band exceeded.
+   * Bit `3`: Flow control error band exceeded (`0x08`).
    */
   DN_EMFC_DEV_EXC0_FLOW_CONTROL = 8,
   /**
-   * Bit 4 (`0x10`): Control valve actuator (`0x32/1`) below low threshold.
+   * Bit `4`: Valve position below low threshold (`0x10`).
    */
   DN_EMFC_DEV_EXC0_VALVE_LOW = 16,
   /**
-   * Bit 5 (`0x20`): Control valve actuator (`0x32/1`) above high threshold.
+   * Bit `5`: Valve position above high threshold (`0x20`).
    */
   DN_EMFC_DEV_EXC0_VALVE_HIGH = 32
 };
@@ -368,7 +385,7 @@ typedef uint8_t DN_EMFC_DEV_EXC0;
 #endif // __cplusplus
 
 /**
- * EMFC Device Exception Detail Byte 1 bitmasks (CIP Vol. 1 §6-39.9.1 Table 6-39.10).
+ * EMFC Device Exception Detail Byte 1 bitflags (CIP Vol. 1 Table 6-39.10).
  */
 enum DN_EMFC_DEV_EXC1
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -376,27 +393,27 @@ enum DN_EMFC_DEV_EXC1
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Bit 0 (`0x01`): Upstream pressure sensor (`0x31/2`) reading below low threshold.
+   * Bit `0`: Pressure below low threshold (`0x01`).
    */
   DN_EMFC_DEV_EXC1_PRESSURE_LOW = 1,
   /**
-   * Bit 1 (`0x02`): Upstream pressure sensor (`0x31/2`) reading above high threshold.
+   * Bit `1`: Pressure above high threshold (`0x02`).
    */
   DN_EMFC_DEV_EXC1_PRESSURE_HIGH = 2,
   /**
-   * Bit 2 (`0x04`): Upstream gas temperature sensor (`0x31/3`) reading below low threshold.
+   * Bit `2`: Temperature below low threshold (`0x04`).
    */
   DN_EMFC_DEV_EXC1_TEMP_LOW = 4,
   /**
-   * Bit 3 (`0x08`): Upstream gas temperature sensor (`0x31/3`) reading above high threshold.
+   * Bit `3`: Temperature above high threshold (`0x08`).
    */
   DN_EMFC_DEV_EXC1_TEMP_HIGH = 8,
   /**
-   * Bit 4 (`0x10`): Upstream pressure sensor (`0x31/2`) reading not valid (Warning Detail only; always `0` in Alarm).
+   * Bit `4`: Pressure reading not valid (`0x10`).
    */
   DN_EMFC_DEV_EXC1_PRESSURE_NOT_READING_VALID = 16,
   /**
-   * Bit 5 (`0x20`): Upstream temperature sensor (`0x31/3`) reading not valid (Warning Detail only; always `0` in Alarm).
+   * Bit `5`: Temperature reading not valid (`0x20`).
    */
   DN_EMFC_DEV_EXC1_TEMP_NOT_READING_VALID = 32
 };

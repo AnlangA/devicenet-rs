@@ -11,33 +11,33 @@ static dn_scanner_storage_t scanner = DN_STORAGE_INIT;
 static struct { dn_can_frame_t data[DEPTH]; unsigned head, count; } inbox[2];
 static unsigned ack_first, ack_last, scanner_ack, primary_command, ack_command;
 
-static uint8_t read_int(void *ctx, dn_emfc_int_inputs_t *out) {
+static dn_cip_status_t read_int(void *ctx, dn_emfc_int_inputs_t *out) {
     (void)ctx; (void)out;
-    return DN_APP_UNAVAILABLE;
+    return DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
 }
-static uint8_t apply_int(void *ctx, const dn_int_output_update_t *update) {
+static dn_cip_status_t apply_int(void *ctx, const dn_int_output_update_t *update) {
     (void)ctx; (void)update;
-    return DN_APP_UNAVAILABLE;
+    return DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
 }
-static uint8_t read_real(void *ctx, dn_emfc_real_inputs_t *out) {
+static dn_cip_status_t read_real(void *ctx, dn_emfc_real_inputs_t *out) {
     (void)ctx;
     *out = (dn_emfc_real_inputs_t){ .base = {.status = 1, .flow = 1.0f},
                                    .pressure = 2.0f, .temperature = 3.0f };
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
-static uint8_t apply_real(void *ctx, const dn_real_output_update_t *out) {
+static dn_cip_status_t apply_real(void *ctx, const dn_real_output_update_t *out) {
     (void)ctx;
-    if (out->fields != DN_OUTPUT_SETPOINT) return DN_APP_INVALID_VALUE;
+    if (out->fields != DN_OUTPUT_SETPOINT) return DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE;
     if (out->setpoint == 1.0f) ++primary_command;
     if (out->setpoint == 2.0f) ++ack_command;
-    return DN_APP_OK;
+    return DN_CIP_STATUS_SUCCESS;
 }
-static uint8_t format(void *ctx, dn_standard_key_t key, dn_standard_value_t *out) {
+static dn_cip_status_t format(void *ctx, dn_standard_key_t key, dn_standard_value_t *out) {
     (void)ctx;
-    if (key.attribute_id != 3) return DN_APP_UNAVAILABLE;
+    if (key.attribute_id != 3) return DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
     out->kind = DN_STANDARD_USINT;
-    out->number = 0xc3;
-    return DN_APP_OK;
+    out->data.usint_val = 0xc3;
+    return DN_CIP_STATUS_SUCCESS;
 }
 
 static int equal(const uint8_t *a, const uint8_t *b, size_t len) {
@@ -92,7 +92,8 @@ static int pump(uint64_t now) {
 }
 
 int main(void) {
-    static const dn_emfc_callbacks_t callbacks = {
+    static const dn_emfc_hooks_t hooks = {
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT | DN_PROFILE_CAP_REAL,
         .read_int_inputs = read_int,
         .apply_int_outputs = apply_int,
         .read_real_inputs = read_real,
@@ -101,39 +102,39 @@ int main(void) {
     };
     const dn_device_config_t config = { .mode = DN_MODE_GROUP2_ONLY,
         .mac_id = PEER, .vendor_id = 1, .serial_number = 3 };
-    const dn_io_config_t channel = { .remote = PEER, .mode = DN_IO_CYCLIC,
-        .flags = DN_IO_ACKNOWLEDGED | DN_IO_PRODUCE, .input_size = 5, .output_size = 4,
+    const dn_io_config_t channel = { .remote = PEER, .mode = DN_DN_ALLOC_CYCLIC,
+        .flags = DN_IO_FLAG_ACKNOWLEDGED | DN_IO_FLAG_PRODUCE, .input_size = 5, .output_size = 4,
         .interval_ms = 50, .reply_timeout_ms = 20, .ack_retries = 1 };
     const uint8_t primary_out[] = {0,0,0x80,0x3f}, ack_out[] = {0,0,0,0x40};
     const uint8_t expected[] = {1, 0,0,0x80,0x3f, 0,0,0,0x40, 0,0,0x40,0x40};
     uint8_t state, bytes[sizeof expected];
     uint16_t size;
     uint64_t now = 0;
-    CHECK(dn_emfc_init(&device, sizeof device, &config, &callbacks, sizeof callbacks) == DN_OK);
-    CHECK(dn_device_select_predefined(&device, DN_CONNECTION_CYCLIC, 14, 19) == DN_OK);
+    CHECK(dn_emfc_init(&device, sizeof device, &config, NULL, &hooks) == DN_OK);
+    CHECK(dn_device_select_predefined(&device, DN_DN_ALLOC_CYCLIC, 14, 19) == DN_OK);
     CHECK(dn_device_select_ack(&device, 23, 19) == DN_OK);
     CHECK(dn_scanner_init(&scanner, sizeof scanner, 1) == DN_OK);
     CHECK(dn_scanner_start_network(&scanner, 10, 11) == DN_OK);
     for (; now <= 2000; ++now) { int rc = pump(now); if (rc) return rc; }
     CHECK(dn_scanner_add(&scanner, PEER, 100, 500) == DN_OK);
     CHECK(dn_scanner_configure_io(&scanner, &channel) == DN_OK);
-    CHECK(dn_scanner_configure_ack(&scanner, PEER, DN_IO_CYCLIC, 4, 13) == DN_OK);
+    CHECK(dn_scanner_configure_ack(&scanner, PEER, DN_DN_ALLOC_CYCLIC, 4, 13) == DN_OK);
     for (; now < 6000; ++now) {
         int rc = pump(now); if (rc) return rc;
         CHECK(dn_scanner_status(&scanner, PEER, &state) == DN_OK);
         if (state == DN_PEER_GROUP2_ONLINE) break;
     }
     CHECK(now < 6000);
-    CHECK(dn_scanner_write_output(&scanner, PEER, DN_IO_CYCLIC, primary_out, 4) == DN_OK);
-    CHECK(dn_scanner_write_ack(&scanner, PEER, DN_IO_CYCLIC, ack_out, 4) == DN_OK);
+    CHECK(dn_scanner_write_output(&scanner, PEER, DN_DN_ALLOC_CYCLIC, primary_out, 4) == DN_OK);
+    CHECK(dn_scanner_write_ack(&scanner, PEER, DN_DN_ALLOC_CYCLIC, ack_out, 4) == DN_OK);
     for (uint64_t end = now + 200; now < end; ++now) { int rc = pump(now); if (rc) return rc; }
     CHECK(primary_command > 0 && ack_command > 0 && scanner_ack > 0);
     CHECK(ack_first > 0 && ack_last > 0);
-    CHECK(dn_scanner_read_input(&scanner, PEER, DN_IO_CYCLIC, bytes, sizeof bytes, &size) == DN_OK);
+    CHECK(dn_scanner_read_input(&scanner, PEER, DN_DN_ALLOC_CYCLIC, bytes, sizeof bytes, &size) == DN_OK);
     CHECK(size == 5 && equal(bytes, expected, size));
-    CHECK(dn_scanner_read_ack(&scanner, PEER, DN_IO_CYCLIC, bytes, 12, &size) == DN_TOO_SMALL);
-    CHECK(size == 0);
-    CHECK(dn_scanner_read_ack(&scanner, PEER, DN_IO_CYCLIC, bytes, sizeof bytes, &size) == DN_OK);
+    CHECK(dn_scanner_read_ack(&scanner, PEER, DN_DN_ALLOC_CYCLIC, bytes, 12, &size) == DN_TOO_SMALL);
+    CHECK(size == sizeof expected);
+    CHECK(dn_scanner_read_ack(&scanner, PEER, DN_DN_ALLOC_CYCLIC, bytes, sizeof bytes, &size) == DN_OK);
     CHECK(size == sizeof expected && equal(bytes, expected, size));
     CHECK(dn_scanner_deinit(&scanner) == DN_OK && dn_device_deinit(&device) == DN_OK);
     return 0;
