@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible verifier for CT31.4-DN EMFC catalog (.json & .md).
+"""Reproducible verifier for CT31.4-DN EMFC catalog (docs/ct31_4_emfc_catalog.json).
 
 Validates:
 1. DNetCT.exe SHA-256, ImageBase (0x400000), and PE sections.
@@ -7,8 +7,10 @@ Validates:
 3. Every vtable RVA/VA, slot pointer, disassembled instruction mnemonic, and .rdata string
    cited in ct31_4_emfc_catalog.json directly against DNetCT.exe via pefile + capstone.
 4. dpo.dat Profile 039 rule and CLI .cfg keys.
-5. Cross-file consistency between ct31_4_emfc_catalog.json and ct31_4_emfc_catalog.md.
-6. Every file:line citation in the Gap Matrix exists and line numbers are within bounds.
+5. Structured test cases, Gap Matrix schema completeness, and every file:line citation
+   across devicenet-rs and bd_h06_firmware.
+6. Every .text 0xA..0xB RVA range in ct31_4_emfc_catalog.json decodes cleanly at start
+   and end instruction boundaries.
 """
 
 from __future__ import annotations
@@ -29,7 +31,6 @@ BD_H06_ROOT = Path(r"e:\workspace\bd_h06_firmware")
 DNETCT_EXE = Path(r"C:\ODVA\CT31.4_DeviceNetConform\DNetCT.exe")
 DPO_DAT = Path(r"C:\ODVA\CT31.4_DeviceNetConform\dpo.dat")
 CATALOG_JSON = DEVICENET_RS_ROOT / "docs" / "ct31_4_emfc_catalog.json"
-CATALOG_MD = DEVICENET_RS_ROOT / "docs" / "ct31_4_emfc_catalog.md"
 
 REQUIRED_CLASSES = {
     "CDupMacTest",
@@ -112,17 +113,12 @@ def main() -> int:
     if not CATALOG_JSON.is_file():
         print(f"FAIL: Missing {CATALOG_JSON}")
         return 1
-    if not CATALOG_MD.is_file():
-        print(f"FAIL: Missing {CATALOG_MD}")
-        return 1
     if not DNETCT_EXE.is_file():
         print(f"FAIL: Missing {DNETCT_EXE}")
         return 1
 
     json_text = CATALOG_JSON.read_text(encoding="utf-8")
     catalog = json.loads(json_text)
-    md_text = CATALOG_MD.read_text(encoding="utf-8")
-    md_text_lower = md_text.lower()
 
     # 1. Verify DNetCT.exe SHA-256 and PE metadata
     exe_bytes = DNETCT_EXE.read_bytes()
@@ -229,9 +225,6 @@ def main() -> int:
                     )
                     landmark_ok = False
             landmark_count += 1
-        if cname not in md_text:
-            failures.append(f"Markdown missing class name {cname}")
-            landmark_ok = False
 
     required_remediated_landmarks = {
         0x01bdaf,
@@ -257,9 +250,10 @@ def main() -> int:
     if landmark_ok:
         print(f"[PASS] Verified {slot_count} vtable slots and {landmark_count} binary instruction/string landmarks")
 
-    # 3. Verify test_cases schema, VA=ImageBase+RVA, .text instruction boundary, and Markdown presence
+    # 3. Verify test_cases schema, VA=ImageBase+RVA, and .text instruction boundary
     test_cases = catalog.get("test_cases", [])
     tc_ok = True
+    seen_tc_ids: set[str] = set()
     if len(test_cases) < 20:
         failures.append(f"Expected >= 20 catalog test cases, found {len(test_cases)}")
         tc_ok = False
@@ -308,17 +302,15 @@ def main() -> int:
         if tc["class"] not in REQUIRED_CLASSES:
             failures.append(f"Test {tc['id']}: unknown class {tc['class']}")
             tc_ok = False
-        if tc["id"] not in md_text:
-            failures.append(f"Markdown missing test ID {tc['id']}")
+        if tc["id"] in seen_tc_ids:
+            failures.append(f"Duplicate test ID {tc['id']}")
             tc_ok = False
-        if tc["rva"].lower() not in md_text_lower:
-            failures.append(f"Markdown missing test {tc['id']} RVA {tc['rva']}")
-            tc_ok = False
-        if tc["va"].lower() not in md_text_lower:
-            failures.append(f"Markdown missing test {tc['id']} VA {tc['va']}")
+        seen_tc_ids.add(tc["id"])
+        if tc["observation_type"] not in {"direct_observation", "direct_observation_with_inference", "inference"}:
+            failures.append(f"Test {tc['id']}: invalid observation_type {tc['observation_type']!r}")
             tc_ok = False
     if tc_ok:
-        print(f"[PASS] Verified {len(test_cases)} structured test cases (.text decode + Markdown parity)")
+        print(f"[PASS] Verified {len(test_cases)} structured test cases (.text decode + JSON schema)")
 
     # 4. Verify dpo.dat Profile 039 and all 16 CLI .cfg keys in .rdata
     if not DPO_DAT.is_file():
@@ -360,10 +352,12 @@ def main() -> int:
                 failures.append(f"Test {tc['id']} references unknown gap_id {gid}")
                 gap_ok = False
     file_line_checks = 0
+    seen_gap_ids: set[str] = set()
     for g in gaps:
-        if g["id"] not in md_text:
-            failures.append(f"Markdown missing Gap ID {g['id']}")
+        if g["id"] in seen_gap_ids:
+            failures.append(f"Duplicate Gap ID {g['id']}")
             gap_ok = False
+        seen_gap_ids.add(g["id"])
         if g["severity"] not in {"P0", "P1", "P2"}:
             failures.append(f"Gap {g['id']} invalid severity {g['severity']}")
             gap_ok = False
@@ -389,21 +383,20 @@ def main() -> int:
     if gap_ok:
         print(f"[PASS] Verified {len(gaps)} Gap Matrix entries and {file_line_checks} file:line references")
 
-    # 6. Verify all .text 0xA..0xB RVA ranges in MD & JSON decode cleanly at start & end boundaries
+    # 6. Verify all .text 0xA..0xB RVA ranges in JSON decode cleanly at start & end boundaries
     range_pat = re.compile(r"0x([0-9a-fA-F]+)\.\.0x([0-9a-fA-F]+)")
     text_ranges: set[tuple[int, int]] = set()
-    for src_text in (md_text, json_text):
-        for m in range_pat.finditer(src_text):
-            a_s, b_s = m.group(1), m.group(2)
-            # Skip <=4-hex-digit non-RVA CIP constants/unit codes (e.g., 0x80..0xFF, 0x1200..0x1207, 0x1020..0xFE20)
-            if len(a_s) <= 4 and len(b_s) <= 4:
-                continue
-            a, b = int(a_s, 16), int(b_s, 16)
-            # Skip .data/.rdata VA ranges (e.g., 0x86db20..0x86dd40) and out-of-.text ranges
-            if a >= ib or b >= ib:
-                continue
-            if text_start <= a < text_end or text_start <= b < text_end:
-                text_ranges.add((a, b))
+    for m in range_pat.finditer(json_text):
+        a_s, b_s = m.group(1), m.group(2)
+        # Skip <=4-hex-digit non-RVA CIP constants/unit codes (e.g., 0x80..0xFF, 0x1200..0x1207, 0x1020..0xFE20)
+        if len(a_s) <= 4 and len(b_s) <= 4:
+            continue
+        a, b = int(a_s, 16), int(b_s, 16)
+        # Skip .data/.rdata VA ranges (e.g., 0x86db20..0x86dd40) and out-of-.text ranges
+        if a >= ib or b >= ib:
+            continue
+        if text_start <= a < text_end or text_start <= b < text_end:
+            text_ranges.add((a, b))
 
     range_ok = True
     for start_rva, end_rva in sorted(text_ranges):
