@@ -1,12 +1,26 @@
-use devicenet_core::{CanFrame, IoFragmenter, MacId, Node, TxOutcome};
-use devicenet_host::io::{IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoScanner, IoStatus};
+//! Predefined `DeviceNet` I/O scheduler integration tests (Vol. 3 Ed. 1.16 §§3-5, 3-7–3-13).
+
+use devicenet_core::{
+    AssemblyEndpoint, CanFrame, CanId, CipError, ExplicitError, IoDirection, IoFragmenter,
+    IoMapping, MacId, Node, ObjectDictionary, Request, TxCompletion, TxOutcome,
+};
+use devicenet_host::io::{
+    AckPolicy, AckSizes, IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoScanner, IoStatus,
+    StrobeOutput, TriggerDirection,
+};
 
 fn mac(n: u8) -> MacId {
-    MacId::new(n).unwrap()
+    MacId::new(n).expect("valid test MAC ID")
 }
+
+fn cid(raw: u16) -> CanId {
+    CanId::new(raw).expect("valid test CAN ID")
+}
+
 fn frame(id: u16, data: &[u8]) -> CanFrame {
-    CanFrame::new(id, data).unwrap()
+    CanFrame::from_raw(id, data).expect("valid test CAN frame")
 }
+
 fn cfg(n: u8, mode: IoMode, rx: u16, tx: u16) -> IoChannelConfig {
     IoChannelConfig {
         remote: mac(n),
@@ -17,12 +31,17 @@ fn cfg(n: u8, mode: IoMode, rx: u16, tx: u16) -> IoChannelConfig {
         inhibit_ms: 0,
         reply_timeout_ms: 20,
         input_watchdog_ms: 0,
-        ack_retries: 0,
     }
 }
+
 fn sent(node: &mut impl Node) -> CanFrame {
-    let f = *node.pending_tx().expect("a command is due");
-    node.tx_result(TxOutcome::Sent);
+    let pending = node.pending_tx().expect("a command is due");
+    let (token, f) = (pending.token, *pending.frame);
+    assert_eq!(
+        node.complete_tx(token, TxOutcome::Sent),
+        TxCompletion::Applied,
+        "fresh TX token must apply"
+    );
     f
 }
 
@@ -31,12 +50,17 @@ fn poll_nodes_have_independent_timeouts_and_recover_without_another_nodes_data()
     // Vol. 3 Ed. 1.16 §3-11. Each Poll command has a unique destination.
     let mut scan = IoScanner::<2, 8>::new(mac(1));
     for n in [9, 62] {
-        scan.attach_established(cfg(n, IoMode::Poll, 2, 1)).unwrap();
+        scan.attach_established(IoChannelConfig::poll(mac(n), 2, 1, 100, 20))
+            .unwrap();
         scan.write_output(mac(n), IoKind::Poll, &[n]).unwrap();
     }
     scan.on_time(5);
-    assert_eq!(scan.pending_tx(), Some(&frame(0x44d, &[9])));
-    scan.tx_result(TxOutcome::Retry);
+    assert_eq!(scan.pending_frame(), Some(&frame(0x44d, &[9])));
+    let token = scan.pending_tx().unwrap().token;
+    assert_eq!(
+        scan.complete_tx(token, TxOutcome::Retry),
+        TxCompletion::Applied
+    );
     scan.on_time(12);
     assert_eq!(sent(&mut scan), frame(0x44d, &[9]));
     assert_eq!(sent(&mut scan), frame(0x5f5, &[62]));
@@ -62,18 +86,21 @@ fn one_strobe_contains_both_output_bits_and_accepts_each_members_reply() {
     // Vol. 3 Ed. 1.16 §3-10.1, figures 3-10.1–2. Bit 0 is at byte 0 LSB.
     let mut scan = IoScanner::<2, 8>::new(mac(1));
     for n in [9, 62] {
-        scan.attach_established(cfg(n, IoMode::BitStrobe, 1, 8))
+        scan.attach_established(IoChannelConfig::bit_strobe(mac(n), 1, 100, 20))
             .unwrap();
-        scan.write_output(mac(n), IoKind::BitStrobe, &[1]).unwrap();
+        scan.write_bit_strobe(mac(n), StrobeOutput::Active).unwrap();
     }
     scan.on_time(0);
     assert_eq!(sent(&mut scan), frame(0x408, &[0, 2, 0, 0, 0, 0, 0, 0x40]));
-    assert!(scan.pending_tx().is_none());
+    assert!(
+        scan.pending_tx().is_none(),
+        "only one shared strobe command should be sent"
+    );
     scan.on_frame(&frame(0x3be, &[62])).unwrap();
     scan.on_frame(&frame(0x389, &[9])).unwrap();
     assert_eq!(scan.input(mac(62), IoKind::BitStrobe), Some(&[62][..]));
     assert_eq!(scan.input(mac(9), IoKind::BitStrobe), Some(&[9][..]));
-    scan.write_output(mac(9), IoKind::BitStrobe, &[]).unwrap();
+    scan.set_bit_strobe_idle();
     scan.on_time(100);
     assert_eq!(sent(&mut scan), frame(0x408, &[]));
 }
@@ -82,13 +109,27 @@ fn one_strobe_contains_both_output_bits_and_accepts_each_members_reply() {
 fn multicast_freezes_one_shared_fragmented_output_and_reassembles_per_member() {
     // Vol. 3 Ed. 1.16 §3-12 and §2-9.2.
     let mut scan = IoScanner::<2, 16>::new(mac(1));
-    let mode = IoMode::MulticastPoll { group: mac(9) };
     assert_eq!(
-        scan.attach_established(cfg(62, mode, 12, 12)),
+        scan.attach_established(IoChannelConfig::multicast_poll(
+            mac(62),
+            mac(9),
+            12,
+            12,
+            100,
+            20
+        )),
         Err(IoError::InvalidConfig)
     );
     for n in [9, 62] {
-        scan.attach_established(cfg(n, mode, 12, 12)).unwrap();
+        scan.attach_established(IoChannelConfig::multicast_poll(
+            mac(n),
+            mac(9),
+            12,
+            12,
+            100,
+            20,
+        ))
+        .unwrap();
     }
     scan.write_output(mac(62), IoKind::MulticastPoll, &[1; 12])
         .unwrap();
@@ -96,21 +137,24 @@ fn multicast_freezes_one_shared_fragmented_output_and_reassembles_per_member() {
     let mut cursor = IoFragmenter::new();
     assert_eq!(
         sent(&mut scan),
-        cursor.next_frame(0x449, &[1; 12]).unwrap().unwrap()
+        cursor.next_frame(cid(0x449), &[1; 12]).unwrap().unwrap()
     );
     scan.write_output(mac(9), IoKind::MulticastPoll, &[3; 12])
         .unwrap();
     assert_eq!(
         sent(&mut scan),
-        cursor.next_frame(0x449, &[1; 12]).unwrap().unwrap()
+        cursor.next_frame(cid(0x449), &[1; 12]).unwrap().unwrap()
     );
-    assert!(scan.pending_tx().is_none());
+    assert!(
+        scan.pending_tx().is_none(),
+        "frozen multicast command finished all fragments"
+    );
     let mut a = IoFragmenter::new();
     let mut b = IoFragmenter::new();
     for _ in 0..2 {
-        scan.on_frame(&a.next_frame(0x309, &[4; 12]).unwrap().unwrap())
+        scan.on_frame(&a.next_frame(cid(0x309), &[4; 12]).unwrap().unwrap())
             .unwrap();
-        scan.on_frame(&b.next_frame(0x33e, &[5; 12]).unwrap().unwrap())
+        scan.on_frame(&b.next_frame(cid(0x33e), &[5; 12]).unwrap().unwrap())
             .unwrap();
     }
     assert_eq!(
@@ -125,7 +169,7 @@ fn multicast_freezes_one_shared_fragmented_output_and_reassembles_per_member() {
     assert_eq!(
         sent(&mut scan),
         IoFragmenter::new()
-            .next_frame(0x449, &[3; 12])
+            .next_frame(cid(0x449), &[3; 12])
             .unwrap()
             .unwrap()
     );
@@ -135,13 +179,16 @@ fn multicast_freezes_one_shared_fragmented_output_and_reassembles_per_member() {
 fn cos_honours_inhibit_and_acknowledges_incoming_data_independently() {
     // Vol. 3 Ed. 1.16 §§3-13.2–3-13.6, figure 3-13.7.
     let mut scan = IoScanner::<1, 8>::new(mac(1));
-    let mode = IoMode::ChangeOfState {
-        produce: true,
-        acknowledged: true,
-    };
-    let mut config = cfg(9, mode, 1, 1);
-    config.inhibit_ms = 10;
-    config.ack_retries = 1;
+    let config = IoChannelConfig::change_of_state(
+        mac(9),
+        AckPolicy::Acknowledged { retries: 1 },
+        TriggerDirection::Bidirectional,
+        1,
+        1,
+        100,
+    )
+    .with_inhibit_ms(10)
+    .with_reply_timeout_ms(20);
     scan.attach_established(config).unwrap();
     scan.write_output(mac(9), IoKind::ChangeOfState, &[1])
         .unwrap();
@@ -153,13 +200,16 @@ fn cos_honours_inhibit_and_acknowledges_incoming_data_independently() {
     scan.write_output(mac(9), IoKind::ChangeOfState, &[2])
         .unwrap();
     scan.on_time(9);
-    assert!(scan.pending_tx().is_none());
+    assert!(
+        scan.pending_tx().is_none(),
+        "inhibit window must hold back COS transmission until t=10"
+    );
     scan.on_time(10);
     assert_eq!(sent(&mut scan), frame(0x44d, &[2]));
     scan.write_output(mac(9), IoKind::ChangeOfState, &[3])
         .unwrap();
     scan.on_time(30);
-    assert_eq!(scan.pending_tx(), Some(&frame(0x44d, &[2])));
+    assert_eq!(scan.pending_frame(), Some(&frame(0x44d, &[2])));
     scan.on_frame(&frame(0x3c9, &[])).unwrap(); // late ACK while retry is owned
     assert_eq!(sent(&mut scan), frame(0x44d, &[2]));
     scan.on_time(40);
@@ -171,21 +221,30 @@ fn cos_honours_inhibit_and_acknowledges_incoming_data_independently() {
 fn cyclic_suppressed_ack_has_periodic_output_and_input_watchdog() {
     // Vol. 3 Ed. 1.16 §§3-8, 3-13 (acknowledgement suppression).
     let mut scan = IoScanner::<2, 8>::new(mac(1));
-    let mode = IoMode::Cyclic {
-        produce: true,
-        acknowledged: false,
-    };
-    let mut c = cfg(2, mode, 2, 2);
-    c.input_watchdog_ms = 110;
-    scan.attach_established(c).unwrap();
+    let config = IoChannelConfig::cyclic(
+        mac(2),
+        AckPolicy::Unacknowledged,
+        TriggerDirection::Bidirectional,
+        2,
+        2,
+        100,
+    )
+    .with_input_watchdog_ms(110);
+    scan.attach_established(config).unwrap();
     scan.write_output(mac(2), IoKind::Cyclic, &[1, 2]).unwrap();
     scan.on_time(0);
     assert_eq!(sent(&mut scan), frame(0x415, &[1, 2]));
     scan.on_frame(&frame(0x342, &[4, 5])).unwrap();
-    assert!(scan.pending_tx().is_none());
+    assert!(
+        scan.pending_tx().is_none(),
+        "unacknowledged cyclic input must not queue an ACK"
+    );
     scan.write_output(mac(2), IoKind::Cyclic, &[8, 9]).unwrap();
     scan.on_time(99);
-    assert!(scan.pending_tx().is_none());
+    assert!(
+        scan.pending_tx().is_none(),
+        "cyclic output waits for interval_ms=100"
+    );
     scan.on_time(100);
     assert_eq!(sent(&mut scan), frame(0x415, &[8, 9]));
     scan.on_time(110);
@@ -199,26 +258,30 @@ fn cyclic_suppressed_ack_has_periodic_output_and_input_watchdog() {
 fn input_only_cos_can_share_a_peer_with_poll_but_cannot_duplicate_the_output_port() {
     // Vol. 3 Ed. 1.16 figs. 3-13.1–3-13.2. Poll owns connection 2.
     let mut scan = IoScanner::<3, 8>::new(mac(1));
-    scan.attach_established(cfg(9, IoMode::Poll, 1, 1)).unwrap();
+    scan.attach_established(IoChannelConfig::poll(mac(9), 1, 1, 100, 20))
+        .unwrap();
     assert_eq!(
-        scan.attach_established(cfg(
-            9,
-            IoMode::ChangeOfState {
-                acknowledged: false,
-                produce: true
-            },
+        scan.attach_established(IoChannelConfig::change_of_state(
+            mac(9),
+            AckPolicy::Unacknowledged,
+            TriggerDirection::Bidirectional,
             1,
-            1
+            1,
+            100,
         )),
         Err(IoError::Conflict)
     );
-    let cos = IoMode::ChangeOfState {
-        acknowledged: true,
-        produce: false,
-    };
-    scan.attach_established(cfg(9, cos, 2, 0)).unwrap();
+    scan.attach_established(IoChannelConfig::change_of_state(
+        mac(9),
+        AckPolicy::Acknowledged { retries: 0 },
+        TriggerDirection::InputOnly,
+        2,
+        0,
+        100,
+    ))
+    .unwrap();
     scan.on_time(0);
-    sent(&mut scan);
+    let _ = sent(&mut scan);
     scan.on_frame(&frame(0x349, &[8, 1])).unwrap();
     assert_eq!(sent(&mut scan), frame(0x44a, &[]));
     scan.on_frame(&frame(0x3c9, &[10])).unwrap();
@@ -230,22 +293,34 @@ fn input_only_cos_can_share_a_peer_with_poll_but_cannot_duplicate_the_output_por
 fn optional_ack_paths_have_independent_fragment_buffers() {
     // Vol. 3 Ed. 1.16 §§2-9.2 and 3-13.3/.5: either ACK may carry data.
     let mut scan = IoScanner::<1, 16, 16>::new(mac(1));
-    let mode = IoMode::Cyclic {
-        produce: true,
-        acknowledged: true,
-    };
-    scan.attach_established(cfg(2, mode, 10, 1)).unwrap();
-    scan.configure_ack_sizes(mac(2), IoKind::Cyclic, 12, 10)
-        .unwrap();
+    let config = IoChannelConfig::cyclic(
+        mac(2),
+        AckPolicy::Acknowledged { retries: 0 },
+        TriggerDirection::Bidirectional,
+        10,
+        1,
+        100,
+    )
+    .with_reply_timeout_ms(20);
+    scan.attach_established(config).unwrap();
+    scan.configure_ack_sizes(
+        mac(2),
+        IoKind::Cyclic,
+        AckSizes {
+            produced: 12,
+            consumed: 10,
+        },
+    )
+    .unwrap();
     scan.write_ack(mac(2), IoKind::Cyclic, &[3; 12]).unwrap();
     scan.on_time(0);
-    sent(&mut scan);
+    let _ = sent(&mut scan);
     let mut input = IoFragmenter::new();
     let mut ack = IoFragmenter::new();
     for _ in 0..2 {
-        scan.on_frame(&input.next_frame(0x342, &[1; 10]).unwrap().unwrap())
+        scan.on_frame(&input.next_frame(cid(0x342), &[1; 10]).unwrap().unwrap())
             .unwrap();
-        scan.on_frame(&ack.next_frame(0x3c2, &[2; 10]).unwrap().unwrap())
+        scan.on_frame(&ack.next_frame(cid(0x3c2), &[2; 10]).unwrap().unwrap())
             .unwrap();
     }
     assert_eq!(scan.input(mac(2), IoKind::Cyclic), Some(&[1; 10][..]));
@@ -254,7 +329,7 @@ fn optional_ack_paths_have_independent_fragment_buffers() {
     for _ in 0..2 {
         assert_eq!(
             sent(&mut scan),
-            ack_out.next_frame(0x412, &[3; 12]).unwrap().unwrap()
+            ack_out.next_frame(cid(0x412), &[3; 12]).unwrap().unwrap()
         );
     }
 }
@@ -263,67 +338,173 @@ fn optional_ack_paths_have_independent_fragment_buffers() {
 fn suspending_a_peer_preserves_driver_ownership_but_skips_unsent_fragments() {
     let mut scan = IoScanner::<2, 16>::new(mac(1));
     for n in [9, 62] {
-        scan.attach_established(cfg(n, IoMode::Poll, 1, 12))
+        scan.attach_established(IoChannelConfig::poll(mac(n), 1, 12, 100, 20))
             .unwrap();
         scan.write_output(mac(n), IoKind::Poll, &[n; 12]).unwrap();
     }
     scan.on_time(0);
-    let first = *scan.pending_tx().unwrap();
+    let pending = scan.pending_tx().unwrap();
+    let (token, first) = (pending.token, *pending.frame);
     scan.suspend_remote(mac(9));
     assert_eq!(scan.detach(mac(9), IoKind::Poll), Err(IoError::Busy));
-    scan.tx_result(TxOutcome::Retry);
+    assert_eq!(
+        scan.complete_tx(token, TxOutcome::Retry),
+        TxCompletion::Applied
+    );
     assert_eq!(sent(&mut scan), first);
-    assert_eq!(scan.pending_tx().unwrap().id(), 0x5f5);
+    assert_eq!(scan.pending_frame().unwrap().id().raw(), 0x5f5);
     assert_eq!(scan.status(mac(9), IoKind::Poll), Some(IoStatus::Suspended));
     scan.resume_established(mac(9), IoKind::Poll).unwrap();
 }
 
-#[test]
-fn exchanges_all_five_predefined_modes_with_a_real_device() {
-    // Vol. 3 Ed. 1.16 §§3-5, 3-7–3-13. Bring up the peer, allocate, write
-    // multicast CID and EPR, then use two independent public Node implementations.
-    use devicenet_core::{CipError, ObjectDictionary, Request};
-    use devicenet_device::{
-        Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig,
-        PredefinedConnection as Conn,
-    };
-    #[derive(Default)]
-    struct App {
-        writes: usize,
-        last: [u8; 12],
-    }
-    impl ObjectDictionary for App {
-        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
-            match (
-                req.path.class,
-                req.path.instance,
-                req.path.attribute,
-                req.service,
-            ) {
-                (4, 8, Some(3), 0x0e) => {
-                    out.fill(0xa5);
-                    Ok(out.len())
-                }
-                (4, 9, Some(3), 0x10) => {
-                    self.last[..req.data.len()].copy_from_slice(req.data);
-                    self.writes += 1;
-                    Ok(0)
-                }
-                _ => Err(CipError::PathDestinationUnknown),
+#[derive(Default)]
+struct PredefinedApp {
+    writes: usize,
+    last: [u8; 12],
+}
+
+impl ObjectDictionary for PredefinedApp {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+        match (
+            req.path.class,
+            req.path.instance,
+            req.path.attribute,
+            req.service,
+        ) {
+            (4, 8, Some(3), 0x0e) => {
+                out.fill(0xa5);
+                Ok(out.len())
             }
+            (4, 9, Some(3), 0x10) => {
+                let dst = self
+                    .last
+                    .get_mut(..req.data.len())
+                    .ok_or(CipError::TooMuchData)?;
+                dst.copy_from_slice(req.data);
+                self.writes += 1;
+                Ok(0)
+            }
+            _ => Err(CipError::PathDestinationUnknown.into()),
         }
     }
-    fn configure(peer: &mut impl Node, id: u16, bytes: &[u8]) {
-        peer.on_frame(&frame(id, bytes)).unwrap();
-        let response = sent(peer);
-        assert_eq!(response.id(), 0x44b);
-        assert_eq!(
-            response.data()[1],
-            bytes[1] | 0x80,
-            "{:02x?}",
-            response.data()
-        );
+}
+
+fn configure_predefined_step(peer: &mut impl Node, id: u16, bytes: &[u8]) {
+    peer.on_frame(&frame(id, bytes))
+        .expect("peer accepts frame");
+    let response = sent(peer);
+    assert_eq!(
+        response.id().raw(),
+        0x44b,
+        "expected Group 2 explicit reply"
+    );
+    assert_eq!(
+        response.data().get(1).copied(),
+        bytes.get(1).map(|&svc| svc | 0x80),
+        "{:02x?}",
+        response.data()
+    );
+}
+
+fn exercise_predefined_mode(mode: IoMode, kind: devicenet_device::PredefinedConnection, size: u16) {
+    use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
+
+    let mut peer = Device::<_, NoStorage, 64, 16>::new(
+        DeviceConfig::new(
+            mac(9),
+            Identity {
+                vendor_id: 1,
+                device_type: 1,
+                product_code: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 1,
+            },
+        )
+        .with_mode(DeviceMode::Group2Only),
+        PredefinedApp::default(),
+    );
+    for time in [1_000, 2_000] {
+        let _ = sent(&mut peer);
+        peer.on_time(time);
     }
+    peer.configure_predefined(
+        kind,
+        IoMapping::new(
+            AssemblyEndpoint::new(8, size),
+            AssemblyEndpoint::new(9, size),
+        ),
+    )
+    .expect("predefined config valid");
+    configure_predefined_step(
+        &mut peer,
+        0x44e,
+        &[1, 0x4b, 3, 1, 1 | mode.allocation_choice().bits(), 1],
+    );
+    if let Some(consumed_id) = mode.multicast_consumed_id() {
+        let [lo, hi] = consumed_id.raw().to_le_bytes();
+        configure_predefined_step(&mut peer, 0x44c, &[1, 0x10, 5, 5, 5, lo, hi]);
+    }
+    for &instance in mode.connection_instances() {
+        configure_predefined_step(&mut peer, 0x44c, &[1, 0x10, 5, instance, 9, 100, 0]);
+    }
+    let mut scan = IoScanner::<1, 16>::new(mac(1));
+    scan.on_time(2_000);
+    let produced = if mode == IoMode::BitStrobe { 8 } else { size };
+    scan.attach_established(cfg(9, mode, size, produced))
+        .expect("channel attaches");
+    let ones = [1u8; 12];
+    let expected_in = [0xa5u8; 12];
+    let expected_out = ones.get(..usize::from(size)).expect("size <= 12");
+    if mode == IoMode::BitStrobe {
+        scan.write_bit_strobe(mac(9), StrobeOutput::Active)
+            .expect("strobe bit stages");
+    } else {
+        scan.write_output(mac(9), mode.kind(), expected_out)
+            .expect("output stages");
+    }
+    scan.on_time(2_000);
+
+    let mut observed_ack = false;
+    for _ in 0..16 {
+        if peer.pending_tx().is_some() {
+            let f = sent(&mut peer);
+            scan.on_frame(&f).expect("scanner accepts peer frame");
+        } else if scan.pending_tx().is_some() {
+            let f = sent(&mut scan);
+            observed_ack |= f.id().raw() == 0x44a && f.data().is_empty();
+            peer.on_frame(&f).expect("peer accepts scanner frame");
+        } else {
+            break;
+        }
+    }
+    assert!(
+        peer.pending_tx().is_none() && scan.pending_tx().is_none(),
+        "both peer and scanner must settle after I/O exchange"
+    );
+    assert_eq!(
+        scan.input(mac(9), mode.kind()),
+        expected_in.get(..usize::from(size)),
+        "{mode:?}"
+    );
+    assert_eq!(peer.dictionary().writes, 1, "{mode:?}");
+    assert_eq!(
+        peer.dictionary().last.get(..usize::from(size)),
+        Some(expected_out),
+        "{mode:?} output image mismatch"
+    );
+    assert_eq!(
+        observed_ack,
+        mode.is_acknowledged(),
+        "{mode:?} ACK observation mismatch"
+    );
+}
+
+#[test]
+fn exchanges_all_five_predefined_modes_with_a_real_device() {
+    // Vol. 3 Ed. 1.16 §§3-5, 3-7–3-13.
+    use devicenet_device::PredefinedConnection as Conn;
+
     for (mode, kind, size) in [
         (IoMode::Poll, Conn::Poll, 12),
         (IoMode::BitStrobe, Conn::BitStrobe, 1),
@@ -334,189 +515,108 @@ fn exchanges_all_five_predefined_modes_with_a_real_device() {
         ),
         (
             IoMode::ChangeOfState {
-                produce: true,
-                acknowledged: true,
+                ack: AckPolicy::Acknowledged { retries: 0 },
+                direction: TriggerDirection::Bidirectional,
             },
             Conn::ChangeOfState,
             12,
         ),
         (
             IoMode::Cyclic {
-                produce: true,
-                acknowledged: false,
+                ack: AckPolicy::Unacknowledged,
+                direction: TriggerDirection::Bidirectional,
             },
             Conn::Cyclic,
             12,
         ),
     ] {
-        let mut peer = Device::<_, NoStorage, 64, 16>::new(
-            DeviceConfig::new(
-                mac(9),
-                Identity {
-                    vendor_id: 1,
-                    device_type: 1,
-                    product_code: 1,
-                    major_revision: 1,
-                    minor_revision: 0,
-                    serial_number: 1,
-                },
-            )
-            .with_mode(DeviceMode::Group2Only),
-            App::default(),
-        );
-        for time in [1000, 2000] {
-            sent(&mut peer);
-            peer.on_time(time);
-        }
-        peer.configure_predefined(
-            kind,
-            PollConfig {
-                input_instance: 8,
-                output_instance: 9,
-                input_size: size,
-                output_size: size,
-            },
-        )
-        .unwrap();
-        configure(
-            &mut peer,
-            0x44e,
-            &[1, 0x4b, 3, 1, 1 | mode.allocation_bits(), 1],
-        );
-        if let Some(cid) = mode.multicast_consumed_id() {
-            let [lo, hi] = cid.to_le_bytes();
-            configure(&mut peer, 0x44c, &[1, 0x10, 5, 5, 5, lo, hi]);
-        }
-        for &instance in mode.connection_instances() {
-            configure(&mut peer, 0x44c, &[1, 0x10, 5, instance, 9, 100, 0]);
-        }
-        let mut scan = IoScanner::<1, 16>::new(mac(1));
-        scan.on_time(2000);
-        let produced = if mode == IoMode::BitStrobe {
-            8
-        } else {
-            u16::from(size)
-        };
-        scan.attach_established(cfg(9, mode, u16::from(size), produced))
-            .unwrap();
-        scan.write_output(mac(9), mode.kind(), &[1; 12][..usize::from(size)])
-            .unwrap();
-        scan.on_time(2000);
+        exercise_predefined_mode(mode, kind, size);
+    }
+}
 
-        let mut observed_ack = false;
-        // An I/O from the device may already be pending when instance 4 starts.
-        for _ in 0..16 {
-            if peer.pending_tx().is_some() {
-                let f = sent(&mut peer);
-                scan.on_frame(&f).unwrap();
-            } else if scan.pending_tx().is_some() {
-                let f = sent(&mut scan);
-                observed_ack |= f.id() == 0x44a && f.data().is_empty();
-                peer.on_frame(&f).unwrap();
-            } else {
-                break;
-            }
+struct BigPollApp {
+    last_out: [u8; 255],
+    out_len: usize,
+}
+
+impl BigPollApp {
+    const fn new() -> Self {
+        Self {
+            last_out: [0u8; 255],
+            out_len: 0,
         }
-        assert!(peer.pending_tx().is_none() && scan.pending_tx().is_none());
-        assert_eq!(
-            scan.input(mac(9), mode.kind()),
-            Some(&[0xa5; 12][..usize::from(size)]),
-            "{mode:?}"
-        );
-        assert_eq!(peer.dictionary().writes, 1, "{mode:?}");
-        assert_eq!(
-            &peer.dictionary().last[..usize::from(size)],
-            &[1; 12][..usize::from(size)]
-        );
-        assert_eq!(
-            observed_ack,
-            mode == IoMode::ChangeOfState {
-                produce: true,
-                acknowledged: true
+    }
+}
+
+impl ObjectDictionary for BigPollApp {
+    fn resolve_io_assembly_size(
+        &self,
+        _instance: u16,
+        _direction: IoDirection,
+    ) -> Result<usize, CipError> {
+        Ok(255)
+    }
+
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+        match (
+            req.path.class,
+            req.path.instance,
+            req.path.attribute,
+            req.service,
+        ) {
+            (4, 100, Some(3), 0x0e) => {
+                let dst = out.get_mut(..255).ok_or(CipError::ReplyDataTooLarge)?;
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = u8::try_from(i).expect("index < 255") ^ 0x5A;
+                }
+                Ok(255)
             }
-        );
+            (4, 101, Some(3), 0x10) => {
+                let dst = self
+                    .last_out
+                    .get_mut(..req.data.len())
+                    .ok_or(CipError::TooMuchData)?;
+                self.out_len = req.data.len();
+                dst.copy_from_slice(req.data);
+                Ok(0)
+            }
+            _ => Err(CipError::PathDestinationUnknown.into()),
+        }
+    }
+}
+
+fn pump_big_poll(
+    host: &mut devicenet_host::Group2Client<64, 255>,
+    peer: &mut devicenet_device::Device<BigPollApp, devicenet_device::NoStorage, 64, 255>,
+    now_ms: u64,
+) {
+    host.on_time(now_ms);
+    peer.on_time(now_ms);
+    for _ in 0..16 {
+        let mut moved = false;
+        if host.pending_tx().is_some() {
+            let f = sent(host);
+            peer.on_frame(&f).expect("peer accepts host frame");
+            moved = true;
+        }
+        if peer.pending_tx().is_some() {
+            let f = sent(peer);
+            host.on_frame(&f).expect("host accepts peer frame");
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
     }
 }
 
 #[test]
 fn poll_exchanges_255_byte_fragmented_payload_with_group2_client() {
-    use devicenet_core::{CipError, IoDirection, ObjectDictionary, Request};
     use devicenet_device::{
-        BaudRate, Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig,
+        BaudRate, Device, DeviceConfig, DeviceMode, Identity, NoStorage,
         PredefinedConnection as Conn,
     };
-    use devicenet_host::{Group2Client, Group2State};
-
-    struct BigPollApp {
-        last_out: [u8; 255],
-        out_len: usize,
-    }
-
-    impl BigPollApp {
-        const fn new() -> Self {
-            Self {
-                last_out: [0u8; 255],
-                out_len: 0,
-            }
-        }
-    }
-
-    impl ObjectDictionary for BigPollApp {
-        fn resolve_io_assembly_size(
-            &self,
-            _instance: u16,
-            _direction: IoDirection,
-        ) -> Result<usize, CipError> {
-            Ok(255)
-        }
-
-        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
-            match (
-                req.path.class,
-                req.path.instance,
-                req.path.attribute,
-                req.service,
-            ) {
-                (4, 100, Some(3), 0x0e) => {
-                    for (i, b) in out[..255].iter_mut().enumerate() {
-                        *b = (i as u8) ^ 0x5A;
-                    }
-                    Ok(255)
-                }
-                (4, 101, Some(3), 0x10) => {
-                    self.out_len = req.data.len();
-                    self.last_out[..req.data.len()].copy_from_slice(req.data);
-                    Ok(0)
-                }
-                _ => Err(CipError::PathDestinationUnknown),
-            }
-        }
-    }
-
-    fn pump(
-        host: &mut Group2Client<64, 255>,
-        peer: &mut Device<BigPollApp, NoStorage, 64, 255>,
-        now_ms: u64,
-    ) {
-        host.on_time(now_ms);
-        peer.on_time(now_ms);
-        for _ in 0..16 {
-            let mut moved = false;
-            if host.pending_tx().is_some() {
-                let f = sent(host);
-                peer.on_frame(&f).unwrap();
-                moved = true;
-            }
-            if peer.pending_tx().is_some() {
-                let f = sent(peer);
-                host.on_frame(&f).unwrap();
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-        }
-    }
+    use devicenet_host::{Group2Client, Group2Outcome, Group2State, PollSizes};
 
     let mut peer = Device::<_, NoStorage, 64, 255>::new(
         DeviceConfig::new(
@@ -535,44 +635,55 @@ fn poll_exchanges_255_byte_fragmented_payload_with_group2_client() {
         BigPollApp::new(),
     );
 
-    for time in [1000, 2000] {
-        sent(&mut peer);
+    for time in [1_000, 2_000] {
+        let _ = sent(&mut peer);
         peer.on_time(time);
     }
     peer.configure_predefined(
         Conn::Poll,
-        PollConfig {
-            input_instance: 100,
-            output_instance: 101,
-            input_size: 255,
-            output_size: 255,
-        },
+        IoMapping::new(
+            AssemblyEndpoint::new(100, 255),
+            AssemblyEndpoint::new(101, 255),
+        ),
     )
     .unwrap();
 
     let mut host = Group2Client::<64, 255>::allocate_prequalified(mac(1), mac(9)).unwrap();
     let mut rsp_buf = [0u8; 255];
-    pump(&mut host, &mut peer, 2001);
-    assert!(host.take_result(&mut rsp_buf).unwrap().is_some());
+    pump_big_poll(&mut host, &mut peer, 2_001);
+    assert!(
+        matches!(
+            host.take_result(&mut rsp_buf),
+            Ok(Some(Group2Outcome::Allocated { .. }))
+        ),
+        "allocation must succeed"
+    );
     assert_eq!(host.state(), Group2State::ConfiguringPoll);
 
-    host.set_poll_sizes(255, 255).unwrap();
+    host.set_poll_sizes(PollSizes {
+        input: 255,
+        output: 255,
+    })
+    .unwrap();
     host.configure_poll(100).unwrap();
-    pump(&mut host, &mut peer, 2002);
-    assert!(host.take_result(&mut rsp_buf).unwrap().is_some());
+    pump_big_poll(&mut host, &mut peer, 2_002);
+    assert!(
+        host.take_result(&mut rsp_buf).unwrap().is_some(),
+        "Poll EPR configuration must succeed"
+    );
     assert_eq!(host.state(), Group2State::Ready);
 
     let mut payload = [0u8; 255];
     for (i, b) in payload.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        *b = u8::try_from(i).unwrap().wrapping_mul(3).wrapping_add(1);
     }
     host.poll(&payload).unwrap();
 
     let mut rx_len = None;
     for step in 0..80 {
-        pump(&mut host, &mut peer, 2010 + step);
-        if let Some(rsp) = host.take_result(&mut rsp_buf).unwrap() {
-            rx_len = Some(rsp.len);
+        pump_big_poll(&mut host, &mut peer, 2_010 + step);
+        if let Some(Group2Outcome::Poll { len }) = host.take_result(&mut rsp_buf).unwrap() {
+            rx_len = Some(len);
             break;
         }
     }
@@ -581,6 +692,6 @@ fn poll_exchanges_255_byte_fragmented_payload_with_group2_client() {
     assert_eq!(peer.dictionary().out_len, 255);
     assert_eq!(peer.dictionary().last_out, payload);
     for (i, &b) in rsp_buf.iter().enumerate() {
-        assert_eq!(b, (i as u8) ^ 0x5A);
+        assert_eq!(b, u8::try_from(i).unwrap() ^ 0x5A);
     }
 }

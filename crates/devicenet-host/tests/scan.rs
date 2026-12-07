@@ -1,12 +1,14 @@
-use devicenet_core::{CanFrame, MacId, Node, TxOutcome};
+//! Integration tests for [`HostPing`] serialized UCMM Node Ping scanning.
+
+use devicenet_core::{CanFrame, MacId, Node, TxCompletion, TxOutcome};
 use devicenet_host::{HostPing, LinkState, ScanError, ScanState};
 
 fn mac(id: u8) -> MacId {
-    MacId::new(id).unwrap()
+    MacId::new(id).expect("valid test MAC ID")
 }
 
 fn reply(id: u16, data: &[u8]) -> CanFrame {
-    CanFrame::new(id, data).unwrap()
+    CanFrame::from_raw(id, data).expect("valid test CAN frame")
 }
 
 #[test]
@@ -18,7 +20,10 @@ fn fixed_list_and_link_admission() {
     host.add(mac(3)).unwrap();
     assert_eq!(host.add(mac(4)), Err(ScanError::Full));
     assert_eq!(host.remove(mac(4)), Err(ScanError::Unknown));
-    assert!(host.pending_tx().is_none());
+    assert!(
+        host.pending_tx().is_none(),
+        "offline scanner must not queue frames"
+    );
 
     host.set_link_state(LinkState::Online);
     assert_eq!(host.remove(mac(2)), Err(ScanError::ProbeInProgress));
@@ -26,8 +31,14 @@ fn fixed_list_and_link_admission() {
     host.remove(mac(3)).unwrap();
     host.add(mac(4)).unwrap();
     host.set_link_state(LinkState::Offline);
-    assert!(host.pending_tx().is_none());
-    assert!(host.next_deadline().is_none());
+    assert!(
+        host.pending_tx().is_none(),
+        "going offline must withdraw pending TX"
+    );
+    assert!(
+        host.next_deadline().is_none(),
+        "going offline must clear deadlines"
+    );
     assert_eq!(host.status(mac(2)), Some(ScanState::Queued));
     host.remove(mac(2)).unwrap();
     host.set_link_state(LinkState::Online);
@@ -37,19 +48,23 @@ fn fixed_list_and_link_admission() {
 
 #[test]
 fn matches_only_the_targeted_ucmm_node_ping_response() {
-    // Vol. 3 Ed. 1.16 §2-7.1.1, table 2-7.5 (ping), §2-7.3.4.
+    // Vol. 3 Ed. 1.16 §2-7.1.1, Table 2-7.5 (ping), §2-7.3.4.
     let mut host = HostPing::<2>::new(mac(1));
     host.set_link_state(LinkState::Online);
     host.add(mac(2)).unwrap();
     host.add(mac(3)).unwrap();
-    let frame = host.pending_tx().unwrap();
-    assert_eq!(frame.id(), 0x781);
+    let pending = host.pending_tx().unwrap();
+    let (token, frame) = (pending.token, *pending.frame);
+    assert_eq!(frame.id().raw(), 0x781);
     assert_eq!(frame.data(), [0x02, 0x4b, 0, 0xf0]);
 
     let correct = reply(0x742, &[1, 0x94, 0x20, 1]);
     host.on_frame(&correct).unwrap();
     assert_eq!(host.status(mac(2)), Some(ScanState::Sending));
-    host.tx_result(TxOutcome::Sent);
+    assert_eq!(
+        host.complete_tx(token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
     for wrong in [
         reply(0x743, correct.data()),
         reply(0x742, &[2, 0x94, 0x20, 1]),
@@ -71,24 +86,41 @@ fn timeout_begins_at_confirmed_transmission_and_finishes_after_retry() {
     let mut host = HostPing::<1>::new(mac(63));
     host.add(mac(0)).unwrap();
     host.set_link_state(LinkState::Online);
-    let first = *host.pending_tx().unwrap();
-    host.tx_result(TxOutcome::Retry);
+    let pending = host.pending_tx().unwrap();
+    let (token, first) = (pending.token, *pending.frame);
+    assert_eq!(
+        host.complete_tx(token, TxOutcome::Retry),
+        TxCompletion::Applied
+    );
     host.on_time(10_000);
-    assert_eq!(host.pending_tx(), Some(&first));
+    assert_eq!(host.pending_frame(), Some(&first));
     assert_eq!(host.next_deadline(), None);
-    host.tx_result(TxOutcome::Sent);
+    assert_eq!(
+        host.complete_tx(token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
     assert_eq!(host.next_deadline(), Some(11_000));
     host.on_time(10_999);
-    assert!(host.pending_tx().is_none());
+    assert!(
+        host.pending_tx().is_none(),
+        "no retry should be queued before timeout"
+    );
     host.on_time(11_000);
-    assert_eq!(host.pending_tx(), Some(&first));
-    host.tx_result(TxOutcome::Sent);
+    assert_eq!(host.pending_frame(), Some(&first));
+    let retry_token = host.pending_tx().unwrap().token;
+    assert_eq!(
+        host.complete_tx(retry_token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
     host.on_time(12_000);
     assert_eq!(host.status(mac(0)), Some(ScanState::NoResponse));
-    assert!(host.next_deadline().is_none());
+    assert!(
+        host.next_deadline().is_none(),
+        "completed probe should have no remaining deadline"
+    );
 
     host.rescan(mac(0)).unwrap();
-    assert_eq!(host.pending_tx().unwrap().data(), [0x40, 0x4b, 0, 0xf0]);
+    assert_eq!(host.pending_frame().unwrap().data(), [0x40, 0x4b, 0, 0xf0]);
     host.tx_result(TxOutcome::Sent);
     host.on_frame(&reply(0x740, &[63, 0x94, 0x20, 1])).unwrap();
     assert_eq!(host.status(mac(0)), Some(ScanState::Waiting));
@@ -106,8 +138,12 @@ fn late_response_does_not_replace_a_retry_in_the_driver_mailbox() {
     host.tx_result(TxOutcome::Sent);
     host.on_time(1_000);
     host.on_frame(&reply(0x742, &[1, 0x94, 0x20, 1])).unwrap();
-    assert_eq!(host.pending_tx().unwrap().data(), [2, 0x4b, 0, 0xf0]);
-    host.tx_result(TxOutcome::Retry);
+    assert_eq!(host.pending_frame().unwrap().data(), [2, 0x4b, 0, 0xf0]);
+    let retry_token = host.pending_tx().unwrap().token;
+    assert_eq!(
+        host.complete_tx(retry_token, TxOutcome::Retry),
+        TxCompletion::Applied
+    );
     assert_eq!(host.status(mac(2)), Some(ScanState::UcmmResponded));
-    assert_eq!(host.pending_tx().unwrap().data(), [3, 0x4b, 0, 0xf0]);
+    assert_eq!(host.pending_frame().unwrap().data(), [3, 0x4b, 0, 0xf0]);
 }

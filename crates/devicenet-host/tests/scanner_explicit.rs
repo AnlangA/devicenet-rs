@@ -1,4 +1,8 @@
-use devicenet_core::{CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome};
+//! Long fragmented explicit messaging integration tests for [`Scanner`].
+
+use devicenet_core::{
+    CipError, ExplicitError, MacId, Node, ObjectDictionary, Request, TxCompletion, TxOutcome,
+};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
 use devicenet_host::LinkState;
 use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner, ScannerError};
@@ -7,10 +11,11 @@ use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner, ScannerError};
 struct Echo {
     calls: usize,
 }
+
 impl ObjectDictionary for Echo {
-    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         if req.service != 0x42 || req.path.class != 0x64 {
-            return Err(CipError::ServiceNotSupported);
+            return Err(CipError::ServiceNotSupported.into());
         }
         self.calls += 1;
         out.get_mut(..req.data.len())
@@ -44,16 +49,16 @@ fn scanner_reassembles_long_responses_and_fragmented_requests_over_both_transpor
             Echo::default(),
         );
         let mut scanner = Scanner::<1, 0, 512, 1>::new(MacId::new(1).unwrap());
-        for t in [1000, 2000] {
+        for t in [1_000, 2_000] {
             device.tx_result(TxOutcome::Sent);
             device.on_time(t);
         }
         scanner.add(remote, PeerConfig::default()).unwrap();
-        scanner.on_time(2000);
-        scanner.set_link_state(LinkState::Online);
-        let mut now = 2000;
+        scanner.on_time(2_000);
+        scanner.set_link_state(LinkState::Online).unwrap();
+        let mut now = 2_000;
         for _ in 0..80 {
-            pump(&mut scanner, &mut device);
+            let _ = pump(&mut scanner, &mut device);
             if scanner.status(remote) == Some(status) {
                 break;
             }
@@ -62,23 +67,18 @@ fn scanner_reassembles_long_responses_and_fragmented_requests_over_both_transpor
             device.on_time(now);
         }
         assert_eq!(scanner.status(remote), Some(status));
-        let data = core::array::from_fn::<_, 400, _>(|i| ((i * 13) % 251) as u8);
-        let req = Request {
-            service: 0x42,
-            path: ObjectPath {
-                class: 0x64,
-                instance: 1,
-                attribute: None,
-            },
-            data: &data,
-        };
+        let data = core::array::from_fn::<_, 400, _>(|i| u8::try_from((i * 13) % 251).unwrap());
+        let req = Request::service(0x42, 0x64, 1, &data);
         scanner.explicit(remote, req).unwrap();
         let count = pump(&mut scanner, &mut device);
-        assert!(count > 240);
+        assert!(
+            count > 240,
+            "400-byte round trip must cross the 64-fragment counter wrap"
+        );
         assert_eq!(device.dictionary_mut().calls, 1);
         assert_eq!(
             scanner.take_response(remote, &mut [0; 8]),
-            Err(ScannerError::TooSmall)
+            Err(ScannerError::BufferTooSmall { required: 400 })
         );
         let mut result = [0; 400];
         assert_eq!(scanner.take_response(remote, &mut result), Ok(Some(400)));
@@ -90,15 +90,25 @@ fn pump(left: &mut impl Node, right: &mut impl Node) -> usize {
     let mut count = 0;
     for _ in 0..1024 {
         let mut progress = false;
-        if let Some(f) = left.pending_tx().copied() {
-            left.tx_result(TxOutcome::Sent);
-            right.on_frame(&f).unwrap();
+        if let Some(pending) = left.pending_tx() {
+            let (token, f) = (pending.token, *pending.frame);
+            assert_eq!(
+                left.complete_tx(token, TxOutcome::Sent),
+                TxCompletion::Applied,
+                "left TX token must apply"
+            );
+            right.on_frame(&f).expect("right accepts frame");
             progress = true;
             count += 1;
         }
-        if let Some(f) = right.pending_tx().copied() {
-            right.tx_result(TxOutcome::Sent);
-            left.on_frame(&f).unwrap();
+        if let Some(pending) = right.pending_tx() {
+            let (token, f) = (pending.token, *pending.frame);
+            assert_eq!(
+                right.complete_tx(token, TxOutcome::Sent),
+                TxCompletion::Applied,
+                "right TX token must apply"
+            );
+            left.on_frame(&f).expect("left accepts frame");
             progress = true;
             count += 1;
         }

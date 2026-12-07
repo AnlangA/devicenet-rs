@@ -1,218 +1,51 @@
-//! Scheduler for established predefined DeviceNet I/O connections (Vol. 3 Ed. 1.16 §§3-7–3-13).
-//!
-//! Call [`Node::on_time`] after staging configuration or outputs on [`IoScanner`];
-//! [`Node::next_deadline`] reports when a command, acknowledgement, or watchdog is due.
+//! Fixed-capacity predefined `DeviceNet` I/O scheduler (Vol. 3 Ed. 1.16 §§3-7–3-13).
 
-mod config;
-use config::group2;
-pub use config::{IoChannelConfig, IoError, IoFault, IoKind, IoMode, IoStatus};
+use super::channel::{Channel, ChannelFlags, Image};
+use super::config::{AckSizes, IoChannelConfig, IoError, IoKind, IoMode, IoStatus, StrobeOutput};
 use core::fmt;
+use devicenet_core::protocol::{
+    IdentityExtStatus,
+    can_id::{self, Group1Message, Group2Message},
+};
 use devicenet_core::{
-    CanFrame, IoFragmenter, IoReassembly, MacId, Node, ReceiveBusy, TxOutcome,
-    protocol::{can_id, identity_status},
+    CanFrame, CanId, IoFragmenter, MacId, Node, PendingTx, ReceiveBusy, TxCompletion, TxOutcome,
+    TxToken,
 };
 
-#[derive(Clone, Copy)]
-struct Image<const B: usize> {
-    bytes: [u8; B],
-    len: u16,
-}
+const ZERO_CAN_ID: CanId = CanId::new(0).expect("CAN ID 0 is valid");
 
-impl<const B: usize> Image<B> {
-    const EMPTY: Self = Self {
-        bytes: [0; B],
-        len: 0,
-    };
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-    fn store(&mut self, data: &[u8]) {
-        self.bytes[..data.len()].copy_from_slice(data);
-        self.len = u16::try_from(data.len()).expect("I/O image length fits u16 capacity");
-    }
-}
-
-struct Receiver<const B: usize> {
-    image: Image<B>,
-    partial: [u8; B],
-    rx: IoReassembly,
-    received: bool,
-}
-
-impl<const B: usize> Receiver<B> {
-    fn new() -> Self {
-        Self {
-            image: Image::EMPTY,
-            partial: [0; B],
-            rx: IoReassembly::default(),
-            received: false,
-        }
-    }
-    fn accept(&mut self, size: u16, frame: &CanFrame) -> bool {
-        let size = usize::from(size);
-        let data = if size > can_id::MAX_DLC {
-            let Some(complete) = self.rx.receive(frame, &mut self.partial[..size]) else {
-                return false;
-            };
-            complete
-        } else {
-            if frame.data().len() > size {
-                return false;
-            }
-            frame.data()
-        };
-        self.image.store(data);
-        self.received = true;
-        true
-    }
-    fn latest(&self) -> Option<&[u8]> {
-        self.received.then_some(self.image.as_slice())
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ChannelFlags(u8);
-
-impl ChannelFlags {
-    const HAS_DUE: u8 = 1 << 0;
-    const HAS_REPLY_BY: u8 = 1 << 1;
-    const HAS_INPUT_BY: u8 = 1 << 2;
-    const DIRTY: u8 = 1 << 3;
-    const RETRY_PENDING: u8 = 1 << 4;
-    const ACK_DUE: u8 = 1 << 5;
-
-    const INITIAL: Self = Self(Self::HAS_DUE | Self::DIRTY);
-
-    const fn get(self, mask: u8) -> bool {
-        self.0 & mask != 0
-    }
-
-    fn set(&mut self, mask: u8, value: bool) {
-        if value {
-            self.0 |= mask;
-        } else {
-            self.0 &= !mask;
-        }
-    }
-}
-
-struct Channel<const B: usize, const A: usize> {
-    config: IoChannelConfig,
-    output: Image<B>,
-    last_output: Image<B>,
-    input: Receiver<B>,
-    ack_input: Receiver<A>,
-    ack_output: Image<A>,
-    due: u64,
-    inhibit_until: u64,
-    reply_by: u64,
-    input_by: u64,
-    ack_input_size: u16,
-    ack_output_size: u16,
-    state: IoStatus,
-    retries: u8,
-    flags: ChannelFlags,
-}
-
-impl<const B: usize, const A: usize> Channel<B, A> {
-    fn new(config: IoChannelConfig, now: u64) -> Self {
-        let mut channel = Self {
-            config,
-            output: Image::EMPTY,
-            last_output: Image::EMPTY,
-            input: Receiver::new(),
-            ack_input: Receiver::new(),
-            ack_output: Image::EMPTY,
-            due: now,
-            inhibit_until: now,
-            reply_by: 0,
-            input_by: 0,
-            ack_input_size: 0,
-            ack_output_size: 0,
-            state: IoStatus::Active,
-            retries: 0,
-            flags: ChannelFlags::INITIAL,
-        };
-        channel.watch_input(now);
-        channel
-    }
-    fn due(&self) -> Option<u64> {
-        self.flags.get(ChannelFlags::HAS_DUE).then_some(self.due)
-    }
-    fn reply_by(&self) -> Option<u64> {
-        self.flags
-            .get(ChannelFlags::HAS_REPLY_BY)
-            .then_some(self.reply_by)
-    }
-    fn input_by(&self) -> Option<u64> {
-        self.flags
-            .get(ChannelFlags::HAS_INPUT_BY)
-            .then_some(self.input_by)
-    }
-    fn watch_input(&mut self, now: u64) {
-        if self.config.mode.triggered() && self.config.input_watchdog_ms != 0 {
-            self.input_by = now.saturating_add(u64::from(self.config.input_watchdog_ms));
-            self.flags.set(ChannelFlags::HAS_INPUT_BY, true);
-        } else {
-            self.flags.set(ChannelFlags::HAS_INPUT_BY, false);
-        }
-    }
-    fn work_at(&self, now: u64) -> Option<u64> {
-        if self.state != IoStatus::Active {
-            return None;
-        }
-        if self.flags.get(ChannelFlags::ACK_DUE) || self.flags.get(ChannelFlags::RETRY_PENDING) {
-            return Some(now);
-        }
-        if !self.config.mode.produces() || self.flags.get(ChannelFlags::HAS_REPLY_BY) {
-            return None;
-        }
-        if self.flags.get(ChannelFlags::DIRTY)
-            && matches!(self.config.mode, IoMode::ChangeOfState { .. })
-        {
-            return Some(
-                self.due()
-                    .map_or(self.inhibit_until, |period| period.min(self.inhibit_until)),
-            );
-        }
-        self.due()
-    }
-    fn expire(&mut self, now: u64) {
-        if self.state != IoStatus::Active {
-            return;
-        }
-        if self.flags.get(ChannelFlags::HAS_INPUT_BY) && self.input_by <= now {
-            self.state = IoStatus::TimedOut(IoFault::InputTimeout);
-        } else if self.flags.get(ChannelFlags::HAS_REPLY_BY) && self.reply_by <= now {
-            self.flags.set(ChannelFlags::HAS_REPLY_BY, false);
-            if self.config.mode.triggered() {
-                self.ack_input.rx.reset();
-            } else {
-                self.input.rx.reset();
-            }
-            if self.config.mode.acknowledged() && self.retries < self.config.ack_retries {
-                self.retries += 1;
-                self.flags.set(ChannelFlags::RETRY_PENDING, true);
-            } else {
-                self.state = IoStatus::TimedOut(IoFault::ResponseTimeout);
-            }
-        }
-    }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TxKind {
+    Command { retry: bool, late_ack: bool },
+    Ack,
 }
 
 struct Transmission<const B: usize> {
     slot: usize,
     /// MAC IDs addressed by this frozen shared or unicast production.
     members: u64,
-    ack: bool,
-    retry: bool,
-    late_ack: bool,
+    kind: TxKind,
     frame: CanFrame,
     image: Image<B>,
     fragments: Option<IoFragmenter>,
 }
 
-/// Fixed-capacity scheduler for established predefined DeviceNet I/O connections.
+impl<const B: usize> Transmission<B> {
+    const EMPTY: Self = Self {
+        slot: 0,
+        members: 0,
+        kind: TxKind::Ack,
+        frame: CanFrame::from_array(ZERO_CAN_ID, []),
+        image: Image::EMPTY,
+        fragments: None,
+    };
+
+    const fn is_retry(&self) -> bool {
+        matches!(self.kind, TxKind::Command { retry: true, .. })
+    }
+}
+
+/// Fixed-capacity scheduler for established predefined `DeviceNet` I/O connections.
 ///
 /// `C` counts channels rather than devices (one device can own several channels),
 /// `IO_CAP` bounds each direction's application payload in bytes, and `ACK_CAP`
@@ -223,6 +56,7 @@ pub struct IoScanner<const C: usize, const IO_CAP: usize = 16, const ACK_CAP: us
     now: u64,
     cursor: usize,
     tx: Option<Transmission<IO_CAP>>,
+    tx_token: TxToken,
     strobe_bits: u64,
     strobe_idle: bool,
 }
@@ -231,7 +65,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> fmt::Debug
     for IoScanner<C, IO_CAP, ACK_CAP>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let attached = self.channels.iter().flatten().count();
+        let attached = self.len();
         f.debug_struct("IoScanner")
             .field("local", &self.local)
             .field("now", &self.now)
@@ -243,7 +77,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> fmt::Debug
 }
 
 impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_CAP, ACK_CAP> {
-    pub(crate) fn set_empty_address(&mut self, local: MacId) {
+    pub(crate) const fn set_empty_address(&mut self, local: MacId) {
         self.local = local;
     }
 
@@ -268,9 +102,28 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             now: 0,
             cursor: 0,
             tx: None,
+            tx_token: TxToken::from_raw(0),
             strobe_bits: 0,
             strobe_idle: true,
         }
+    }
+
+    /// Return the local controller MAC ID.
+    #[must_use]
+    pub const fn local_mac(&self) -> MacId {
+        self.local
+    }
+
+    /// Return the number of currently attached I/O channels.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.channels.iter().flatten().count()
+    }
+
+    /// Return `true` when no I/O channels are attached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.channels.iter().all(Option::is_none)
     }
 
     /// Attach an established predefined I/O channel to the scheduler.
@@ -285,21 +138,24 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// multicast anchor, [`IoError::Conflict`] if `cfg` overlaps an existing
     /// channel, or [`IoError::Full`] if all `C` slots are occupied.
     pub fn attach_established(&mut self, cfg: IoChannelConfig) -> Result<(), IoError> {
-        if !cfg.valid::<IO_CAP>(self.local) {
+        if !cfg.is_valid::<IO_CAP>(self.local) {
             return Err(IoError::InvalidConfig);
         }
-        let mut incoming = Channel::new(cfg, self.now);
         let mut group_anchor = match cfg.mode {
             IoMode::MulticastPoll { group } => group == self.local || group == cfg.remote,
             _ => true,
         };
-        for channel in self.channels.iter().flatten() {
+        let mut shared_peer_idx = None;
+        for (idx, channel) in self.channels.iter().enumerate() {
+            let Some(channel) = channel.as_ref() else {
+                continue;
+            };
             let existing = channel.config;
             if cfg.conflicts(existing) {
                 return Err(IoError::Conflict);
             }
-            if cfg.mode.shared() && existing.mode == cfg.mode {
-                incoming.output = channel.output;
+            if cfg.mode.is_shared() && existing.mode == cfg.mode {
+                shared_peer_idx = Some(idx);
                 if let IoMode::MulticastPoll { group } = cfg.mode {
                     group_anchor |= existing.remote == group;
                 }
@@ -308,11 +164,34 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if !group_anchor {
             return Err(IoError::InvalidConfig);
         }
-        *self
+        let free_idx = self
             .channels
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(IoError::Full)? = Some(incoming);
+            .iter()
+            .position(Option::is_none)
+            .ok_or(IoError::Full)?;
+        if let Some(slot) = self.channels.get_mut(free_idx) {
+            Channel::insert_in_place(slot, cfg, self.now);
+        }
+        if let Some(peer_idx) = shared_peer_idx
+            && peer_idx != free_idx
+        {
+            let (first, second) = if peer_idx < free_idx {
+                let (left, right) = self.channels.split_at_mut(free_idx);
+                (
+                    left.get(peer_idx).and_then(Option::as_ref),
+                    right.first_mut().and_then(Option::as_mut),
+                )
+            } else {
+                let (left, right) = self.channels.split_at_mut(peer_idx);
+                (
+                    right.first().and_then(Option::as_ref),
+                    left.get_mut(free_idx).and_then(Option::as_mut),
+                )
+            };
+            if let (Some(src), Some(dst)) = (first, second) {
+                dst.output.copy_from(&src.output);
+            }
+        }
         Ok(())
     }
 
@@ -349,11 +228,13 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if kind == IoKind::BitStrobe {
             self.strobe_bits &= !(1u64 << remote.get());
         }
-        self.channels[index] = None;
+        if let Some(slot) = self.channels.get_mut(index) {
+            *slot = None;
+        }
         Ok(())
     }
 
-    /// Rearm a suspended or timed-out channel using its most recently staged output.
+    /// Rearm a suspended or timed-out channel using its most recently staged output and ACK payload.
     ///
     /// Call only after re-establishing the remote connection and draining old driver traffic.
     ///
@@ -367,25 +248,13 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
-        let Some(channel) = self.channels[i].as_mut() else {
+        let Some(channel) = self.channels.get_mut(i).and_then(Option::as_mut) else {
             return Err(IoError::Unknown);
         };
         if channel.state == IoStatus::Active {
             return Err(IoError::Conflict);
         }
-        let output = channel.output;
-        let ack = (
-            channel.ack_input_size,
-            channel.ack_output_size,
-            channel.ack_output,
-        );
-        *channel = Channel::new(channel.config, self.now);
-        channel.output = output;
-        (
-            channel.ack_input_size,
-            channel.ack_output_size,
-            channel.ack_output,
-        ) = ack;
+        channel.reset_for_resume(self.now);
         Ok(())
     }
 
@@ -408,7 +277,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let Some(tx) = &self.tx else {
             return false;
         };
-        let (Some(ch), Some(active)) = (&self.channels[index], &self.channels[tx.slot]) else {
+        let Some(ch) = self.channels.get(index).and_then(Option::as_ref) else {
+            return false;
+        };
+        let Some(active) = self.channels.get(tx.slot).and_then(Option::as_ref) else {
             return false;
         };
         active.config.mode == ch.config.mode && tx.members & (1u64 << ch.config.remote.get()) != 0
@@ -416,14 +288,14 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
 
     /// Stage the next output image for `(remote, kind)`.
     ///
-    /// Strobe accepts one logical bit (`[0]` or `[1]`); empty sets idle for
-    /// the entire strobe group. Multicast output is shared by every group member.
+    /// Multicast output is shared by every member of the group. Bit-Strobe members
+    /// must be updated via [`Self::write_bit_strobe`] and [`Self::set_bit_strobe_idle`].
     ///
     /// # Errors
     ///
     /// Returns [`IoError::Unknown`] if not attached, [`IoError::InvalidConfig`]
-    /// for input-only channels, or [`IoError::InvalidSize`] if `data` violates
-    /// the channel's configured output size or strobe bit encoding.
+    /// for input-only or Bit-Strobe channels, or [`IoError::InvalidSize`] if `data`
+    /// exceeds the channel's configured output size.
     pub fn write_output(
         &mut self,
         remote: MacId,
@@ -431,44 +303,59 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         data: &[u8],
     ) -> Result<(), IoError> {
         let i = self.index(remote, kind)?;
-        let Some(cfg) = self.channels[i].as_ref().map(|ch| ch.config) else {
+        let Some(cfg) = self
+            .channels
+            .get(i)
+            .and_then(Option::as_ref)
+            .map(|c| c.config)
+        else {
             return Err(IoError::Unknown);
         };
-        if !cfg.mode.produces() {
+        if !cfg.mode.produces() || kind == IoKind::BitStrobe {
             return Err(IoError::InvalidConfig);
-        }
-        if kind == IoKind::BitStrobe {
-            let mask = 1u64 << remote.get();
-            match data {
-                [] => self.strobe_idle = true,
-                [bit @ (0 | 1)] => {
-                    self.strobe_idle = false;
-                    self.strobe_bits =
-                        (self.strobe_bits & !mask) | (u64::from(*bit) << remote.get());
-                }
-                _ => return Err(IoError::InvalidSize),
-            }
-            return Ok(());
         }
         if data.len() > usize::from(cfg.output_size) {
             return Err(IoError::InvalidSize);
         }
         for ch in self.channels.iter_mut().flatten().filter(|ch| {
-            ch.config.mode == cfg.mode && (cfg.mode.shared() || ch.config.remote == remote)
+            ch.config.mode == cfg.mode && (cfg.mode.is_shared() || ch.config.remote == remote)
         }) {
             if ch.output.as_slice() != data {
                 ch.output.store(data);
-                ch.flags.set(ChannelFlags::DIRTY, true);
+                ch.flags.set(ChannelFlags::DIRTY);
             }
         }
         Ok(())
     }
 
+    /// Stage one member's logical bit in the shared Bit-Strobe command (`DeviceNet` Vol. 3 §3-10).
+    ///
+    /// Leaves idle mode and emits the 8-byte strobe command bitmask on subsequent scans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IoError::Unknown`] if `(remote, IoKind::BitStrobe)` is not attached.
+    pub fn write_bit_strobe(&mut self, remote: MacId, state: StrobeOutput) -> Result<(), IoError> {
+        let _ = self.index(remote, IoKind::BitStrobe)?;
+        let mask = 1u64 << remote.get();
+        self.strobe_idle = false;
+        match state {
+            StrobeOutput::Inactive => self.strobe_bits &= !mask,
+            StrobeOutput::Active => self.strobe_bits |= mask,
+        }
+        Ok(())
+    }
+
+    /// Place the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
+    pub const fn set_bit_strobe_idle(&mut self) {
+        self.strobe_idle = true;
+    }
+
     /// Return the latest received input payload for `(remote, kind)`, if any.
     #[must_use]
     pub fn input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
-        let ch = self.channels[self.index(remote, kind).ok()?].as_ref()?;
-        ch.input.latest()
+        let idx = self.index(remote, kind).ok()?;
+        self.channels.get(idx)?.as_ref()?.input.latest()
     }
 
     /// Configure non-default COS/Cyclic ACK payload sizes before driving this channel (Vol. 3 §3-13.3/.5).
@@ -478,26 +365,28 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// # Errors
     ///
     /// Returns [`IoError::Unknown`] if not attached, [`IoError::InvalidSize`]
-    /// if `produced` or `consumed` exceeds buffer capacities, [`IoError::InvalidConfig`]
-    /// if the channel is unacknowledged, or [`IoError::Busy`] if traffic has started.
+    /// if `sizes.produced` or `sizes.consumed` exceeds buffer capacities,
+    /// [`IoError::InvalidConfig`] if the channel is unacknowledged, or
+    /// [`IoError::Busy`] if traffic has started.
     pub fn configure_ack_sizes(
         &mut self,
         remote: MacId,
         kind: IoKind,
-        produced: u16,
-        consumed: u16,
+        sizes: AckSizes,
     ) -> Result<(), IoError> {
         let i = self.index(remote, kind)?;
-        if usize::from(produced) > ACK_CAP.min(IO_CAP) || usize::from(consumed) > ACK_CAP {
+        if usize::from(sizes.produced) > ACK_CAP.min(IO_CAP)
+            || usize::from(sizes.consumed) > ACK_CAP
+        {
             return Err(IoError::InvalidSize);
         }
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
-        let Some(ch) = self.channels[i].as_mut() else {
+        let Some(ch) = self.channels.get_mut(i).and_then(Option::as_mut) else {
             return Err(IoError::Unknown);
         };
-        if !ch.config.mode.acknowledged() {
+        if !ch.config.mode.is_acknowledged() {
             return Err(IoError::InvalidConfig);
         }
         if ch.flags.get(ChannelFlags::HAS_REPLY_BY)
@@ -508,9 +397,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         {
             return Err(IoError::Busy);
         }
-        ch.ack_output_size = produced;
-        ch.ack_input_size = consumed;
-        ch.ack_output = Image::EMPTY;
+        ch.ack_output_size = sizes.produced;
+        ch.ack_input_size = sizes.consumed;
+        ch.ack_output.clear();
         Ok(())
     }
 
@@ -523,10 +412,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// configured produced ACK size.
     pub fn write_ack(&mut self, remote: MacId, kind: IoKind, data: &[u8]) -> Result<(), IoError> {
         let i = self.index(remote, kind)?;
-        let Some(ch) = self.channels[i].as_mut() else {
+        let Some(ch) = self.channels.get_mut(i).and_then(Option::as_mut) else {
             return Err(IoError::Unknown);
         };
-        if !ch.config.mode.acknowledged() {
+        if !ch.config.mode.is_acknowledged() {
             return Err(IoError::InvalidConfig);
         }
         if data.len() > usize::from(ch.ack_output_size) {
@@ -539,54 +428,53 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// Return the latest received ACK payload for `(remote, kind)`, if any.
     #[must_use]
     pub fn ack_input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
-        self.channels[self.index(remote, kind).ok()?]
-            .as_ref()?
-            .ack_input
-            .latest()
+        let idx = self.index(remote, kind).ok()?;
+        self.channels.get(idx)?.as_ref()?.ack_input.latest()
     }
 
     /// Return the current lifecycle status for `(remote, kind)`, if attached.
     #[must_use]
     pub fn status(&self, remote: MacId, kind: IoKind) -> Option<IoStatus> {
-        Some(
-            self.channels[self.index(remote, kind).ok()?]
-                .as_ref()?
-                .state,
-        )
+        let idx = self.index(remote, kind).ok()?;
+        Some(self.channels.get(idx)?.as_ref()?.state)
     }
 
-    /// Identity Object extended status, CIP Vol. 1 Ed. 3.37 table 5A-2.6.
-    pub(crate) fn extended_status(&self) -> u16 {
+    /// Identity Object extended status, CIP Vol. 1 Ed. 3.37 Table 5A-2.6.
+    pub(crate) fn extended_status(&self) -> IdentityExtStatus {
         let mut established = false;
         let mut active_data = false;
         for ch in self.channels.iter().flatten() {
             if ch.state != IoStatus::Active {
-                return identity_status::EXT_IO_FAULT;
+                return IdentityExtStatus::IoFault;
             }
             established = true;
             active_data |= !ch.last_output.as_slice().is_empty()
+                || (ch.config.mode == IoMode::BitStrobe && !self.strobe_idle)
                 || ch.input.latest().is_some_and(|value| !value.is_empty());
         }
         if active_data {
-            identity_status::EXT_IO_RUN
+            IdentityExtStatus::IoRun
         } else if established {
-            identity_status::EXT_IO_IDLE
+            IdentityExtStatus::IoIdle
         } else {
-            identity_status::EXT_NO_IO
+            IdentityExtStatus::NoIo
         }
     }
 
     /// Withdraw driver-owned frames before dropping an admitted link.
     pub fn link_lost(&mut self) {
         self.tx = None;
-        self.channels = [const { None }; C];
+        self.tx_token = self.tx_token.next();
+        for slot in &mut self.channels {
+            *slot = None;
+        }
         self.strobe_bits = 0;
         self.strobe_idle = true;
     }
 
     fn work_at(&self, ch: &Channel<IO_CAP, ACK_CAP>) -> Option<u64> {
         let t = ch.work_at(self.now)?;
-        if ch.config.mode.shared()
+        if ch.config.mode.is_shared()
             && self.channels.iter().flatten().any(|other| {
                 other.config.mode == ch.config.mode
                     && other.state == IoStatus::Active
@@ -599,13 +487,15 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     }
 
     fn schedule(&mut self) {
-        if self.tx.is_some() {
+        if self.tx.is_some() || C == 0 {
             return;
         }
         for offset in 0..C {
             let i = (self.cursor + offset) % C;
-            if self.channels[i]
-                .as_ref()
+            if self
+                .channels
+                .get(i)
+                .and_then(Option::as_ref)
                 .is_some_and(|ch| self.work_at(ch).is_some_and(|t| t <= self.now))
             {
                 self.start(i);
@@ -616,42 +506,41 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     }
 
     fn start(&mut self, i: usize) {
-        let Some(ch) = self.channels[i].as_mut() else {
+        let Some(ch) = self.channels.get_mut(i).and_then(Option::as_mut) else {
             return;
         };
         let cfg = ch.config;
         let mut members = 1u64 << cfg.remote.get();
+        self.tx = const { Some(Transmission::EMPTY) };
+        let Some(tx) = self.tx.as_mut() else {
+            return;
+        };
+        tx.slot = i;
         if ch.flags.get(ChannelFlags::ACK_DUE) {
-            ch.flags.set(ChannelFlags::ACK_DUE, false);
-            let mut image = Image::EMPTY;
-            image.store(ch.ack_output.as_slice());
+            ch.flags.clear(ChannelFlags::ACK_DUE);
+            tx.members = members;
+            tx.kind = TxKind::Ack;
+            tx.image.store(ch.ack_output.as_slice());
             let (frame, fragments) = begin_image(
-                group2(cfg.remote, can_id::GROUP2_MSG_COS_ACK),
+                Group2Message::CosCyclicAck.can_id(cfg.remote),
                 ch.ack_output_size,
-                image.as_slice(),
+                tx.image.as_slice(),
             );
-            self.tx = Some(Transmission {
-                slot: i,
-                members,
-                ack: true,
-                retry: false,
-                late_ack: false,
-                frame,
-                image,
-                fragments,
-            });
+            tx.frame = frame;
+            tx.fragments = fragments;
+            self.tx_token = self.tx_token.next();
             return;
         }
         let retry = ch.flags.get(ChannelFlags::RETRY_PENDING);
-        let image = if retry {
-            ch.flags.set(ChannelFlags::RETRY_PENDING, false);
-            ch.last_output
+        if retry {
+            ch.flags.clear(ChannelFlags::RETRY_PENDING);
+            tx.image.copy_from(&ch.last_output);
         } else {
-            ch.flags.set(ChannelFlags::DIRTY, false);
+            ch.flags.clear(ChannelFlags::DIRTY);
             ch.retries = 0;
-            ch.output
-        };
-        if cfg.mode.shared() {
+            tx.image.copy_from(&ch.output);
+        }
+        if cfg.mode.is_shared() {
             for other in self
                 .channels
                 .iter_mut()
@@ -659,7 +548,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
                 .filter(|c| c.config.mode == cfg.mode && c.state == IoStatus::Active)
             {
                 members |= 1u64 << other.config.remote.get();
-                other.flags.set(ChannelFlags::DIRTY, false);
+                other.flags.clear(ChannelFlags::DIRTY);
             }
         }
         let id = cfg.command_id(self.local);
@@ -671,22 +560,20 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
                 None,
             )
         } else {
-            begin_image(id, cfg.output_size, image.as_slice())
+            begin_image(id, cfg.output_size, tx.image.as_slice())
         };
-        self.tx = Some(Transmission {
-            slot: i,
-            members,
-            ack: false,
+        tx.members = members;
+        tx.kind = TxKind::Command {
             retry,
             late_ack: false,
-            frame,
-            image,
-            fragments,
-        });
+        };
+        tx.frame = frame;
+        tx.fragments = fragments;
+        self.tx_token = self.tx_token.next();
     }
 }
 
-fn begin_image(id: u16, size: u16, data: &[u8]) -> (CanFrame, Option<IoFragmenter>) {
+fn begin_image(id: CanId, size: u16, data: &[u8]) -> (CanFrame, Option<IoFragmenter>) {
     if usize::from(size) > can_id::MAX_DLC {
         let mut cursor = IoFragmenter::new();
         (
@@ -717,45 +604,46 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
                 continue;
             }
             let cfg = ch.config;
-            if cfg.mode.acknowledged()
+            if cfg.mode.is_acknowledged()
                 && cfg.mode.produces()
-                && frame.id()
-                    == devicenet_core::protocol::can_id::GROUP1_POLL_BASE
-                        | u16::from(cfg.remote.get())
+                && frame.id() == Group1Message::Poll.can_id(cfg.remote)
             {
                 let retry_in_driver = self
                     .tx
                     .as_ref()
-                    .is_some_and(|tx| tx.slot == index && tx.retry);
+                    .is_some_and(|tx| tx.slot == index && tx.is_retry());
                 if (ch.flags.get(ChannelFlags::HAS_REPLY_BY)
                     || ch.flags.get(ChannelFlags::RETRY_PENDING)
                     || retry_in_driver)
                     && ch.ack_input.accept(ch.ack_input_size, frame)
                 {
-                    ch.flags.set(ChannelFlags::HAS_REPLY_BY, false);
-                    ch.flags.set(ChannelFlags::RETRY_PENDING, false);
+                    ch.flags.clear(ChannelFlags::HAS_REPLY_BY);
+                    ch.flags.clear(ChannelFlags::RETRY_PENDING);
                     if let Some(tx) = &mut self.tx
                         && tx.slot == index
-                        && tx.retry
+                        && let TxKind::Command {
+                            retry: true,
+                            late_ack,
+                        } = &mut tx.kind
                     {
-                        tx.late_ack = true;
+                        *late_ack = true;
                     }
                 }
                 break;
             }
             if frame.id() != cfg.input_id()
-                || (!cfg.mode.triggered() && !ch.flags.get(ChannelFlags::HAS_REPLY_BY))
+                || (!cfg.mode.is_triggered() && !ch.flags.get(ChannelFlags::HAS_REPLY_BY))
             {
                 continue;
             }
             if ch.input.accept(ch.config.input_size, frame) {
                 ch.watch_input(self.now);
-                if cfg.mode.triggered() {
-                    if cfg.mode.acknowledged() {
-                        ch.flags.set(ChannelFlags::ACK_DUE, true);
+                if cfg.mode.is_triggered() {
+                    if cfg.mode.is_acknowledged() {
+                        ch.flags.set(ChannelFlags::ACK_DUE);
                     }
                 } else {
-                    ch.flags.set(ChannelFlags::HAS_REPLY_BY, false);
+                    ch.flags.clear(ChannelFlags::HAS_REPLY_BY);
                 }
             }
             break;
@@ -792,59 +680,206 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             .min()
     }
 
-    fn pending_tx(&self) -> Option<&CanFrame> {
-        Some(&self.tx.as_ref()?.frame)
+    fn pending_tx(&self) -> Option<PendingTx<'_>> {
+        let tx = self.tx.as_ref()?;
+        Some(PendingTx {
+            token: self.tx_token,
+            frame: &tx.frame,
+        })
     }
 
-    fn tx_result(&mut self, outcome: TxOutcome) {
-        if outcome != TxOutcome::Sent {
-            return;
+    fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
+        if self.tx.is_none() || token != self.tx_token {
+            return TxCompletion::Stale;
         }
-        let Some(mut tx) = self.tx.take() else {
-            return;
+        if outcome != TxOutcome::Sent {
+            return TxCompletion::Applied;
+        }
+        let Some(tx) = self.tx.as_mut() else {
+            return TxCompletion::Stale;
         };
         // The in-flight frame remains owned by the CAN driver even when its
         // peer is suspended. Only continue a series with surviving recipients.
-        let Some(ch) = self.channels[tx.slot].as_ref() else {
+        let Some(mode) = self
+            .channels
+            .get(tx.slot)
+            .and_then(Option::as_ref)
+            .map(|ch| ch.config.mode)
+        else {
+            self.tx = None;
+            self.tx_token = self.tx_token.next();
             self.schedule();
-            return;
+            return TxCompletion::Applied;
         };
-        let mode = ch.config.mode;
+        let members = tx.members;
         let active = self.channels.iter().flatten().any(|ch| {
             ch.config.mode == mode
                 && ch.state == IoStatus::Active
-                && tx.members & (1u64 << ch.config.remote.get()) != 0
+                && members & (1u64 << ch.config.remote.get()) != 0
         });
         if active
             && let Some(cursor) = &mut tx.fragments
             && let Ok(Some(frame)) = cursor.next_frame(tx.frame.id(), tx.image.as_slice())
         {
             tx.frame = frame;
-            self.tx = Some(tx);
-            return;
+            self.tx_token = self.tx_token.next();
+            return TxCompletion::Applied;
         }
-        if !tx.ack {
+        if let TxKind::Command { late_ack, .. } = tx.kind {
             for ch in self.channels.iter_mut().flatten().filter(|ch| {
                 ch.config.mode == mode
                     && ch.state == IoStatus::Active
-                    && tx.members & (1u64 << ch.config.remote.get()) != 0
+                    && members & (1u64 << ch.config.remote.get()) != 0
             }) {
-                ch.last_output = tx.image;
+                ch.last_output.copy_from(&tx.image);
                 ch.inhibit_until = self.now.saturating_add(u64::from(ch.config.inhibit_ms));
                 if ch.config.interval_ms != 0 {
                     ch.due = self.now.saturating_add(u64::from(ch.config.interval_ms));
-                    ch.flags.set(ChannelFlags::HAS_DUE, true);
+                    ch.flags.set(ChannelFlags::HAS_DUE);
                 } else {
-                    ch.flags.set(ChannelFlags::HAS_DUE, false);
+                    ch.flags.clear(ChannelFlags::HAS_DUE);
                 }
-                if (!mode.triggered() || mode.acknowledged()) && !tx.late_ack {
+                if (!mode.is_triggered() || mode.is_acknowledged()) && !late_ack {
                     ch.reply_by = self
                         .now
                         .saturating_add(u64::from(ch.config.reply_timeout_ms));
-                    ch.flags.set(ChannelFlags::HAS_REPLY_BY, true);
+                    ch.flags.set(ChannelFlags::HAS_REPLY_BY);
                 }
             }
         }
+        self.tx = None;
+        self.tx_token = self.tx_token.next();
         self.schedule();
+        TxCompletion::Applied
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{AckPolicy, TriggerDirection};
+
+    fn mac(v: u8) -> MacId {
+        MacId::new(v).unwrap()
+    }
+
+    fn send(node: &mut impl Node) -> CanFrame {
+        let pending = node.pending_tx().unwrap();
+        let frame = *pending.frame;
+        let token = pending.token;
+        assert_eq!(
+            node.complete_tx(token, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        frame
+    }
+
+    #[test]
+    fn bit_strobe_uses_typed_api_and_reports_io_run_when_not_idle() {
+        let mut io = IoScanner::<4, 16>::new(mac(1));
+        let cfg = IoChannelConfig::bit_strobe(mac(2), 2, 50, 40);
+        assert!(cfg.is_valid::<16>(mac(1)));
+        io.attach_established(cfg).unwrap();
+        assert_eq!(io.len(), 1);
+        assert!(!io.is_empty());
+        assert_eq!(io.extended_status(), IdentityExtStatus::IoIdle);
+
+        // write_output rejects BitStrobe with InvalidConfig.
+        assert_eq!(
+            io.write_output(mac(2), IoKind::BitStrobe, &[1]),
+            Err(IoError::InvalidConfig)
+        );
+
+        // Active Bit-Strobe reports IoRun even with zero-length peer input.
+        io.write_bit_strobe(mac(2), StrobeOutput::Active).unwrap();
+        assert_eq!(io.extended_status(), IdentityExtStatus::IoRun);
+        io.on_time(0);
+        let cmd = send(&mut io);
+        assert_eq!(cmd.id().raw(), 0x400 | (1 << 3));
+        assert_eq!(cmd.data(), &[0b0000_0100, 0, 0, 0, 0, 0, 0, 0]);
+
+        io.set_bit_strobe_idle();
+        assert_eq!(io.extended_status(), IdentityExtStatus::IoIdle);
+    }
+
+    #[test]
+    fn unacknowledged_and_input_only_cos_allow_zero_reply_timeout() {
+        let unack = IoChannelConfig::change_of_state(
+            mac(2),
+            AckPolicy::Unacknowledged,
+            TriggerDirection::Bidirectional,
+            4,
+            4,
+            100,
+        );
+        assert!(unack.is_valid::<16>(mac(1)));
+
+        let input_only = IoChannelConfig::cyclic(
+            mac(3),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::InputOnly,
+            4,
+            0,
+            0,
+        );
+        assert!(input_only.is_valid::<16>(mac(1)));
+
+        // Bidirectional acknowledged COS still requires non-zero reply_timeout_ms.
+        let ack_bidir = IoChannelConfig::change_of_state(
+            mac(4),
+            AckPolicy::Acknowledged { retries: 1 },
+            TriggerDirection::Bidirectional,
+            4,
+            4,
+            100,
+        );
+        assert!(!ack_bidir.is_valid::<16>(mac(1)));
+        assert!(ack_bidir.with_reply_timeout_ms(50).is_valid::<16>(mac(1)));
+    }
+
+    #[test]
+    fn resume_established_preserves_staged_output_and_ack_payload_in_place() {
+        let mut io = IoScanner::<2, 16, 8>::new(mac(1));
+        let cfg = IoChannelConfig::change_of_state(
+            mac(2),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::Bidirectional,
+            2,
+            2,
+            100,
+        )
+        .with_reply_timeout_ms(40);
+        io.attach_established(cfg).unwrap();
+        io.configure_ack_sizes(
+            mac(2),
+            IoKind::ChangeOfState,
+            AckSizes {
+                produced: 2,
+                consumed: 0,
+            },
+        )
+        .unwrap();
+        io.write_output(mac(2), IoKind::ChangeOfState, &[0x11, 0x22])
+            .unwrap();
+        io.write_ack(mac(2), IoKind::ChangeOfState, &[0xaa, 0xbb])
+            .unwrap();
+
+        io.suspend_remote(mac(2));
+        assert_eq!(
+            io.status(mac(2), IoKind::ChangeOfState),
+            Some(IoStatus::Suspended)
+        );
+        io.resume_established(mac(2), IoKind::ChangeOfState)
+            .unwrap();
+
+        // Resumed channel sends preserved output and preserved ACK payload.
+        io.on_time(10);
+        let cmd = send(&mut io);
+        assert_eq!(cmd.data(), &[0x11, 0x22]);
+        // Peer sends COS input on Group 1 Msg 13 (0x342) -> host replies with preserved ACK.
+        io.on_frame(&CanFrame::from_raw(0x342, &[0x55, 0x66]).unwrap())
+            .unwrap();
+        let ack = send(&mut io);
+        assert_eq!(ack.data(), &[0xaa, 0xbb]);
     }
 }

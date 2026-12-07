@@ -1,25 +1,37 @@
-//! DeviceNet Vol. 3 Ed. 1.16 §§2-3, 2-7, 3-5, 3-11 and 3-15.
+//! `DeviceNet` Vol. 3 Ed. 1.16 §§2-3, 2-7, 3-5, 3-11, 3-12, 3-13 and 3-15.
+
 use devicenet_core::{
-    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome,
+    AssemblyEndpoint, CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, Identity, IoMapping,
+    MacId, Node, ObjectDictionary, PredefinedConnection, Request, TxCompletion, TxOutcome,
 };
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NetworkState, PollConfig};
-use devicenet_host::io::{IoChannelConfig, IoKind, IoMode};
-use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner};
-use devicenet_host::{LinkState, UcmmClient, UcmmState};
+use devicenet_device::{Device, DeviceConfig, DeviceMode, NetworkState};
+use devicenet_host::io::{
+    AckPolicy, AckSizes, IoChannelConfig, IoKind, IoStatus, TriggerDirection,
+};
+use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner, ScannerError};
+use devicenet_host::{
+    ClientError, ExchangeRoute, ExplicitExchange, LinkState, MessageBodyFormat, UcmmClient,
+    UcmmOutcome, UcmmState,
+};
 use std::collections::VecDeque;
 
 fn mac(v: u8) -> MacId {
-    MacId::new(v).unwrap()
+    MacId::new(v).expect("valid test MAC ID")
 }
+
 const SCANNER: u8 = 3;
 const GROUP2: u8 = 16;
 const UCMM: u8 = 12;
 const TOOL: u8 = 5;
+
+#[derive(Default)]
 struct Image {
     output: u8,
+    ack_data: [u8; 2],
 }
+
 impl ObjectDictionary for Image {
-    fn dispatch(&mut self, r: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, r: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         match (
             r.service,
             r.path.class,
@@ -35,10 +47,20 @@ impl ObjectDictionary for Image {
                 self.output = *value;
                 Ok(0)
             }
-            _ => Err(CipError::PathDestinationUnknown),
+            (0x0e, 4, 20, Some(3), []) => {
+                let dst = out.get_mut(..2).ok_or(CipError::ReplyDataTooLarge)?;
+                dst.copy_from_slice(&[0x11, self.output]);
+                Ok(2)
+            }
+            (0x10, 4, 21, Some(3), [a, b]) => {
+                self.ack_data = [*a, *b];
+                Ok(0)
+            }
+            _ => Err(CipError::PathDestinationUnknown.into()),
         }
     }
 }
+
 fn peer(mac_id: u8, mode: DeviceMode) -> Device<Image> {
     let mut peer = Device::new(
         DeviceConfig::new(
@@ -53,18 +75,33 @@ fn peer(mac_id: u8, mode: DeviceMode) -> Device<Image> {
             },
         )
         .with_mode(mode),
-        Image { output: 0 },
+        Image::default(),
     );
     if mode == DeviceMode::Group2Only {
-        peer.configure_poll(PollConfig {
-            input_instance: 2,
-            input_size: 1,
-            output_instance: 7,
-            output_size: 1,
-        })
-        .unwrap();
+        peer.configure_poll(IoMapping::new(
+            AssemblyEndpoint::new(2, 1),
+            AssemblyEndpoint::new(7, 1),
+        ))
+        .expect("poll mapping valid");
     }
     peer
+}
+
+fn send_from_node(node: &mut impl Node) -> CanFrame {
+    let pending = node.pending_tx().expect("node has an outgoing CAN frame");
+    let (token, sent) = (pending.token, *pending.frame);
+    assert_eq!(
+        node.complete_tx(token, TxOutcome::Sent),
+        TxCompletion::Applied,
+        "fresh TX token must apply"
+    );
+    sent
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LinkMode {
+    Manual,
+    Managed,
 }
 
 struct Bus {
@@ -77,6 +114,7 @@ struct Bus {
     rx: [VecDeque<CanFrame>; 5],
     wire: Vec<(usize, CanFrame)>,
 }
+
 impl Bus {
     fn new() -> Self {
         Self {
@@ -90,6 +128,7 @@ impl Bus {
             wire: Vec::new(),
         }
     }
+
     fn node(&mut self, i: usize) -> Option<&mut dyn Node> {
         match i {
             0 => Some(&mut self.scanner),
@@ -100,97 +139,110 @@ impl Bus {
             _ => unreachable!(),
         }
     }
+
     fn pump(&mut self) {
         for i in 0..5 {
             let t = self.now;
             if let Some(n) = self.node(i) {
-                n.on_time(t)
+                n.on_time(t);
             }
         }
         for _ in 0..256 {
-            // Each listener keeps its own RX FIFO. Only the lowest CAN ID wins
-            // the bus, and the sender first receives its actual TX confirmation.
             for i in 0..5 {
-                while let Some(next) = self.rx[i].front().copied() {
+                while let Some(next) = self.rx.get(i).and_then(VecDeque::front).copied() {
                     if self.node(i).is_some_and(|n| n.on_frame(&next).is_err()) {
                         break;
                     }
-                    self.rx[i].pop_front();
+                    if let Some(q) = self.rx.get_mut(i) {
+                        q.pop_front();
+                    }
                 }
             }
             let winner = (0..5)
-                .filter_map(|i| self.node(i)?.pending_tx().copied().map(|f| (i, f)))
-                .min_by_key(|(_, f)| f.id());
-            let Some((source, frame)) = winner else {
+                .filter_map(|i| {
+                    let pending = self.node(i)?.pending_tx()?;
+                    Some((i, pending.token, *pending.frame))
+                })
+                .min_by_key(|(_, _, f)| f.id());
+            let Some((source, token, frame)) = winner else {
                 assert!(
                     self.rx.iter().all(VecDeque::is_empty),
                     "receiver stalled without a transmitting node"
                 );
                 return;
             };
-            self.node(source).unwrap().tx_result(TxOutcome::Sent);
+            assert_eq!(
+                self.node(source)
+                    .expect("winning source exists")
+                    .complete_tx(token, TxOutcome::Sent),
+                TxCompletion::Applied,
+                "winning TX token must apply"
+            );
             self.wire.push((source, frame));
             for i in 0..5 {
-                if i != source && self.node(i).is_some() {
-                    self.rx[i].push_back(frame)
+                if i != source
+                    && self.node(i).is_some()
+                    && let Some(q) = self.rx.get_mut(i)
+                {
+                    q.push_back(frame);
                 }
             }
         }
         panic!("virtual bus did not become idle at {}", self.now);
     }
+
     fn advance(&mut self, ms: u64) {
         for _ in 0..ms {
             self.now += 1;
-            self.pump()
+            self.pump();
         }
     }
-    fn identity_request() -> Request<'static> {
-        Request {
-            service: 0x0e,
-            path: ObjectPath {
-                class: 1,
-                instance: 1,
-                attribute: Some(1),
-            },
-            data: &[],
-        }
+
+    const fn identity_request() -> Request<'static> {
+        Request::get_attribute(1, 1, 1)
     }
+
     fn read_identity(&mut self, remote: u8) {
         self.scanner
             .explicit(mac(remote), Self::identity_request())
-            .unwrap();
+            .expect("explicit request accepted");
         self.pump();
         let mut data = [0; 4];
         let len = self
             .scanner
             .take_response(mac(remote), &mut data)
-            .unwrap()
-            .unwrap();
-        assert_eq!(&data[..len], &[remote, 0x43]);
+            .expect("explicit read succeeds")
+            .expect("explicit response ready");
+        assert_eq!(
+            data.get(..len),
+            Some(&[remote, 0x43][..]),
+            "identity vendor ID mismatch"
+        );
     }
-    fn configure_scanner(&mut self) {
+
+    fn configure_scanner(&mut self, mode: LinkMode) {
         let config = PeerConfig {
             retry_ms: 100,
             heartbeat_ms: 500,
         };
         for target in [GROUP2, UCMM] {
-            self.scanner.add(mac(target), config).unwrap()
+            self.scanner.add(mac(target), config).expect("peer added");
         }
         self.scanner
-            .configure_io(IoChannelConfig {
-                remote: mac(GROUP2),
-                mode: IoMode::Poll,
-                input_size: 1,
-                output_size: 1,
-                interval_ms: 25,
-                inhibit_ms: 0,
-                reply_timeout_ms: 15,
-                input_watchdog_ms: 0,
-                ack_retries: 0,
-            })
-            .unwrap();
-        self.scanner.set_link_state(LinkState::Online);
-        self.pump()
+            .configure_io(IoChannelConfig::poll(mac(GROUP2), 1, 1, 25, 15))
+            .expect("poll channel configured");
+        match mode {
+            LinkMode::Manual => self
+                .scanner
+                .set_link_state(LinkState::Online)
+                .expect("manual link comes online"),
+            LinkMode::Managed => assert_eq!(
+                self.scanner.set_link_state(LinkState::Online),
+                Err(ScannerError::Busy),
+                "managed link must reject manual set_link_state"
+            ),
+        }
+        self.pump();
     }
 }
 
@@ -198,11 +250,11 @@ impl Bus {
 fn scanner_runs_mixed_devices_proxies_a_tool_and_recovers_one_peer() {
     let mut bus = Bus::new();
     bus.pump();
-    bus.advance(2000);
+    bus.advance(2_000);
     assert_eq!(bus.group2.as_ref().unwrap().state(), NetworkState::Online);
     assert_eq!(bus.ucmm.state(), NetworkState::Online);
-    bus.configure_scanner();
-    bus.advance(2001);
+    bus.configure_scanner(LinkMode::Manual);
+    bus.advance(2_001);
     assert_eq!(bus.scanner.status(mac(UCMM)), Some(PeerStatus::OnlineUcmm));
     assert_eq!(
         bus.scanner.status(mac(GROUP2)),
@@ -215,10 +267,11 @@ fn scanner_runs_mixed_devices_proxies_a_tool_and_recovers_one_peer() {
         .iter()
         .filter(|(src, f)| {
             *src == 0
-                && ((f.id() == 0x783 && matches!(f.data(),[hdr,0x4b,_,_] if hdr&63==GROUP2))
-                    || f.id() == 0x486)
+                && ((f.id().raw() == 0x783
+                    && matches!(f.data(), [hdr, 0x4b, _, _] if hdr & 63 == GROUP2))
+                    || f.id().raw() == 0x486)
         })
-        .map(|(_, f)| f.id())
+        .map(|(_, f)| f.id().raw())
         .collect();
     assert_eq!(fallback, [0x783, 0x783, 0x486]);
     bus.read_identity(GROUP2);
@@ -232,23 +285,29 @@ fn scanner_runs_mixed_devices_proxies_a_tool_and_recovers_one_peer() {
         Some(&[37][..])
     );
 
-    bus.tool = Some(UcmmClient::<64>::open(mac(TOOL), mac(GROUP2), 4).unwrap());
+    bus.tool = Some(UcmmClient::<64>::open_group3(mac(TOOL), mac(GROUP2), 4).unwrap());
     bus.pump();
     let tool = bus.tool.as_mut().unwrap();
     assert_eq!(tool.state(), UcmmState::Open);
     assert_eq!(tool.instance(), Some(1));
     let mut tool_buf = [0u8; 64];
-    tool.take_result(&mut tool_buf).unwrap().unwrap();
+    assert!(
+        matches!(
+            tool.take_result(&mut tool_buf),
+            Ok(Some(UcmmOutcome::Opened { instance: 1, .. }))
+        ),
+        "proxied tool open must succeed"
+    );
     tool.explicit(Bus::identity_request()).unwrap();
     bus.pump();
-    let reply = bus
-        .tool
-        .as_mut()
-        .unwrap()
-        .take_result(&mut tool_buf)
-        .unwrap()
-        .unwrap();
-    assert_eq!((reply.service, reply.len), (0x8e, 2));
+    assert_eq!(
+        bus.tool.as_mut().unwrap().take_result(&mut tool_buf),
+        Ok(Some(UcmmOutcome::Explicit {
+            service: 0x8e,
+            len: 2,
+            instance: 1,
+        }))
+    );
     assert_eq!(&tool_buf[..2], &[GROUP2, 0x43]);
     bus.tool.as_mut().unwrap().close().unwrap();
     bus.pump();
@@ -308,18 +367,17 @@ fn simultaneous_tool_sessions_distinguish_the_scanners_identity_from_its_group2_
         .unwrap();
     bus.scanner.start_network(0x1277, 15);
     bus.pump();
-    bus.advance(2000);
-    bus.configure_scanner();
-    bus.advance(2001);
+    bus.advance(2_000);
+    bus.configure_scanner(LinkMode::Managed);
+    bus.advance(2_001);
     assert_eq!(
         bus.scanner.status(mac(GROUP2)),
         Some(PeerStatus::OnlineGroup2)
     );
     assert_eq!(bus.scanner.status(mac(UCMM)), Some(PeerStatus::OnlineUcmm));
-    bus.tool = Some(UcmmClient::<64>::open(mac(TOOL), mac(GROUP2), 0).unwrap());
-    bus.local_tool = Some(UcmmClient::<64>::open(mac(7), mac(SCANNER), 0).unwrap());
+    bus.tool = Some(UcmmClient::<64>::open_group3(mac(TOOL), mac(GROUP2), 0).unwrap());
+    bus.local_tool = Some(UcmmClient::<64>::open_group3(mac(7), mac(SCANNER), 0).unwrap());
     bus.pump();
-    // Proxy presents instance 1; the scanner's own dynamic object is separate.
     assert_eq!(bus.tool.as_ref().unwrap().instance(), Some(1));
     assert_ne!(bus.local_tool.as_ref().unwrap().instance(), Some(1));
     let mut tool_buf = [0u8; 64];
@@ -329,31 +387,36 @@ fn simultaneous_tool_sessions_distinguish_the_scanners_identity_from_its_group2_
         (&mut bus.local_tool, &mut local_buf),
     ] {
         let client = port.as_mut().unwrap();
-        client.take_result(buf).unwrap().unwrap();
+        assert!(
+            client.take_result(buf).unwrap().is_some(),
+            "UCMM open result must be present"
+        );
         client.explicit(Bus::identity_request()).unwrap();
     }
-    // The originator and both distinct tool connections run on one physical link.
     bus.scanner
         .explicit(mac(UCMM), Bus::identity_request())
         .unwrap();
     bus.pump();
-    let proxied = bus
-        .tool
-        .as_mut()
-        .unwrap()
-        .take_result(&mut tool_buf)
-        .unwrap()
-        .unwrap();
-    let local = bus
-        .local_tool
-        .as_mut()
-        .unwrap()
-        .take_result(&mut local_buf)
-        .unwrap()
-        .unwrap();
-    assert_eq!((proxied.service, proxied.len), (0x8e, 2));
+    assert_eq!(
+        bus.tool.as_mut().unwrap().take_result(&mut tool_buf),
+        Ok(Some(UcmmOutcome::Explicit {
+            service: 0x8e,
+            len: 2,
+            instance: 1,
+        }))
+    );
     assert_eq!(&tool_buf[..2], &[GROUP2, 0x43]);
-    assert_eq!((local.service, local.len), (0x8e, 2));
+    assert!(
+        matches!(
+            bus.local_tool.as_mut().unwrap().take_result(&mut local_buf),
+            Ok(Some(UcmmOutcome::Explicit {
+                service: 0x8e,
+                len: 2,
+                ..
+            }))
+        ),
+        "local tool must read scanner Identity Vendor ID"
+    );
     assert_eq!(&local_buf[..2], &[0x77, 0x12]);
     let mut bytes = [0; 2];
     assert_eq!(
@@ -361,27 +424,28 @@ fn simultaneous_tool_sessions_distinguish_the_scanners_identity_from_its_group2_
         Ok(Some(2))
     );
     assert_eq!(bytes, [UCMM, 0x43]);
-    // CIP Vol. 1 Ed. 3.37 table 5A-2.6: an active I/O connection is in Run.
+    // CIP Vol. 1 Ed. 3.37 Table 5A-2.6: an active I/O connection is in Run.
     bus.scanner
         .write_output(mac(GROUP2), IoKind::Poll, &[9])
         .unwrap();
     bus.advance(26);
-    let mut get_status = Bus::identity_request();
-    get_status.path.attribute = Some(5);
     bus.local_tool
         .as_mut()
         .unwrap()
-        .explicit(get_status)
+        .explicit(Request::get_attribute(1, 1, 5))
         .unwrap();
     bus.pump();
-    let status = bus
-        .local_tool
-        .as_mut()
-        .unwrap()
-        .take_result(&mut local_buf)
-        .unwrap()
-        .unwrap();
-    assert_eq!((status.service, status.len), (0x8e, 2));
+    assert!(
+        matches!(
+            bus.local_tool.as_mut().unwrap().take_result(&mut local_buf),
+            Ok(Some(UcmmOutcome::Explicit {
+                service: 0x8e,
+                len: 2,
+                ..
+            }))
+        ),
+        "local tool status read must succeed"
+    );
     assert_eq!(&local_buf[..2], &[0x60, 0]);
     bus.tool.as_mut().unwrap().close().unwrap();
     bus.local_tool.as_mut().unwrap().close().unwrap();
@@ -390,12 +454,313 @@ fn simultaneous_tool_sessions_distinguish_the_scanners_identity_from_its_group2_
     assert_eq!(bus.local_tool.as_ref().unwrap().state(), UcmmState::Closed);
 }
 
-fn send_from_scanner(scanner: &mut impl Node) -> CanFrame {
-    let sent = *scanner
-        .pending_tx()
-        .expect("scanner has an outgoing request");
-    scanner.tx_result(TxOutcome::Sent);
-    sent
+#[test]
+fn scanner_group2_proxy_non_zero_clock_survives_next_tick_with_real_device_and_tool() {
+    // Vol. 3 Ed. 1.16 §3-15.2: proxy instantiated at a large monotonic timestamp must initialize
+    // its internal clock so a tool opening immediately survives the next `on_time` tick.
+    let mut bus = Bus::new();
+    bus.now = 50_000;
+    bus.pump();
+    bus.advance(2_000);
+    bus.configure_scanner(LinkMode::Manual);
+    bus.advance(2_001);
+    assert_eq!(
+        bus.scanner.status(mac(GROUP2)),
+        Some(PeerStatus::OnlineGroup2)
+    );
+
+    bus.tool = Some(UcmmClient::<64>::open_group3(mac(TOOL), mac(GROUP2), 0).unwrap());
+    bus.pump();
+    let mut buf = [0u8; 64];
+    assert!(
+        matches!(
+            bus.tool.as_mut().unwrap().take_result(&mut buf),
+            Ok(Some(UcmmOutcome::Opened { instance: 1, .. }))
+        ),
+        "tool open must succeed immediately after peer goes online at t=54001"
+    );
+
+    // Advancing 1 ms must not prematurely expire the tool session.
+    bus.advance(1);
+    bus.tool
+        .as_mut()
+        .unwrap()
+        .explicit(Bus::identity_request())
+        .unwrap();
+    bus.pump();
+    assert_eq!(
+        bus.tool.as_mut().unwrap().take_result(&mut buf),
+        Ok(Some(UcmmOutcome::Explicit {
+            service: 0x8e,
+            len: 2,
+            instance: 1,
+        }))
+    );
+    assert_eq!(&buf[..2], &[GROUP2, 0x43]);
+}
+
+fn pump_three_mcast(
+    scanner: &mut Scanner<2, 2, 32, 8, 1, 0>,
+    anchor: &mut Device<Image>,
+    member: &mut Device<Image>,
+    now: u64,
+) {
+    scanner.on_time(now);
+    anchor.on_time(now);
+    member.on_time(now);
+    for _ in 0..16 {
+        let mut moved = false;
+        if scanner.pending_tx().is_some() {
+            let f = send_from_node(scanner);
+            anchor.on_frame(&f).expect("anchor accepts frame");
+            member.on_frame(&f).expect("member accepts frame");
+            moved = true;
+        }
+        if anchor.pending_tx().is_some() {
+            let f = send_from_node(anchor);
+            scanner.on_frame(&f).expect("scanner accepts anchor frame");
+            moved = true;
+        }
+        if member.pending_tx().is_some() {
+            let f = send_from_node(member);
+            scanner.on_frame(&f).expect("scanner accepts member frame");
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
+#[test]
+fn scanner_multicast_non_anchor_joins_anchor_with_two_real_devices() {
+    // Vol. 3 Ed. 1.16 §3-12: non-anchor member booting before anchor attaches once anchor is online.
+    let mut scanner = Scanner::<2, 2, 32, 8, 1, 0>::new(mac(SCANNER));
+    let mut anchor = peer(12, DeviceMode::Ucmm);
+    let mut member = peer(14, DeviceMode::Ucmm);
+    let mcast_map = IoMapping::new(AssemblyEndpoint::new(2, 1), AssemblyEndpoint::new(7, 1));
+    anchor
+        .configure_predefined(PredefinedConnection::MulticastPoll, mcast_map)
+        .unwrap();
+    member
+        .configure_predefined(PredefinedConnection::MulticastPoll, mcast_map)
+        .unwrap();
+
+    for t in [0, 1_000] {
+        member.on_time(t);
+        let _ = send_from_node(&mut member);
+    }
+    member.on_time(2_000);
+    assert_eq!(member.state(), NetworkState::Online);
+
+    let cfg = PeerConfig {
+        retry_ms: 50,
+        heartbeat_ms: 500,
+    };
+    for id in [12u8, 14] {
+        scanner.add(mac(id), cfg).unwrap();
+        scanner
+            .configure_io(IoChannelConfig::multicast_poll(
+                mac(id),
+                mac(12),
+                1,
+                1,
+                25,
+                20,
+            ))
+            .unwrap();
+    }
+    scanner.on_time(2_000);
+    scanner.set_link_state(LinkState::Online).unwrap();
+
+    let mut now = 2_000u64;
+    for _ in 0..40 {
+        scanner.on_time(now);
+        member.on_time(now);
+        if scanner.pending_tx().is_some() {
+            let f = send_from_node(&mut scanner);
+            member.on_frame(&f).unwrap();
+        } else if member.pending_tx().is_some() {
+            let f = send_from_node(&mut member);
+            scanner.on_frame(&f).unwrap();
+        } else if scanner.status(mac(14)) == Some(PeerStatus::OnlineUcmm) {
+            break;
+        } else {
+            now += 1;
+        }
+    }
+    assert_eq!(scanner.status(mac(14)), Some(PeerStatus::OnlineUcmm));
+    assert_eq!(scanner.io_status(mac(14), IoKind::MulticastPoll), None);
+
+    for t in [now, now + 1_000] {
+        anchor.on_time(t);
+        let _ = send_from_node(&mut anchor);
+    }
+    now += 2_000;
+    anchor.on_time(now);
+    assert_eq!(anchor.state(), NetworkState::Online);
+
+    for _ in 0..3_000 {
+        pump_three_mcast(&mut scanner, &mut anchor, &mut member, now);
+        if scanner.io_status(mac(12), IoKind::MulticastPoll) == Some(IoStatus::Active)
+            && scanner.io_status(mac(14), IoKind::MulticastPoll) == Some(IoStatus::Active)
+        {
+            break;
+        }
+        now += 1;
+    }
+    assert_eq!(
+        scanner.io_status(mac(12), IoKind::MulticastPoll),
+        Some(IoStatus::Active)
+    );
+    assert_eq!(
+        scanner.io_status(mac(14), IoKind::MulticastPoll),
+        Some(IoStatus::Active)
+    );
+
+    scanner
+        .write_output(mac(12), IoKind::MulticastPoll, &[0x5a])
+        .unwrap();
+    for _ in 0..100 {
+        now += 1;
+        pump_three_mcast(&mut scanner, &mut anchor, &mut member, now);
+        if scanner.input(mac(12), IoKind::MulticastPoll) == Some(&[0x5a][..])
+            && scanner.input(mac(14), IoKind::MulticastPoll) == Some(&[0x5a][..])
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        scanner.input(mac(12), IoKind::MulticastPoll),
+        Some(&[0x5a][..])
+    );
+    assert_eq!(
+        scanner.input(mac(14), IoKind::MulticastPoll),
+        Some(&[0x5a][..])
+    );
+}
+
+fn pump_cos_pair(
+    scanner: &mut Scanner<1, 1, 32, 8, 1, 4>,
+    dev: &mut Option<Device<Image>>,
+    now: u64,
+) {
+    scanner.on_time(now);
+    if let Some(d) = dev.as_mut() {
+        d.on_time(now);
+    }
+    for _ in 0..32 {
+        let mut moved = false;
+        if scanner.pending_tx().is_some() {
+            let f = send_from_node(scanner);
+            if let Some(d) = dev.as_mut() {
+                d.on_frame(&f).expect("device accepts frame");
+            }
+            moved = true;
+        }
+        if let Some(d) = dev.as_mut()
+            && d.pending_tx().is_some()
+        {
+            let f = send_from_node(d);
+            scanner.on_frame(&f).expect("scanner accepts frame");
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
+#[test]
+fn scanner_recovery_preserves_cos_ack_payload_with_real_device() {
+    // Vol. 3 Ed. 1.16 §3-13.3: peer reconnect must preserve staged COS ACK payload end-to-end.
+    let make_cos_peer = || {
+        let mut dev = peer(UCMM, DeviceMode::Ucmm);
+        dev.configure_predefined(
+            PredefinedConnection::ChangeOfState,
+            IoMapping::new(AssemblyEndpoint::new(20, 2), None),
+        )
+        .unwrap();
+        dev.configure_ack(IoMapping::new(None, AssemblyEndpoint::new(21, 2)))
+            .unwrap();
+        dev
+    };
+
+    let mut scanner = Scanner::<1, 1, 32, 8, 1, 4>::new(mac(SCANNER));
+    scanner
+        .add(
+            mac(UCMM),
+            PeerConfig {
+                retry_ms: 50,
+                heartbeat_ms: 500,
+            },
+        )
+        .unwrap();
+    scanner
+        .configure_io(
+            IoChannelConfig::change_of_state(
+                mac(UCMM),
+                AckPolicy::Acknowledged { retries: 0 },
+                TriggerDirection::InputOnly,
+                2,
+                0,
+                50,
+            )
+            .with_input_watchdog_ms(120),
+        )
+        .unwrap();
+    scanner
+        .configure_ack_sizes(
+            mac(UCMM),
+            IoKind::ChangeOfState,
+            AckSizes {
+                produced: 2,
+                consumed: 0,
+            },
+        )
+        .unwrap();
+
+    let mut dev = Some(make_cos_peer());
+    let mut now = 0u64;
+    for _ in 0..=2_000 {
+        pump_cos_pair(&mut scanner, &mut dev, now);
+        now += 1;
+    }
+    scanner.set_link_state(LinkState::Online).unwrap();
+    for _ in 0..200 {
+        pump_cos_pair(&mut scanner, &mut dev, now);
+        if scanner.status(mac(UCMM)) == Some(PeerStatus::OnlineUcmm) {
+            break;
+        }
+        now += 1;
+    }
+    assert_eq!(scanner.status(mac(UCMM)), Some(PeerStatus::OnlineUcmm));
+    scanner
+        .write_ack(mac(UCMM), IoKind::ChangeOfState, &[0xde, 0xad])
+        .unwrap();
+
+    dev = None;
+    for _ in 0..200 {
+        pump_cos_pair(&mut scanner, &mut dev, now);
+        if scanner.status(mac(UCMM)) == Some(PeerStatus::Recovering) {
+            break;
+        }
+        now += 1;
+    }
+    assert_eq!(scanner.status(mac(UCMM)), Some(PeerStatus::Recovering));
+
+    let mut fresh = make_cos_peer();
+    fresh.dictionary_mut().output = 0x77;
+    dev = Some(fresh);
+    for _ in 0..4_000 {
+        pump_cos_pair(&mut scanner, &mut dev, now);
+        if dev.as_ref().unwrap().dictionary().ack_data == [0xde, 0xad] {
+            break;
+        }
+        now += 1;
+    }
+    assert_eq!(scanner.status(mac(UCMM)), Some(PeerStatus::OnlineUcmm));
+    assert_eq!(dev.as_ref().unwrap().dictionary().ack_data, [0xde, 0xad]);
 }
 
 #[test]
@@ -404,21 +769,22 @@ fn unusable_open_is_closed_before_the_scanner_retries() {
     // the created connection instance even when its format cannot be used.
     let mut scanner = Scanner::<1, 0, 32, 1>::new(mac(SCANNER));
     scanner.add(mac(UCMM), PeerConfig::default()).unwrap();
-    scanner.set_link_state(LinkState::Online);
-    let open = send_from_scanner(&mut scanner);
+    scanner.set_link_state(LinkState::Online).unwrap();
+    let open = send_from_node(&mut scanner);
     let header = (open.data()[0] & 0x40) | SCANNER;
     scanner
         .on_frame(
-            &CanFrame::new(0x740 | u16::from(UCMM), &[header, 0xcb, 0xf, 1, 0x34, 0x12]).unwrap(),
+            &CanFrame::from_raw(0x740 | u16::from(UCMM), &[header, 0xcb, 0xf, 1, 0x34, 0x12])
+                .unwrap(),
         )
         .unwrap();
-    let close = send_from_scanner(&mut scanner);
+    let close = send_from_node(&mut scanner);
     assert_eq!(close.id(), open.id());
     assert_eq!(close.data()[0] & 63, UCMM);
     assert_eq!(&close.data()[1..], &[0x4c, 0x34, 0x12]);
     scanner
         .on_frame(
-            &CanFrame::new(
+            &CanFrame::from_raw(
                 0x740 | u16::from(UCMM),
                 &[(close.data()[0] & 0x40) | SCANNER, 0xcc],
             )
@@ -438,14 +804,14 @@ fn rejected_opens_do_not_exhaust_ids_for_a_new_peer() {
         heartbeat_ms: 500,
     };
     scanner.add(mac(UCMM), retry).unwrap();
-    scanner.set_link_state(LinkState::Online);
+    scanner.set_link_state(LinkState::Online).unwrap();
     for i in 0..5 {
         scanner.on_time(100 * i);
-        let open = send_from_scanner(&mut scanner);
+        let open = send_from_node(&mut scanner);
         assert_eq!(open.data()[0] & 63, UCMM);
         scanner
             .on_frame(
-                &CanFrame::new(
+                &CanFrame::from_raw(
                     0x740 | u16::from(UCMM),
                     &[(open.data()[0] & 0x40) | SCANNER, 0x94, 2, 2],
                 )
@@ -454,7 +820,7 @@ fn rejected_opens_do_not_exhaust_ids_for_a_new_peer() {
             .unwrap();
     }
     scanner.add(mac(GROUP2), retry).unwrap();
-    let next = send_from_scanner(&mut scanner);
+    let next = send_from_node(&mut scanner);
     assert_eq!(next.data()[0] & 63, GROUP2);
     assert_eq!(next.data()[1], 0x4b);
 }
@@ -465,16 +831,19 @@ fn competing_controller_with_lower_mac_prevents_group2_allocation() {
     // Allocate when another controller with a lower address is in contention.
     let mut scanner = Scanner::<1, 0, 32, 1>::new(mac(SCANNER));
     scanner.add(mac(GROUP2), PeerConfig::default()).unwrap();
-    scanner.set_link_state(LinkState::Online);
-    send_from_scanner(&mut scanner);
+    scanner.set_link_state(LinkState::Online).unwrap();
+    let _ = send_from_node(&mut scanner);
     scanner
-        .on_frame(&CanFrame::new(0x781, &[GROUP2, 0x4b, 2, 0x30]).unwrap())
+        .on_frame(&CanFrame::from_raw(0x781, &[GROUP2, 0x4b, 2, 0x30]).unwrap())
         .unwrap();
     scanner.on_time(1_000);
-    let retry = send_from_scanner(&mut scanner);
-    assert_eq!(retry.id(), 0x780 | u16::from(SCANNER));
+    let retry = send_from_node(&mut scanner);
+    assert_eq!(retry.id().raw(), 0x780 | u16::from(SCANNER));
     scanner.on_time(2_000);
-    assert!(scanner.pending_tx().is_none());
+    assert!(
+        scanner.pending_tx().is_none(),
+        "contested peer must not send Group 2 Allocate"
+    );
     assert_eq!(scanner.status(mac(GROUP2)), Some(PeerStatus::Recovering));
 }
 
@@ -482,30 +851,27 @@ fn competing_controller_with_lower_mac_prevents_group2_allocation() {
 fn invalid_local_request_preserves_duplicate_final_ack_for_the_previous_exchange() {
     // Vol. 3 Ed. 1.16 §2-9.3: the sender can retry the last fragment if it lost
     // our ACK. A request which failed local encoding did not start a new exchange.
-    use devicenet_host::{ClientError, ExplicitExchange, ExplicitRoute, MessageBodyFormat};
-    let route = ExplicitRoute {
-        request_id: 0x484,
-        response_id: 0x483,
-        request_header: 3,
-        response_header: 3,
-        format: MessageBodyFormat::EightEight,
-    };
+    let route = ExchangeRoute::new(
+        ExplicitRoute::new(CanId::new(0x484).unwrap(), 3),
+        ExplicitRoute::new(CanId::new(0x483).unwrap(), 3),
+        MessageBodyFormat::EightEight,
+    );
     let mut exchange = ExplicitExchange::<16>::new();
     exchange.start(route, Bus::identity_request()).unwrap();
-    send_from_scanner(&mut exchange);
+    let _ = send_from_node(&mut exchange);
     exchange
-        .on_frame(&CanFrame::new(0x483, &[0x83, 0, 0x8e, 1, 2, 3, 4, 5]).unwrap())
+        .on_frame(&CanFrame::from_raw(0x483, &[0x83, 0, 0x8e, 1, 2, 3, 4, 5]).unwrap())
         .unwrap();
-    assert_eq!(send_from_scanner(&mut exchange).data(), [0x83, 0xc0, 0]);
-    let last = CanFrame::new(0x483, &[0x83, 0x81, 6, 7]).unwrap();
+    assert_eq!(send_from_node(&mut exchange).data(), [0x83, 0xc0, 0]);
+    let last = CanFrame::from_raw(0x483, &[0x83, 0x81, 6, 7]).unwrap();
     exchange.on_frame(&last).unwrap();
-    assert_eq!(send_from_scanner(&mut exchange).data(), [0x83, 0xc1, 0]);
+    assert_eq!(send_from_node(&mut exchange).data(), [0x83, 0xc1, 0]);
     assert_eq!(exchange.take_response(&mut [0; 16]).unwrap(), Some(7));
     let mut invalid = Bus::identity_request();
     invalid.path.class = 0x100;
     assert_eq!(exchange.start(route, invalid), Err(ClientError::TooLarge));
     exchange.on_frame(&last).unwrap();
-    assert_eq!(send_from_scanner(&mut exchange).data(), [0x83, 0xc1, 0]);
+    assert_eq!(send_from_node(&mut exchange).data(), [0x83, 0xc1, 0]);
     assert_eq!(exchange.take_response(&mut [0; 16]).unwrap(), None);
 }
 
@@ -521,37 +887,32 @@ fn group2_already_allocated_0b_02_releases_and_immediately_reallocates_without_r
             },
         )
         .unwrap();
-    scanner.set_link_state(LinkState::Online);
-    // Two UCMM Open timeouts qualify Group 2 Only
-    send_from_scanner(&mut scanner);
+    scanner.set_link_state(LinkState::Online).unwrap();
+    let _ = send_from_node(&mut scanner);
     scanner.on_time(1_000);
-    send_from_scanner(&mut scanner);
+    let _ = send_from_node(&mut scanner);
     scanner.on_time(2_000);
-    // Initial Allocate gets 0x0B / 0x02 (Already In Requested Mode)
-    let alloc = send_from_scanner(&mut scanner);
+    let alloc = send_from_node(&mut scanner);
     assert_eq!(alloc.data()[1], 0x4b);
     let hdr = alloc.data()[0];
     scanner
-        .on_frame(&CanFrame::new(0x483, &[hdr, 0x94, 0x0b, 0x02]).unwrap())
+        .on_frame(&CanFrame::from_raw(0x483, &[hdr, 0x94, 0x0b, 0x02]).unwrap())
         .unwrap();
-    // Scanner emits Release (0x4C)
-    let release = send_from_scanner(&mut scanner);
+    let release = send_from_node(&mut scanner);
     assert_eq!(release.data()[1], 0x4c);
     scanner
-        .on_frame(&CanFrame::new(0x483, &[release.data()[0], 0xcc]).unwrap())
+        .on_frame(&CanFrame::from_raw(0x483, &[release.data()[0], 0xcc]).unwrap())
         .unwrap();
-    // Immediately issues Allocate (0x4B) without waiting retry_ms = 5000 ms!
-    let realloc = send_from_scanner(&mut scanner);
+    let realloc = send_from_node(&mut scanner);
     assert_eq!(realloc.data()[1], 0x4b);
     scanner
-        .on_frame(&CanFrame::new(0x483, &[realloc.data()[0], 0xcb, 0]).unwrap())
+        .on_frame(&CanFrame::from_raw(0x483, &[realloc.data()[0], 0xcb, 0]).unwrap())
         .unwrap();
     assert_eq!(scanner.status(mac(GROUP2)), Some(PeerStatus::Configuring));
-    // Complete EPR configuration to reach OnlineGroup2
-    let epr = send_from_scanner(&mut scanner);
+    let epr = send_from_node(&mut scanner);
     assert_eq!(epr.data()[1], 0x10);
     scanner
-        .on_frame(&CanFrame::new(0x483, &[epr.data()[0], 0x90, 0xf4, 1]).unwrap())
+        .on_frame(&CanFrame::from_raw(0x483, &[epr.data()[0], 0x90, 0xf4, 1]).unwrap())
         .unwrap();
     assert_eq!(scanner.status(mac(GROUP2)), Some(PeerStatus::OnlineGroup2));
 }

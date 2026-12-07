@@ -1,24 +1,63 @@
-//! A full connected explicit exchange (Vol. 3 Ed. 1.16 §§2-9.3, 2-10).
-use crate::transaction::encode_request;
+//! A full connected explicit exchange (`DeviceNet` Vol. 3 Ed. 1.16 §§2-9.3, 2-10).
+
+use crate::transaction::{encode_request, parse_remote_error};
 use crate::{ClientError, MessageBodyFormat, RESPONSE_WAIT_MS};
 use core::fmt;
+use devicenet_core::protocol::{
+    fragment::{
+        ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, EXPLICIT_UNFRAG_MAX, KIND_LAST,
+        KIND_SHIFT,
+    },
+    service::{ERROR_RESPONSE, REPLY_BIT},
+};
 use devicenet_core::{
-    CanFrame, ExplicitFragmentEngine, FrameError, Node, ReceiveBusy, Request, TxOutcome,
+    CanFrame, ExplicitFragmentEngine, ExplicitRoute, FragmentRx, Node, PendingTx, ReceiveBusy,
+    Request, TxCompletion, TxOutcome, TxToken,
 };
 
-/// Negotiated CAN identifiers, MAC addresses and XID for one transaction.
+/// Validated bidirectional CAN routing and body format for one explicit transaction.
+///
+/// Wraps two validated [`ExplicitRoute`] endpoints (guaranteed 11-bit CAN IDs and sanitized
+/// headers with fragment bit 7 cleared) together with the negotiated [`MessageBodyFormat`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ExplicitRoute {
-    /// CAN identifier used for outgoing request frames.
-    pub request_id: u16,
-    /// CAN identifier expected on incoming response frames.
-    pub response_id: u16,
-    /// Explicit header byte (MAC ID | XID) placed in outgoing requests.
-    pub request_header: u8,
-    /// Explicit header byte (MAC ID | XID) expected in incoming responses.
-    pub response_header: u8,
-    /// Negotiated DeviceNet short explicit message body format.
-    pub format: MessageBodyFormat,
+pub struct ExchangeRoute {
+    request: ExplicitRoute,
+    response: ExplicitRoute,
+    format: MessageBodyFormat,
+}
+
+impl ExchangeRoute {
+    /// Creates a validated bidirectional explicit route.
+    #[must_use]
+    pub const fn new(
+        request: ExplicitRoute,
+        response: ExplicitRoute,
+        format: MessageBodyFormat,
+    ) -> Self {
+        Self {
+            request,
+            response,
+            format,
+        }
+    }
+
+    /// Returns the outgoing request CAN ID and explicit header.
+    #[must_use]
+    pub const fn request(self) -> ExplicitRoute {
+        self.request
+    }
+
+    /// Returns the expected incoming response CAN ID and explicit header.
+    #[must_use]
+    pub const fn response(self) -> ExplicitRoute {
+        self.response
+    }
+
+    /// Returns the negotiated short explicit message body format.
+    #[must_use]
+    pub const fn format(self) -> MessageBodyFormat {
+        self.format
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +78,8 @@ pub struct ExplicitExchange<const N: usize> {
     engine: ExplicitFragmentEngine<N>,
     now: u64,
     response_deadline: u64,
-    route: Option<ExplicitRoute>,
+    tx_token: TxToken,
+    route: Option<ExchangeRoute>,
     result: Option<Result<u16, ClientError>>,
     rx_len: u16,
     service: u8,
@@ -77,7 +117,7 @@ impl<const N: usize> ExplicitExchange<N> {
     pub const fn new() -> Self {
         const {
             assert!(
-                N >= 7 && N <= u16::MAX as usize,
+                N >= EXPLICIT_UNFRAG_MAX && N <= u16::MAX as usize,
                 "ExplicitExchange buffer capacity N must be in 7..=65535"
             );
         }
@@ -85,6 +125,7 @@ impl<const N: usize> ExplicitExchange<N> {
             engine: ExplicitFragmentEngine::new(),
             now: 0,
             response_deadline: 0,
+            tx_token: TxToken::from_raw(0),
             route: None,
             result: None,
             rx_len: 0,
@@ -98,25 +139,24 @@ impl<const N: usize> ExplicitExchange<N> {
 
     /// Encode and stage a connected explicit request over `route`.
     ///
+    /// Keeps any previous duplicate-final-fragment acknowledgment replayable when local
+    /// request encoding fails.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::Busy`] if a transaction or unconsumed result is
     /// pending, [`ClientError::TooLarge`] if the encoded request exceeds `N`,
     /// or [`ClientError::InvalidRequest`] if the CIP path cannot be encoded.
-    pub fn start(&mut self, route: ExplicitRoute, req: Request<'_>) -> Result<(), ClientError> {
-        if self.busy() || self.result.is_some() {
+    pub fn start(&mut self, route: ExchangeRoute, req: Request<'_>) -> Result<(), ClientError> {
+        if self.is_busy() || self.result.is_some() {
             return Err(ClientError::Busy);
         }
-        let n = encode_request(route.format, req, self.engine.response_buffer())?;
+        let n = encode_request(route.format(), req, self.engine.response_buffer())?;
         // Keep the previous final-fragment acknowledgment replayable when
         // encoding a new request fails. Reset preserves the output bytes.
         self.engine.reset();
-        self.engine
-            .finish_response(n, route.request_id, route.request_header)
-            .map_err(|err| match err {
-                FrameError::DataTooLong => ClientError::TooLarge,
-                _ => ClientError::InvalidRequest,
-            })?;
+        self.engine.finish_response(n, route.request());
+        self.tx_token = self.tx_token.next();
         self.route = Some(route);
         self.service = req.service;
         self.rx_len = 0;
@@ -129,41 +169,43 @@ impl<const N: usize> ExplicitExchange<N> {
 
     /// Return `true` while frames or responses are still in flight.
     #[must_use]
-    pub fn busy(&self) -> bool {
+    pub fn is_busy(&self) -> bool {
         self.engine.pending().is_some()
             || self.route.is_some() && self.result.is_none() && self.delivery != Delivery::Consumed
     }
 
     /// Return `true` when a completed response or error is ready for [`Self::take_response`].
     #[must_use]
-    pub fn has_result(&self) -> bool {
-        self.result.is_some() && self.delivery != Delivery::Finishing
+    pub const fn has_result(&self) -> bool {
+        self.result.is_some() && !matches!(self.delivery, Delivery::Finishing)
     }
 
-    pub(crate) fn service(&self) -> u8 {
-        self.service
-    }
-
-    pub(crate) fn engine(&self) -> &ExplicitFragmentEngine<N> {
-        &self.engine
-    }
-
-    pub(crate) fn engine_mut(&mut self) -> &mut ExplicitFragmentEngine<N> {
-        &mut self.engine
-    }
-
-    pub(crate) fn succeeded(&self) -> bool {
-        self.delivery != Delivery::Finishing && matches!(self.result, Some(Ok(_)))
-    }
-
-    pub(crate) fn peek_len(&self) -> Option<usize> {
-        if self.delivery == Delivery::Finishing {
+    /// Return the payload length in bytes of a completed successful response without consuming it.
+    #[must_use]
+    pub const fn peek_len(&self) -> Option<usize> {
+        if matches!(self.delivery, Delivery::Finishing) {
             return None;
         }
         match self.result {
-            Some(Ok(n)) => Some(usize::from(n)),
+            Some(Ok(n)) => Some(n as usize),
             _ => None,
         }
+    }
+
+    pub(crate) const fn service(&self) -> u8 {
+        self.service
+    }
+
+    pub(crate) const fn engine(&self) -> &ExplicitFragmentEngine<N> {
+        &self.engine
+    }
+
+    pub(crate) const fn engine_mut(&mut self) -> &mut ExplicitFragmentEngine<N> {
+        &mut self.engine
+    }
+
+    pub(crate) const fn succeeded(&self) -> bool {
+        !matches!(self.delivery, Delivery::Finishing) && matches!(self.result, Some(Ok(_)))
     }
 
     pub(crate) fn peek_u16(&mut self) -> Option<u16> {
@@ -171,12 +213,15 @@ impl<const N: usize> ExplicitExchange<N> {
             return None;
         }
         let (rx_buf, tx_buf) = self.engine.buffers();
+        let total = usize::from(self.rx_len);
         let body = match self.source {
-            ResponseSource::Unfragmented => &tx_buf[..usize::from(self.rx_len)],
-            ResponseSource::Fragmented => &rx_buf[..usize::from(self.rx_len)],
+            ResponseSource::Unfragmented => tx_buf.get(..total)?,
+            ResponseSource::Fragmented => rx_buf.get(..total)?,
         };
-        let bytes = body.get(1..3)?;
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+        let &[_, lo, hi] = body else {
+            return None;
+        };
+        Some(u16::from_le_bytes([lo, hi]))
     }
 
     /// Copy the completed response payload into `out`, returning the payload length.
@@ -185,7 +230,7 @@ impl<const N: usize> ExplicitExchange<N> {
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::TooLarge`] without consuming the result if `out`
+    /// Returns [`ClientError::BufferTooSmall`] without consuming the result if `out`
     /// is smaller than the reply payload, or returns any stored transport or
     /// remote CIP error while consuming it.
     pub fn take_response(&mut self, out: &mut [u8]) -> Result<Option<usize>, ClientError> {
@@ -194,35 +239,56 @@ impl<const N: usize> ExplicitExchange<N> {
         }
         match self.result {
             None => Ok(None),
-            Some(Ok(n)) if out.len() < usize::from(n) => Err(ClientError::TooLarge),
+            Some(Ok(required)) if out.len() < usize::from(required) => {
+                Err(ClientError::BufferTooSmall { required })
+            }
             Some(result) => {
                 self.result = None;
                 self.delivery = Delivery::Consumed;
-                result.map(|n| {
-                    let n = usize::from(n);
-                    let total = usize::from(self.rx_len);
-                    let (rx_buf, tx_buf) = self.engine.buffers();
-                    let body = match self.source {
-                        ResponseSource::Unfragmented => &tx_buf[..total],
-                        ResponseSource::Fragmented => &rx_buf[..total],
-                    };
-                    out[..n].copy_from_slice(&body[1..=n]);
-                    Some(n)
-                })
+                match result {
+                    Ok(n) => {
+                        let len = usize::from(n);
+                        let total = usize::from(self.rx_len);
+                        let (rx_buf, tx_buf) = self.engine.buffers();
+                        let body = match self.source {
+                            ResponseSource::Unfragmented => tx_buf.get(..total),
+                            ResponseSource::Fragmented => rx_buf.get(..total),
+                        };
+                        let payload = body
+                            .and_then(|slice| slice.get(1..=len))
+                            .ok_or(ClientError::MalformedResponse)?;
+                        let dst = out
+                            .get_mut(..len)
+                            .ok_or(ClientError::BufferTooSmall { required: n })?;
+                        dst.copy_from_slice(payload);
+                        Ok(Some(len))
+                    }
+                    Err(err) => Err(err),
+                }
             }
         }
     }
 
-    /// Clear all pending state, buffers, and fragment receipts.
+    /// Clear all pending state, buffers, and fragment receipts in place while preserving monotonic time.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        self.engine.reset();
+        self.tx_token = self.tx_token.next();
+        self.response_deadline = 0;
+        self.route = None;
+        self.result = None;
+        self.rx_len = 0;
+        self.service = 0;
+        self.delivery = Delivery::Active;
+        self.source = ResponseSource::Fragmented;
+        self.sent = false;
+        self.has_response_deadline = false;
     }
 
     pub(crate) fn abort(&mut self, error: ClientError) {
         self.fail(error);
     }
 
-    pub(crate) fn transport_failure(&self) -> Option<ClientError> {
+    pub(crate) const fn transport_failure(&self) -> Option<ClientError> {
         match self.result {
             Some(Err(error @ (ClientError::Timeout | ClientError::LinkLost))) => Some(error),
             _ => None,
@@ -231,69 +297,47 @@ impl<const N: usize> ExplicitExchange<N> {
 
     fn fail(&mut self, error: ClientError) {
         self.engine.reset();
+        self.tx_token = self.tx_token.next();
         self.result = Some(Err(error));
         self.has_response_deadline = false;
         self.delivery = Delivery::Active;
         self.route = None;
     }
 
-    fn decode_body(service: u8, body: &[u8]) -> Result<u16, ClientError> {
-        use devicenet_core::protocol::service::{ERROR_RESPONSE, REPLY_BIT};
-        match body {
-            [s, g, a] if *s == ERROR_RESPONSE => Err(ClientError::Remote {
-                general: *g,
-                additional: *a,
-            }),
-            [s, rest @ ..] if *s == service | REPLY_BIT => {
-                u16::try_from(rest.len()).map_err(|_| ClientError::TooLarge)
-            }
-            _ => Err(ClientError::MalformedResponse),
-        }
-    }
-}
-
-impl<const N: usize> Node for ExplicitExchange<N> {
-    fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
-        use devicenet_core::protocol::{
-            fragment::{
-                ACK_OK, ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, KIND_ACK,
-                KIND_LAST, KIND_SHIFT,
-            },
-            service::{ERROR_RESPONSE, REPLY_BIT},
-        };
-        let Some(route) = self.route else {
-            return Ok(());
-        };
-        let [header, control, ..] = frame.data() else {
-            return Ok(());
-        };
-        if !self.sent
-            || frame.id() != route.response_id
-            || header & EXPLICIT_HEADER_MASK != route.response_header
+    fn receive_unfragmented(&mut self, frame: &CanFrame, control: u8) -> Result<(), ReceiveBusy> {
+        if self.result.is_some()
+            || self.delivery == Delivery::Consumed
+            || (control != self.service | REPLY_BIT && control != ERROR_RESPONSE)
         {
             return Ok(());
         }
-        if header & EXPLICIT_FRAG_BIT == 0 {
-            if self.result.is_some()
-                || self.delivery == Delivery::Consumed
-                || (*control != self.service | REPLY_BIT && *control != ERROR_RESPONSE)
-            {
-                return Ok(());
-            }
-            self.engine.accept_unfragmented()?;
-            let body = &frame.data()[1..];
-            let Ok(rx_len) = u16::try_from(body.len()) else {
-                self.fail(ClientError::TooLarge);
-                return Ok(());
-            };
-            self.engine.response_buffer()[..body.len()].copy_from_slice(body);
-            self.source = ResponseSource::Unfragmented;
-            self.rx_len = rx_len;
-            self.result = Some(Self::decode_body(self.service, body));
-            self.has_response_deadline = false;
+        self.engine.accept_unfragmented()?;
+        let Some((_, body)) = frame.data().split_first() else {
             return Ok(());
-        }
-        if *control == 0
+        };
+        let Ok(rx_len) = u16::try_from(body.len()) else {
+            self.fail(ClientError::TooLarge);
+            return Ok(());
+        };
+        let Some(dst) = self.engine.response_buffer().get_mut(..body.len()) else {
+            self.fail(ClientError::TooLarge);
+            return Ok(());
+        };
+        dst.copy_from_slice(body);
+        self.source = ResponseSource::Unfragmented;
+        self.rx_len = rx_len;
+        self.result = Some(decode_body(self.service, body));
+        self.has_response_deadline = false;
+        Ok(())
+    }
+
+    fn receive_fragmented(
+        &mut self,
+        route: ExchangeRoute,
+        frame: &CanFrame,
+        control: u8,
+    ) -> Result<(), ReceiveBusy> {
+        if control == 0
             && frame
                 .data()
                 .get(2)
@@ -306,54 +350,98 @@ impl<const N: usize> Node for ExplicitExchange<N> {
         if (self.delivery == Delivery::Consumed || self.result.is_some())
             && (control >> KIND_SHIFT != KIND_LAST
                 || self.source == ResponseSource::Unfragmented
-                || self.engine.last_rx_receipt()
-                    != Some((route.request_header & EXPLICIT_HEADER_MASK, *control)))
+                || self.engine.last_rx_receipt() != Some((route.request().header(), control)))
         {
             return Ok(());
         }
-        let next =
-            self.engine
-                .receive_fragment(frame.data(), route.request_id, route.request_header)?;
-        if let Some(body) = next {
-            let Ok(rx_len) = u16::try_from(body.len()) else {
-                self.fail(ClientError::TooLarge);
-                return Ok(());
-            };
-            self.source = ResponseSource::Fragmented;
-            self.rx_len = rx_len;
-            self.result = Some(Self::decode_body(self.service, body));
-            self.delivery = Delivery::Finishing;
-            self.has_response_deadline = false;
-        }
-        let activity = self.engine.take_received_activity();
-        if activity && control >> KIND_SHIFT == KIND_ACK && frame.data().get(2) != Some(&ACK_OK) {
-            self.fail(ClientError::TooLarge);
-        } else if self.engine.pending().is_some_and(|ack| {
-            ack.data().get(2) == Some(&ACK_TOO_MUCH_DATA)
-                && ack
-                    .data()
-                    .get(1)
-                    .is_some_and(|c| c >> KIND_SHIFT == KIND_ACK)
-        }) {
-            // Send the negative ACK before returning the capacity error.
-            self.result = Some(Err(ClientError::TooLarge));
-            self.delivery = Delivery::Finishing;
-            self.has_response_deadline = false;
-        } else if activity && !self.has_result() && self.delivery == Delivery::Active {
-            if self.engine.pending().is_none() && self.engine.next_deadline().is_none() {
-                self.response_deadline = self.now.saturating_add(RESPONSE_WAIT_MS);
-                self.has_response_deadline = true;
-            } else {
+        let had_pending = self.engine.pending().is_some();
+        let rx = self
+            .engine
+            .receive_fragment(frame.data(), route.request())?;
+        match rx {
+            FragmentRx::Completed(body) => {
+                let Ok(rx_len) = u16::try_from(body.len()) else {
+                    self.fail(ClientError::TooLarge);
+                    return Ok(());
+                };
+                self.source = ResponseSource::Fragmented;
+                self.rx_len = rx_len;
+                self.result = Some(decode_body(self.service, body));
+                self.delivery = Delivery::Finishing;
                 self.has_response_deadline = false;
             }
+            FragmentRx::OverflowNackQueued => {
+                // Send the negative ACK before returning the capacity error.
+                self.result = Some(Err(ClientError::TooLarge));
+                self.delivery = Delivery::Finishing;
+                self.has_response_deadline = false;
+            }
+            FragmentRx::AckRejected(status) => {
+                let err = if status == ACK_TOO_MUCH_DATA {
+                    ClientError::TooLarge
+                } else {
+                    ClientError::FragmentRejected { status }
+                };
+                self.fail(err);
+            }
+            FragmentRx::Progress | FragmentRx::AckAccepted => {
+                if !self.has_result() && self.delivery == Delivery::Active {
+                    if self.engine.pending().is_none() && self.engine.next_deadline().is_none() {
+                        self.response_deadline = self.now.saturating_add(RESPONSE_WAIT_MS);
+                        self.has_response_deadline = true;
+                    } else {
+                        self.has_response_deadline = false;
+                    }
+                }
+            }
+            FragmentRx::Ignored => {}
+        }
+        if !had_pending && self.engine.pending().is_some() {
+            self.tx_token = self.tx_token.next();
         }
         Ok(())
+    }
+}
+
+fn decode_body(service: u8, body: &[u8]) -> Result<u16, ClientError> {
+    match body {
+        [s, g, a] if *s == ERROR_RESPONSE => Err(parse_remote_error(*g, *a)),
+        [s, rest @ ..] if *s == service | REPLY_BIT => {
+            u16::try_from(rest.len()).map_err(|_err| ClientError::TooLarge)
+        }
+        _ => Err(ClientError::MalformedResponse),
+    }
+}
+
+impl<const N: usize> Node for ExplicitExchange<N> {
+    fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        let Some(route) = self.route else {
+            return Ok(());
+        };
+        let [header, control, ..] = frame.data() else {
+            return Ok(());
+        };
+        if !self.sent
+            || frame.id() != route.response().id()
+            || header & EXPLICIT_HEADER_MASK != route.response().header()
+        {
+            return Ok(());
+        }
+        if header & EXPLICIT_FRAG_BIT == 0 {
+            self.receive_unfragmented(frame, *control)
+        } else {
+            self.receive_fragmented(route, frame, *control)
+        }
     }
 
     fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
+        let had_pending = self.engine.pending().is_some();
         let ack_due = self.engine.next_deadline().is_some_and(|d| self.now >= d);
         self.engine.on_time(self.now);
+        if !had_pending && self.engine.pending().is_some() {
+            self.tx_token = self.tx_token.next();
+        }
         if ack_due && self.engine.pending().is_none() && self.engine.next_deadline().is_none()
             || (self.has_response_deadline && self.now >= self.response_deadline)
         {
@@ -366,22 +454,26 @@ impl<const N: usize> Node for ExplicitExchange<N> {
         self.engine.next_deadline().into_iter().chain(resp).min()
     }
 
-    fn pending_tx(&self) -> Option<&CanFrame> {
-        self.engine.pending()
+    fn pending_tx(&self) -> Option<PendingTx<'_>> {
+        self.engine.pending().map(|frame| PendingTx {
+            token: self.tx_token,
+            frame,
+        })
     }
 
-    fn tx_result(&mut self, outcome: TxOutcome) {
-        if self.engine.pending().is_none() {
-            return;
+    fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
+        if self.engine.pending().is_none() || token != self.tx_token {
+            return TxCompletion::Stale;
         }
         self.engine.tx_result(outcome, self.now);
         if outcome != TxOutcome::Sent {
-            return;
+            return TxCompletion::Applied;
         }
+        self.tx_token = self.tx_token.next();
         self.sent = true;
         if self.delivery == Delivery::Finishing && self.engine.pending().is_none() {
             self.delivery = Delivery::Active;
-            return;
+            return TxCompletion::Applied;
         }
         if self.delivery != Delivery::Consumed
             && self.result.is_none()
@@ -391,28 +483,32 @@ impl<const N: usize> Node for ExplicitExchange<N> {
             self.response_deadline = self.now.saturating_add(RESPONSE_WAIT_MS);
             self.has_response_deadline = true;
         }
+        TxCompletion::Applied
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devicenet_core::ObjectPath;
+    use devicenet_core::{CanId, ObjectPath};
 
-    fn route() -> ExplicitRoute {
-        ExplicitRoute {
-            request_id: 0x414,
-            response_id: 0x413,
-            request_header: 1,
-            response_header: 1,
-            format: MessageBodyFormat::EightEight,
-        }
+    fn route() -> ExchangeRoute {
+        ExchangeRoute::new(
+            ExplicitRoute::new(CanId::new(0x414).unwrap(), 1),
+            ExplicitRoute::new(CanId::new(0x413).unwrap(), 1),
+            MessageBodyFormat::EightEight,
+        )
     }
 
     fn send(node: &mut impl Node) -> CanFrame {
-        let f = *node.pending_tx().unwrap();
-        node.tx_result(TxOutcome::Sent);
-        f
+        let pending = node.pending_tx().unwrap();
+        let frame = *pending.frame;
+        let token = pending.token;
+        assert_eq!(
+            node.complete_tx(token, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        frame
     }
 
     #[test]
@@ -420,38 +516,29 @@ mod tests {
         // Vol. 3 Ed. 1.16 §2-9.3: duplicate final fragment re-ACKs without
         // disturbing buffered response bytes or re-delivering the result.
         let mut ex = ExplicitExchange::<16>::new();
-        ex.start(
-            route(),
-            Request {
-                service: 0x0e,
-                path: ObjectPath {
-                    class: 1,
-                    instance: 1,
-                    attribute: Some(7),
-                },
-                data: &[],
-            },
-        )
-        .unwrap();
+        ex.start(route(), Request::get_attribute(1, 1, 7)).unwrap();
         let req = send(&mut ex);
         assert_eq!(req.data(), &[1, 0x0e, 1, 1, 7]);
 
-        ex.on_frame(&CanFrame::new(0x413, &[0x81, 0x00, 0x8e, 1, 2, 3, 4, 5]).unwrap())
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0x00, 0x8e, 1, 2, 3, 4, 5]).unwrap())
             .unwrap();
         assert_eq!(send(&mut ex).data(), &[0x81, 0xc0, 0]);
-        let last = CanFrame::new(0x413, &[0x81, 0x81, 6, 7]).unwrap();
+        let last = CanFrame::from_raw(0x413, &[0x81, 0x81, 6, 7]).unwrap();
         ex.on_frame(&last).unwrap();
         assert!(!ex.has_result()); // Waiting to transmit final ACK.
         assert_eq!(send(&mut ex).data(), &[0x81, 0xc1, 0]);
         assert!(ex.has_result());
 
-        // Short destination does not consume the result.
+        // Short destination returns BufferTooSmall without consuming the result.
         let mut small = [0u8; 4];
-        assert_eq!(ex.take_response(&mut small), Err(ClientError::TooLarge));
+        assert_eq!(
+            ex.take_response(&mut small),
+            Err(ClientError::BufferTooSmall { required: 7 })
+        );
         assert!(ex.has_result());
 
         // Rogue wrong-count final fragment while result is pending must not clear engine buffer.
-        ex.on_frame(&CanFrame::new(0x413, &[0x81, 0x82, 99]).unwrap())
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0x82, 99]).unwrap())
             .unwrap();
         assert!(ex.pending_tx().is_none());
 
@@ -467,29 +554,47 @@ mod tests {
     }
 
     #[test]
-    fn unfragmented_response_supports_too_large_retry_without_extra_buffer() {
+    fn unfragmented_response_supports_buffer_too_small_retry() {
         let mut ex = ExplicitExchange::<16>::new();
+        ex.start(route(), Request::get_attribute(1, 1, 1)).unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x8e, 0x34, 0x12]).unwrap())
+            .unwrap();
+        assert!(ex.has_result());
+        let mut tiny = [0u8; 1];
+        assert_eq!(
+            ex.take_response(&mut tiny),
+            Err(ClientError::BufferTooSmall { required: 2 })
+        );
+        let mut ok = [0u8; 2];
+        assert_eq!(ex.take_response(&mut ok), Ok(Some(2)));
+        assert_eq!(ok, [0x34, 0x12]);
+    }
+
+    #[test]
+    fn reset_preserves_monotonic_clock_and_distinguishes_fragment_rejection_status() {
+        let mut ex = ExplicitExchange::<16>::new();
+        ex.on_time(50_000);
+        ex.reset();
         ex.start(
             route(),
             Request {
-                service: 0x0e,
-                path: ObjectPath {
-                    class: 1,
-                    instance: 1,
-                    attribute: Some(1),
-                },
-                data: &[],
+                service: 0x10,
+                path: ObjectPath::attribute(4, 7, 3),
+                data: &[1, 2, 3, 4, 5, 6],
             },
         )
         .unwrap();
         send(&mut ex);
-        ex.on_frame(&CanFrame::new(0x413, &[1, 0x8e, 0x34, 0x12]).unwrap())
+        // Deadline must be armed relative to 50_000 (not 0).
+        assert_eq!(ex.next_deadline(), Some(51_000));
+
+        // Non-overflow ACK rejection code (0x02) maps to FragmentRejected, not TooLarge.
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0xc0, 0x02]).unwrap())
             .unwrap();
-        assert!(ex.has_result());
-        let mut tiny = [0u8; 1];
-        assert_eq!(ex.take_response(&mut tiny), Err(ClientError::TooLarge));
-        let mut ok = [0u8; 2];
-        assert_eq!(ex.take_response(&mut ok), Ok(Some(2)));
-        assert_eq!(ok, [0x34, 0x12]);
+        assert_eq!(
+            ex.take_response(&mut [0u8; 8]),
+            Err(ClientError::FragmentRejected { status: 0x02 })
+        );
     }
 }
