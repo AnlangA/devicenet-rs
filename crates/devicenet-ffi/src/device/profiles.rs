@@ -1,20 +1,27 @@
 //! Shared MFC/EMFC C-ABI types, hook validation, and `SemiconductorDevice` bridge.
 
+#[cfg(feature = "custom-objects")]
 use super::custom::{
-    DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT, DN_MAX_VENDOR_ASSEMBLIES, DnReadVendorAssemblyFn,
-    DnVendorAssemblySpec, DnWriteVendorAssemblyFn,
+    DN_MAX_CUSTOM_ASSEMBLIES, DnReadAssemblyFn, DnWriteAssemblyFn, GenericAssemblies,
 };
-use crate::{DN_INVALID, DnCipStatus, DnStatus, valid};
+use crate::valid;
+use crate::{DN_INVALID, DnCipStatus, DnStatus};
+#[cfg(feature = "custom-objects")]
+use cip_semiconductor_objects::VendorAssemblySpec;
 use cip_semiconductor_objects::protocol::s_service;
 use cip_semiconductor_objects::{
     DeviceCapabilities, ExceptionDetail, ExceptionStatus, GasCalibrationEntry, GasFullScale,
     IntInputs, IntOutputCommand, RealInputs, RealOutputCommand, SemiconductorDevice,
     SensorCalibrationCommand, SensorCalibrationValue, ShortText, StandardBytes, StandardValue,
-    SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride, VendorAssemblySpec,
+    SupervisorCommand, SupervisorEvent, SupervisorState, ValveOverride,
 };
 use core::ffi::c_void;
-use core::{fmt, slice};
-use devicenet_core::{CipError, IoDirection, ObjectPath};
+use core::fmt;
+#[cfg(feature = "custom-objects")]
+use core::ptr;
+#[cfg(feature = "custom-objects")]
+use devicenet_core::IoDirection;
+use devicenet_core::{CipError, ObjectPath};
 
 const _: () = {
     assert!(
@@ -666,90 +673,109 @@ pub type DnCalibrateSensorFn =
 pub(crate) type RawApplyIntOutputsFn =
     unsafe extern "C" fn(ctx: *mut c_void, update: *const DnIntOutputUpdate) -> DnCipStatus;
 
+#[cfg(feature = "custom-objects")]
 const VENDOR_SPEC_PLACEHOLDER: VendorAssemblySpec =
     match VendorAssemblySpec::try_new(VendorAssemblySpec::MIN_INSTANCE, IoDirection::Produced, 1) {
         Ok(spec) => spec,
         Err(_) => panic!("placeholder vendor assembly spec must be valid"),
     };
 
+#[cfg(feature = "custom-objects")]
 #[derive(Clone, Copy)]
 pub(crate) struct VendorAssemblyTable {
-    specs: [VendorAssemblySpec; DN_MAX_VENDOR_ASSEMBLIES],
-    len: usize,
-    read_cb: DnReadVendorAssemblyFn,
-    write_cb: DnWriteVendorAssemblyFn,
+    ctx: *mut c_void,
+    specs: [VendorAssemblySpec; DN_MAX_CUSTOM_ASSEMBLIES],
+    len: u8,
+    locked: bool,
+    read_cb: DnReadAssemblyFn,
+    write_cb: DnWriteAssemblyFn,
 }
 
+#[cfg(feature = "custom-objects")]
 impl Default for VendorAssemblyTable {
     fn default() -> Self {
         Self {
-            specs: [VENDOR_SPEC_PLACEHOLDER; DN_MAX_VENDOR_ASSEMBLIES],
+            ctx: ptr::null_mut(),
+            specs: [VENDOR_SPEC_PLACEHOLDER; DN_MAX_CUSTOM_ASSEMBLIES],
             len: 0,
+            locked: false,
             read_cb: None,
             write_cb: None,
         }
     }
 }
 
+#[cfg(feature = "custom-objects")]
 impl VendorAssemblyTable {
-    /// Validates and copies caller-provided vendor assembly descriptors by value.
-    ///
-    /// # Safety
-    /// When `count > 0` and `specs` is non-null and aligned, `specs` must point to `count`
-    /// initialized `DnVendorAssemblySpec` items readable for the duration of this call.
-    pub(crate) unsafe fn from_raw(
-        specs: *const DnVendorAssemblySpec,
-        count: usize,
-        read_cb: DnReadVendorAssemblyFn,
-        write_cb: DnWriteVendorAssemblyFn,
-    ) -> Result<Self, DnStatus> {
-        if count > DN_MAX_VENDOR_ASSEMBLIES {
-            return Err(DN_INVALID);
-        }
+    pub(crate) const fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub(crate) fn lock(&mut self) {
+        self.locked = true;
+    }
+
+    pub(crate) fn is_vendor_instance(instance: u16) -> bool {
+        (VendorAssemblySpec::MIN_INSTANCE..=VendorAssemblySpec::MAX_INSTANCE).contains(&instance)
+    }
+
+    /// Converts validated generic assembly descriptors into an MFC/EMFC vendor (`100..=199`) table.
+    pub(crate) fn try_from_generic(source: &GenericAssemblies) -> Result<Self, DnStatus> {
         let mut table = Self::default();
-        if count == 0 {
+        let entries = source.as_slice();
+        if entries.is_empty() {
             return Ok(table);
         }
-        if !valid(specs) || read_cb.is_none() {
-            return Err(DN_INVALID);
-        }
-        // SAFETY: Caller guarantees `specs` points to `count` valid `DnVendorAssemblySpec` items.
-        let raw_slice = unsafe { slice::from_raw_parts(specs, count) };
-        let mut has_output = false;
-        for (idx, item) in raw_slice.iter().enumerate() {
-            let direction = match item.direction {
-                DN_IO_DIR_INPUT => IoDirection::Produced,
-                DN_IO_DIR_OUTPUT => {
-                    has_output = true;
-                    IoDirection::Consumed
-                }
-                _ => return Err(DN_INVALID),
+        for (idx, entry) in entries.iter().enumerate() {
+            let Ok(byte_len) = u8::try_from(entry.byte_len_u16()) else {
+                return Err(DN_INVALID);
             };
-            let Ok(spec) = VendorAssemblySpec::try_new(item.instance_id, direction, item.byte_len)
+            let Ok(spec) =
+                VendorAssemblySpec::try_new(entry.instance(), entry.direction(), byte_len)
             else {
                 return Err(DN_INVALID);
             };
-            let prev = table.specs.get(..idx).ok_or(DN_INVALID)?;
-            if prev
-                .iter()
-                .any(|existing| existing.instance() == spec.instance())
-            {
-                return Err(DN_INVALID);
-            }
             let slot = table.specs.get_mut(idx).ok_or(DN_INVALID)?;
             *slot = spec;
         }
-        if has_output && write_cb.is_none() {
-            return Err(DN_INVALID);
-        }
-        table.len = count;
-        table.read_cb = read_cb;
-        table.write_cb = write_cb;
+        table.ctx = source.ctx();
+        table.len = u8::try_from(entries.len()).map_err(|_err| DN_INVALID)?;
+        table.read_cb = source.read_cb();
+        table.write_cb = source.write_cb();
         Ok(table)
     }
 
     pub(crate) fn as_slice(&self) -> &[VendorAssemblySpec] {
-        self.specs.get(..self.len).unwrap_or(&[])
+        self.specs.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    pub(crate) fn read(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
+        let read = self.read_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        let mut written = 0usize;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
+        // `output` is a valid mutable slice and `&raw mut written` is a local `usize`.
+        let status = unsafe {
+            read(
+                self.ctx,
+                instance,
+                output.as_mut_ptr(),
+                output.len(),
+                &raw mut written,
+            )
+        };
+        cip_status_result(status)?;
+        if written > output.len() {
+            return Err(CipError::ReplyDataTooLarge);
+        }
+        Ok(written)
+    }
+
+    pub(crate) fn write(&self, instance: u16, data: &[u8]) -> Result<(), CipError> {
+        let write = self.write_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
+        // `data` is a valid initialized byte slice of `data.len()` bytes.
+        let status = unsafe { write(self.ctx, instance, data.as_ptr(), data.len()) };
+        cip_status_result(status)
     }
 }
 
@@ -828,6 +854,7 @@ pub(crate) struct CommonHooks {
     pub(crate) supervisor_command: DnSupervisorCommandFn,
     pub(crate) supervisor_io_state: DnSupervisorIoStateFn,
     pub(crate) calibrate_sensor: DnCalibrateSensorFn,
+    #[cfg(feature = "custom-objects")]
     pub(crate) vendor_assemblies: VendorAssemblyTable,
 }
 
@@ -835,6 +862,14 @@ struct GasVisitor<'a> {
     sink: &'a mut dyn FnMut(GasCalibrationEntry),
 }
 
+/// C callback trampoline bridging [`DnGasCalibrationVisitFn`] to [`GasVisitor`].
+///
+/// # Safety
+///
+/// - If non-null, `visit_ctx` must point to a live, uniquely borrowed [`GasVisitor`] on the stack
+///   of the synchronous `visit_gas_calibrations` call and must not be retained past its return.
+/// - If non-null and aligned, `entry` must point to a valid, readable [`DnGasCalibrationEntry`]
+///   for the duration of this call.
 unsafe extern "C" fn gas_visit_trampoline(
     visit_ctx: *mut c_void,
     entry: *const DnGasCalibrationEntry,
@@ -1025,44 +1060,18 @@ impl<R: ProfileInputReaders> SemiconductorDevice for ProfileBackend<R> {
         cip_status_result(status)
     }
 
+    #[cfg(feature = "custom-objects")]
     fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
         self.common.vendor_assemblies.as_slice()
     }
 
+    #[cfg(feature = "custom-objects")]
     fn read_vendor_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
-        let read = self
-            .common
-            .vendor_assemblies
-            .read_cb
-            .ok_or(CipError::ObjectDoesNotExist)?;
-        let mut written = 0usize;
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `output` is a valid mutable slice and `&raw mut written` is a local `usize`.
-        let status = unsafe {
-            read(
-                self.common.ctx,
-                instance,
-                output.as_mut_ptr(),
-                output.len(),
-                &raw mut written,
-            )
-        };
-        cip_status_result(status)?;
-        if written > output.len() {
-            return Err(CipError::ReplyDataTooLarge);
-        }
-        Ok(written)
+        self.common.vendor_assemblies.read(instance, output)
     }
 
+    #[cfg(feature = "custom-objects")]
     fn write_vendor_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), CipError> {
-        let write = self
-            .common
-            .vendor_assemblies
-            .write_cb
-            .ok_or(CipError::ObjectDoesNotExist)?;
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `data` is a valid initialized byte slice of `data.len()` bytes.
-        let status = unsafe { write(self.common.ctx, instance, data.as_ptr(), data.len()) };
-        cip_status_result(status)
+        self.common.vendor_assemblies.write(instance, data)
     }
 }

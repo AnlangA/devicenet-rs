@@ -8,7 +8,8 @@ _Static_assert(sizeof(dn_device_config_t) == 20u, "dn_device_config_t size misma
 _Static_assert(sizeof(dn_switch_config_t) == 4u, "dn_switch_config_t size mismatch");
 _Static_assert(sizeof(dn_indicator_status_t) == 5u, "dn_indicator_status_t size mismatch");
 _Static_assert(sizeof(dn_standard_value_t) == 68u, "dn_standard_value_t size mismatch");
-_Static_assert(sizeof(dn_vendor_assembly_spec_t) == 4u, "dn_vendor_assembly_spec_t size mismatch");
+_Static_assert(sizeof(dn_assembly_spec_t) == 4u, "dn_assembly_spec_t size mismatch");
+_Static_assert(sizeof(dn_custom_attr_spec_t) == 8u, "dn_custom_attr_spec_t size mismatch");
 _Static_assert(sizeof(dn_sensor_calibration_t) == 12u, "dn_sensor_calibration_t size mismatch");
 _Static_assert(DN_EMFC_EXC_COMMON_RESERVED_0 == 0xA0u, "EMFC common[0] reserved mask");
 _Static_assert(DN_EMFC_EXC_COMMON_RESERVED_1 == 0x82u, "EMFC common[1] reserved mask");

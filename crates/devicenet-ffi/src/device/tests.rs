@@ -1,8 +1,14 @@
 use super::*;
+#[cfg(any(feature = "mfc", feature = "emfc", feature = "custom-objects"))]
 use crate::DnCipStatus;
-use crate::protocol_enums::cip::{CipGeneralStatusAbi, DeviceNetAllocFlag, IdentityResetType};
+#[cfg(all(
+    feature = "poll",
+    any(feature = "mfc", feature = "emfc", feature = "custom-objects")
+))]
+use crate::protocol_enums::cip::DeviceNetAllocFlag;
+use crate::protocol_enums::cip::{CipGeneralStatusAbi, IdentityResetType};
 use core::ffi::c_void;
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 use devicenet_core::protocol::{attr, class_id, service};
 
 const fn zero_storage() -> DnDeviceStorage {
@@ -190,6 +196,7 @@ fn nv_only_hooks(ctx: &mut NvAndProdCtx) -> DnDeviceHooks {
 ///
 /// # Safety
 /// `storage` must point to a live, fixed-address `DnDeviceStorage`.
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 unsafe fn bring_online(storage: *mut DnDeviceStorage) {
     let mut frame = DnCanFrame::default();
     let mut token = 0u32;
@@ -281,21 +288,24 @@ fn device_lifecycle_hooks_nv_clear_and_reset_kind() {
         "product name bytes must match"
     );
 
-    // SAFETY: `s` is live.
-    unsafe { bring_online(s) };
-    let mut net_state = 0u8;
-    // SAFETY: `s` is live and disjoint from `net_state`.
-    let rc = unsafe { dn_device_network_state(s, &raw mut net_state) };
-    assert_eq!(rc, DN_OK, "network state query must succeed");
-    assert_eq!(net_state, DN_NET_ONLINE, "device must be online");
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    {
+        // SAFETY: `s` is live.
+        unsafe { bring_online(s) };
+        let mut net_state = 0u8;
+        // SAFETY: `s` is live and disjoint from `net_state`.
+        let rc = unsafe { dn_device_network_state(s, &raw mut net_state) };
+        assert_eq!(rc, DN_OK, "network state query must succeed");
+        assert_eq!(net_state, DN_NET_ONLINE, "device must be online");
 
-    // Updating product name or hooks while online must fail with DN_STATE.
-    // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_set_product_name(s, name.as_ptr(), name.len()) };
-    assert_eq!(rc, DN_STATE, "set_product_name must fail once online");
-    // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_set_hooks(s, &raw const hooks) };
-    assert_eq!(rc, DN_STATE, "set_hooks must fail once online");
+        // Updating product name or hooks while online must fail with DN_STATE.
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_product_name(s, name.as_ptr(), name.len()) };
+        assert_eq!(rc, DN_STATE, "set_product_name must fail once online");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_hooks(s, &raw const hooks) };
+        assert_eq!(rc, DN_STATE, "set_hooks must fail once online");
+    }
 
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_reset(s, IdentityResetType::RestoreKeepNet as u8) };
@@ -408,19 +418,7 @@ fn profile_mfc_hooks(ctx: &mut ProfileAppCtx) -> mfc::DnMfcHooks {
         capabilities: profiles::DN_PROFILE_CAP_ACTUATOR,
         read_int_inputs: Some(read_mfc_int),
         apply_int_outputs: Some(apply_profile_int),
-        read_real_inputs: None,
-        apply_real_outputs: None,
-        read_standard: None,
-        write_standard: None,
-        visit_gas_calibrations: None,
-        supervisor_state: None,
-        supervisor_command: None,
-        supervisor_io_state: None,
-        calibrate_sensor: None,
-        vendor_assemblies: ptr::null(),
-        vendor_assembly_count: 0,
-        read_vendor_assembly: None,
-        write_vendor_assembly: None,
+        ..mfc::DnMfcHooks::default()
     }
 }
 
@@ -431,19 +429,7 @@ fn profile_emfc_hooks(ctx: &mut ProfileAppCtx) -> emfc::DnEmfcHooks {
         capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
         read_int_inputs: Some(read_emfc_int),
         apply_int_outputs: Some(apply_profile_int),
-        read_real_inputs: None,
-        apply_real_outputs: None,
-        read_standard: None,
-        write_standard: None,
-        visit_gas_calibrations: None,
-        supervisor_state: None,
-        supervisor_command: None,
-        supervisor_io_state: None,
-        calibrate_sensor: None,
-        vendor_assemblies: ptr::null(),
-        vendor_assembly_count: 0,
-        read_vendor_assembly: None,
-        write_vendor_assembly: None,
+        ..emfc::DnEmfcHooks::default()
     }
 }
 
@@ -539,6 +525,14 @@ fn mfc_and_emfc_coexist_with_isolated_contexts_and_reset_kind() {
     assert_eq!(rc, DN_OK, "EMFC deinit");
 }
 
+const fn expected_initial_net_state() -> DnNetState {
+    if cfg!(any(feature = "group2-only", feature = "ucmm")) {
+        DN_NET_CHECKING
+    } else {
+        DN_NET_AWAITING_IDENTITY
+    }
+}
+
 #[test]
 fn switch_config_validation_and_pgm_normalization() {
     let base_cfg = base_config(10, 0);
@@ -620,11 +614,12 @@ fn switch_config_validation_and_pgm_normalization() {
     };
     assert_eq!(rc, DN_OK, "PGM hardware switch init");
 
+    let expected_net = expected_initial_net_state();
     let mut net_state = 0xffu8;
     let mut ind = DnIndicatorStatus::default();
     // SAFETY: `s` is live and disjoint from `net_state`.
     let rc = unsafe { dn_device_network_state(s, &raw mut net_state) };
-    assert_eq!((rc, net_state), (DN_OK, DN_NET_CHECKING), "Checking state");
+    assert_eq!((rc, net_state), (DN_OK, expected_net), "initial net state");
     // SAFETY: Testing null indicator output pointer.
     let rc = unsafe { dn_device_indicator_status(s, ptr::null_mut()) };
     assert_eq!(rc, DN_INVALID, "null indicator -> DN_INVALID");
@@ -639,7 +634,7 @@ fn switch_config_validation_and_pgm_normalization() {
             ind.module_faults,
             ind.switch_mismatches,
         ),
-        (DN_NET_CHECKING, 0, 0, 0, 0),
+        (expected_net, 0, 0, 0, 0),
         "initial indicator status must be clean"
     );
     // SAFETY: `s` is live.
@@ -656,7 +651,15 @@ fn verify_bus_off_counter(s: *mut DnDeviceStorage) {
     // SAFETY: `s` is live and disjoint from `ind`.
     let rc = unsafe { dn_device_indicator_status(s, &raw mut ind) };
     assert_eq!(rc, DN_OK, "indicator after bus_off");
-    assert_eq!(ind.net_state, DN_NET_FAULT, "net_state must be FAULT");
+    let expected_fault = if cfg!(any(feature = "group2-only", feature = "ucmm")) {
+        DN_NET_FAULT
+    } else {
+        DN_NET_AWAITING_IDENTITY
+    };
+    assert_eq!(
+        ind.net_state, expected_fault,
+        "net_state after bus_off must match transport availability"
+    );
     assert_eq!(
         (
             ind.module_faults & DN_MOD_FAULT_MAJOR_RECOVERABLE,
@@ -1004,19 +1007,12 @@ fn cal_hooks(plant: &mut CalPlant) -> emfc::DnEmfcHooks {
         capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
         read_int_inputs: Some(cal_read_emfc_int),
         apply_int_outputs: Some(cal_apply_int),
-        read_real_inputs: None,
-        apply_real_outputs: None,
         read_standard: Some(cal_read_std),
-        write_standard: None,
         visit_gas_calibrations: Some(cal_visit_gases),
         supervisor_state: Some(cal_sup_state),
         supervisor_command: Some(cal_sup_cmd),
-        supervisor_io_state: None,
         calibrate_sensor: Some(cal_on_sensor),
-        vendor_assemblies: ptr::null(),
-        vendor_assembly_count: 0,
-        read_vendor_assembly: None,
-        write_vendor_assembly: None,
+        ..emfc::DnEmfcHooks::default()
     }
 }
 
@@ -1325,14 +1321,14 @@ fn uninitialized_dispatch_output_buffers_handle_small_large_and_inactive_storage
     assert_eq!(rc, DN_OK, "deinit");
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 struct VendorState {
     mode: u8,
     sp: f32,
     last_read_inst: u16,
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 unsafe extern "C" fn noop_emfc_int(
     _ctx: *mut c_void,
     _out: *mut emfc::DnEmfcIntInputs,
@@ -1340,7 +1336,7 @@ unsafe extern "C" fn noop_emfc_int(
     0
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 unsafe extern "C" fn noop_apply_int(
     _ctx: *mut c_void,
     _upd: *const profiles::DnIntOutputUpdate,
@@ -1348,7 +1344,7 @@ unsafe extern "C" fn noop_apply_int(
     0
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 unsafe extern "C" fn noop_emfc_real(
     _ctx: *mut c_void,
     _out: *mut emfc::DnEmfcRealInputs,
@@ -1356,7 +1352,7 @@ unsafe extern "C" fn noop_emfc_real(
     0
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 unsafe extern "C" fn noop_apply_real(
     _ctx: *mut c_void,
     _upd: *const profiles::DnRealOutputUpdate,
@@ -1364,7 +1360,7 @@ unsafe extern "C" fn noop_apply_real(
     0
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 unsafe extern "C" fn read_vendor_asm(
     ctx: *mut c_void,
     inst: u16,
@@ -1414,7 +1410,7 @@ unsafe extern "C" fn read_vendor_asm(
     0
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 unsafe extern "C" fn write_vendor_asm(
     ctx: *mut c_void,
     inst: u16,
@@ -1437,26 +1433,115 @@ unsafe extern "C" fn write_vendor_asm(
     0
 }
 
-#[cfg(feature = "emfc")]
-const VENDOR_SPECS: [DnVendorAssemblySpec; 3] = [
-    DnVendorAssemblySpec {
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
+const VENDOR_SPECS: [DnAssemblySpec; 3] = [
+    DnAssemblySpec {
         instance_id: 0x64,
         direction: DN_IO_DIR_INPUT,
         byte_len: 32,
     },
-    DnVendorAssemblySpec {
+    DnAssemblySpec {
         instance_id: 0x65,
         direction: DN_IO_DIR_OUTPUT,
         byte_len: 5,
     },
-    DnVendorAssemblySpec {
+    DnAssemblySpec {
         instance_id: 0x66,
         direction: DN_IO_DIR_INPUT,
         byte_len: 20,
     },
 ];
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
+fn verify_emfc_vendor_assembly_registration(s: *mut DnDeviceStorage, st: &mut VendorState) {
+    let bad_low = DnAssemblySpec {
+        instance_id: 99,
+        direction: DN_IO_DIR_INPUT,
+        byte_len: 4,
+    };
+    let bad_high = DnAssemblySpec {
+        instance_id: 200,
+        direction: DN_IO_DIR_INPUT,
+        byte_len: 4,
+    };
+    let bad_low_hooks = DnAssemblyHooks {
+        ctx: (&raw mut *st).cast(),
+        assemblies: &raw const bad_low,
+        assembly_count: 1,
+        read_assembly: Some(read_vendor_asm),
+        write_assembly: None,
+    };
+    let bad_high_hooks = DnAssemblyHooks {
+        assemblies: &raw const bad_high,
+        ..bad_low_hooks
+    };
+    let good_asm_hooks = DnAssemblyHooks {
+        ctx: (&raw mut *st).cast(),
+        assemblies: VENDOR_SPECS.as_ptr(),
+        assembly_count: VENDOR_SPECS.len(),
+        read_assembly: Some(read_vendor_asm),
+        write_assembly: Some(write_vendor_asm),
+    };
+
+    // Selecting standard REAL assemblies must NOT lock vendor assembly registration.
+    #[cfg(feature = "poll")]
+    {
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 23, 19) };
+        assert_eq!(rc, DN_OK, "selecting standard REAL Poll pair");
+    }
+
+    // SAFETY: Invalid vendor assembly IDs (< 100 or > 199) must be rejected on EMFC.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const bad_low_hooks) };
+    assert_eq!(rc, DN_INVALID, "vendor assembly ID < 100 rejected on EMFC");
+    // SAFETY: Invalid vendor assembly ID (> 199) must be rejected on EMFC.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const bad_high_hooks) };
+    assert_eq!(rc, DN_INVALID, "vendor assembly ID > 199 rejected on EMFC");
+
+    // SAFETY: Valid vendor assemblies register via unified dn_device_set_assemblies.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const good_asm_hooks) };
+    assert_eq!(rc, DN_OK, "dn_device_set_assemblies on EMFC must succeed");
+
+    let mut out = [0u8; 64];
+    let req = attr_req(
+        service::GET_ATTRIBUTE_SINGLE,
+        class_id::ASSEMBLY,
+        0x64,
+        attr::assembly::DATA,
+    );
+    // SAFETY: `s` is live.
+    let res = unsafe { dispatch_raw(s, req, &[], &mut out) };
+    assert_eq!(res, (DN_OK, 32), "vendor assembly 0x64 -> 32 bytes");
+    assert_eq!(
+        st.last_read_inst, 0x64,
+        "assembly callback must receive DnAssemblyHooks.ctx"
+    );
+    assert_eq!(
+        f32::from_le_bytes([out[0], out[1], out[2], out[3]]).to_bits(),
+        1.0f32.to_bits(),
+        "first float must be 1.0"
+    );
+    assert_eq!(
+        f32::from_le_bytes([out[28], out[29], out[30], out[31]]).to_bits(),
+        8.0f32.to_bits(),
+        "last float must be 8.0"
+    );
+    #[cfg(feature = "poll")]
+    {
+        // SAFETY: `s` is live.
+        let rc =
+            unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 0x64, 0x65) };
+        assert_eq!(rc, DN_OK, "selecting vendor assemblies for Poll");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_assemblies(s, &raw const good_asm_hooks) };
+        assert_eq!(
+            rc, DN_STATE,
+            "dn_device_set_assemblies must lock after binding vendor assembly"
+        );
+    }
+}
+
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
 #[test]
 fn vendor_assemblies_ffi_and_stack_version_prefix() {
     use crate::{dn_emfc_init, dn_stack_version, dn_stack_version_len};
@@ -1485,85 +1570,33 @@ fn vendor_assemblies_ffi_and_stack_version_prefix() {
         mode: DN_MODE_GROUP2_ONLY,
         ..base_config(2, 2)
     };
-    let bad_spec = DnVendorAssemblySpec {
-        instance_id: 99,
-        direction: DN_IO_DIR_INPUT,
-        byte_len: 4,
-    };
-    let bad_hooks = emfc::DnEmfcHooks {
-        ctx: (&raw mut st).cast(),
+    // Deliberately pass a null profile ctx while passing `&mut st` in `DnAssemblyHooks.ctx`
+    // to prove unified `dn_device_set_assemblies` forwards its own `ctx` on EMFC.
+    let emfc_hooks = emfc::DnEmfcHooks {
+        ctx: ptr::null_mut(),
         capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT | profiles::DN_PROFILE_CAP_REAL,
         read_int_inputs: Some(noop_emfc_int),
         apply_int_outputs: Some(noop_apply_int),
         read_real_inputs: Some(noop_emfc_real),
         apply_real_outputs: Some(noop_apply_real),
-        read_standard: None,
-        write_standard: None,
-        visit_gas_calibrations: None,
-        supervisor_state: None,
-        supervisor_command: None,
-        supervisor_io_state: None,
-        calibrate_sensor: None,
-        vendor_assemblies: &raw const bad_spec,
-        vendor_assembly_count: 1,
-        read_vendor_assembly: Some(read_vendor_asm),
-        write_vendor_assembly: None,
-    };
-    let good_hooks = emfc::DnEmfcHooks {
-        vendor_assemblies: VENDOR_SPECS.as_ptr(),
-        vendor_assembly_count: VENDOR_SPECS.len(),
-        read_vendor_assembly: Some(read_vendor_asm),
-        write_vendor_assembly: Some(write_vendor_asm),
-        ..bad_hooks
+        ..emfc::DnEmfcHooks::default()
     };
     let s = &raw mut storage;
 
-    // SAFETY: Invalid vendor spec (< 100) must be rejected before initializing storage.
+    // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
     let rc = unsafe {
         dn_emfc_init(
             s,
             DN_DEVICE_STORAGE_BYTES,
             &raw const cfg,
             ptr::null(),
-            &raw const bad_hooks,
+            &raw const emfc_hooks,
         )
     };
-    assert_eq!(rc, DN_INVALID, "vendor assembly ID < 100 rejected");
-    // SAFETY: Valid EMFC hooks with 3 vendor assemblies.
-    let rc = unsafe {
-        dn_emfc_init(
-            s,
-            DN_DEVICE_STORAGE_BYTES,
-            &raw const cfg,
-            ptr::null(),
-            &raw const good_hooks,
-        )
-    };
-    assert_eq!(rc, DN_OK, "dn_emfc_init with vendor assemblies");
+    assert_eq!(rc, DN_OK, "dn_emfc_init must succeed");
 
-    let mut out = [0u8; 64];
-    let req = attr_req(
-        service::GET_ATTRIBUTE_SINGLE,
-        class_id::ASSEMBLY,
-        0x64,
-        attr::assembly::DATA,
-    );
-    // SAFETY: `s` is live.
-    let res = unsafe { dispatch_raw(s, req, &[], &mut out) };
-    assert_eq!(res, (DN_OK, 32), "vendor assembly 0x64 -> 32 bytes");
-    assert_eq!(
-        f32::from_le_bytes([out[0], out[1], out[2], out[3]]).to_bits(),
-        1.0f32.to_bits(),
-        "first float must be 1.0"
-    );
-    assert_eq!(
-        f32::from_le_bytes([out[28], out[29], out[30], out[31]]).to_bits(),
-        8.0f32.to_bits(),
-        "last float must be 8.0"
-    );
-    // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 0x64, 0x65) };
-    assert_eq!(rc, DN_OK, "selecting vendor assemblies for Poll");
+    verify_emfc_vendor_assembly_registration(s, &mut st);
+
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };
     assert_eq!(rc, DN_OK, "deinit");
@@ -1653,17 +1686,7 @@ fn profile_inputs_propagate_errors_invalid_override_and_non_finite_reals() {
         apply_int_outputs: Some(faulty_apply_int),
         read_real_inputs: Some(faulty_read_real),
         apply_real_outputs: Some(faulty_apply_real),
-        read_standard: None,
-        write_standard: None,
-        visit_gas_calibrations: None,
-        supervisor_state: None,
-        supervisor_command: None,
-        supervisor_io_state: None,
-        calibrate_sensor: None,
-        vendor_assemblies: ptr::null(),
-        vendor_assembly_count: 0,
-        read_vendor_assembly: None,
-        write_vendor_assembly: None,
+        ..mfc::DnMfcHooks::default()
     };
     let s = &raw mut storage;
     // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
@@ -1700,9 +1723,12 @@ fn profile_inputs_propagate_errors_invalid_override_and_non_finite_reals() {
     );
 
     // 3. Non-finite f32 (NaN) in REAL inputs must fail with InvalidAttributeValue (0x09).
-    // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 14, 19) };
-    assert_eq!(rc, DN_OK, "selecting REAL assemblies");
+    #[cfg(feature = "poll")]
+    {
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 14, 19) };
+        assert_eq!(rc, DN_OK, "selecting REAL assemblies");
+    }
     // SAFETY: `s` is live.
     let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, 4, 14, 3), &[], &mut out) };
     assert_eq!(
@@ -1764,6 +1790,7 @@ fn cos_sample_period_zero_and_boi_query_behave_consistently() {
     assert_eq!(rc, DN_OK, "deinit");
 }
 
+#[cfg(feature = "custom-objects")]
 #[derive(Default)]
 struct CustomTestCtx {
     reg_u16: u16,
@@ -1772,9 +1799,15 @@ struct CustomTestCtx {
     custom_calls: u32,
     asm_reads: u32,
     asm_writes: u32,
+    attr_reads: u32,
+    attr_writes: u32,
+    id_attr100: u16,
+    id_attr101: u16,
+    sensor_fs: [u16; 3],
     return_overflow: bool,
 }
 
+#[cfg(feature = "custom-objects")]
 unsafe extern "C" fn custom_dispatch_cb(
     ctx: *mut c_void,
     req: *const DnRequest,
@@ -1844,6 +1877,73 @@ unsafe extern "C" fn custom_dispatch_cb(
     }
 }
 
+#[cfg(feature = "custom-objects")]
+unsafe extern "C" fn custom_attr_read_cb(
+    ctx: *mut c_void,
+    class_id: u16,
+    instance_id: u16,
+    attr_id: u16,
+    out_data: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomTestCtx`.
+    let state = unsafe { &mut *(ctx.cast::<CustomTestCtx>()) };
+    state.attr_reads += 1;
+    if state.return_overflow {
+        // SAFETY: `out_len` is valid and writable.
+        unsafe { out_len.write(out_cap + 1) };
+        return 0;
+    }
+    let val = match (class_id, instance_id, attr_id) {
+        (0x01, 1, 100) => state.id_attr100,
+        (0x01, 1, 101) => state.id_attr101,
+        (0x05, inst, 100) => 0x0500 | inst,
+        (0x31, inst @ 1..=3, 110) => state.sensor_fs[usize::from(inst - 1)],
+        _ => return CipGeneralStatusAbi::ObjectDoesNotExist as u8,
+    };
+    if out_cap < 2 || out_data.is_null() {
+        return CipGeneralStatusAbi::ReplyDataTooLarge as u8;
+    }
+    let bytes = val.to_le_bytes();
+    // SAFETY: `out_data` is non-null and valid for at least 2 writable bytes.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out_data, 2) };
+    // SAFETY: `out_len` is valid and writable.
+    unsafe { out_len.write(2) };
+    0
+}
+
+#[cfg(feature = "custom-objects")]
+unsafe extern "C" fn custom_attr_write_cb(
+    ctx: *mut c_void,
+    class_id: u16,
+    instance_id: u16,
+    attr_id: u16,
+    data: *const u8,
+    len: usize,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomTestCtx`.
+    let state = unsafe { &mut *(ctx.cast::<CustomTestCtx>()) };
+    state.attr_writes += 1;
+    if len < 2 || data.is_null() {
+        return CipGeneralStatusAbi::NotEnoughData as u8;
+    }
+    if len > 2 {
+        return CipGeneralStatusAbi::TooMuchData as u8;
+    }
+    let mut bytes = [0u8; 2];
+    // SAFETY: `data` is non-null and valid for 2 readable bytes.
+    unsafe { ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), 2) };
+    let val = u16::from_le_bytes(bytes);
+    match (class_id, instance_id, attr_id) {
+        (0x01, 1, 101) => state.id_attr101 = val,
+        (0x31, inst @ 1..=3, 110) => state.sensor_fs[usize::from(inst - 1)] = val,
+        _ => return CipGeneralStatusAbi::ObjectDoesNotExist as u8,
+    }
+    0
+}
+
+#[cfg(feature = "custom-objects")]
 unsafe extern "C" fn generic_asm_read(
     ctx: *mut c_void,
     instance_id: u16,
@@ -1869,6 +1969,7 @@ unsafe extern "C" fn generic_asm_read(
     0
 }
 
+#[cfg(feature = "custom-objects")]
 unsafe extern "C" fn generic_asm_write(
     ctx: *mut c_void,
     instance_id: u16,
@@ -1886,6 +1987,7 @@ unsafe extern "C" fn generic_asm_write(
     0
 }
 
+#[cfg(feature = "custom-objects")]
 fn object_list_contains(buf: &[u8], len: usize, target: u16) -> bool {
     if len < 2 {
         return false;
@@ -1911,33 +2013,34 @@ fn object_list_contains(buf: &[u8], len: usize, target: u16) -> bool {
     false
 }
 
-fn verify_custom_object_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+#[cfg(feature = "custom-objects")]
+fn verify_custom_class_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
     // SAFETY: Null hooks pointer must return DN_INVALID.
-    let rc = unsafe { dn_device_set_custom_objects(s, ptr::null()) };
+    let rc = unsafe { dn_device_set_custom_classes(s, ptr::null()) };
     assert_eq!(rc, DN_INVALID, "null custom hooks -> DN_INVALID");
 
-    let bad_zero_with_cb = DnCustomObjectHooks {
+    let bad_zero_with_cb = DnCustomClassHooks {
         ctx: (&raw mut *ctx).cast(),
         dispatch: Some(custom_dispatch_cb),
         class_ids: ptr::null(),
         class_count: 0,
     };
     // SAFETY: Stack-owned struct and live storage.
-    let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad_zero_with_cb) };
+    let rc = unsafe { dn_device_set_custom_classes(s, &raw const bad_zero_with_cb) };
     assert_eq!(
         rc, DN_INVALID,
         "class_count == 0 with non-null dispatch -> DN_INVALID"
     );
 
     for forbidden in [0u16, 1, 2, 3, 4, 5, 0x2B] {
-        let bad = DnCustomObjectHooks {
+        let bad = DnCustomClassHooks {
             ctx: (&raw mut *ctx).cast(),
             dispatch: Some(custom_dispatch_cb),
             class_ids: &raw const forbidden,
             class_count: 1,
         };
         // SAFETY: Stack-owned struct and class ID.
-        let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad) };
+        let rc = unsafe { dn_device_set_custom_classes(s, &raw const bad) };
         assert_eq!(
             rc, DN_INVALID,
             "built-in/zero class 0x{forbidden:02x} must be rejected"
@@ -1945,18 +2048,176 @@ fn verify_custom_object_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTest
     }
 
     let dup_classes = [0x64u16, 0x64u16];
-    let bad_dup = DnCustomObjectHooks {
+    let bad_dup = DnCustomClassHooks {
         ctx: (&raw mut *ctx).cast(),
         dispatch: Some(custom_dispatch_cb),
         class_ids: dup_classes.as_ptr(),
         class_count: dup_classes.len(),
     };
     // SAFETY: Stack-owned struct and array.
-    let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad_dup) };
+    let rc = unsafe { dn_device_set_custom_classes(s, &raw const bad_dup) };
     assert_eq!(rc, DN_INVALID, "duplicate custom classes must be rejected");
 }
 
-#[cfg(feature = "group2-only")]
+#[cfg(feature = "custom-objects")]
+fn verify_custom_attr_overlap_and_callbacks(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    let overlap_pairs = [
+        [
+            DnCustomAttrSpec {
+                class_id: 0x31,
+                instance_id: 0,
+                attr_id: 110,
+                access: DN_ATTR_ACCESS_RW,
+            },
+            DnCustomAttrSpec {
+                class_id: 0x31,
+                instance_id: 1,
+                attr_id: 110,
+                access: DN_ATTR_ACCESS_RW,
+            },
+        ],
+        [
+            DnCustomAttrSpec {
+                class_id: 0x31,
+                instance_id: 2,
+                attr_id: 110,
+                access: DN_ATTR_ACCESS_RO,
+            },
+            DnCustomAttrSpec {
+                class_id: 0x31,
+                instance_id: 0,
+                attr_id: 110,
+                access: DN_ATTR_ACCESS_RO,
+            },
+        ],
+        [
+            DnCustomAttrSpec {
+                class_id: 0x01,
+                instance_id: 1,
+                attr_id: 100,
+                access: DN_ATTR_ACCESS_RO,
+            },
+            DnCustomAttrSpec {
+                class_id: 0x01,
+                instance_id: 1,
+                attr_id: 100,
+                access: DN_ATTR_ACCESS_RO,
+            },
+        ],
+    ];
+    for pair in overlap_pairs {
+        let bad = DnCustomAttrHooks {
+            ctx: (&raw mut *ctx).cast(),
+            attrs: pair.as_ptr(),
+            attr_count: pair.len(),
+            read_attr: Some(custom_attr_read_cb),
+            write_attr: Some(custom_attr_write_cb),
+        };
+        // SAFETY: Stack-owned struct and array.
+        let rc = unsafe { dn_device_set_custom_attributes(s, &raw const bad) };
+        assert_eq!(
+            rc, DN_INVALID,
+            "overlapping custom attr rules {pair:?} must return DN_INVALID"
+        );
+    }
+
+    let rw_spec = DnCustomAttrSpec {
+        class_id: 0x01,
+        instance_id: 1,
+        attr_id: 101,
+        access: DN_ATTR_ACCESS_RW,
+    };
+    let bad_no_write = DnCustomAttrHooks {
+        ctx: (&raw mut *ctx).cast(),
+        attrs: &raw const rw_spec,
+        attr_count: 1,
+        read_attr: Some(custom_attr_read_cb),
+        write_attr: None,
+    };
+    // SAFETY: Stack-owned struct and spec.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const bad_no_write) };
+    assert_eq!(
+        rc, DN_INVALID,
+        "RW custom attr without write_attr -> DN_INVALID"
+    );
+
+    let bad_no_read = DnCustomAttrHooks {
+        read_attr: None,
+        write_attr: Some(custom_attr_write_cb),
+        ..bad_no_write
+    };
+    // SAFETY: Stack-owned struct and spec.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const bad_no_read) };
+    assert_eq!(
+        rc, DN_INVALID,
+        "custom attr without read_attr -> DN_INVALID"
+    );
+}
+
+#[cfg(feature = "custom-objects")]
+fn verify_custom_attr_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    // SAFETY: Null hooks pointer must return DN_INVALID.
+    let rc = unsafe { dn_device_set_custom_attributes(s, ptr::null()) };
+    assert_eq!(rc, DN_INVALID, "null custom attr hooks -> DN_INVALID");
+
+    let bad_zero_with_cb = DnCustomAttrHooks {
+        ctx: (&raw mut *ctx).cast(),
+        read_attr: Some(custom_attr_read_cb),
+        ..DnCustomAttrHooks::default()
+    };
+    // SAFETY: Stack-owned struct and live storage.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const bad_zero_with_cb) };
+    assert_eq!(
+        rc, DN_INVALID,
+        "attr_count == 0 with non-null callback -> DN_INVALID"
+    );
+
+    let invalid_singles = [
+        DnCustomAttrSpec {
+            class_id: 0,
+            instance_id: 1,
+            attr_id: 100,
+            access: DN_ATTR_ACCESS_RO,
+        },
+        DnCustomAttrSpec {
+            class_id: 0x01,
+            instance_id: 1,
+            attr_id: 99,
+            access: DN_ATTR_ACCESS_RO,
+        },
+        DnCustomAttrSpec {
+            class_id: 0x31,
+            instance_id: 0,
+            attr_id: 6,
+            access: DN_ATTR_ACCESS_RW,
+        },
+        DnCustomAttrSpec {
+            class_id: 0x01,
+            instance_id: 1,
+            attr_id: 100,
+            access: 2,
+        },
+    ];
+    for spec in invalid_singles {
+        let bad = DnCustomAttrHooks {
+            ctx: (&raw mut *ctx).cast(),
+            attrs: &raw const spec,
+            attr_count: 1,
+            read_attr: Some(custom_attr_read_cb),
+            write_attr: Some(custom_attr_write_cb),
+        };
+        // SAFETY: Stack-owned struct and spec.
+        let rc = unsafe { dn_device_set_custom_attributes(s, &raw const bad) };
+        assert_eq!(
+            rc, DN_INVALID,
+            "invalid custom attr spec {spec:?} must return DN_INVALID"
+        );
+    }
+
+    verify_custom_attr_overlap_and_callbacks(s, ctx);
+}
+
+#[cfg(all(feature = "group2-only", feature = "custom-objects"))]
 fn verify_wire_custom_additional_status(s: *mut DnDeviceStorage) {
     let alloc = DnCanFrame {
         id: 0x400 | (6 << 3) | 6,
@@ -1998,6 +2259,7 @@ fn verify_wire_custom_additional_status(s: *mut DnDeviceStorage) {
     assert_eq!(rc, DN_OK, "tx done");
 }
 
+#[cfg(feature = "custom-objects")]
 fn verify_generic_assembly_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
     let mut buf = [0u8; 64];
     // SAFETY: `s` is live.
@@ -2027,6 +2289,7 @@ fn verify_generic_assembly_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTes
     assert_eq!((rc, ctx.output_bytes), (DN_OK, [0xCD, 0xEF]), "Asm 101 SET");
 }
 
+#[cfg(feature = "custom-objects")]
 fn verify_custom_object_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
     let mut buf = [0u8; 64];
     // SAFETY: `s` is live.
@@ -2070,42 +2333,71 @@ fn verify_custom_object_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCt
     ctx.return_overflow = false;
 }
 
-#[test]
-fn generic_device_custom_objects_and_assemblies_validation_and_dispatch() {
-    let mut storage = zero_storage();
-    let cfg = base_config(6, 0);
-    let mut ctx = CustomTestCtx {
-        reg_u16: 0x1234,
-        input_bytes: [0x11, 0x22, 0x33, 0x44],
-        output_bytes: [0xAA, 0xBB],
-        ..CustomTestCtx::default()
-    };
-    let s = &raw mut storage;
+#[cfg(feature = "custom-objects")]
+fn verify_identity_custom_attr_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    let mut buf = [0u8; 64];
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 1, 1, 1), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+        (DN_OK, 2, 0x1234),
+        "standard 0x01/1/1 Vendor ID unaffected"
+    );
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 1, 1, 100), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+        (DN_OK, 2, 0xCAFE),
+        "GET 0x01/1/100"
+    );
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 1, 1, 100), &[0x01], &mut buf) };
+    assert_eq!(
+        rc,
+        i32::from(CipGeneralStatusAbi::TooMuchData as u8),
+        "GET custom attr with extra payload -> TooMuchData (0x15)"
+    );
+    let prev_writes = ctx.attr_writes;
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x10, 1, 1, 100), &[0x01, 0x02], &mut []) };
+    assert_eq!(
+        (rc, ctx.attr_writes),
+        (
+            i32::from(CipGeneralStatusAbi::AttributeNotSettable as u8),
+            prev_writes
+        ),
+        "SET RO custom attr must fail with 0x0E before invoking C"
+    );
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x10, 1, 1, 101), &[0x34, 0x12], &mut []) };
+    assert_eq!((rc, ctx.id_attr101), (DN_OK, 0x1234), "SET 0x01/1/101");
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 1, 2, 101), &[], &mut buf) };
+    assert_eq!(
+        rc,
+        i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8),
+        "wildcard on 0x01 must not claim nonexistent instance 2"
+    );
+    ctx.return_overflow = true;
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 1, 1, 100), &[], &mut buf) };
+    assert_eq!(
+        rc,
+        i32::from(CipGeneralStatusAbi::ReplyDataTooLarge as u8),
+        "custom attr out_len > out_cap -> ReplyDataTooLarge"
+    );
+    ctx.return_overflow = false;
+}
 
-    // SAFETY: Stack-owned storage and config are valid and disjoint.
-    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
-    assert_eq!(rc, DN_OK, "generic device init must succeed");
-
-    verify_custom_object_validation(s, &mut ctx);
-
-    let custom_classes = [0x64u16, 0x0300u16];
-    let custom_hooks = DnCustomObjectHooks {
-        ctx: (&raw mut ctx).cast(),
-        dispatch: Some(custom_dispatch_cb),
-        class_ids: custom_classes.as_ptr(),
-        class_count: custom_classes.len(),
-    };
-    // SAFETY: Stack-owned struct and array.
-    let rc = unsafe { dn_device_set_custom_objects(s, &raw const custom_hooks) };
-    assert_eq!(rc, DN_OK, "valid custom classes must register");
-
-    let bad_asm_specs = [DnVendorAssemblySpec {
+#[cfg(feature = "custom-objects")]
+fn register_and_verify_generic_assemblies(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    let bad_asm_specs = [DnAssemblySpec {
         instance_id: 101,
         direction: DN_IO_DIR_OUTPUT,
         byte_len: 2,
     }];
     let bad_asm_no_write = DnAssemblyHooks {
-        ctx: (&raw mut ctx).cast(),
+        ctx: (&raw mut *ctx).cast(),
         assemblies: bad_asm_specs.as_ptr(),
         assembly_count: 1,
         read_assembly: Some(generic_asm_read),
@@ -2119,19 +2411,19 @@ fn generic_device_custom_objects_and_assemblies_validation_and_dispatch() {
     );
 
     let asm_specs = [
-        DnVendorAssemblySpec {
+        DnAssemblySpec {
             instance_id: 100,
             direction: DN_IO_DIR_INPUT,
             byte_len: 4,
         },
-        DnVendorAssemblySpec {
+        DnAssemblySpec {
             instance_id: 101,
             direction: DN_IO_DIR_OUTPUT,
             byte_len: 2,
         },
     ];
     let asm_hooks = DnAssemblyHooks {
-        ctx: (&raw mut ctx).cast(),
+        ctx: (&raw mut *ctx).cast(),
         assemblies: asm_specs.as_ptr(),
         assembly_count: asm_specs.len(),
         read_assembly: Some(generic_asm_read),
@@ -2141,8 +2433,8 @@ fn generic_device_custom_objects_and_assemblies_validation_and_dispatch() {
     let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
     assert_eq!(rc, DN_OK, "generic assemblies must register");
 
-    verify_custom_object_dispatch(s, &mut ctx);
-    verify_generic_assembly_dispatch(s, &mut ctx);
+    verify_custom_object_dispatch(s, ctx);
+    verify_generic_assembly_dispatch(s, ctx);
 
     #[cfg(feature = "poll")]
     {
@@ -2157,15 +2449,87 @@ fn generic_device_custom_objects_and_assemblies_validation_and_dispatch() {
             "set_assemblies after select_predefined must return DN_STATE"
         );
     }
+}
 
-    // SAFETY: `s` is live.
-    unsafe { bring_online(s) };
-    // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_set_custom_objects(s, &raw const custom_hooks) };
-    assert_eq!(rc, DN_STATE, "set_custom_objects while Online -> DN_STATE");
-    // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
-    assert_eq!(rc, DN_STATE, "set_assemblies while Online -> DN_STATE");
+#[cfg(feature = "custom-objects")]
+#[test]
+fn generic_device_custom_classes_attrs_and_assemblies_validation_and_dispatch() {
+    let mut storage = zero_storage();
+    let cfg = base_config(6, 0);
+    let mut ctx = CustomTestCtx {
+        reg_u16: 0x1234,
+        input_bytes: [0x11, 0x22, 0x33, 0x44],
+        output_bytes: [0xAA, 0xBB],
+        id_attr100: 0xCAFE,
+        id_attr101: 0x1020,
+        ..CustomTestCtx::default()
+    };
+    let s = &raw mut storage;
+
+    // SAFETY: Stack-owned storage and config are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "generic device init must succeed");
+
+    verify_custom_class_validation(s, &mut ctx);
+    verify_custom_attr_validation(s, &mut ctx);
+
+    let custom_classes = [0x64u16, 0x0300u16];
+    let custom_hooks = DnCustomClassHooks {
+        ctx: (&raw mut ctx).cast(),
+        dispatch: Some(custom_dispatch_cb),
+        class_ids: custom_classes.as_ptr(),
+        class_count: custom_classes.len(),
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_custom_classes(s, &raw const custom_hooks) };
+    assert_eq!(rc, DN_OK, "valid custom classes must register");
+
+    let custom_attrs = [
+        DnCustomAttrSpec {
+            class_id: 0x01,
+            instance_id: 1,
+            attr_id: 100,
+            access: DN_ATTR_ACCESS_RO,
+        },
+        DnCustomAttrSpec {
+            class_id: 0x01,
+            instance_id: 0,
+            attr_id: 101,
+            access: DN_ATTR_ACCESS_RW,
+        },
+    ];
+    let attr_hooks = DnCustomAttrHooks {
+        ctx: (&raw mut ctx).cast(),
+        attrs: custom_attrs.as_ptr(),
+        attr_count: custom_attrs.len(),
+        read_attr: Some(custom_attr_read_cb),
+        write_attr: Some(custom_attr_write_cb),
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
+    assert_eq!(rc, DN_OK, "valid custom attributes must register");
+
+    verify_identity_custom_attr_dispatch(s, &mut ctx);
+    register_and_verify_generic_assemblies(s, &mut ctx);
+
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    {
+        // SAFETY: `s` is live.
+        unsafe { bring_online(s) };
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_custom_classes(s, &raw const custom_hooks) };
+        assert_eq!(rc, DN_STATE, "set_custom_classes while Online -> DN_STATE");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
+        assert_eq!(
+            rc, DN_STATE,
+            "set_custom_attributes while Online -> DN_STATE"
+        );
+        let empty_asm = DnAssemblyHooks::default();
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_assemblies(s, &raw const empty_asm) };
+        assert_eq!(rc, DN_STATE, "set_assemblies while Online -> DN_STATE");
+    }
 
     #[cfg(feature = "group2-only")]
     verify_wire_custom_additional_status(s);
@@ -2175,13 +2539,106 @@ fn generic_device_custom_objects_and_assemblies_validation_and_dispatch() {
     assert_eq!(rc, DN_OK, "deinit");
 }
 
-#[cfg(feature = "emfc")]
+#[cfg(all(feature = "custom-objects", feature = "group2-only"))]
 #[test]
-fn emfc_allows_vendor_custom_class_and_blocks_semiconductor_collisions() {
+fn wildcard_connection_custom_attr_rejects_nonexistent_instances() {
+    let mut storage = zero_storage();
+    let cfg = DnDeviceConfig {
+        mode: DN_MODE_GROUP2_ONLY,
+        ..base_config(6, 0)
+    };
+    let mut ctx = CustomTestCtx::default();
+    let s = &raw mut storage;
+
+    // SAFETY: Stack-owned storage and config are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "Group2Only init must succeed");
+
+    let spec = DnCustomAttrSpec {
+        class_id: 0x05,
+        instance_id: 0,
+        attr_id: 100,
+        access: DN_ATTR_ACCESS_RO,
+    };
+    let hooks = DnCustomAttrHooks {
+        ctx: (&raw mut ctx).cast(),
+        attrs: &raw const spec,
+        attr_count: 1,
+        read_attr: Some(custom_attr_read_cb),
+        write_attr: None,
+    };
+    // SAFETY: Stack-owned hooks and spec are valid.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const hooks) };
+    assert_eq!(rc, DN_OK, "wildcard 0x05 custom attr must register");
+
+    let mut buf = [0u8; 8];
+    let not_exist = i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8);
+    for inst in [1u16, 6, 99] {
+        // SAFETY: `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x05, inst, 100), &[], &mut buf) };
+        assert_eq!(
+            (rc, ctx.attr_reads),
+            (not_exist, 0),
+            "unallocated/nonexistent 0x05/{inst}/100 must return 0x16 without invoking C"
+        );
+    }
+
+    // Bring Online and allocate Explicit connection (instance 1).
+    // SAFETY: `s` is live.
+    unsafe { bring_online(s) };
+    let alloc = DnCanFrame {
+        id: 0x400 | (6 << 3) | 6,
+        len: 6,
+        data: [1, 0x4B, 3, 1, 0x01, 1, 0, 0],
+    };
+    // SAFETY: `s` is live and disjoint from `alloc`.
+    let rc = unsafe { dn_device_on_frame(s, &raw const alloc) };
+    assert_eq!(rc, DN_OK, "allocate explicit");
+    let mut rsp = DnCanFrame::default();
+    let mut tok = 0u32;
+    // SAFETY: `s` is live and disjoint from locals.
+    let rc = unsafe { dn_device_pending_tx(s, &raw mut rsp, &raw mut tok) };
+    assert_eq!(rc, DN_OK, "alloc reply");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, tok, 1) };
+    assert_eq!(rc, DN_OK, "tx ok");
+
+    // Allocated instance 1 must now dispatch to C; unallocated/invalid instances must stay 0x16.
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x05, 1, 100), &[], &mut buf) };
+    assert_eq!(
+        (
+            rc,
+            len,
+            u16::from_le_bytes([buf[0], buf[1]]),
+            ctx.attr_reads
+        ),
+        (DN_OK, 2, 0x0501, 1),
+        "allocated 0x05/1/100 must invoke C callback"
+    );
+    for inst in [2u16, 6, 99] {
+        // SAFETY: `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x05, inst, 100), &[], &mut buf) };
+        assert_eq!(
+            (rc, ctx.attr_reads),
+            (not_exist, 1),
+            "0x05/{inst}/100 in Group2Only must return 0x16 without invoking C"
+        );
+    }
+
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(all(feature = "emfc", feature = "custom-objects"))]
+#[test]
+fn emfc_allows_vendor_class_custom_attrs_and_blocks_semiconductor_collisions() {
     let mut storage = zero_storage();
     let cfg = base_config(7, 0);
     let mut ctx = CustomTestCtx {
         reg_u16: 0xBEEF,
+        sensor_fs: [100, 200, 300],
         ..CustomTestCtx::default()
     };
     let emfc_hooks = emfc::DnEmfcHooks {
@@ -2189,19 +2646,7 @@ fn emfc_allows_vendor_custom_class_and_blocks_semiconductor_collisions() {
         capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
         read_int_inputs: Some(noop_emfc_int),
         apply_int_outputs: Some(noop_apply_int),
-        read_real_inputs: None,
-        apply_real_outputs: None,
-        read_standard: None,
-        write_standard: None,
-        visit_gas_calibrations: None,
-        supervisor_state: None,
-        supervisor_command: None,
-        supervisor_io_state: None,
-        calibrate_sensor: None,
-        vendor_assemblies: ptr::null(),
-        vendor_assembly_count: 0,
-        read_vendor_assembly: None,
-        write_vendor_assembly: None,
+        ..emfc::DnEmfcHooks::default()
     };
     let s = &raw mut storage;
     // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
@@ -2216,26 +2661,21 @@ fn emfc_allows_vendor_custom_class_and_blocks_semiconductor_collisions() {
     };
     assert_eq!(rc, DN_OK, "EMFC init");
 
-    let empty_asm = DnAssemblyHooks {
-        ctx: ptr::null_mut(),
-        assemblies: ptr::null(),
-        assembly_count: 0,
-        read_assembly: None,
-        write_assembly: None,
-    };
+    // Empty DnAssemblyHooks cleanly clears vendor assemblies on EMFC before Online.
+    let empty_asm = DnAssemblyHooks::default();
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_set_assemblies(s, &raw const empty_asm) };
-    assert_eq!(rc, DN_STATE, "dn_device_set_assemblies on EMFC -> DN_STATE");
+    assert_eq!(rc, DN_OK, "clearing vendor assemblies on EMFC -> DN_OK");
 
     for semi_cls in 0x30u16..=0x34 {
-        let bad = DnCustomObjectHooks {
+        let bad = DnCustomClassHooks {
             ctx: (&raw mut ctx).cast(),
             dispatch: Some(custom_dispatch_cb),
             class_ids: &raw const semi_cls,
             class_count: 1,
         };
         // SAFETY: `s` is live.
-        let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad) };
+        let rc = unsafe { dn_device_set_custom_classes(s, &raw const bad) };
         assert_eq!(
             rc, DN_INVALID,
             "EMFC must reject custom class 0x{semi_cls:02x}"
@@ -2243,15 +2683,34 @@ fn emfc_allows_vendor_custom_class_and_blocks_semiconductor_collisions() {
     }
 
     let cls_65 = 0x65u16;
-    let good = DnCustomObjectHooks {
+    let good = DnCustomClassHooks {
         ctx: (&raw mut ctx).cast(),
         dispatch: Some(custom_dispatch_cb),
         class_ids: &raw const cls_65,
         class_count: 1,
     };
     // SAFETY: `s` is live.
-    let rc = unsafe { dn_device_set_custom_objects(s, &raw const good) };
+    let rc = unsafe { dn_device_set_custom_classes(s, &raw const good) };
     assert_eq!(rc, DN_OK, "EMFC must accept custom class 0x65");
+
+    // Register wildcard custom attribute on S-Analog Sensor 0x31 attr 110 (all 3 sensors).
+    let sensor_attr = DnCustomAttrSpec {
+        class_id: 0x31,
+        instance_id: 0,
+        attr_id: 110,
+        access: DN_ATTR_ACCESS_RW,
+    };
+    let attr_hooks = DnCustomAttrHooks {
+        ctx: (&raw mut ctx).cast(),
+        attrs: &raw const sensor_attr,
+        attr_count: 1,
+        read_attr: Some(custom_attr_read_cb),
+        write_attr: Some(custom_attr_write_cb),
+    };
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
+    assert_eq!(rc, DN_OK, "EMFC must accept custom attribute 0x31/*/110");
+
     let mut buf = [0u8; 64];
     // SAFETY: `s` is live.
     let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 2, 1, 1), &[], &mut buf) };
@@ -2267,11 +2726,41 @@ fn emfc_allows_vendor_custom_class_and_blocks_semiconductor_collisions() {
         (DN_OK, 2, 0xBEEF),
         "EMFC custom class 0x65 GET"
     );
+
+    // Wildcard 0x31/*/110 accesses sensors 1..=3, rejects sensor 4 (0x16) and class-0 (0x14).
+    for (inst, expected) in [(1u16, 100u16), (2, 200), (3, 300)] {
+        // SAFETY: `s` is live.
+        let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x31, inst, 110), &[], &mut buf) };
+        assert_eq!(
+            (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+            (DN_OK, 2, expected),
+            "GET 0x31/{inst}/110"
+        );
+    }
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x10, 0x31, 2, 110), &[0xE8, 0x03], &mut []) };
+    assert_eq!((rc, ctx.sensor_fs[1]), (DN_OK, 1000), "SET 0x31/2/110");
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x31, 4, 110), &[], &mut buf) };
+    assert_eq!(
+        rc,
+        i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8),
+        "0x31/4/110 must return ObjectDoesNotExist (0x16)"
+    );
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x31, 0, 110), &[], &mut buf) };
+    assert_eq!(
+        rc,
+        i32::from(CipGeneralStatusAbi::AttributeNotSupported as u8),
+        "0x31/0/110 must return AttributeNotSupported (0x14)"
+    );
+
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };
     assert_eq!(rc, DN_OK, "deinit");
 }
 
+#[cfg(feature = "diagnostics")]
 #[test]
 fn diagnostics_api_tracks_counters_across_reset_and_clears_on_reset_diagnostics() {
     assert_eq!(

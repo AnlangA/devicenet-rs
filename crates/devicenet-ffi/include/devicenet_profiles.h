@@ -566,6 +566,10 @@ typedef dn_cip_status_t (*dn_calibrate_sensor_fn)(void *ctx, const dn_sensor_cal
 #if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_EMFC))
 /**
  * Complete application hook table for EMFC (`0x27`) devices (`dn_emfc_hooks_t`).
+ *
+ * Register optional vendor Assemblies (`100..=199`), custom CIP attributes, or custom CIP classes
+ * after [`dn_emfc_init`] and before `Online` using the unified `dn_device_set_*` APIs in
+ * `devicenet.h`.
  */
 typedef struct {
   /**
@@ -620,22 +624,6 @@ typedef struct {
    * Optional callback executing S-Analog Sensor (`0x31`) Zero/Gain calibration services.
    */
   dn_calibrate_sensor_fn calibrate_sensor;
-  /**
-   * Optional pointer to `vendor_assembly_count` vendor Assembly (`100..=199`) descriptors.
-   */
-  const dn_vendor_assembly_spec_t *vendor_assemblies;
-  /**
-   * Number of entries in `vendor_assemblies` (`0..=DN_MAX_VENDOR_ASSEMBLIES`).
-   */
-  size_t vendor_assembly_count;
-  /**
-   * Callback reading vendor Assemblies (required when `vendor_assembly_count > 0`).
-   */
-  dn_read_vendor_assembly_fn read_vendor_assembly;
-  /**
-   * Callback writing vendor Output Assemblies (required when any descriptor is an output).
-   */
-  dn_write_vendor_assembly_fn write_vendor_assembly;
 } dn_emfc_hooks_t;
 #endif
 
@@ -670,6 +658,10 @@ typedef dn_cip_status_t (*dn_read_mfc_real_inputs_fn)(void *ctx, dn_mfc_real_inp
 #if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_MFC))
 /**
  * Complete application hook table for MFC (`0x1A`) devices (`dn_mfc_hooks_t`).
+ *
+ * Register optional vendor Assemblies (`100..=199`), custom CIP attributes, or custom CIP classes
+ * after [`dn_mfc_init`] and before `Online` using the unified `dn_device_set_*` APIs in
+ * `devicenet.h`.
  */
 typedef struct {
   /**
@@ -724,22 +716,6 @@ typedef struct {
    * Optional callback executing S-Analog Sensor (`0x31`) Zero/Gain calibration services.
    */
   dn_calibrate_sensor_fn calibrate_sensor;
-  /**
-   * Optional pointer to `vendor_assembly_count` vendor Assembly (`100..=199`) descriptors.
-   */
-  const dn_vendor_assembly_spec_t *vendor_assemblies;
-  /**
-   * Number of entries in `vendor_assemblies` (`0..=DN_MAX_VENDOR_ASSEMBLIES`).
-   */
-  size_t vendor_assembly_count;
-  /**
-   * Callback reading vendor Assemblies (required when `vendor_assembly_count > 0`).
-   */
-  dn_read_vendor_assembly_fn read_vendor_assembly;
-  /**
-   * Callback writing vendor Output Assemblies (required when any descriptor is an output).
-   */
-  dn_write_vendor_assembly_fn write_vendor_assembly;
 } dn_mfc_hooks_t;
 #endif
 
@@ -795,7 +771,7 @@ extern "C" {
  * Initializes an Enhanced Mass Flow Controller (`0x27`) device in place inside caller storage.
  *
  * `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
- * `profile_hooks` is required and copied by value (including any `vendor_assemblies` descriptors).
+ * `profile_hooks` is required and copied by value.
  *
  * Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
  * null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
@@ -810,8 +786,6 @@ extern "C" {
  *   [`dn_device_deinit`](crate::dn_device_deinit)).
  * - If non-null and aligned, `config` and `profile_hooks` (and optional `device_hooks`) must
  *   point to initialized structs disjoint from `storage` for the duration of the call.
- * - When `profile_hooks.vendor_assembly_count > 0`, `profile_hooks.vendor_assemblies` must point
- *   to that many initialized [`DnVendorAssemblySpec`] elements readable for the call.
  * - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.
@@ -828,7 +802,7 @@ dn_status_t dn_emfc_init(dn_device_storage_t *storage,
  * Initializes a Mass Flow Controller (`0x1A`) device in place inside caller-owned static storage.
  *
  * `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
- * `profile_hooks` is required and copied by value (including any `vendor_assemblies` descriptors).
+ * `profile_hooks` is required and copied by value.
  *
  * Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
  * null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
@@ -843,8 +817,6 @@ dn_status_t dn_emfc_init(dn_device_storage_t *storage,
  *   [`dn_device_deinit`](crate::dn_device_deinit)).
  * - If non-null and aligned, `config` and `profile_hooks` (and optional `device_hooks`) must
  *   point to initialized structs disjoint from `storage` for the duration of the call.
- * - When `profile_hooks.vendor_assembly_count > 0`, `profile_hooks.vendor_assemblies` must point
- *   to that many initialized [`DnVendorAssemblySpec`] elements readable for the call.
  * - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.

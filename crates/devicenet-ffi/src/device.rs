@@ -6,7 +6,9 @@ use crate::{
     DnStatus, OutputBuffer, read_input_slice, slot::FfiSlot, valid,
 };
 use core::{ffi::c_void, fmt, mem, ptr, slice, str};
-use devicenet_core::protocol::{IdentityStatus, class_id, identity_status};
+use devicenet_core::protocol::{IdentityStatus, identity_status};
+#[cfg(feature = "custom-objects")]
+use devicenet_core::protocol::{class_id, connection};
 use devicenet_core::{
     BaudRate, CipError, ExplicitError, Identity, IoAssemblyMap, IoAssemblyPair, IoDirection,
     IoMapping, MacId, NetworkState, ObjectDictionary, ObjectPath, PredefinedConnection, Request,
@@ -18,6 +20,7 @@ use devicenet_device::{
 };
 
 mod capabilities;
+#[cfg(feature = "custom-objects")]
 mod custom;
 #[cfg(feature = "emfc")]
 mod emfc;
@@ -29,11 +32,14 @@ mod profiles;
 mod transmit;
 
 pub use capabilities::dn_device_predefined_capability;
+#[cfg(feature = "custom-objects")]
 pub use custom::{
-    DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT, DN_MAX_CUSTOM_CLASSES, DN_MAX_VENDOR_ASSEMBLIES,
-    DnAssemblyHooks, DnCustomDispatchFn, DnCustomObjectHooks, DnReadVendorAssemblyFn,
-    DnVendorAssemblySpec, DnWriteVendorAssemblyFn, dn_device_set_assemblies,
-    dn_device_set_custom_objects,
+    DN_ATTR_ACCESS_RO, DN_ATTR_ACCESS_RW, DN_CUSTOM_ATTR_MIN_ID, DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT,
+    DN_MAX_CUSTOM_ASSEMBLIES, DN_MAX_CUSTOM_ATTRS, DN_MAX_CUSTOM_CLASSES, DnAssemblyHooks,
+    DnAssemblySpec, DnAttrAccess, DnCustomAttrHooks, DnCustomAttrSpec, DnCustomClassHooks,
+    DnCustomDispatchFn, DnReadAssemblyFn, DnReadCustomAttrFn, DnWriteAssemblyFn,
+    DnWriteCustomAttrFn, dn_device_set_assemblies, dn_device_set_custom_attributes,
+    dn_device_set_custom_classes,
 };
 #[cfg(feature = "emfc")]
 pub use emfc::{
@@ -206,6 +212,7 @@ pub struct DnIndicatorStatus {
 ///
 /// Counters persist across CIP Identity Reset and bus-off events and are cleared only by
 /// [`dn_device_reset_diagnostics`].
+#[cfg(feature = "diagnostics")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnDeviceDiagnostics {
@@ -293,6 +300,19 @@ pub struct DnDeviceHooks {
     pub identity_status: DnIdentityStatusFn,
     /// Optional callback invoked on CIP Identity Reset (`DN_CIP_RESET_*`).
     pub on_reset: DnResetFn,
+}
+
+impl Default for DnDeviceHooks {
+    fn default() -> Self {
+        Self {
+            ctx: ptr::null_mut(),
+            nv_load: None,
+            nv_save: None,
+            nv_clear_all: None,
+            identity_status: None,
+            on_reset: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -388,8 +408,28 @@ fn parse_device_hooks(hooks: DnDeviceHooks) -> Result<ParsedDeviceHooks, DnStatu
     Ok(ParsedDeviceHooks { nv, product })
 }
 
+#[cfg(all(feature = "custom-objects", any(feature = "mfc", feature = "emfc")))]
+fn profile_wildcard_instance(
+    class: u16,
+    instance: u16,
+    sensors: u16,
+    caps: cip_semiconductor_objects::DeviceCapabilities,
+) -> bool {
+    use cip_semiconductor_objects::protocol::class_id as semi_class;
+    match class {
+        semi_class::SUPERVISOR | semi_class::CONTROLLER => instance == 1,
+        semi_class::SENSOR => (1..=sensors).contains(&instance),
+        semi_class::ACTUATOR => instance == 1 && caps.supports_actuator(),
+        semi_class::GAS_CALIBRATION => caps.supports_gas_calibration(),
+        _ => true,
+    }
+}
+
 pub(crate) enum ProfileDictionary {
+    #[cfg(feature = "custom-objects")]
     Generic(custom::GenericAssemblies),
+    #[cfg(not(feature = "custom-objects"))]
+    Generic,
     #[cfg(feature = "mfc")]
     Mfc(devicenet_mfc::Mfc<mfc::MfcBackend>),
     #[cfg(feature = "emfc")]
@@ -397,6 +437,7 @@ pub(crate) enum ProfileDictionary {
 }
 
 impl ProfileDictionary {
+    #[cfg(feature = "custom-objects")]
     pub(crate) const fn is_profile(&self) -> bool {
         match self {
             Self::Generic(_) => false,
@@ -407,26 +448,45 @@ impl ProfileDictionary {
         }
     }
 
-    #[cfg_attr(
-        not(any(feature = "mfc", feature = "emfc")),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "returns None for MFC/EMFC profile variants when those features are enabled"
-        )
-    )]
-    pub(crate) fn generic_assemblies_mut(&mut self) -> Option<&mut custom::GenericAssemblies> {
+    #[cfg(feature = "custom-objects")]
+    pub(crate) fn lock_assemblies_for(&mut self, pair: IoAssemblyPair) {
+        #[cfg(not(any(feature = "mfc", feature = "emfc")))]
+        let _ = pair;
         match self {
-            Self::Generic(assemblies) => Some(assemblies),
+            Self::Generic(assemblies) => assemblies.lock(),
             #[cfg(feature = "mfc")]
-            Self::Mfc(_) => None,
+            Self::Mfc(profile) => {
+                if pair
+                    .produced
+                    .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
+                    || pair
+                        .consumed
+                        .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
+                {
+                    profile.app_mut().common.vendor_assemblies.lock();
+                }
+            }
             #[cfg(feature = "emfc")]
-            Self::Emfc(_) => None,
+            Self::Emfc(profile) => {
+                if pair
+                    .produced
+                    .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
+                    || pair
+                        .consumed
+                        .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
+                {
+                    profile.app_mut().common.vendor_assemblies.lock();
+                }
+            }
         }
     }
 
     fn objects(&self) -> Option<&dyn ObjectDictionary> {
         match self {
+            #[cfg(feature = "custom-objects")]
             Self::Generic(_) => None,
+            #[cfg(not(feature = "custom-objects"))]
+            Self::Generic => None,
             #[cfg(feature = "mfc")]
             Self::Mfc(profile) => Some(profile),
             #[cfg(feature = "emfc")]
@@ -436,7 +496,10 @@ impl ProfileDictionary {
 
     fn objects_mut(&mut self) -> Option<&mut dyn ObjectDictionary> {
         match self {
+            #[cfg(feature = "custom-objects")]
             Self::Generic(_) => None,
+            #[cfg(not(feature = "custom-objects"))]
+            Self::Generic => None,
             #[cfg(feature = "mfc")]
             Self::Mfc(profile) => Some(profile),
             #[cfg(feature = "emfc")]
@@ -448,7 +511,10 @@ impl ProfileDictionary {
 pub(crate) struct FfiDictionary {
     product: ProductInfo,
     inner: ProfileDictionary,
-    custom: custom::CustomObjects,
+    #[cfg(feature = "custom-objects")]
+    custom_classes: custom::CustomClasses,
+    #[cfg(feature = "custom-objects")]
+    custom_attrs: custom::CustomAttributes,
 }
 
 impl FfiDictionary {
@@ -456,15 +522,77 @@ impl FfiDictionary {
         Self {
             product: ProductInfo::empty(),
             inner,
-            custom: custom::CustomObjects::empty(),
+            #[cfg(feature = "custom-objects")]
+            custom_classes: custom::CustomClasses::empty(),
+            #[cfg(feature = "custom-objects")]
+            custom_attrs: custom::CustomAttributes::empty(),
         }
+    }
+
+    #[cfg(feature = "custom-objects")]
+    fn allows_wildcard_instance(&self, class: u16, instance: u16) -> bool {
+        match class {
+            class_id::IDENTITY
+            | class_id::MESSAGE_ROUTER
+            | class_id::DEVICENET
+            | class_id::ACK_HANDLER => instance == 1,
+            #[cfg(feature = "ucmm")]
+            class_id::CONNECTION => {
+                (connection::INSTANCE_EXPLICIT..=devicenet_core::UCMM_INSTANCE).contains(&instance)
+            }
+            #[cfg(not(feature = "ucmm"))]
+            class_id::CONNECTION => (connection::INSTANCE_EXPLICIT
+                ..=connection::INSTANCE_MULTICAST_POLL)
+                .contains(&instance),
+            class_id::ASSEMBLY => {
+                self.resolve_io_assembly_size(instance, IoDirection::Produced)
+                    .is_ok()
+                    || self
+                        .resolve_io_assembly_size(instance, IoDirection::Consumed)
+                        .is_ok()
+            }
+            0x30..=0x34 => match &self.inner {
+                ProfileDictionary::Generic(_) => true,
+                #[cfg(feature = "mfc")]
+                ProfileDictionary::Mfc(profile) => profile_wildcard_instance(
+                    class,
+                    instance,
+                    devicenet_mfc::SENSOR_INSTANCES,
+                    profile.capabilities(),
+                ),
+                #[cfg(feature = "emfc")]
+                ProfileDictionary::Emfc(profile) => profile_wildcard_instance(
+                    class,
+                    instance,
+                    devicenet_emfc::SENSOR_INSTANCES,
+                    profile.capabilities(),
+                ),
+            },
+            _ => true,
+        }
+    }
+
+    #[cfg(feature = "custom-objects")]
+    fn find_custom_attr(
+        &self,
+        path: ObjectPath,
+        req_service: u8,
+    ) -> Option<custom::CustomAttrEntry> {
+        let entry = self.custom_attrs.find_for_request(path, req_service)?;
+        if entry.is_wildcard() && !self.allows_wildcard_instance(path.class, path.instance) {
+            return None;
+        }
+        Some(entry)
     }
 }
 
 impl ObjectDictionary for FfiDictionary {
     fn supports_io_path_config(&self) -> bool {
         match &self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => !assemblies.is_empty(),
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => false,
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.supports_io_path_config(),
             #[cfg(feature = "emfc")]
@@ -477,10 +605,15 @@ impl ObjectDictionary for FfiDictionary {
         instance: u16,
         direction: IoDirection,
     ) -> Result<usize, CipError> {
+        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
+        let _ = (instance, direction);
         match &self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => {
                 assemblies.resolve_io_assembly_size(instance, direction)
             }
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => Err(CipError::AttributeNotSettable),
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => {
                 profile.resolve_io_assembly_size(instance, direction)
@@ -542,31 +675,42 @@ impl ObjectDictionary for FfiDictionary {
         self.product.notify_reset(kind);
     }
 
+    #[cfg(any(feature = "custom-objects", feature = "mfc", feature = "emfc"))]
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
         match &self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => {
                 if !assemblies.is_empty() {
                     visit(class_id::ASSEMBLY);
                 }
             }
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => {}
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.for_each_class_id(visit),
             #[cfg(feature = "emfc")]
             ProfileDictionary::Emfc(profile) => profile.for_each_class_id(visit),
         }
-        self.custom.for_each_class_id(visit);
+        #[cfg(feature = "custom-objects")]
+        self.custom_classes.for_each_class_id(visit);
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        #[cfg(not(any(feature = "mfc", feature = "emfc")))]
-        let _ = service;
-        if self.custom.contains_class(path.class) {
+        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
+        let _ = (path, service);
+        #[cfg(feature = "custom-objects")]
+        if self.find_custom_attr(path, service).is_some()
+            || self.custom_classes.contains_class(path.class)
+        {
             return true;
         }
         match &self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => {
                 !assemblies.is_empty() && path.class == class_id::ASSEMBLY
             }
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => false,
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.claims_extension(path, service),
             #[cfg(feature = "emfc")]
@@ -579,11 +723,21 @@ impl ObjectDictionary for FfiDictionary {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        if self.custom.contains_class(request.path.class) {
-            return self.custom.dispatch(request, output);
+        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
+        let _ = (request, output);
+        #[cfg(feature = "custom-objects")]
+        if let Some(entry) = self.find_custom_attr(request.path, request.service) {
+            return self.custom_attrs.dispatch(entry, request, output);
+        }
+        #[cfg(feature = "custom-objects")]
+        if self.custom_classes.contains_class(request.path.class) {
+            return self.custom_classes.dispatch(request, output);
         }
         match &mut self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => assemblies.dispatch_assembly(request, output),
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => Err(CipError::PathDestinationUnknown.into()),
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.dispatch(request, output),
             #[cfg(feature = "emfc")]
@@ -594,8 +748,13 @@ impl ObjectDictionary for FfiDictionary {
 
 impl IoAssemblyMap for FfiDictionary {
     fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
+        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
+        let _ = pair;
         match &self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => assemblies.poll_mapping(pair),
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => Err(CipError::ServiceNotSupported),
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.poll_mapping(pair),
             #[cfg(feature = "emfc")]
@@ -608,8 +767,13 @@ impl IoAssemblyMap for FfiDictionary {
         kind: PredefinedConnection,
         pair: IoAssemblyPair,
     ) -> Result<IoMapping, CipError> {
+        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
+        let _ = (kind, pair);
         match &self.inner {
+            #[cfg(feature = "custom-objects")]
             ProfileDictionary::Generic(assemblies) => assemblies.predefined_mapping(kind, pair),
+            #[cfg(not(feature = "custom-objects"))]
+            ProfileDictionary::Generic => Err(CipError::ServiceNotSupported),
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.predefined_mapping(kind, pair),
             #[cfg(feature = "emfc")]
@@ -657,7 +821,10 @@ fn bind_profile_default(device: &mut FfiDevice) -> Result<(), CipError> {
         ProfileDictionary::Mfc(_) => device.select_poll(devicenet_mfc::DEFAULT_POLL_PAIR),
         #[cfg(feature = "emfc")]
         ProfileDictionary::Emfc(_) => device.select_poll(devicenet_emfc::DEFAULT_POLL_PAIR),
+        #[cfg(feature = "custom-objects")]
         ProfileDictionary::Generic(_) => Ok(()),
+        #[cfg(not(feature = "custom-objects"))]
+        ProfileDictionary::Generic => Ok(()),
     }
 }
 
@@ -840,6 +1007,10 @@ pub unsafe extern "C" fn dn_device_init(
     device_type: u16,
     hooks: *const DnDeviceHooks,
 ) -> DnStatus {
+    #[cfg(feature = "custom-objects")]
+    let generic = ProfileDictionary::Generic(custom::GenericAssemblies::empty());
+    #[cfg(not(feature = "custom-objects"))]
+    let generic = ProfileDictionary::Generic;
     // SAFETY: Caller upholds the `dn_device_init` storage, config, and optional hooks contract.
     unsafe {
         initialize(
@@ -848,9 +1019,7 @@ pub unsafe extern "C" fn dn_device_init(
             config,
             device_type,
             hooks,
-            FfiDictionary::new(ProfileDictionary::Generic(
-                custom::GenericAssemblies::empty(),
-            )),
+            FfiDictionary::new(generic),
         )
     }
 }
@@ -1133,12 +1302,9 @@ pub unsafe extern "C" fn dn_device_select_predefined(
             }
             match dev.select_predefined(kind, pair) {
                 Ok(()) => {
-                    if kind != PredefinedConnection::Explicit
-                        && !pair.is_empty()
-                        && let Some(assemblies) =
-                            dev.dictionary_mut().inner.generic_assemblies_mut()
-                    {
-                        assemblies.lock();
+                    #[cfg(feature = "custom-objects")]
+                    if kind != PredefinedConnection::Explicit && !pair.is_empty() {
+                        dev.dictionary_mut().inner.lock_assemblies_for(pair);
                     }
                     DN_OK
                 }
@@ -1173,11 +1339,9 @@ pub unsafe extern "C" fn dn_device_select_ack(
             }
             match dev.select_ack(pair) {
                 Ok(()) => {
-                    if !pair.is_empty()
-                        && let Some(assemblies) =
-                            dev.dictionary_mut().inner.generic_assemblies_mut()
-                    {
-                        assemblies.lock();
+                    #[cfg(feature = "custom-objects")]
+                    if !pair.is_empty() {
+                        dev.dictionary_mut().inner.lock_assemblies_for(pair);
                     }
                     DN_OK
                 }
@@ -1496,6 +1660,7 @@ pub unsafe extern "C" fn dn_device_boi(storage: *mut DnDeviceStorage, boi: *mut 
 ///   contract.
 /// - If non-null and aligned, `out` must point to a writable [`DnDeviceDiagnostics`] (may be
 ///   uninitialized on entry) disjoint from `storage` for the duration of the call.
+#[cfg(feature = "diagnostics")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_diagnostics(
     storage: *mut DnDeviceStorage,
@@ -1535,6 +1700,7 @@ pub unsafe extern "C" fn dn_device_diagnostics(
 ///
 /// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
 ///   contract.
+#[cfg(feature = "diagnostics")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_reset_diagnostics(storage: *mut DnDeviceStorage) -> DnStatus {
     // SAFETY: Caller upholds the live, serialized `storage` contract.
@@ -1662,7 +1828,7 @@ pub unsafe extern "C" fn dn_device_dispatch(
         match result {
             Ok(len) => {
                 // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `storage`.
-                unsafe { ptr::write(written, len) };
+                unsafe { written.write(len) };
                 DN_OK
             }
             Err(status) => i32::from(status.general_status()),

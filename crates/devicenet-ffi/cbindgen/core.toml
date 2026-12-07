@@ -10,6 +10,12 @@ include_guard = "DEVICENET_H"
 after_includes = """
 #ifndef DN_HOST_ONLY
 #define DN_ENABLE_DEVICE 1
+#ifndef DN_DISABLE_CUSTOM_OBJECTS
+#define DN_ENABLE_CUSTOM_OBJECTS 1
+#endif
+#ifndef DN_DISABLE_DIAGNOSTICS
+#define DN_ENABLE_DIAGNOSTICS 1
+#endif
 #endif
 
 #define DN_STORAGE_INIT {{0}}"""
@@ -24,6 +30,8 @@ trailer = """
 
 [defines]
 "feature = device" = "DN_ENABLE_DEVICE"
+"feature = custom-objects" = "DN_ENABLE_CUSTOM_OBJECTS"
+"feature = diagnostics" = "DN_ENABLE_DIAGNOSTICS"
 
 [export]
 item_types = ["constants", "typedefs", "structs", "functions"]
@@ -93,16 +101,25 @@ include = [
     "DnIdentityStatusFn",
     "DnResetFn",
     "DnDeviceHooks",
+    "DN_CUSTOM_ATTR_MIN_ID",
     "DN_IO_DIR_INPUT",
     "DN_IO_DIR_OUTPUT",
-    "DN_MAX_VENDOR_ASSEMBLIES",
+    "DN_MAX_CUSTOM_ASSEMBLIES",
     "DN_MAX_CUSTOM_CLASSES",
-    "DnVendorAssemblySpec",
-    "DnReadVendorAssemblyFn",
-    "DnWriteVendorAssemblyFn",
+    "DN_MAX_CUSTOM_ATTRS",
+    "DnAttrAccess",
+    "DN_ATTR_ACCESS_RO",
+    "DN_ATTR_ACCESS_RW",
+    "DnAssemblySpec",
+    "DnReadAssemblyFn",
+    "DnWriteAssemblyFn",
     "DnAssemblyHooks",
     "DnCustomDispatchFn",
-    "DnCustomObjectHooks",
+    "DnCustomClassHooks",
+    "DnCustomAttrSpec",
+    "DnReadCustomAttrFn",
+    "DnWriteCustomAttrFn",
+    "DnCustomAttrHooks",
 ]
 exclude = [
     # Profile items live in devicenet_profiles.h
@@ -342,9 +359,14 @@ exclude = [
 "DnIdentityStatusFn" = "dn_identity_status_fn"
 "DnResetFn" = "dn_reset_fn"
 "DnDeviceHooks" = "dn_device_hooks_t"
-"DnVendorAssemblySpec" = "dn_vendor_assembly_spec_t"
-"DnReadVendorAssemblyFn" = "dn_read_vendor_assembly_fn"
-"DnWriteVendorAssemblyFn" = "dn_write_vendor_assembly_fn"
+"DnAttrAccess" = "dn_attr_access_t"
+"DnAssemblySpec" = "dn_assembly_spec_t"
+"DnReadAssemblyFn" = "dn_read_assembly_fn"
+"DnWriteAssemblyFn" = "dn_write_assembly_fn"
 "DnAssemblyHooks" = "dn_assembly_hooks_t"
 "DnCustomDispatchFn" = "dn_custom_dispatch_fn"
-"DnCustomObjectHooks" = "dn_custom_object_hooks_t"
+"DnCustomClassHooks" = "dn_custom_class_hooks_t"
+"DnCustomAttrSpec" = "dn_custom_attr_spec_t"
+"DnReadCustomAttrFn" = "dn_read_custom_attr_fn"
+"DnWriteCustomAttrFn" = "dn_write_custom_attr_fn"
+"DnCustomAttrHooks" = "dn_custom_attr_hooks_t"

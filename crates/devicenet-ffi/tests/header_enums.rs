@@ -830,6 +830,13 @@ fn all_seven_generated_headers_are_hygienic_and_partition_every_extern_c_symbol(
             ("DN_BUSY", i64::from(devicenet_ffi::DN_BUSY)),
             ("DN_TOO_SMALL", i64::from(devicenet_ffi::DN_TOO_SMALL)),
             ("DN_CONFLICT", i64::from(devicenet_ffi::DN_CONFLICT)),
+        ],
+    );
+
+    #[cfg(feature = "device")]
+    assert_entries(
+        &core,
+        &[
             (
                 "DN_DEVICE_STORAGE_BYTES",
                 usize_i64(devicenet_ffi::DN_DEVICE_STORAGE_BYTES),
@@ -847,44 +854,78 @@ fn all_seven_generated_headers_are_hygienic_and_partition_every_extern_c_symbol(
                 "DN_CAP_ALLOCATABLE",
                 i64::from(devicenet_ffi::DN_CAP_ALLOCATABLE),
             ),
+        ],
+    );
+
+    #[cfg(feature = "custom-objects")]
+    assert_entries(
+        &core,
+        &[
             ("DN_IO_DIR_INPUT", i64::from(devicenet_ffi::DN_IO_DIR_INPUT)),
             (
                 "DN_IO_DIR_OUTPUT",
                 i64::from(devicenet_ffi::DN_IO_DIR_OUTPUT),
             ),
             (
-                "DN_MAX_VENDOR_ASSEMBLIES",
-                usize_i64(devicenet_ffi::DN_MAX_VENDOR_ASSEMBLIES),
+                "DN_MAX_CUSTOM_ASSEMBLIES",
+                usize_i64(devicenet_ffi::DN_MAX_CUSTOM_ASSEMBLIES),
             ),
             (
                 "DN_MAX_CUSTOM_CLASSES",
                 usize_i64(devicenet_ffi::DN_MAX_CUSTOM_CLASSES),
             ),
+            (
+                "DN_MAX_CUSTOM_ATTRS",
+                usize_i64(devicenet_ffi::DN_MAX_CUSTOM_ATTRS),
+            ),
+            (
+                "DN_CUSTOM_ATTR_MIN_ID",
+                i64::from(devicenet_ffi::DN_CUSTOM_ATTR_MIN_ID),
+            ),
+            (
+                "DN_ATTR_ACCESS_RO",
+                i64::from(devicenet_ffi::DN_ATTR_ACCESS_RO),
+            ),
+            (
+                "DN_ATTR_ACCESS_RW",
+                i64::from(devicenet_ffi::DN_ATTR_ACCESS_RW),
+            ),
         ],
     );
 
-    let prof = parse_c_constants(&header_path("devicenet_profiles.h"));
-    assert_entries(
-        &prof,
-        &[
-            (
+    #[cfg(any(feature = "mfc", feature = "emfc"))]
+    {
+        let prof = parse_c_constants(&header_path("devicenet_profiles.h"));
+        assert_entries(
+            &prof,
+            &[
+                (
+                    "DN_STANDARD_GAS_FULL_SCALE",
+                    i64::from(devicenet_ffi::DN_STANDARD_GAS_FULL_SCALE),
+                ),
+                (
+                    "DN_STANDARD_BYTES",
+                    i64::from(devicenet_ffi::DN_STANDARD_BYTES),
+                ),
+            ],
+        );
+        #[cfg(feature = "mfc")]
+        assert_entries(
+            &prof,
+            &[(
                 "DN_PROFILE_CAP_MFC_DEFAULT",
                 i64::from(devicenet_ffi::DN_PROFILE_CAP_MFC_DEFAULT),
-            ),
-            (
+            )],
+        );
+        #[cfg(feature = "emfc")]
+        assert_entries(
+            &prof,
+            &[(
                 "DN_PROFILE_CAP_EMFC_DEFAULT",
                 i64::from(devicenet_ffi::DN_PROFILE_CAP_EMFC_DEFAULT),
-            ),
-            (
-                "DN_STANDARD_GAS_FULL_SCALE",
-                i64::from(devicenet_ffi::DN_STANDARD_GAS_FULL_SCALE),
-            ),
-            (
-                "DN_STANDARD_BYTES",
-                i64::from(devicenet_ffi::DN_STANDARD_BYTES),
-            ),
-        ],
-    );
+            )],
+        );
+    }
 
     #[cfg(feature = "host")]
     {

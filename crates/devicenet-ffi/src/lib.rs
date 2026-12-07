@@ -1,55 +1,140 @@
-//! `#![no_std]` C99/C11/C++ ABI for statically allocated `DeviceNet` device, profile, and host
-//! instances.
+//! `#![no_std]` C99/C11/C++17 ABI for statically allocated `DeviceNet` devices, profiles, and hosts.
 //!
 //! This crate exposes a zero-heap, synchronous C ABI backed by `devicenet-core`,
 //! `devicenet-device`, `cip-semiconductor-objects`, `devicenet-mfc`, `devicenet-emfc`, and
-//! `devicenet-host`. Every C header under `include/` (`devicenet.h`, `devicenet_profiles.h`,
-//! `devicenet_host.h`, `devicenet_cip.h`, `devicenet_semiconductor.h`, `devicenet_mfc.h`, and
-//! `devicenet_emfc.h`) is auto-generated directly from this crate via `scripts/gen-headers.ps1`
-//! (`cbindgen`) using fixed-width integer typedefs so ARM `-fshort-enums` targets match host
-//! x86\_64 ABIs byte-for-byte.
+//! `devicenet-host`. All seven public C headers under `include/` are auto-generated directly from
+//! this crate via `scripts/gen-headers.ps1` (`cbindgen`, zero hand-maintained drift). Every ABI
+//! struct field and `extern "C"` function signature uses fixed-width integer typedefs (no bare C
+//! `enum` parameters or struct fields), guaranteeing byte-identical layout across `x86_64`,
+//! Cortex-M0, Cortex-M4F, and ARM Compiler 6 (`-fshort-enums`).
 //!
-//! # Storage and Safety Model
+//! # Generated Header Set (`scripts/gen-headers.ps1`)
 //!
-//! Every stateful C handle (`dn_device_storage_t`, `dn_host_storage_t`, `dn_group2_storage_t`,
-//! `dn_ucmm_storage_t`, `dn_scanner_storage_t`) lives inside an 8-byte-aligned opaque buffer
-//! allocated by the caller:
+//! - `include/devicenet.h`: core types (`dn_can_frame_t`, `dn_request_t`, `dn_status_t`,
+//!   `dn_cip_status_t`, `dn_tx_token_t`, `dn_net_state_t`, `dn_indicator_status_t`,
+//!   `dn_device_diagnostics_t`, `dn_baud_rate_t`, `dn_reset_type_t`, `dn_switch_config_t`,
+//!   `dn_device_config_t`, `dn_device_hooks_t`, `dn_nv_key_t`), compile-time stack version query
+//!   ([`dn_stack_version`] / [`dn_stack_version_len`], overridable via `DEVICENET_STACK_VERSION`),
+//!   unified device lifecycle (`DN_DEVICE_STORAGE_BYTES = 4096`, `DN_DEVICE_STORAGE_WORDS = 512`,
+//!   8-byte aligned), unified custom extensions (`dn_device_set_custom_classes`,
+//!   `dn_device_set_custom_attributes`, `dn_device_set_assemblies`), diagnostics
+//!   (`dn_device_diagnostics`, `dn_device_reset_diagnostics`), BOI/switch/status queries, and
+//!   token-tagged CAN TX (`dn_device_pending_tx` / `dn_device_tx_complete`). Automatically
+//!   includes `devicenet_cip.h`, plus `devicenet_profiles.h` when `DN_ENABLE_MFC` or
+//!   `DN_ENABLE_EMFC` is defined, and `devicenet_host.h` when `DN_ENABLE_HOST` is defined.
+//! - `include/devicenet_profiles.h`: MFC (`0x1A`) and EMFC (`0x27`) application hook tables
+//!   (`dn_mfc_hooks_t`, `dn_emfc_hooks_t`, `dn_profile_caps_t`), compact 68-byte tagged union
+//!   `dn_standard_value_t`, arbitrary-slot S-Gas Calibration visitor (`visit_gas_calibrations` /
+//!   `dn_gas_calibration_entry_t`), and S-Analog Sensor calibration (`dn_sensor_calibration_t`,
+//!   services `0x4B`/`0x4C`). Both profiles are fully isolated and may be compiled together via
+//!   `-DDN_ENABLE_MFC -DDN_ENABLE_EMFC`. Automatically includes `devicenet_semiconductor.h` and
+//!   `devicenet_mfc.h` / `devicenet_emfc.h`.
+//! - `include/devicenet_host.h`: `HostPing` (`dn_host_*`, `DN_HOST_CAPACITY = 8`,
+//!   `DN_HOST_STORAGE_BYTES = 512`), standalone Group 2 Only client (`dn_group2_*`,
+//!   `DN_GROUP2_STORAGE_BYTES = 1024`), standalone UCMM client (`dn_ucmm_*`,
+//!   `DN_UCMM_STORAGE_BYTES = 512`) sharing `dn_session_result_t`, and multi-peer scheduled
+//!   `Scanner` + Group 2 Proxy (`dn_scanner_*`, `DN_SCANNER_STORAGE_BYTES = 10240`).
+//! - Standalone protocol enum headers (derived from [`protocol_enums`]):
+//!   - `include/devicenet_cip.h`: CIP Vol. 1 & `DeviceNet` Vol. 3 class IDs, instances, services,
+//!     general/additional statuses, data types, allocation flags, reset types, BOI, and built-in
+//!     object (`0x01..=0x05`, `0x2B`) attributes.
+//!   - `include/devicenet_semiconductor.h`: CIP Vol. 1 §5A-35..§5A-39 S-series (`0x30..=0x34`)
+//!     classes, services, attributes, status/exception bitmasks, actuator overrides, and unit groups.
+//!   - `include/devicenet_mfc.h`: MFC (`0x1A`, CIP Vol. 1 §6-29) device type, instances, assembly
+//!     IDs/sizes, and device exception bits.
+//!   - `include/devicenet_emfc.h`: EMFC (`0x27`, CIP Vol. 1 §6-39) device type, 3 sensor
+//!     instances, assembly IDs/sizes, exception bitmasks, and reserved-bit masks.
 //!
-//! - Zero-initialize storage before first use (`DN_STORAGE_INIT`) and pass `sizeof(*storage)` to
-//!   the corresponding `*_init` function.
-//! - Keep initialized storage at a fixed address for its entire lifetime and serialize all calls
-//!   (including ISR access) on the same instance.
-//! - Retire any in-flight CAN driver transmit completions before calling `*_deinit` or reusing
-//!   storage.
-//! - Hook tables are copied by value into device storage; caller `ctx` pointers and non-null
-//!   function pointers must stay valid until replaced or `*_deinit`, and C callbacks must never
-//!   unwind or `longjmp` across the FFI boundary.
+//! # Lifecycle and Memory Contract
+//!
+//! 1. **Static zero-initialization, fixed address, and reentrancy guard**: Every opaque handle
+//!    (`dn_device_storage_t`, `dn_host_storage_t`, `dn_group2_storage_t`, `dn_ucmm_storage_t`,
+//!    `dn_scanner_storage_t`) is 8-byte aligned (`uint64_t words[...]`) and guarded by an internal
+//!    state machine. Zero-initialize with `DN_STORAGE_INIT` before first use, pass
+//!    `sizeof(*storage)` to `*_init`, keep the buffer at a fixed address while live, serialize all
+//!    calls (including ISRs), and retire in-flight CAN TX completions before `*_deinit`. Reentrant
+//!    calls from synchronous C callbacks return [`DN_BUSY`]; cross-handle pointer mismatches return
+//!    [`DN_STATE`].
+//! 2. **Hook tables copied by value**: `dn_device_init`, `dn_mfc_init`, `dn_emfc_init`,
+//!    `dn_device_set_hooks`, `dn_device_set_custom_classes`, `dn_device_set_custom_attributes`,
+//!    and `dn_device_set_assemblies` copy hook structs and descriptor arrays by value into device
+//!    storage. Callers must keep `ctx` and non-null function pointers valid until replaced or
+//!    `dn_device_deinit` completes, and callbacks must never unwind or `longjmp`.
+//! 3. **Pre-`Online` configuration**:
+//!    - `dn_device_hooks_t` may be passed at `init` or via `dn_device_set_hooks` before `Online`.
+//!      `nv_load` and `nv_save` must be paired and can be bound only once (before `Online`/`Fault`
+//!      and before any `0x03/1/3` access). Product name updates use `dn_device_set_product_name`
+//!      (`1..=32` UTF-8 bytes) without disturbing installed hooks.
+//!    - `dn_device_select_predefined`, `dn_device_select_ack`, and `dn_device_set_ucmm_body_formats`
+//!      are permitted only while the affected connection is closed/unallocated; predefined
+//!      connection calls use `DN_DN_ALLOC_*` bitmask constants.
+//! 4. **Unified C extensions (`custom-objects` feature, before `Online`)**:
+//!    - **Custom CIP Classes** (`dn_device_set_custom_classes`, up to `DN_MAX_CUSTOM_CLASSES = 8`):
+//!      registers vendor/custom class IDs on generic, MFC, or EMFC devices (rejecting `0`,
+//!      `0x01..=0x05`, `0x2B`, duplicates, and `0x30..=0x34` on MFC/EMFC), auto-advertised in
+//!      Message Router `0x02/1/1` `Object_list` and dispatched to `dn_custom_dispatch_fn`
+//!      (including inside `Multiple_Service_Packet` `0x0A` sub-requests).
+//!    - **Custom CIP Attributes** (`dn_device_set_custom_attributes`, up to
+//!      `DN_MAX_CUSTOM_ATTRS = 16`): registers attributes with `attr_id >= 100` on existing
+//!      built-in (`0x01..=0x05`, `0x2B`) or profile (`0x30..=0x34`) classes. `instance_id == 0`
+//!      matches any existing non-zero instance; overlapping wildcard/specific rules, duplicates,
+//!      `class_id == 0`, `attr_id < 100`, invalid `access`, or missing `write_attr` for RW entries
+//!      are rejected with [`DN_INVALID`]. Read-only entries (`DN_ATTR_ACCESS_RO`) automatically
+//!      return CIP `0x0E` (`AttributeNotSettable`) without invoking C.
+//!    - **Unified Custom / Generic Assemblies** (`dn_device_set_assemblies`, up to
+//!      `DN_MAX_CUSTOM_ASSEMBLIES = 8`): registers I/O Assemblies (`0x04`) identically across
+//!      generic slaves (any non-zero instance `1..=65535`) and MFC/EMFC devices (vendor range
+//!      `100..=199`, automatically wired into `FlowControllerProfile`).
+//! 5. **COS sampling, Reset, BOI, and diagnostics**:
+//!    - `cos_sample_period_ms == 0` selects notify-only COS (`dn_device_notify_cos_dirty`);
+//!      `> 0` selects periodic millisecond sampling.
+//!    - `dn_device_reset` and wire `Reset (0x05)` forward `DN_CIP_RESET_POWER_CYCLE (0)` and
+//!      `DN_CIP_RESET_RESTORE_OUT_OF_BOX (1)` to `on_reset` (Type `1` also calls `nv_clear_all`).
+//!    - `dn_device_boi` reads the active Bus-Off Interrupt behavior directly without latching BOI
+//!      access state.
+//!    - When the `diagnostics` feature is enabled, `dn_device_diagnostics` reads a 40-byte
+//!      saturating `uint32_t` snapshot (`dn_device_diagnostics_t`, preserved across `Reset`),
+//!      independently cleared by `dn_device_reset_diagnostics`.
+//!    - When `multiple-service-packet` is enabled, Message Router `0x02/1` supports
+//!      `DN_CIP_SVC_MULTIPLE_SERVICE_PACKET (0x0A)` (embedded failure returns `0x1E`).
 //!
 //! # Status Codes
 //!
 //! Every fallible FFI function returns [`DnStatus`] (`dn_status_t`, `int32_t`):
 //!
 //! - [`DN_OK`] (`0`): operation succeeded.
-//! - Negative values (`-1..=-6`, `-16..=-18`, `-32..=-45`): FFI, host inventory, or protocol
-//!   client errors.
-//! - Positive values (`0x01..=0xFF`): standard CIP General Status codes (CIP Vol. 1 Appendix B)
-//!   propagated from local object dispatch or device configuration calls.
+//! - General FFI errors (`-1..=-6`): [`DN_EMPTY`], [`DN_INVALID`], [`DN_STATE`], [`DN_BUSY`],
+//!   [`DN_TOO_SMALL`], [`DN_CONFLICT`].
+//! - Host / Scanner inventory errors (`-16..=-18`): `DN_HOST_DUPLICATE`, `DN_HOST_FULL`,
+//!   `DN_HOST_UNKNOWN`.
+//! - Client / Session / Scanner protocol errors (`-32..=-45`): `DN_COMPETING_CONTROLLER` through
+//!   `DN_FRAGMENT_REJECTED`.
+//! - Positive values (`0x01..=0xFF`): standard CIP General Status codes (CIP Vol. 1 Appendix B).
 //!
-//! Application profile callbacks return [`DnCipStatus`] (`dn_cip_status_t`, `uint8_t`) directly:
-//! `0x00` (`DN_CIP_STATUS_SUCCESS`) for success or any standard CIP General Status byte
-//! (`0x01..=0xFF`).
+//! Application callbacks return [`DnCipStatus`] (`dn_cip_status_t`, `uint8_t`): `0x00`
+//! (`DN_CIP_STATUS_SUCCESS`) for success or any standard CIP General Status byte (`0x01..=0xFF`).
 //!
-//! # Cargo Features
+//! # Cargo Features and Link-Time Trimming
 //!
-//! - `device` (internal umbrella implied by any device/profile feature), `group2-only`, `poll`
-//!   (default features: `group2-only`, `poll`), `ucmm`, `bit-strobe`, `multicast-poll`, `cos`,
+//! Default features are intentionally lean (`default = ["group2-only", "poll"]`). Enable only what
+//! the target firmware requires so disabled protocol engines and state are omitted at compile time:
+//!
+//! - Transport & I/O: `group2-only`, `poll`, `ucmm`, `bit-strobe`, `multicast-poll`, `cos`,
 //!   `cyclic`.
-//! - `mfc`: Mass Flow Controller (`0x1A`) profile and hooks.
-//! - `emfc`: Enhanced Mass Flow Controller (`0x27`) profile and hooks.
-//! - `host`: `HostPing` inventory, standalone Group 2 / UCMM originator sessions, and multi-peer
-//!   `Scanner`.
-//! - [`dn_stack_version`] and [`dn_stack_version_len`] are always available regardless of feature
-//!   selection.
+//! - Extensions & services: `custom-objects` (custom classes, custom attributes, custom/generic
+//!   assemblies), `multiple-service-packet` (`0x0A` batch service), `diagnostics` (40-byte
+//!   saturating counters).
+//! - Profiles: `mfc` (`0x1A`), `emfc` (`0x27`).
+//! - Originator / Master: `host` (`HostPing`, Group 2 / UCMM clients, `Scanner`; use with
+//!   `-DDN_HOST_ONLY` for host-only builds).
+//! - [`dn_stack_version`] and [`dn_stack_version_len`] are always exported.
+//!
+//! Build static libraries with `--crate-type staticlib -- --cfg devicenet_staticlib` (for example,
+//! `cargo rustc --locked -p devicenet-ffi --release --no-default-features --features
+//! "group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics" --target
+//! thumbv7em-none-eabihf --crate-type staticlib -- --cfg devicenet_staticlib`). Verify header
+//! parity and cross-target trimming with `pwsh -File scripts/gen-headers.ps1 -Check` and
+//! `pwsh -File scripts/test-ffi.ps1 -CortexM0`.
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -71,6 +156,15 @@ mod slot;
 
 #[cfg(feature = "device")]
 mod device;
+#[cfg(feature = "custom-objects")]
+pub use device::{
+    DN_ATTR_ACCESS_RO, DN_ATTR_ACCESS_RW, DN_CUSTOM_ATTR_MIN_ID, DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT,
+    DN_MAX_CUSTOM_ASSEMBLIES, DN_MAX_CUSTOM_ATTRS, DN_MAX_CUSTOM_CLASSES, DnAssemblyHooks,
+    DnAssemblySpec, DnAttrAccess, DnCustomAttrHooks, DnCustomAttrSpec, DnCustomClassHooks,
+    DnCustomDispatchFn, DnReadAssemblyFn, DnReadCustomAttrFn, DnWriteAssemblyFn,
+    DnWriteCustomAttrFn, dn_device_set_assemblies, dn_device_set_custom_attributes,
+    dn_device_set_custom_classes,
+};
 #[cfg(any(feature = "mfc", feature = "emfc"))]
 pub use device::{
     DN_CAL_TARGET_INT, DN_CAL_TARGET_NONE, DN_CAL_TARGET_REAL, DN_OUTPUT_OVERRIDE,
@@ -88,26 +182,22 @@ pub use device::{
 #[cfg(feature = "device")]
 pub use device::{
     DN_CAP_ALLOCATABLE, DN_CAP_DISABLED, DN_CAP_UNAVAILABLE, DN_DEVICE_STORAGE_BYTES,
-    DN_DEVICE_STORAGE_WORDS, DN_EXPLICIT_CAPACITY, DN_IO_CAPACITY, DN_IO_DIR_INPUT,
-    DN_IO_DIR_OUTPUT, DN_MAX_CUSTOM_CLASSES, DN_MAX_VENDOR_ASSEMBLIES,
-    DN_MOD_FAULT_MAJOR_RECOVERABLE, DN_MOD_FAULT_MINOR_RECOVERABLE, DN_MOD_FAULT_UNRECOVERABLE,
-    DN_MODE_DEFAULT, DN_MODE_GROUP2_ONLY, DN_MODE_UCMM, DN_NV_ERROR, DN_NV_NOT_FOUND, DN_NV_OK,
-    DN_SWITCH_DEFAULT, DN_SWITCH_HARDWARE, DN_SWITCH_MISMATCH_BAUD, DN_SWITCH_MISMATCH_MAC,
-    DN_SWITCH_SOFTWARE, DN_UCMM_ENABLE_8_8, DN_UCMM_ENABLE_8_16, DN_UCMM_ENABLE_16_8,
-    DN_UCMM_ENABLE_16_16, DnAssemblyHooks, DnCustomDispatchFn, DnCustomObjectHooks, DnDeviceConfig,
-    DnDeviceDiagnostics, DnDeviceHooks, DnDeviceMode, DnDeviceStorage, DnIdentityStatusFn,
+    DN_DEVICE_STORAGE_WORDS, DN_EXPLICIT_CAPACITY, DN_IO_CAPACITY, DN_MOD_FAULT_MAJOR_RECOVERABLE,
+    DN_MOD_FAULT_MINOR_RECOVERABLE, DN_MOD_FAULT_UNRECOVERABLE, DN_MODE_DEFAULT,
+    DN_MODE_GROUP2_ONLY, DN_MODE_UCMM, DN_NV_ERROR, DN_NV_NOT_FOUND, DN_NV_OK, DN_SWITCH_DEFAULT,
+    DN_SWITCH_HARDWARE, DN_SWITCH_MISMATCH_BAUD, DN_SWITCH_MISMATCH_MAC, DN_SWITCH_SOFTWARE,
+    DN_UCMM_ENABLE_8_8, DN_UCMM_ENABLE_8_16, DN_UCMM_ENABLE_16_8, DN_UCMM_ENABLE_16_16,
+    DnDeviceConfig, DnDeviceHooks, DnDeviceMode, DnDeviceStorage, DnIdentityStatusFn,
     DnIndicatorStatus, DnNvClearAllFn, DnNvKey, DnNvLoadFn, DnNvSaveFn, DnNvStatus,
-    DnPredefinedCapability, DnPredefinedConnection, DnReadVendorAssemblyFn, DnResetFn,
-    DnSwitchConfig, DnSwitchMode, DnVendorAssemblySpec, DnWriteVendorAssemblyFn,
-    dn_device_baud_rate, dn_device_boi, dn_device_bus_off, dn_device_deinit, dn_device_diagnostics,
-    dn_device_dispatch, dn_device_indicator_status, dn_device_init, dn_device_mac_id,
-    dn_device_network_state, dn_device_next_deadline, dn_device_notify_cos_dirty,
-    dn_device_on_frame, dn_device_on_time, dn_device_pending_baud_rate, dn_device_pending_tx,
-    dn_device_predefined_capability, dn_device_reset, dn_device_reset_diagnostics,
-    dn_device_select_ack, dn_device_select_predefined, dn_device_set_assemblies,
-    dn_device_set_cos_sample_period_ms, dn_device_set_custom_objects, dn_device_set_hooks,
-    dn_device_set_product_name, dn_device_set_ucmm_body_formats,
-    dn_device_take_retry_limit_reached, dn_device_tx_complete, dn_device_update_hardware_switches,
+    DnPredefinedCapability, DnPredefinedConnection, DnResetFn, DnSwitchConfig, DnSwitchMode,
+    dn_device_baud_rate, dn_device_boi, dn_device_bus_off, dn_device_deinit, dn_device_dispatch,
+    dn_device_indicator_status, dn_device_init, dn_device_mac_id, dn_device_network_state,
+    dn_device_next_deadline, dn_device_notify_cos_dirty, dn_device_on_frame, dn_device_on_time,
+    dn_device_pending_baud_rate, dn_device_pending_tx, dn_device_predefined_capability,
+    dn_device_reset, dn_device_select_ack, dn_device_select_predefined,
+    dn_device_set_cos_sample_period_ms, dn_device_set_hooks, dn_device_set_product_name,
+    dn_device_set_ucmm_body_formats, dn_device_take_retry_limit_reached, dn_device_tx_complete,
+    dn_device_update_hardware_switches,
 };
 #[cfg(feature = "emfc")]
 pub use device::{
@@ -119,6 +209,8 @@ pub use device::{
     DN_PROFILE_CAP_MFC_DEFAULT, DnMfcHooks, DnMfcIntInputs, DnMfcRealInputs, DnReadMfcIntInputsFn,
     DnReadMfcRealInputsFn, dn_mfc_init,
 };
+#[cfg(feature = "diagnostics")]
+pub use device::{DnDeviceDiagnostics, dn_device_diagnostics, dn_device_reset_diagnostics};
 
 #[cfg(feature = "host")]
 mod host;

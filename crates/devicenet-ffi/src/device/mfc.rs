@@ -1,12 +1,13 @@
 //! Mass Flow Controller (`0x1A`) C11 FFI hooks and initialization.
 
-use super::custom::{DnReadVendorAssemblyFn, DnVendorAssemblySpec, DnWriteVendorAssemblyFn};
+#[cfg(feature = "custom-objects")]
+use super::profiles::VendorAssemblyTable;
 use super::profiles::{
     CommonHooks, DnApplyIntOutputsFn, DnApplyRealOutputsFn, DnCalibrateSensorFn, DnFlowIntInputs,
     DnFlowRealInputs, DnProfileCaps, DnReadStandardFn, DnSupervisorCommandFn,
     DnSupervisorIoStateFn, DnSupervisorStateFn, DnVisitGasCalibrationsFn, DnWriteStandardFn,
-    ProfileBackend, ProfileInputReaders, VendorAssemblyTable, cip_status_result, decode_flow_int,
-    decode_flow_real, validate_capabilities,
+    ProfileBackend, ProfileInputReaders, cip_status_result, decode_flow_int, decode_flow_real,
+    validate_capabilities,
 };
 use super::{
     DnDeviceConfig, DnDeviceHooks, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize,
@@ -15,6 +16,7 @@ use super::{
 use crate::{DN_INVALID, DnCipStatus, DnStatus};
 use cip_semiconductor_objects::{DeviceCapabilities, IntInputs, RealInputs};
 use core::ffi::c_void;
+use core::ptr;
 use devicenet_core::CipError;
 
 /// Default capability bitmask for a baseline MFC (`0x1A`) device (`0x00`).
@@ -41,6 +43,10 @@ type RawReadMfcIntInputsFn =
     unsafe extern "C" fn(ctx: *mut c_void, out: *mut DnMfcIntInputs) -> DnCipStatus;
 
 /// Complete application hook table for MFC (`0x1A`) devices (`dn_mfc_hooks_t`).
+///
+/// Register optional vendor Assemblies (`100..=199`), custom CIP attributes, or custom CIP classes
+/// after [`dn_mfc_init`] and before `Online` using the unified `dn_device_set_*` APIs in
+/// `devicenet.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnMfcHooks {
@@ -70,14 +76,26 @@ pub struct DnMfcHooks {
     pub supervisor_io_state: DnSupervisorIoStateFn,
     /// Optional callback executing S-Analog Sensor (`0x31`) Zero/Gain calibration services.
     pub calibrate_sensor: DnCalibrateSensorFn,
-    /// Optional pointer to `vendor_assembly_count` vendor Assembly (`100..=199`) descriptors.
-    pub vendor_assemblies: *const DnVendorAssemblySpec,
-    /// Number of entries in `vendor_assemblies` (`0..=DN_MAX_VENDOR_ASSEMBLIES`).
-    pub vendor_assembly_count: usize,
-    /// Callback reading vendor Assemblies (required when `vendor_assembly_count > 0`).
-    pub read_vendor_assembly: DnReadVendorAssemblyFn,
-    /// Callback writing vendor Output Assemblies (required when any descriptor is an output).
-    pub write_vendor_assembly: DnWriteVendorAssemblyFn,
+}
+
+impl Default for DnMfcHooks {
+    fn default() -> Self {
+        Self {
+            ctx: ptr::null_mut(),
+            capabilities: DN_PROFILE_CAP_MFC_DEFAULT,
+            read_int_inputs: None,
+            apply_int_outputs: None,
+            read_real_inputs: None,
+            apply_real_outputs: None,
+            read_standard: None,
+            write_standard: None,
+            visit_gas_calibrations: None,
+            supervisor_state: None,
+            supervisor_command: None,
+            supervisor_io_state: None,
+            calibrate_sensor: None,
+        }
+    }
 }
 
 pub(crate) struct MfcReaders {
@@ -111,7 +129,7 @@ pub(crate) type MfcBackend = ProfileBackend<MfcReaders>;
 /// Initializes a Mass Flow Controller (`0x1A`) device in place inside caller-owned static storage.
 ///
 /// `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
-/// `profile_hooks` is required and copied by value (including any `vendor_assemblies` descriptors).
+/// `profile_hooks` is required and copied by value.
 ///
 /// Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
 /// null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
@@ -126,8 +144,6 @@ pub(crate) type MfcBackend = ProfileBackend<MfcReaders>;
 ///   [`dn_device_deinit`](crate::dn_device_deinit)).
 /// - If non-null and aligned, `config` and `profile_hooks` (and optional `device_hooks`) must
 ///   point to initialized structs disjoint from `storage` for the duration of the call.
-/// - When `profile_hooks.vendor_assembly_count > 0`, `profile_hooks.vendor_assemblies` must point
-///   to that many initialized [`DnVendorAssemblySpec`] elements readable for the call.
 /// - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
 ///   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
 ///   not unwind or `longjmp` across FFI.
@@ -157,18 +173,6 @@ pub unsafe extern "C" fn dn_mfc_init(
         Ok(caps) => caps,
         Err(status) => return status,
     };
-    // SAFETY: Caller guarantees `vendor_assemblies` points to `vendor_assembly_count` valid entries.
-    let vendor_assemblies = match unsafe {
-        VendorAssemblyTable::from_raw(
-            hooks.vendor_assemblies,
-            hooks.vendor_assembly_count,
-            hooks.read_vendor_assembly,
-            hooks.write_vendor_assembly,
-        )
-    } {
-        Ok(table) => table,
-        Err(status) => return status,
-    };
     let backend = MfcBackend {
         readers: MfcReaders {
             read_int,
@@ -185,7 +189,8 @@ pub unsafe extern "C" fn dn_mfc_init(
             supervisor_command: hooks.supervisor_command,
             supervisor_io_state: hooks.supervisor_io_state,
             calibrate_sensor: hooks.calibrate_sensor,
-            vendor_assemblies,
+            #[cfg(feature = "custom-objects")]
+            vendor_assemblies: VendorAssemblyTable::default(),
         },
     };
     let dictionary = FfiDictionary::new(ProfileDictionary::Mfc(

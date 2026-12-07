@@ -8,6 +8,12 @@
 #include "devicenet_cip.h"
 #ifndef DN_HOST_ONLY
 #define DN_ENABLE_DEVICE 1
+#ifndef DN_DISABLE_CUSTOM_OBJECTS
+#define DN_ENABLE_CUSTOM_OBJECTS 1
+#endif
+#ifndef DN_DISABLE_DIAGNOSTICS
+#define DN_ENABLE_DIAGNOSTICS 1
+#endif
 #endif
 
 #define DN_STORAGE_INIT {{0}}
@@ -108,32 +114,49 @@
 #define DN_SWITCH_MISMATCH_BAUD 2
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Minimum allowed CIP Attribute ID for custom attributes (`100`).
+ *
+ * Enforcing `attr_id >= 100` prevents custom attribute registrations from shadowing standard
+ * CIP attributes on built-in (`0x01..=0x05`, `0x2B`) or semiconductor (`0x30..=0x34`) classes.
+ */
+#define DN_CUSTOM_ATTR_MIN_ID 100
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
  * Assembly direction: device-produced input assembly (`0`).
  */
 #define DN_IO_DIR_INPUT 0
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
  * Assembly direction: device-consumed output assembly (`1`).
  */
 #define DN_IO_DIR_OUTPUT 1
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Maximum number of vendor or generic Assembly (`0x04`) entries per device (`8`).
+ * Maximum number of custom or generic Assembly (`0x04`) entries per device (`8`).
  */
-#define DN_MAX_VENDOR_ASSEMBLIES 8
+#define DN_MAX_CUSTOM_ASSEMBLIES 8
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
  * Maximum number of custom CIP object classes registered per device (`8`).
  */
 #define DN_MAX_CUSTOM_CLASSES 8
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Maximum number of custom CIP attribute descriptors registered per device (`16`).
+ */
+#define DN_MAX_CUSTOM_ATTRS 16
 #endif
 
 /**
@@ -412,7 +435,7 @@ typedef struct {
 } dn_indicator_status_t;
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_DIAGNOSTICS))
 /**
  * Lightweight saturating device diagnostic counters (`dn_device_diagnostics_t`).
  *
@@ -501,7 +524,7 @@ typedef uint8_t dn_predefined_capability_t;
  */
 typedef uint8_t dn_cip_status_t;
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
  * Callback dispatching explicit CIP requests targeting registered custom classes
  * (`dn_custom_dispatch_fn`).
@@ -527,11 +550,11 @@ typedef dn_cip_status_t (*dn_custom_dispatch_fn)(void *ctx,
                                                  uint8_t *out_has_additional);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Optional custom CIP object / vendor class extension hooks (`dn_custom_object_hooks_t`).
+ * Custom CIP class extension hooks (`dn_custom_class_hooks_t`).
  *
- * Registered before `Online` via [`dn_device_set_custom_objects`] on generic, MFC, or EMFC
+ * Registered before `Online` via [`dn_device_set_custom_classes`] on generic, MFC, or EMFC
  * devices. Declared `class_ids` are copied by value into device storage and automatically
  * advertised in Message Router (`0x02/1/1`) `Object_list`.
  */
@@ -552,20 +575,113 @@ typedef struct {
    * Number of entries in `class_ids` (`0..=DN_MAX_CUSTOM_CLASSES`).
    */
   size_t class_count;
-} dn_custom_object_hooks_t;
+} dn_custom_class_hooks_t;
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * C ABI descriptor for one vendor or generic Assembly (`dn_vendor_assembly_spec_t`).
- *
- * MFC/EMFC profiles restrict `instance_id` to vendor instances `100..=199`; generic devices
- * initialized via [`dn_device_init`](crate::dn_device_init) accept any non-zero `instance_id`
- * (`1..=65535`).
+ * Custom CIP attribute access mode (`dn_attr_access_t`, `DN_ATTR_ACCESS_*`).
+ */
+typedef uint8_t dn_attr_access_t;
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * C ABI descriptor for one custom CIP attribute on an existing class (`dn_custom_attr_spec_t`).
  */
 typedef struct {
   /**
-   * CIP Assembly (`0x04`) instance ID (`100..=199` for MFC/EMFC; `1..=65535` for generic).
+   * Target CIP Object Class ID (must be non-zero).
+   */
+  uint16_t class_id;
+  /**
+   * Target CIP Instance ID (`0` matches any existing non-zero instance; `>= 1` matches that exact instance).
+   */
+  uint16_t instance_id;
+  /**
+   * Target CIP Attribute ID (must be `>= DN_CUSTOM_ATTR_MIN_ID`, i.e. `>= 100`).
+   */
+  uint16_t attr_id;
+  /**
+   * Attribute access mode (`DN_ATTR_ACCESS_RO = 0` or `DN_ATTR_ACCESS_RW = 1`).
+   */
+  dn_attr_access_t access;
+} dn_custom_attr_spec_t;
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Callback reading a registered custom CIP attribute (`dn_read_custom_attr_fn`).
+ *
+ * On success, write the encoded attribute bytes into `out_data[..out_cap]`, store the written
+ * byte length (`<= out_cap`) in `*out_len`, and return `DN_CIP_STATUS_SUCCESS` (`0`).
+ */
+typedef dn_cip_status_t (*dn_read_custom_attr_fn)(void *ctx,
+                                                  uint16_t class_id,
+                                                  uint16_t instance_id,
+                                                  uint16_t attr_id,
+                                                  uint8_t *out_data,
+                                                  size_t out_cap,
+                                                  size_t *out_len);
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Callback writing a registered read-write custom CIP attribute (`dn_write_custom_attr_fn`).
+ *
+ * Receives `data[..len]` (`data` is `NULL` when `len == 0`) and returns `DN_CIP_STATUS_SUCCESS`
+ * (`0`) on success or any standard CIP General Status code (`0x01..=0xFF`) on error.
+ */
+typedef dn_cip_status_t (*dn_write_custom_attr_fn)(void *ctx,
+                                                   uint16_t class_id,
+                                                   uint16_t instance_id,
+                                                   uint16_t attr_id,
+                                                   const uint8_t *data,
+                                                   size_t len);
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Custom CIP attribute table and callbacks (`dn_custom_attr_hooks_t`).
+ *
+ * Registered before `Online` via [`dn_device_set_custom_attributes`] on generic, MFC, or EMFC
+ * devices. Descriptors are copied by value into device storage.
+ */
+typedef struct {
+  /**
+   * Opaque caller-owned context pointer forwarded unchanged to `read_attr` and `write_attr`.
+   */
+  void *ctx;
+  /**
+   * Pointer to `attr_count` unique, non-overlapping custom attribute descriptors (copied by value).
+   */
+  const dn_custom_attr_spec_t *attrs;
+  /**
+   * Number of entries in `attrs` (`0..=DN_MAX_CUSTOM_ATTRS`).
+   */
+  size_t attr_count;
+  /**
+   * Callback reading custom attributes (required when `attr_count > 0`).
+   */
+  dn_read_custom_attr_fn read_attr;
+  /**
+   * Callback writing custom attributes (required when any descriptor uses `DN_ATTR_ACCESS_RW`).
+   */
+  dn_write_custom_attr_fn write_attr;
+} dn_custom_attr_hooks_t;
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * C ABI descriptor for one custom or generic Assembly (`dn_assembly_spec_t`).
+ *
+ * Generic devices initialized via [`dn_device_init`](crate::dn_device_init) accept any non-zero
+ * `instance_id` (`1..=65535`); MFC and EMFC profiles restrict `instance_id` to vendor instances
+ * `100..=199`.
+ */
+typedef struct {
+  /**
+   * CIP Assembly (`0x04`) instance ID (`1..=65535` generic; `100..=199` MFC/EMFC).
    */
   uint16_t instance_id;
   /**
@@ -576,37 +692,36 @@ typedef struct {
    * Exact payload length in bytes (`1..=DN_IO_CAPACITY`).
    */
   uint8_t byte_len;
-} dn_vendor_assembly_spec_t;
+} dn_assembly_spec_t;
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Callback reading an Assembly (`0x04`) wire image (`dn_read_vendor_assembly_fn`).
+ * Callback reading an Assembly (`0x04`) wire image (`dn_read_assembly_fn`).
  */
-typedef dn_cip_status_t (*dn_read_vendor_assembly_fn)(void *ctx,
-                                                      uint16_t instance_id,
-                                                      uint8_t *out,
-                                                      size_t capacity,
-                                                      size_t *written);
+typedef dn_cip_status_t (*dn_read_assembly_fn)(void *ctx,
+                                               uint16_t instance_id,
+                                               uint8_t *out,
+                                               size_t capacity,
+                                               size_t *written);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Callback writing a consumed Output Assembly (`0x04`) wire image (`dn_write_vendor_assembly_fn`).
+ * Callback writing a consumed Output Assembly (`0x04`) wire image (`dn_write_assembly_fn`).
  */
-typedef dn_cip_status_t (*dn_write_vendor_assembly_fn)(void *ctx,
-                                                       uint16_t instance_id,
-                                                       const uint8_t *data,
-                                                       size_t len);
+typedef dn_cip_status_t (*dn_write_assembly_fn)(void *ctx,
+                                                uint16_t instance_id,
+                                                const uint8_t *data,
+                                                size_t len);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Generic slave I/O Assembly (`0x04`) table and read/write callbacks (`dn_assembly_hooks_t`).
+ * Unified I/O Assembly (`0x04`) table and read/write callbacks (`dn_assembly_hooks_t`).
  *
- * Passed to [`dn_device_set_assemblies`] on generic devices initialized via
- * [`dn_device_init`](crate::dn_device_init) before selecting predefined I/O connections or
- * entering `Online`. Descriptors are copied by value into device storage.
+ * Passed to [`dn_device_set_assemblies`] on generic, MFC, or EMFC devices before `Online` and
+ * before binding affected I/O assemblies. Descriptors are copied by value into device storage.
  */
 typedef struct {
   /**
@@ -616,19 +731,19 @@ typedef struct {
   /**
    * Pointer to `assembly_count` unique Assembly descriptors (copied by value).
    */
-  const dn_vendor_assembly_spec_t *assemblies;
+  const dn_assembly_spec_t *assemblies;
   /**
-   * Number of entries in `assemblies` (`0..=DN_MAX_VENDOR_ASSEMBLIES`).
+   * Number of entries in `assemblies` (`0..=DN_MAX_CUSTOM_ASSEMBLIES`).
    */
   size_t assembly_count;
   /**
    * Callback reading Assembly wire images (required when `assembly_count > 0`).
    */
-  dn_read_vendor_assembly_fn read_assembly;
+  dn_read_assembly_fn read_assembly;
   /**
    * Callback writing Output Assembly wire images (required when any descriptor is an output).
    */
-  dn_write_vendor_assembly_fn write_assembly;
+  dn_write_assembly_fn write_assembly;
 } dn_assembly_hooks_t;
 #endif
 
@@ -768,6 +883,20 @@ typedef uint32_t dn_tx_token_t;
  * Connection is supported and allocatable subject to normal protocol rules (`2`).
  */
 #define DN_CAP_ALLOCATABLE 2
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Custom CIP attribute is read-only; `Set_Attribute_Single` (`0x10`) returns `0x0E` (`0`).
+ */
+#define DN_ATTR_ACCESS_RO 0
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Custom CIP attribute is readable and writable (`1`).
+ */
+#define DN_ATTR_ACCESS_RW 1
 #endif
 
 #if defined(DN_ENABLE_DEVICE)
@@ -1192,7 +1321,7 @@ dn_status_t dn_device_boi(dn_device_storage_t *storage,
                           uint8_t *boi);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_DIAGNOSTICS))
 /**
  * Reads a snapshot of the device's lightweight saturating diagnostic counters.
  *
@@ -1209,7 +1338,7 @@ dn_status_t dn_device_boi(dn_device_storage_t *storage,
 dn_status_t dn_device_diagnostics(dn_device_storage_t *storage, dn_device_diagnostics_t *out);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_DIAGNOSTICS))
 /**
  * Resets all device diagnostic counters to zero without affecting protocol state or `0x03/1/4`.
  *
@@ -1299,15 +1428,15 @@ dn_status_t dn_device_predefined_capability(dn_device_storage_t *device,
                                             dn_predefined_capability_t *capability);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Registers or clears custom CIP object / vendor class extension hooks before `Online`.
+ * Registers or clears custom CIP class extension hooks before `Online`.
  *
- * Works on generic devices ([`dn_device_init`](crate::dn_device_init)), MFC (`dn_mfc_init`), and
- * EMFC (`dn_emfc_init`). Declared `class_ids` (up to [`DN_MAX_CUSTOM_CLASSES`]) are copied by
- * value into device storage and automatically advertised in Message Router (`0x02/1/1`)
- * `Object_list`. Passing `{0}` (`class_count == 0`, `dispatch == NULL`) clears previously
- * registered custom classes.
+ * Works identically on generic devices ([`dn_device_init`](crate::dn_device_init)), MFC
+ * (`dn_mfc_init`), and EMFC (`dn_emfc_init`). Declared `class_ids` (up to
+ * [`DN_MAX_CUSTOM_CLASSES`]) are copied by value into device storage and automatically
+ * advertised in Message Router (`0x02/1/1`) `Object_list`. Passing `{0}` (`class_count == 0`,
+ * `dispatch == NULL`) clears previously registered custom classes.
  *
  * Built-in CIP classes (`0x01..=0x05`, `0x2B`) and class ID `0` are always rejected with
  * [`DN_INVALID`]; on MFC/EMFC devices, semiconductor profile classes (`0x30..=0x34`) are also
@@ -1318,37 +1447,74 @@ dn_status_t dn_device_predefined_capability(dn_device_storage_t *device,
  *
  * - `device` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
  *   contract.
- * - If non-null and aligned, `hooks` must point to an initialized [`DnCustomObjectHooks`]
- *   disjoint from `device` for the duration of the call.
+ * - If non-null and aligned, `hooks` must point to an initialized [`DnCustomClassHooks`] disjoint
+ *   from `device` for the duration of the call.
  * - When `hooks->class_count > 0`, `hooks->class_ids` must point to `hooks->class_count`
  *   initialized `u16` values readable for the duration of the call.
  * - Any non-null `dispatch` callback pointer and `ctx` must remain valid until replaced or
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.
  */
-dn_status_t dn_device_set_custom_objects(dn_device_storage_t *device,
-                                         const dn_custom_object_hooks_t *hooks);
+dn_status_t dn_device_set_custom_classes(dn_device_storage_t *device,
+                                         const dn_custom_class_hooks_t *hooks);
 #endif
 
-#if defined(DN_ENABLE_DEVICE)
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
 /**
- * Registers or clears the I/O Assembly (`0x04`) table on a generic C slave before `Online`.
+ * Registers or clears custom CIP attributes on existing classes before `Online`.
  *
- * Applies only to generic devices initialized with [`dn_device_init`](crate::dn_device_init);
- * calling this on an MFC or EMFC device returns [`DN_STATE`]. Must be called before `Online` and
- * before binding any predefined I/O or ACK assembly via
- * [`dn_device_select_predefined`](crate::dn_device_select_predefined) /
- * [`dn_device_select_ack`](crate::dn_device_select_ack). Once registered, Assembly (`0x04`) is
- * advertised in Message Router (`0x02/1/1`), explicit `0x04` reads/writes and dynamic Poll
- * connection path configuration (`0x05/2/14`, `0x05/2/16`) are enabled, and predefined Poll,
- * Bit-Strobe, Multicast Poll, COS, and Cyclic connections can select any registered input/output
- * assembly pair.
+ * Works identically on generic devices ([`dn_device_init`](crate::dn_device_init)), MFC
+ * (`dn_mfc_init`), and EMFC (`dn_emfc_init`), targeting both built-in classes (`0x01..=0x05`,
+ * `0x2B`) and semiconductor profile classes (`0x30..=0x34`). Up to [`DN_MAX_CUSTOM_ATTRS`]
+ * descriptors are copied by value into device storage. Passing `{0}` (`attr_count == 0`,
+ * `read_attr == NULL`, `write_attr == NULL`) clears previously registered custom attributes.
+ *
+ * Validation rejects `class_id == 0`, `attr_id < DN_CUSTOM_ATTR_MIN_ID` (`100`), duplicate
+ * `(class_id, instance_id, attr_id)` or overlapping wildcard (`instance_id == 0`) / specific
+ * rules, invalid `access` values, missing `read_attr`, or missing `write_attr` when any entry
+ * has [`DN_ATTR_ACCESS_RW`]. Read-only entries automatically reject `Set_Attribute_Single`
+ * (`0x10`) with CIP status `0x0E` (`AttributeNotSettable`) before calling C.
+ *
+ * Returns [`DN_OK`] on success, [`DN_INVALID`] on invalid arguments/descriptors, [`DN_STATE`] if
+ * `device` is inactive or already `Online`/`CommunicationFault`, or [`DN_BUSY`](crate::DN_BUSY)
+ * on reentrant invocation.
+ *
+ * # Safety
+ *
+ * - `device` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+ *   contract.
+ * - If non-null and aligned, `hooks` must point to an initialized [`DnCustomAttrHooks`] disjoint
+ *   from `device` for the duration of the call.
+ * - When `hooks->attr_count > 0`, `hooks->attrs` must point to `hooks->attr_count` initialized
+ *   [`DnCustomAttrSpec`] items readable for the duration of the call.
+ * - Any non-null callback pointers and `ctx` must remain valid until replaced or
+ *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
+ *   not unwind or `longjmp` across FFI.
+ */
+dn_status_t dn_device_set_custom_attributes(dn_device_storage_t *device,
+                                            const dn_custom_attr_hooks_t *hooks);
+#endif
+
+#if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_CUSTOM_OBJECTS))
+/**
+ * Registers or clears custom / generic I/O Assemblies (`0x04`) before `Online`.
+ *
+ * Provides one unified assembly registration API across all three device kinds:
+ *
+ * - **Generic devices** ([`dn_device_init`](crate::dn_device_init)): accepts any unique non-zero
+ *   `instance_id` (`1..=65535`), advertises `0x04` in Message Router `0x02/1/1`, enables explicit
+ *   `0x04` access and dynamic path configuration, and unlocks predefined I/O binding. Must be
+ *   called before binding any predefined I/O or ACK assembly.
+ * - **MFC / EMFC devices** (`dn_mfc_init`, `dn_emfc_init`): validates every `instance_id` into
+ *   the ODVA vendor assembly range `100..=199` (returning [`DN_INVALID`] otherwise) and wires the
+ *   table directly into `FlowControllerProfile` alongside standard profile assemblies. Must be
+ *   called before binding any vendor assembly (`100..=199`) to a predefined I/O or ACK connection.
  *
  * Passing `{0}` (`assembly_count == 0`, `read_assembly == NULL`, `write_assembly == NULL`) clears
- * previously registered generic assemblies. Returns [`DN_OK`] on success, [`DN_INVALID`] on
- * invalid arguments/descriptors, [`DN_STATE`] if `device` is inactive, not generic, already
- * `Online`/`CommunicationFault`, or already has a bound I/O assembly, or [`DN_BUSY`](crate::DN_BUSY) on reentrant
- * invocation.
+ * previously registered custom/generic assemblies. Returns [`DN_OK`] on success, [`DN_INVALID`]
+ * on invalid arguments/descriptors, [`DN_STATE`] if `device` is inactive, already
+ * `Online`/`CommunicationFault`, or already locked by a bound assembly, or
+ * [`DN_BUSY`](crate::DN_BUSY) on reentrant invocation.
  *
  * # Safety
  *
@@ -1357,13 +1523,12 @@ dn_status_t dn_device_set_custom_objects(dn_device_storage_t *device,
  * - If non-null and aligned, `hooks` must point to an initialized [`DnAssemblyHooks`] disjoint
  *   from `device` for the duration of the call.
  * - When `hooks->assembly_count > 0`, `hooks->assemblies` must point to `hooks->assembly_count`
- *   initialized [`DnVendorAssemblySpec`] elements readable for the duration of the call.
+ *   initialized [`DnAssemblySpec`] elements readable for the duration of the call.
  * - Any non-null callback pointers and `ctx` must remain valid until replaced or
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.
  */
-dn_status_t dn_device_set_assemblies(dn_device_storage_t *device,
-                                     const dn_assembly_hooks_t *hooks);
+dn_status_t dn_device_set_assemblies(dn_device_storage_t *device, const dn_assembly_hooks_t *hooks);
 #endif
 
 #if defined(DN_ENABLE_DEVICE)
