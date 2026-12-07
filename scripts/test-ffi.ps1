@@ -11,7 +11,8 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     }
 }
 
-Push-Location (Split-Path $PSScriptRoot -Parent)
+$root = Split-Path $PSScriptRoot -Parent
+Push-Location $root
 try {
     $ffi = 'crates/devicenet-ffi'
     $out = 'target/ffi-check'
@@ -36,7 +37,7 @@ try {
     )
     foreach ($probe in $probeInputs) {
         $cPath = "$out/probe_$($probe.Name).c"
-        [IO.File]::WriteAllText($cPath, "#include `"$($probe.Header)`"`nint probe_fn(void) { return DN_CIP_CLASS_IDENTITY; }`n", [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $root $cPath), "#include `"$($probe.Header)`"`nint probe_fn(void) { return DN_CIP_CLASS_IDENTITY; }`n", [Text.UTF8Encoding]::new($false))
         foreach ($stdFlag in @('-std=c99', '-std=c11')) {
             Invoke-Checked clang (@($stdFlag, '-pedantic-errors', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', "-I$ffi/include") + $probe.Defines + @($cPath))
         }
@@ -52,7 +53,7 @@ try {
                'tests/c/predefined_io.c', 'tests/c/scanner_mesh.c', 'tests/c/scanner_ack.c',
                'tests/c/scanner_local.c', 'tests/c/session_fragments.c',
                'tests/c/cortex_m4_firmware.c', 'tests/c/switches_and_cal.c',
-               'tests/c/standard_enums.c')
+               'tests/c/standard_enums.c', 'tests/c/custom_objects.c')
     $common = @('-std=c11', '-Wall', '-Wextra', '-Werror', "-I$ffi/include",
                 '-DDN_ENABLE_MFC', '-DDN_ENABLE_EMFC')
     $cargoArgs = @('rustc', '--locked', '-p', 'devicenet-ffi', '--release', '--all-features')
@@ -90,7 +91,7 @@ try {
         $m4Out = "$out/cortex-m4"
         New-Item -ItemType Directory -Force -Path $m4Out | Out-Null
         Invoke-Checked cargo ($cargoArgs + @('--target', $m4Triple) + $archiveArgs)
-        foreach ($m4Case in @('tests/c/cortex_m4_firmware.c', 'tests/c/switches_and_cal.c', 'tests/c/standard_enums.c')) {
+        foreach ($m4Case in @('tests/c/cortex_m4_firmware.c', 'tests/c/switches_and_cal.c', 'tests/c/standard_enums.c', 'tests/c/custom_objects.c')) {
             $name = [IO.Path]::GetFileNameWithoutExtension($m4Case)
             $obj = "$m4Out/$name.o"
             $elf = "$m4Out/$name.elf"

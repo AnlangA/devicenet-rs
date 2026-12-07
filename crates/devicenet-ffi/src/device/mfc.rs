@@ -1,12 +1,12 @@
 //! Mass Flow Controller (`0x1A`) C11 FFI hooks and initialization.
 
+use super::custom::{DnReadVendorAssemblyFn, DnVendorAssemblySpec, DnWriteVendorAssemblyFn};
 use super::profiles::{
     CommonHooks, DnApplyIntOutputsFn, DnApplyRealOutputsFn, DnCalibrateSensorFn, DnFlowIntInputs,
-    DnFlowRealInputs, DnProfileCaps, DnReadStandardFn, DnReadVendorAssemblyFn,
-    DnSupervisorCommandFn, DnSupervisorIoStateFn, DnSupervisorStateFn, DnVendorAssemblySpec,
-    DnVisitGasCalibrationsFn, DnWriteStandardFn, DnWriteVendorAssemblyFn, ProfileBackend,
-    ProfileInputReaders, VendorAssemblyTable, cip_status_result, decode_flow_int, decode_flow_real,
-    validate_capabilities,
+    DnFlowRealInputs, DnProfileCaps, DnReadStandardFn, DnSupervisorCommandFn,
+    DnSupervisorIoStateFn, DnSupervisorStateFn, DnVisitGasCalibrationsFn, DnWriteStandardFn,
+    ProfileBackend, ProfileInputReaders, VendorAssemblyTable, cip_status_result, decode_flow_int,
+    decode_flow_real, validate_capabilities,
 };
 use super::{
     DnDeviceConfig, DnDeviceHooks, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize,

@@ -79,6 +79,7 @@ include = [
     "DN_SWITCH_MISMATCH_BAUD",
     "DnDeviceStorage",
     "DnIndicatorStatus",
+    "DnDeviceDiagnostics",
     "DnSwitchConfig",
     "DnDeviceConfig",
     "DnNvStatus",
@@ -92,6 +93,16 @@ include = [
     "DnIdentityStatusFn",
     "DnResetFn",
     "DnDeviceHooks",
+    "DN_IO_DIR_INPUT",
+    "DN_IO_DIR_OUTPUT",
+    "DN_MAX_VENDOR_ASSEMBLIES",
+    "DN_MAX_CUSTOM_CLASSES",
+    "DnVendorAssemblySpec",
+    "DnReadVendorAssemblyFn",
+    "DnWriteVendorAssemblyFn",
+    "DnAssemblyHooks",
+    "DnCustomDispatchFn",
+    "DnCustomObjectHooks",
 ]
 exclude = [
     # Profile items live in devicenet_profiles.h
@@ -133,10 +144,6 @@ exclude = [
     "DN_CAL_TARGET_INT",
     "DN_CAL_TARGET_REAL",
     "DnSensorCalibration",
-    "DN_MAX_VENDOR_ASSEMBLIES",
-    "DN_IO_DIR_INPUT",
-    "DN_IO_DIR_OUTPUT",
-    "DnVendorAssemblySpec",
     "DnApplyIntOutputsFn",
     "DnApplyRealOutputsFn",
     "DnReadStandardFn",
@@ -145,8 +152,6 @@ exclude = [
     "DnSupervisorCommandFn",
     "DnSupervisorIoStateFn",
     "DnCalibrateSensorFn",
-    "DnReadVendorAssemblyFn",
-    "DnWriteVendorAssemblyFn",
     "DnMfcIntInputs",
     "DnMfcRealInputs",
     "DnReadMfcIntInputsFn",
@@ -326,6 +331,7 @@ exclude = [
 "DnPredefinedCapability" = "dn_predefined_capability_t"
 "DnDeviceStorage" = "dn_device_storage_t"
 "DnIndicatorStatus" = "dn_indicator_status_t"
+"DnDeviceDiagnostics" = "dn_device_diagnostics_t"
 "DnSwitchConfig" = "dn_switch_config_t"
 "DnDeviceConfig" = "dn_device_config_t"
 "DnNvStatus" = "dn_nv_status_t"
@@ -336,3 +342,9 @@ exclude = [
 "DnIdentityStatusFn" = "dn_identity_status_fn"
 "DnResetFn" = "dn_reset_fn"
 "DnDeviceHooks" = "dn_device_hooks_t"
+"DnVendorAssemblySpec" = "dn_vendor_assembly_spec_t"
+"DnReadVendorAssemblyFn" = "dn_read_vendor_assembly_fn"
+"DnWriteVendorAssemblyFn" = "dn_write_vendor_assembly_fn"
+"DnAssemblyHooks" = "dn_assembly_hooks_t"
+"DnCustomDispatchFn" = "dn_custom_dispatch_fn"
+"DnCustomObjectHooks" = "dn_custom_object_hooks_t"

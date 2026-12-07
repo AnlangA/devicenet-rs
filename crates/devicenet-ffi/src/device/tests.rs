@@ -1441,17 +1441,17 @@ unsafe extern "C" fn write_vendor_asm(
 const VENDOR_SPECS: [DnVendorAssemblySpec; 3] = [
     DnVendorAssemblySpec {
         instance_id: 0x64,
-        direction: profiles::DN_IO_DIR_INPUT,
+        direction: DN_IO_DIR_INPUT,
         byte_len: 32,
     },
     DnVendorAssemblySpec {
         instance_id: 0x65,
-        direction: profiles::DN_IO_DIR_OUTPUT,
+        direction: DN_IO_DIR_OUTPUT,
         byte_len: 5,
     },
     DnVendorAssemblySpec {
         instance_id: 0x66,
-        direction: profiles::DN_IO_DIR_INPUT,
+        direction: DN_IO_DIR_INPUT,
         byte_len: 20,
     },
 ];
@@ -1487,7 +1487,7 @@ fn vendor_assemblies_ffi_and_stack_version_prefix() {
     };
     let bad_spec = DnVendorAssemblySpec {
         instance_id: 99,
-        direction: profiles::DN_IO_DIR_INPUT,
+        direction: DN_IO_DIR_INPUT,
         byte_len: 4,
     };
     let bad_hooks = emfc::DnEmfcHooks {
@@ -1734,12 +1734,20 @@ fn cos_sample_period_zero_and_boi_query_behave_consistently() {
         )
     };
     assert_eq!(rc, DN_OK, "init with cos_sample_period_ms = 0");
+    let expected_cos_rc = if cfg!(any(feature = "cos", feature = "cyclic")) {
+        DN_OK
+    } else {
+        i32::from(CipGeneralStatusAbi::ServiceNotSupported as u8)
+    };
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_set_cos_sample_period_ms(s, 20) };
-    assert_eq!(rc, DN_OK, "positive COS sample period");
+    assert_eq!(rc, expected_cos_rc, "positive COS sample period");
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_set_cos_sample_period_ms(s, 0) };
-    assert_eq!(rc, DN_OK, "COS sample period back to 0 (notify-only)");
+    assert_eq!(
+        rc, expected_cos_rc,
+        "COS sample period back to 0 (notify-only)"
+    );
 
     let mut boi = 0xffu8;
     // SAFETY: `s` is live and disjoint from `boi`.
@@ -1751,6 +1759,610 @@ fn cos_sample_period_zero_and_boi_query_behave_consistently() {
     // SAFETY: `s` is live and disjoint from `boi`.
     let rc = unsafe { dn_device_boi(s, &raw mut boi) };
     assert_eq!((rc, boi), (DN_OK, 1), "updated BOI is ResetAndResume (1)");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[derive(Default)]
+struct CustomTestCtx {
+    reg_u16: u16,
+    input_bytes: [u8; 4],
+    output_bytes: [u8; 2],
+    custom_calls: u32,
+    asm_reads: u32,
+    asm_writes: u32,
+    return_overflow: bool,
+}
+
+unsafe extern "C" fn custom_dispatch_cb(
+    ctx: *mut c_void,
+    req: *const DnRequest,
+    in_data: *const u8,
+    in_len: usize,
+    out_data: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_additional: *mut u8,
+    out_has_additional: *mut u8,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomTestCtx`.
+    let state = unsafe { &mut *(ctx.cast::<CustomTestCtx>()) };
+    // SAFETY: `req` points to a valid initialized `DnRequest`.
+    let req = unsafe { req.read() };
+    state.custom_calls += 1;
+    if state.return_overflow {
+        // SAFETY: `out_len` is valid and writable.
+        unsafe { out_len.write(out_cap + 1) };
+        return 0;
+    }
+    if req.instance_id != 1 {
+        // SAFETY: `out_additional` is valid and writable.
+        unsafe { out_additional.write(0x42) };
+        // SAFETY: `out_has_additional` is valid and writable.
+        unsafe { out_has_additional.write(1) };
+        return CipGeneralStatusAbi::ObjectDoesNotExist as u8;
+    }
+    match (req.service, req.has_attribute, req.attribute_id) {
+        (0x0E, 1, 1) => {
+            if out_cap < 2 || out_data.is_null() {
+                return CipGeneralStatusAbi::ReplyDataTooLarge as u8;
+            }
+            let bytes = state.reg_u16.to_le_bytes();
+            // SAFETY: `out_data` is non-null and valid for at least 2 bytes.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out_data, 2) };
+            // SAFETY: `out_len` is valid and writable.
+            unsafe { out_len.write(2) };
+            0
+        }
+        (0x10, 1, 1) => {
+            if in_len < 2 || in_data.is_null() {
+                return CipGeneralStatusAbi::NotEnoughData as u8;
+            }
+            if in_len > 2 {
+                return CipGeneralStatusAbi::TooMuchData as u8;
+            }
+            let mut bytes = [0u8; 2];
+            // SAFETY: `in_data` is non-null and valid for 2 readable bytes.
+            unsafe { ptr::copy_nonoverlapping(in_data, bytes.as_mut_ptr(), 2) };
+            state.reg_u16 = u16::from_le_bytes(bytes);
+            // SAFETY: `out_len` is valid and writable.
+            unsafe { out_len.write(0) };
+            0
+        }
+        (0x4B, 0, _) => {
+            if out_cap < 1 || out_data.is_null() {
+                return CipGeneralStatusAbi::ReplyDataTooLarge as u8;
+            }
+            // SAFETY: `out_data` is valid for at least 1 byte.
+            unsafe { out_data.write(0xA5) };
+            // SAFETY: `out_len` is valid and writable.
+            unsafe { out_len.write(1) };
+            0
+        }
+        _ => CipGeneralStatusAbi::AttributeNotSupported as u8,
+    }
+}
+
+unsafe extern "C" fn generic_asm_read(
+    ctx: *mut c_void,
+    instance_id: u16,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomTestCtx`.
+    let state = unsafe { &mut *(ctx.cast::<CustomTestCtx>()) };
+    state.asm_reads += 1;
+    let src: &[u8] = match instance_id {
+        100 => &state.input_bytes,
+        101 => &state.output_bytes,
+        _ => return CipGeneralStatusAbi::ObjectDoesNotExist as u8,
+    };
+    if cap < src.len() {
+        return CipGeneralStatusAbi::ReplyDataTooLarge as u8;
+    }
+    // SAFETY: `out` is valid for `cap >= src.len()` writable bytes.
+    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), out, src.len()) };
+    // SAFETY: `written` is valid and writable.
+    unsafe { written.write(src.len()) };
+    0
+}
+
+unsafe extern "C" fn generic_asm_write(
+    ctx: *mut c_void,
+    instance_id: u16,
+    data: *const u8,
+    len: usize,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomTestCtx`.
+    let state = unsafe { &mut *(ctx.cast::<CustomTestCtx>()) };
+    if instance_id != 101 || len != state.output_bytes.len() {
+        return CipGeneralStatusAbi::InvalidAttributeValue as u8;
+    }
+    state.asm_writes += 1;
+    // SAFETY: `data` is valid for `len == 2` readable bytes.
+    unsafe { ptr::copy_nonoverlapping(data, state.output_bytes.as_mut_ptr(), len) };
+    0
+}
+
+fn object_list_contains(buf: &[u8], len: usize, target: u16) -> bool {
+    if len < 2 {
+        return false;
+    }
+    let Some(&lo) = buf.first() else {
+        return false;
+    };
+    let Some(&hi) = buf.get(1) else {
+        return false;
+    };
+    let count = usize::from(u16::from_le_bytes([lo, hi]));
+    if len != 2 + count * 2 {
+        return false;
+    }
+    for i in 0..count {
+        let off = 2 + i * 2;
+        if let (Some(&c_lo), Some(&c_hi)) = (buf.get(off), buf.get(off + 1))
+            && u16::from_le_bytes([c_lo, c_hi]) == target
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_custom_object_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    // SAFETY: Null hooks pointer must return DN_INVALID.
+    let rc = unsafe { dn_device_set_custom_objects(s, ptr::null()) };
+    assert_eq!(rc, DN_INVALID, "null custom hooks -> DN_INVALID");
+
+    let bad_zero_with_cb = DnCustomObjectHooks {
+        ctx: (&raw mut *ctx).cast(),
+        dispatch: Some(custom_dispatch_cb),
+        class_ids: ptr::null(),
+        class_count: 0,
+    };
+    // SAFETY: Stack-owned struct and live storage.
+    let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad_zero_with_cb) };
+    assert_eq!(
+        rc, DN_INVALID,
+        "class_count == 0 with non-null dispatch -> DN_INVALID"
+    );
+
+    for forbidden in [0u16, 1, 2, 3, 4, 5, 0x2B] {
+        let bad = DnCustomObjectHooks {
+            ctx: (&raw mut *ctx).cast(),
+            dispatch: Some(custom_dispatch_cb),
+            class_ids: &raw const forbidden,
+            class_count: 1,
+        };
+        // SAFETY: Stack-owned struct and class ID.
+        let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad) };
+        assert_eq!(
+            rc, DN_INVALID,
+            "built-in/zero class 0x{forbidden:02x} must be rejected"
+        );
+    }
+
+    let dup_classes = [0x64u16, 0x64u16];
+    let bad_dup = DnCustomObjectHooks {
+        ctx: (&raw mut *ctx).cast(),
+        dispatch: Some(custom_dispatch_cb),
+        class_ids: dup_classes.as_ptr(),
+        class_count: dup_classes.len(),
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad_dup) };
+    assert_eq!(rc, DN_INVALID, "duplicate custom classes must be rejected");
+}
+
+#[cfg(feature = "group2-only")]
+fn verify_wire_custom_additional_status(s: *mut DnDeviceStorage) {
+    let alloc = DnCanFrame {
+        id: 0x400 | (6 << 3) | 6,
+        len: 6,
+        data: [1, 0x4B, 3, 1, 0x03, 1, 0, 0],
+    };
+    // SAFETY: `s` is live and disjoint from stack-owned `alloc`.
+    let rc = unsafe { dn_device_on_frame(s, &raw const alloc) };
+    assert_eq!(rc, DN_OK, "allocate explicit+poll");
+
+    let mut rsp = DnCanFrame::default();
+    let mut tok = 0u32;
+    // SAFETY: `s` is live and disjoint from stack locals.
+    let rc = unsafe { dn_device_pending_tx(s, &raw mut rsp, &raw mut tok) };
+    assert_eq!(rc, DN_OK, "alloc reply");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, tok, 1) };
+    assert_eq!(rc, DN_OK, "tx done");
+
+    // Send Explicit GET 0x64/9/1 -> expects Error Response [1, 0x94, 0x16, 0x42].
+    let bad_inst = DnCanFrame {
+        id: 0x400 | (6 << 3) | 4,
+        len: 5,
+        data: [1, 0x0E, 0x64, 9, 1, 0, 0, 0],
+    };
+    // SAFETY: `s` is live and disjoint from `bad_inst`.
+    let rc = unsafe { dn_device_on_frame(s, &raw const bad_inst) };
+    assert_eq!(rc, DN_OK, "custom error request");
+    // SAFETY: `s` is live and disjoint from stack locals.
+    let rc = unsafe { dn_device_pending_tx(s, &raw mut rsp, &raw mut tok) };
+    assert_eq!(rc, DN_OK, "custom error reply");
+    assert_eq!(
+        (rsp.len, rsp.data[0], rsp.data[1], rsp.data[2], rsp.data[3]),
+        (4, 1, 0x94, 0x16, 0x42),
+        "wire error must carry both general status 0x16 and additional status 0x42"
+    );
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, tok, 1) };
+    assert_eq!(rc, DN_OK, "tx done");
+}
+
+fn verify_generic_assembly_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    let mut buf = [0u8; 64];
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 4, 0, 2), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+        (DN_OK, 2, 101),
+        "Assembly Max Instance = 101"
+    );
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 4, 100, 3), &[], &mut buf) };
+    assert_eq!((rc, len), (DN_OK, 4), "Assembly 100 Data GET");
+    assert_eq!(
+        buf.get(..4),
+        Some([0x11, 0x22, 0x33, 0x44].as_slice()),
+        "Assembly 100 bytes"
+    );
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 4, 101, 4), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+        (DN_OK, 2, 2),
+        "Assembly 101 Size = 2"
+    );
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x10, 4, 101, 3), &[0xCD, 0xEF], &mut []) };
+    assert_eq!((rc, ctx.output_bytes), (DN_OK, [0xCD, 0xEF]), "Asm 101 SET");
+}
+
+fn verify_custom_object_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
+    let mut buf = [0u8; 64];
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 2, 1, 1), &[], &mut buf) };
+    assert_eq!(rc, DN_OK, "0x02/1/1 read must succeed");
+    assert!(
+        object_list_contains(&buf, len, 0x04)
+            && object_list_contains(&buf, len, 0x64)
+            && object_list_contains(&buf, len, 0x0300),
+        "Object_list must contain 0x04, 0x64, and 0x0300"
+    );
+
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x64, 1, 1), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+        (DN_OK, 2, 0x1234),
+        "GET 0x64/1/1"
+    );
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x10, 0x64, 1, 1), &[0x78, 0x56], &mut []) };
+    assert_eq!((rc, ctx.reg_u16), (DN_OK, 0x5678), "SET 0x64/1/1");
+    let custom_svc = DnRequest {
+        class_id: 0x0300,
+        instance_id: 1,
+        attribute_id: 0,
+        service: 0x4B,
+        has_attribute: 0,
+    };
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, custom_svc, &[], &mut buf) };
+    assert_eq!((rc, len, buf[0]), (DN_OK, 1, 0xA5), "0x0300/1 svc 0x4B");
+    ctx.return_overflow = true;
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x64, 1, 1), &[], &mut buf) };
+    assert_eq!(
+        rc,
+        i32::from(CipGeneralStatusAbi::ReplyDataTooLarge as u8),
+        "out_len > out_cap must return ReplyDataTooLarge"
+    );
+    ctx.return_overflow = false;
+}
+
+#[test]
+fn generic_device_custom_objects_and_assemblies_validation_and_dispatch() {
+    let mut storage = zero_storage();
+    let cfg = base_config(6, 0);
+    let mut ctx = CustomTestCtx {
+        reg_u16: 0x1234,
+        input_bytes: [0x11, 0x22, 0x33, 0x44],
+        output_bytes: [0xAA, 0xBB],
+        ..CustomTestCtx::default()
+    };
+    let s = &raw mut storage;
+
+    // SAFETY: Stack-owned storage and config are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "generic device init must succeed");
+
+    verify_custom_object_validation(s, &mut ctx);
+
+    let custom_classes = [0x64u16, 0x0300u16];
+    let custom_hooks = DnCustomObjectHooks {
+        ctx: (&raw mut ctx).cast(),
+        dispatch: Some(custom_dispatch_cb),
+        class_ids: custom_classes.as_ptr(),
+        class_count: custom_classes.len(),
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_custom_objects(s, &raw const custom_hooks) };
+    assert_eq!(rc, DN_OK, "valid custom classes must register");
+
+    let bad_asm_specs = [DnVendorAssemblySpec {
+        instance_id: 101,
+        direction: DN_IO_DIR_OUTPUT,
+        byte_len: 2,
+    }];
+    let bad_asm_no_write = DnAssemblyHooks {
+        ctx: (&raw mut ctx).cast(),
+        assemblies: bad_asm_specs.as_ptr(),
+        assembly_count: 1,
+        read_assembly: Some(generic_asm_read),
+        write_assembly: None,
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const bad_asm_no_write) };
+    assert_eq!(
+        rc, DN_INVALID,
+        "output assembly without write callback -> DN_INVALID"
+    );
+
+    let asm_specs = [
+        DnVendorAssemblySpec {
+            instance_id: 100,
+            direction: DN_IO_DIR_INPUT,
+            byte_len: 4,
+        },
+        DnVendorAssemblySpec {
+            instance_id: 101,
+            direction: DN_IO_DIR_OUTPUT,
+            byte_len: 2,
+        },
+    ];
+    let asm_hooks = DnAssemblyHooks {
+        ctx: (&raw mut ctx).cast(),
+        assemblies: asm_specs.as_ptr(),
+        assembly_count: asm_specs.len(),
+        read_assembly: Some(generic_asm_read),
+        write_assembly: Some(generic_asm_write),
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
+    assert_eq!(rc, DN_OK, "generic assemblies must register");
+
+    verify_custom_object_dispatch(s, &mut ctx);
+    verify_generic_assembly_dispatch(s, &mut ctx);
+
+    #[cfg(feature = "poll")]
+    {
+        // SAFETY: `s` is live.
+        let rc =
+            unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 100, 101) };
+        assert_eq!(rc, DN_OK, "generic device Poll selection must succeed");
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
+        assert_eq!(
+            rc, DN_STATE,
+            "set_assemblies after select_predefined must return DN_STATE"
+        );
+    }
+
+    // SAFETY: `s` is live.
+    unsafe { bring_online(s) };
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_set_custom_objects(s, &raw const custom_hooks) };
+    assert_eq!(rc, DN_STATE, "set_custom_objects while Online -> DN_STATE");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
+    assert_eq!(rc, DN_STATE, "set_assemblies while Online -> DN_STATE");
+
+    #[cfg(feature = "group2-only")]
+    verify_wire_custom_additional_status(s);
+
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(feature = "emfc")]
+#[test]
+fn emfc_allows_vendor_custom_class_and_blocks_semiconductor_collisions() {
+    let mut storage = zero_storage();
+    let cfg = base_config(7, 0);
+    let mut ctx = CustomTestCtx {
+        reg_u16: 0xBEEF,
+        ..CustomTestCtx::default()
+    };
+    let emfc_hooks = emfc::DnEmfcHooks {
+        ctx: (&raw mut ctx).cast(),
+        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
+        read_int_inputs: Some(noop_emfc_int),
+        apply_int_outputs: Some(noop_apply_int),
+        read_real_inputs: None,
+        apply_real_outputs: None,
+        read_standard: None,
+        write_standard: None,
+        visit_gas_calibrations: None,
+        supervisor_state: None,
+        supervisor_command: None,
+        supervisor_io_state: None,
+        calibrate_sensor: None,
+        vendor_assemblies: ptr::null(),
+        vendor_assembly_count: 0,
+        read_vendor_assembly: None,
+        write_vendor_assembly: None,
+    };
+    let s = &raw mut storage;
+    // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
+    let rc = unsafe {
+        dn_emfc_init(
+            s,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            ptr::null(),
+            &raw const emfc_hooks,
+        )
+    };
+    assert_eq!(rc, DN_OK, "EMFC init");
+
+    let empty_asm = DnAssemblyHooks {
+        ctx: ptr::null_mut(),
+        assemblies: ptr::null(),
+        assembly_count: 0,
+        read_assembly: None,
+        write_assembly: None,
+    };
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const empty_asm) };
+    assert_eq!(rc, DN_STATE, "dn_device_set_assemblies on EMFC -> DN_STATE");
+
+    for semi_cls in 0x30u16..=0x34 {
+        let bad = DnCustomObjectHooks {
+            ctx: (&raw mut ctx).cast(),
+            dispatch: Some(custom_dispatch_cb),
+            class_ids: &raw const semi_cls,
+            class_count: 1,
+        };
+        // SAFETY: `s` is live.
+        let rc = unsafe { dn_device_set_custom_objects(s, &raw const bad) };
+        assert_eq!(
+            rc, DN_INVALID,
+            "EMFC must reject custom class 0x{semi_cls:02x}"
+        );
+    }
+
+    let cls_65 = 0x65u16;
+    let good = DnCustomObjectHooks {
+        ctx: (&raw mut ctx).cast(),
+        dispatch: Some(custom_dispatch_cb),
+        class_ids: &raw const cls_65,
+        class_count: 1,
+    };
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_set_custom_objects(s, &raw const good) };
+    assert_eq!(rc, DN_OK, "EMFC must accept custom class 0x65");
+    let mut buf = [0u8; 64];
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 2, 1, 1), &[], &mut buf) };
+    assert_eq!(rc, DN_OK, "EMFC 0x02/1/1");
+    assert!(
+        object_list_contains(&buf, len, 0x30) && object_list_contains(&buf, len, 0x65),
+        "EMFC Object_list must contain both 0x30 and 0x65"
+    );
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x65, 1, 1), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+        (DN_OK, 2, 0xBEEF),
+        "EMFC custom class 0x65 GET"
+    );
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[test]
+fn diagnostics_api_tracks_counters_across_reset_and_clears_on_reset_diagnostics() {
+    assert_eq!(
+        mem::size_of::<DnDeviceDiagnostics>(),
+        40,
+        "DnDeviceDiagnostics must be 10 packed u32 fields (40 bytes)"
+    );
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let mut diag = DnDeviceDiagnostics::default();
+
+    // SAFETY: Inactive storage must return DN_STATE.
+    let rc = unsafe { dn_device_diagnostics(s, &raw mut diag) };
+    assert_eq!(rc, DN_STATE, "diagnostics on inactive storage -> DN_STATE");
+    // SAFETY: Inactive storage must return DN_STATE.
+    let rc = unsafe { dn_device_reset_diagnostics(s) };
+    assert_eq!(
+        rc, DN_STATE,
+        "reset_diagnostics on inactive storage -> DN_STATE"
+    );
+
+    let cfg = base_config(4, 0);
+    // SAFETY: Stack-owned storage and config are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "init");
+
+    // SAFETY: Null output pointer must return DN_INVALID.
+    let rc = unsafe { dn_device_diagnostics(s, ptr::null_mut()) };
+    assert_eq!(rc, DN_INVALID, "null diag out -> DN_INVALID");
+
+    // Frame while Checking -> increments rx_frames & silent_drop_inactive_state.
+    let early = DnCanFrame {
+        id: 0x400 | (4 << 3) | 6,
+        len: 6,
+        data: [1, 0x4B, 3, 1, 1, 1, 0, 0],
+    };
+    // SAFETY: `s` is live and disjoint from `early`.
+    let rc = unsafe { dn_device_on_frame(s, &raw const early) };
+    assert_eq!(rc, DN_OK, "early frame silently dropped");
+
+    // SAFETY: `s` is live.
+    unsafe { bring_online(s) };
+
+    // Invalid service (> 0x7F) on unconnected request -> increments silent_drop_invalid_service.
+    #[cfg(feature = "group2-only")]
+    {
+        let bad_svc = DnCanFrame {
+            id: 0x400 | (4 << 3) | 6,
+            len: 5,
+            data: [1, 0x8E, 1, 1, 1, 0, 0, 0],
+        };
+        // SAFETY: `s` is live and disjoint from `bad_svc`.
+        let rc = unsafe { dn_device_on_frame(s, &raw const bad_svc) };
+        assert_eq!(rc, DN_OK, "service > 0x7F silently dropped");
+    }
+
+    // Bus-off persists in diagnostics across dn_device_reset.
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_bus_off(s) };
+    assert_eq!(rc, DN_OK, "bus_off");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_reset(s, 0) };
+    assert_eq!(rc, DN_OK, "reset");
+
+    // SAFETY: `s` is live and disjoint from `diag`.
+    let rc = unsafe { dn_device_diagnostics(s, &raw mut diag) };
+    assert_eq!(rc, DN_OK, "diagnostics query");
+    assert_eq!(
+        diag.silent_drop_inactive_state, 1,
+        "early frame must count as inactive drop"
+    );
+    assert_eq!(diag.bus_off_events, 1, "bus_off_events survives reset");
+    assert!(diag.tx_frames >= 2, "DupMAC probes counted in tx_frames");
+    #[cfg(feature = "group2-only")]
+    assert_eq!(
+        diag.silent_drop_invalid_service, 1,
+        "service > 0x7F counted as silent_drop_invalid_service"
+    );
+
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_reset_diagnostics(s) };
+    assert_eq!(rc, DN_OK, "reset_diagnostics");
+    // SAFETY: `s` is live and disjoint from `diag`.
+    let rc = unsafe { dn_device_diagnostics(s, &raw mut diag) };
+    assert_eq!(rc, DN_OK, "diagnostics after reset_diagnostics");
+    assert_eq!(
+        diag,
+        DnDeviceDiagnostics::default(),
+        "reset_diagnostics must zero every counter"
+    );
+
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };
     assert_eq!(rc, DN_OK, "deinit");

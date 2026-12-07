@@ -168,6 +168,10 @@ fn cip_class_and_service_expected() -> Vec<(&'static str, i64)> {
             CipService::SetAttributeSingle as i64,
         ),
         ("DN_CIP_SVC_RESET", CipService::Reset as i64),
+        (
+            "DN_CIP_SVC_MULTIPLE_SERVICE_PACKET",
+            CipService::MultipleServicePacket as i64,
+        ),
         ("DN_CIP_SVC_REPLY_BIT", i64::from(CIP_SVC_REPLY_BIT)),
         (
             "DN_CIP_SVC_ERROR_RESPONSE",
@@ -206,6 +210,10 @@ fn cip_status_expected() -> Vec<(&'static str, i64)> {
         (
             "DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED",
             CipGeneralStatusAbi::AttributeNotSupported as i64,
+        ),
+        (
+            "DN_CIP_STATUS_EMBEDDED_SERVICE_ERROR",
+            CipGeneralStatusAbi::EmbeddedServiceError as i64,
         ),
         (
             "DN_CIP_STATUS_SVC_NOT_SUPPORTED_FOR_PATH",
@@ -838,6 +846,19 @@ fn all_seven_generated_headers_are_hygienic_and_partition_every_extern_c_symbol(
             (
                 "DN_CAP_ALLOCATABLE",
                 i64::from(devicenet_ffi::DN_CAP_ALLOCATABLE),
+            ),
+            ("DN_IO_DIR_INPUT", i64::from(devicenet_ffi::DN_IO_DIR_INPUT)),
+            (
+                "DN_IO_DIR_OUTPUT",
+                i64::from(devicenet_ffi::DN_IO_DIR_OUTPUT),
+            ),
+            (
+                "DN_MAX_VENDOR_ASSEMBLIES",
+                usize_i64(devicenet_ffi::DN_MAX_VENDOR_ASSEMBLIES),
+            ),
+            (
+                "DN_MAX_CUSTOM_CLASSES",
+                usize_i64(devicenet_ffi::DN_MAX_CUSTOM_CLASSES),
             ),
         ],
     );

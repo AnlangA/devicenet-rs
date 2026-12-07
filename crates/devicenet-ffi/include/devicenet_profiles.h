@@ -142,27 +142,6 @@
 
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
- * Vendor assembly direction: device-produced input assembly (`0`).
- */
-#define DN_IO_DIR_INPUT 0
-#endif
-
-#if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
-/**
- * Vendor assembly direction: device-consumed output assembly (`1`).
- */
-#define DN_IO_DIR_OUTPUT 1
-#endif
-
-#if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
-/**
- * Maximum number of vendor-specific Assembly (`100..=199`) entries per device.
- */
-#define DN_MAX_VENDOR_ASSEMBLIES 8
-#endif
-
-#if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
-/**
  * Capability bitmask passed to MFC/EMFC profile initialization (`dn_profile_caps_t`).
  */
 typedef uint8_t dn_profile_caps_t;
@@ -582,47 +561,6 @@ typedef struct {
  * Callback executing an S-Analog Sensor (`0x31`) `Zero_Adjust` or `Gain_Adjust` calibration command.
  */
 typedef dn_cip_status_t (*dn_calibrate_sensor_fn)(void *ctx, const dn_sensor_calibration_t *cmd);
-#endif
-
-#if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
-/**
- * C ABI descriptor for one vendor-specific Assembly (`dn_vendor_assembly_spec_t`, instances `100..=199`).
- */
-typedef struct {
-  /**
-   * Vendor-specific CIP Assembly (`0x04`) instance ID (`100..=199`).
-   */
-  uint16_t instance_id;
-  /**
-   * Assembly direction (`DN_IO_DIR_INPUT = 0` produced by device, `DN_IO_DIR_OUTPUT = 1` consumed by device).
-   */
-  uint8_t direction;
-  /**
-   * Exact payload length in bytes (must be `>= 1`).
-   */
-  uint8_t byte_len;
-} dn_vendor_assembly_spec_t;
-#endif
-
-#if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
-/**
- * Callback reading a vendor-specific Assembly (`0x04`, instances `100..=199`) wire image.
- */
-typedef dn_cip_status_t (*dn_read_vendor_assembly_fn)(void *ctx,
-                                                      uint16_t instance_id,
-                                                      uint8_t *out,
-                                                      size_t capacity,
-                                                      size_t *written);
-#endif
-
-#if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
-/**
- * Callback writing a vendor-specific Output Assembly (`0x04`, instances `100..=199`) wire image.
- */
-typedef dn_cip_status_t (*dn_write_vendor_assembly_fn)(void *ctx,
-                                                       uint16_t instance_id,
-                                                       const uint8_t *data,
-                                                       size_t len);
 #endif
 
 #if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_EMFC))

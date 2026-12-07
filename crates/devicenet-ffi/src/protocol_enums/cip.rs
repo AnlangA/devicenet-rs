@@ -739,6 +739,10 @@ const _: () = {
     );
     assert!(CipService::Reset as u8 == service::RESET, "svc RESET drift");
     assert!(
+        CipService::MultipleServicePacket as u8 == service::MULTIPLE_SERVICE_PACKET,
+        "svc MULTIPLE_SERVICE_PACKET drift"
+    );
+    assert!(
         CipService::ErrorResponse as u8 == service::ERROR_RESPONSE,
         "svc ERROR_RESPONSE drift"
     );
@@ -774,6 +778,11 @@ const _: () = {
     assert!(
         CipGeneralStatusAbi::Success as u8 == CipGeneralStatus::Success.as_u8(),
         "status Success drift"
+    );
+    assert!(
+        CipGeneralStatusAbi::EmbeddedServiceError as u8
+            == CipGeneralStatus::EmbeddedServiceError.as_u8(),
+        "status EmbeddedServiceError drift"
     );
     assert!(
         CipGeneralStatusAbi::SvcNotSupportedForPath as u8

@@ -1,5 +1,9 @@
 //! Shared MFC/EMFC C-ABI types, hook validation, and `SemiconductorDevice` bridge.
 
+use super::custom::{
+    DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT, DN_MAX_VENDOR_ASSEMBLIES, DnReadVendorAssemblyFn,
+    DnVendorAssemblySpec, DnWriteVendorAssemblyFn,
+};
 use crate::{DN_INVALID, DnCipStatus, DnStatus, valid};
 use cip_semiconductor_objects::protocol::s_service;
 use cip_semiconductor_objects::{
@@ -128,14 +132,6 @@ pub const DN_CAL_TARGET_NONE: u8 = 0;
 pub const DN_CAL_TARGET_INT: u8 = 1;
 /// Calibration target kind: finite `REAL` target in `real_val` (`2`).
 pub const DN_CAL_TARGET_REAL: u8 = 2;
-
-/// Vendor assembly direction: device-produced input assembly (`0`).
-pub const DN_IO_DIR_INPUT: u8 = 0;
-/// Vendor assembly direction: device-consumed output assembly (`1`).
-pub const DN_IO_DIR_OUTPUT: u8 = 1;
-
-/// Maximum number of vendor-specific Assembly (`100..=199`) entries per device.
-pub const DN_MAX_VENDOR_ASSEMBLIES: usize = 8;
 
 /// Partial `INT` controller/actuator output update (`dn_int_output_update_t`).
 #[repr(C)]
@@ -631,18 +627,6 @@ impl TryFrom<SensorCalibrationCommand> for DnSensorCalibration {
     }
 }
 
-/// C ABI descriptor for one vendor-specific Assembly (`dn_vendor_assembly_spec_t`, instances `100..=199`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DnVendorAssemblySpec {
-    /// Vendor-specific CIP Assembly (`0x04`) instance ID (`100..=199`).
-    pub instance_id: u16,
-    /// Assembly direction (`DN_IO_DIR_INPUT = 0` produced by device, `DN_IO_DIR_OUTPUT = 1` consumed by device).
-    pub direction: u8,
-    /// Exact payload length in bytes (must be `>= 1`).
-    pub byte_len: u8,
-}
-
 /// Callback applying an `INT` setpoint, override, or valve command.
 pub type DnApplyIntOutputsFn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, update: *const DnIntOutputUpdate) -> DnCipStatus>;
@@ -678,25 +662,6 @@ pub type DnSupervisorIoStateFn = Option<unsafe extern "C" fn(ctx: *mut c_void, n
 /// Callback executing an S-Analog Sensor (`0x31`) `Zero_Adjust` or `Gain_Adjust` calibration command.
 pub type DnCalibrateSensorFn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, cmd: *const DnSensorCalibration) -> DnCipStatus>;
-/// Callback reading a vendor-specific Assembly (`0x04`, instances `100..=199`) wire image.
-pub type DnReadVendorAssemblyFn = Option<
-    unsafe extern "C" fn(
-        ctx: *mut c_void,
-        instance_id: u16,
-        out: *mut u8,
-        capacity: usize,
-        written: *mut usize,
-    ) -> DnCipStatus,
->;
-/// Callback writing a vendor-specific Output Assembly (`0x04`, instances `100..=199`) wire image.
-pub type DnWriteVendorAssemblyFn = Option<
-    unsafe extern "C" fn(
-        ctx: *mut c_void,
-        instance_id: u16,
-        data: *const u8,
-        len: usize,
-    ) -> DnCipStatus,
->;
 
 pub(crate) type RawApplyIntOutputsFn =
     unsafe extern "C" fn(ctx: *mut c_void, update: *const DnIntOutputUpdate) -> DnCipStatus;

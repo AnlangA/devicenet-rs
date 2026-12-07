@@ -6,7 +6,7 @@ use crate::{
     DnStatus, OutputBuffer, read_input_slice, slot::FfiSlot, valid,
 };
 use core::{ffi::c_void, fmt, mem, ptr, slice, str};
-use devicenet_core::protocol::{IdentityStatus, identity_status};
+use devicenet_core::protocol::{IdentityStatus, class_id, identity_status};
 use devicenet_core::{
     BaudRate, CipError, ExplicitError, Identity, IoAssemblyMap, IoAssemblyPair, IoDirection,
     IoMapping, MacId, NetworkState, ObjectDictionary, ObjectPath, PredefinedConnection, Request,
@@ -18,6 +18,7 @@ use devicenet_device::{
 };
 
 mod capabilities;
+mod custom;
 #[cfg(feature = "emfc")]
 mod emfc;
 #[cfg(feature = "mfc")]
@@ -28,6 +29,12 @@ mod profiles;
 mod transmit;
 
 pub use capabilities::dn_device_predefined_capability;
+pub use custom::{
+    DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT, DN_MAX_CUSTOM_CLASSES, DN_MAX_VENDOR_ASSEMBLIES,
+    DnAssemblyHooks, DnCustomDispatchFn, DnCustomObjectHooks, DnReadVendorAssemblyFn,
+    DnVendorAssemblySpec, DnWriteVendorAssemblyFn, dn_device_set_assemblies,
+    dn_device_set_custom_objects,
+};
 #[cfg(feature = "emfc")]
 pub use emfc::{
     DN_PROFILE_CAP_EMFC_DEFAULT, DnEmfcHooks, DnEmfcIntInputs, DnEmfcRealInputs,
@@ -44,18 +51,17 @@ pub use persistent::{
 };
 #[cfg(any(feature = "mfc", feature = "emfc"))]
 pub use profiles::{
-    DN_CAL_TARGET_INT, DN_CAL_TARGET_NONE, DN_CAL_TARGET_REAL, DN_IO_DIR_INPUT, DN_IO_DIR_OUTPUT,
-    DN_MAX_VENDOR_ASSEMBLIES, DN_OUTPUT_OVERRIDE, DN_OUTPUT_SETPOINT, DN_OUTPUT_VALVE,
-    DN_PROFILE_CAP_ACTUATOR, DN_PROFILE_CAP_EXTENDED_EXCEPTION, DN_PROFILE_CAP_GAS_CALIBRATION,
-    DN_PROFILE_CAP_REAL, DN_STANDARD_BOOL, DN_STANDARD_BYTES, DN_STANDARD_DINT,
-    DN_STANDARD_EXCEPTION_DETAIL, DN_STANDARD_GAS_FULL_SCALE, DN_STANDARD_INT, DN_STANDARD_REAL,
-    DN_STANDARD_TEXT, DN_STANDARD_UDINT, DN_STANDARD_UINT, DN_STANDARD_UNSET, DN_STANDARD_USINT,
-    DnApplyIntOutputsFn, DnApplyRealOutputsFn, DnCalibrateSensorFn, DnExceptionDetail,
-    DnFlowIntInputs, DnFlowRealInputs, DnGasCalibrationEntry, DnGasCalibrationVisitFn,
-    DnGasFullScale, DnIntOutputUpdate, DnProfileCaps, DnReadStandardFn, DnReadVendorAssemblyFn,
-    DnRealOutputUpdate, DnSensorCalibration, DnStandardKey, DnStandardPayload, DnStandardValue,
-    DnSupervisorCommandFn, DnSupervisorIoStateFn, DnSupervisorStateFn, DnVendorAssemblySpec,
-    DnVisitGasCalibrationsFn, DnWriteStandardFn, DnWriteVendorAssemblyFn,
+    DN_CAL_TARGET_INT, DN_CAL_TARGET_NONE, DN_CAL_TARGET_REAL, DN_OUTPUT_OVERRIDE,
+    DN_OUTPUT_SETPOINT, DN_OUTPUT_VALVE, DN_PROFILE_CAP_ACTUATOR,
+    DN_PROFILE_CAP_EXTENDED_EXCEPTION, DN_PROFILE_CAP_GAS_CALIBRATION, DN_PROFILE_CAP_REAL,
+    DN_STANDARD_BOOL, DN_STANDARD_BYTES, DN_STANDARD_DINT, DN_STANDARD_EXCEPTION_DETAIL,
+    DN_STANDARD_GAS_FULL_SCALE, DN_STANDARD_INT, DN_STANDARD_REAL, DN_STANDARD_TEXT,
+    DN_STANDARD_UDINT, DN_STANDARD_UINT, DN_STANDARD_UNSET, DN_STANDARD_USINT, DnApplyIntOutputsFn,
+    DnApplyRealOutputsFn, DnCalibrateSensorFn, DnExceptionDetail, DnFlowIntInputs,
+    DnFlowRealInputs, DnGasCalibrationEntry, DnGasCalibrationVisitFn, DnGasFullScale,
+    DnIntOutputUpdate, DnProfileCaps, DnReadStandardFn, DnRealOutputUpdate, DnSensorCalibration,
+    DnStandardKey, DnStandardPayload, DnStandardValue, DnSupervisorCommandFn,
+    DnSupervisorIoStateFn, DnSupervisorStateFn, DnVisitGasCalibrationsFn, DnWriteStandardFn,
 };
 pub use transmit::{dn_device_pending_tx, dn_device_tx_complete};
 
@@ -194,6 +200,35 @@ pub struct DnIndicatorStatus {
     pub module_faults: u8,
     /// Bitmask of live rotary switch mismatches (`DN_SWITCH_MISMATCH_*`).
     pub switch_mismatches: u8,
+}
+
+/// Lightweight saturating device diagnostic counters (`dn_device_diagnostics_t`).
+///
+/// Counters persist across CIP Identity Reset and bus-off events and are cleared only by
+/// [`dn_device_reset_diagnostics`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DnDeviceDiagnostics {
+    /// Total CAN frames delivered to [`dn_device_on_frame`].
+    pub rx_frames: u32,
+    /// Total CAN frames confirmed transmitted via [`dn_device_tx_complete`] with `sent != 0`.
+    pub tx_frames: u32,
+    /// Received frames rejected with [`DN_BUSY`] due to transmit backpressure.
+    pub rx_busy_drops: u32,
+    /// Explicit frames silently dropped because the service byte had the reply bit (`> 0x7F`) set.
+    pub silent_drop_invalid_service: u32,
+    /// I/O frames silently dropped due to malformed framing or unexpected payload length.
+    pub silent_drop_io_malformed: u32,
+    /// Non-admission frames silently dropped while the device was not `Online`.
+    pub silent_drop_inactive_state: u32,
+    /// Explicit fragmentation protocol or sequence errors observed.
+    pub explicit_frag_errors: u32,
+    /// Explicit fragment ACK/retransmit retries performed.
+    pub explicit_frag_retries: u32,
+    /// I/O fragmentation reassembly errors observed.
+    pub io_frag_errors: u32,
+    /// Total bus-off events reported via [`dn_device_bus_off`].
+    pub bus_off_events: u32,
 }
 
 /// MAC ID and baud-rate switch configuration (`dn_switch_config_t`, Vol. 3 Ed. 1.16 §5-4.2).
@@ -354,7 +389,7 @@ fn parse_device_hooks(hooks: DnDeviceHooks) -> Result<ParsedDeviceHooks, DnStatu
 }
 
 pub(crate) enum ProfileDictionary {
-    Generic,
+    Generic(custom::GenericAssemblies),
     #[cfg(feature = "mfc")]
     Mfc(devicenet_mfc::Mfc<mfc::MfcBackend>),
     #[cfg(feature = "emfc")]
@@ -362,9 +397,36 @@ pub(crate) enum ProfileDictionary {
 }
 
 impl ProfileDictionary {
+    pub(crate) const fn is_profile(&self) -> bool {
+        match self {
+            Self::Generic(_) => false,
+            #[cfg(feature = "mfc")]
+            Self::Mfc(_) => true,
+            #[cfg(feature = "emfc")]
+            Self::Emfc(_) => true,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(feature = "mfc", feature = "emfc")),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "returns None for MFC/EMFC profile variants when those features are enabled"
+        )
+    )]
+    pub(crate) fn generic_assemblies_mut(&mut self) -> Option<&mut custom::GenericAssemblies> {
+        match self {
+            Self::Generic(assemblies) => Some(assemblies),
+            #[cfg(feature = "mfc")]
+            Self::Mfc(_) => None,
+            #[cfg(feature = "emfc")]
+            Self::Emfc(_) => None,
+        }
+    }
+
     fn objects(&self) -> Option<&dyn ObjectDictionary> {
         match self {
-            Self::Generic => None,
+            Self::Generic(_) => None,
             #[cfg(feature = "mfc")]
             Self::Mfc(profile) => Some(profile),
             #[cfg(feature = "emfc")]
@@ -374,7 +436,7 @@ impl ProfileDictionary {
 
     fn objects_mut(&mut self) -> Option<&mut dyn ObjectDictionary> {
         match self {
-            Self::Generic => None,
+            Self::Generic(_) => None,
             #[cfg(feature = "mfc")]
             Self::Mfc(profile) => Some(profile),
             #[cfg(feature = "emfc")]
@@ -386,6 +448,7 @@ impl ProfileDictionary {
 pub(crate) struct FfiDictionary {
     product: ProductInfo,
     inner: ProfileDictionary,
+    custom: custom::CustomObjects,
 }
 
 impl FfiDictionary {
@@ -393,15 +456,20 @@ impl FfiDictionary {
         Self {
             product: ProductInfo::empty(),
             inner,
+            custom: custom::CustomObjects::empty(),
         }
     }
 }
 
 impl ObjectDictionary for FfiDictionary {
     fn supports_io_path_config(&self) -> bool {
-        self.inner
-            .objects()
-            .is_some_and(ObjectDictionary::supports_io_path_config)
+        match &self.inner {
+            ProfileDictionary::Generic(assemblies) => !assemblies.is_empty(),
+            #[cfg(feature = "mfc")]
+            ProfileDictionary::Mfc(profile) => profile.supports_io_path_config(),
+            #[cfg(feature = "emfc")]
+            ProfileDictionary::Emfc(profile) => profile.supports_io_path_config(),
+        }
     }
 
     fn resolve_io_assembly_size(
@@ -409,11 +477,19 @@ impl ObjectDictionary for FfiDictionary {
         instance: u16,
         direction: IoDirection,
     ) -> Result<usize, CipError> {
-        self.inner
-            .objects()
-            .map_or(Err(CipError::AttributeNotSettable), |app| {
-                app.resolve_io_assembly_size(instance, direction)
-            })
+        match &self.inner {
+            ProfileDictionary::Generic(assemblies) => {
+                assemblies.resolve_io_assembly_size(instance, direction)
+            }
+            #[cfg(feature = "mfc")]
+            ProfileDictionary::Mfc(profile) => {
+                profile.resolve_io_assembly_size(instance, direction)
+            }
+            #[cfg(feature = "emfc")]
+            ProfileDictionary::Emfc(profile) => {
+                profile.resolve_io_assembly_size(instance, direction)
+            }
+        }
     }
 
     fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
@@ -467,15 +543,35 @@ impl ObjectDictionary for FfiDictionary {
     }
 
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
-        if let Some(app) = self.inner.objects() {
-            app.for_each_class_id(visit);
+        match &self.inner {
+            ProfileDictionary::Generic(assemblies) => {
+                if !assemblies.is_empty() {
+                    visit(class_id::ASSEMBLY);
+                }
+            }
+            #[cfg(feature = "mfc")]
+            ProfileDictionary::Mfc(profile) => profile.for_each_class_id(visit),
+            #[cfg(feature = "emfc")]
+            ProfileDictionary::Emfc(profile) => profile.for_each_class_id(visit),
         }
+        self.custom.for_each_class_id(visit);
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        self.inner
-            .objects()
-            .is_some_and(|app| app.claims_extension(path, service))
+        #[cfg(not(any(feature = "mfc", feature = "emfc")))]
+        let _ = service;
+        if self.custom.contains_class(path.class) {
+            return true;
+        }
+        match &self.inner {
+            ProfileDictionary::Generic(assemblies) => {
+                !assemblies.is_empty() && path.class == class_id::ASSEMBLY
+            }
+            #[cfg(feature = "mfc")]
+            ProfileDictionary::Mfc(profile) => profile.claims_extension(path, service),
+            #[cfg(feature = "emfc")]
+            ProfileDictionary::Emfc(profile) => profile.claims_extension(path, service),
+        }
     }
 
     fn dispatch(
@@ -483,20 +579,23 @@ impl ObjectDictionary for FfiDictionary {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        self.inner
-            .objects_mut()
-            .ok_or_else(|| ExplicitError::from(CipError::PathDestinationUnknown))?
-            .dispatch(request, output)
+        if self.custom.contains_class(request.path.class) {
+            return self.custom.dispatch(request, output);
+        }
+        match &mut self.inner {
+            ProfileDictionary::Generic(assemblies) => assemblies.dispatch_assembly(request, output),
+            #[cfg(feature = "mfc")]
+            ProfileDictionary::Mfc(profile) => profile.dispatch(request, output),
+            #[cfg(feature = "emfc")]
+            ProfileDictionary::Emfc(profile) => profile.dispatch(request, output),
+        }
     }
 }
 
 impl IoAssemblyMap for FfiDictionary {
     fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
         match &self.inner {
-            ProfileDictionary::Generic => {
-                let _ = pair;
-                Err(CipError::ServiceNotSupported)
-            }
+            ProfileDictionary::Generic(assemblies) => assemblies.poll_mapping(pair),
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.poll_mapping(pair),
             #[cfg(feature = "emfc")]
@@ -510,10 +609,7 @@ impl IoAssemblyMap for FfiDictionary {
         pair: IoAssemblyPair,
     ) -> Result<IoMapping, CipError> {
         match &self.inner {
-            ProfileDictionary::Generic => {
-                let _ = (kind, pair);
-                Err(CipError::ServiceNotSupported)
-            }
+            ProfileDictionary::Generic(assemblies) => assemblies.predefined_mapping(kind, pair),
             #[cfg(feature = "mfc")]
             ProfileDictionary::Mfc(profile) => profile.predefined_mapping(kind, pair),
             #[cfg(feature = "emfc")]
@@ -548,13 +644,20 @@ const fn assembly_pair_from_raw(input: u16, output: u16) -> IoAssemblyPair {
 }
 
 #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll"))]
+#[cfg_attr(
+    not(any(feature = "mfc", feature = "emfc")),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "returns Result for MFC/EMFC default poll binding when profile features are enabled"
+    )
+)]
 fn bind_profile_default(device: &mut FfiDevice) -> Result<(), CipError> {
     match &device.dictionary().inner {
         #[cfg(feature = "mfc")]
         ProfileDictionary::Mfc(_) => device.select_poll(devicenet_mfc::DEFAULT_POLL_PAIR),
         #[cfg(feature = "emfc")]
         ProfileDictionary::Emfc(_) => device.select_poll(devicenet_emfc::DEFAULT_POLL_PAIR),
-        ProfileDictionary::Generic => Ok(()),
+        ProfileDictionary::Generic(_) => Ok(()),
     }
 }
 
@@ -745,7 +848,9 @@ pub unsafe extern "C" fn dn_device_init(
             config,
             device_type,
             hooks,
-            FfiDictionary::new(ProfileDictionary::Generic),
+            FfiDictionary::new(ProfileDictionary::Generic(
+                custom::GenericAssemblies::empty(),
+            )),
         )
     }
 }
@@ -1026,8 +1131,19 @@ pub unsafe extern "C" fn dn_device_select_predefined(
             if !capabilities::selected(kind) {
                 return i32::from(CipError::ServiceNotSupported.as_u8());
             }
-            dev.select_predefined(kind, pair)
-                .map_or_else(|e| i32::from(e.as_u8()), |()| DN_OK)
+            match dev.select_predefined(kind, pair) {
+                Ok(()) => {
+                    if kind != PredefinedConnection::Explicit
+                        && !pair.is_empty()
+                        && let Some(assemblies) =
+                            dev.dictionary_mut().inner.generic_assemblies_mut()
+                    {
+                        assemblies.lock();
+                    }
+                    DN_OK
+                }
+                Err(e) => i32::from(e.as_u8()),
+            }
         })
     }
 }
@@ -1055,8 +1171,18 @@ pub unsafe extern "C" fn dn_device_select_ack(
             if !cfg!(any(feature = "cos", feature = "cyclic")) {
                 return i32::from(CipError::ServiceNotSupported.as_u8());
             }
-            dev.select_ack(pair)
-                .map_or_else(|error| i32::from(error.as_u8()), |()| DN_OK)
+            match dev.select_ack(pair) {
+                Ok(()) => {
+                    if !pair.is_empty()
+                        && let Some(assemblies) =
+                            dev.dictionary_mut().inner.generic_assemblies_mut()
+                    {
+                        assemblies.lock();
+                    }
+                    DN_OK
+                }
+                Err(error) => i32::from(error.as_u8()),
+            }
         })
     }
 }
@@ -1357,6 +1483,67 @@ pub unsafe extern "C" fn dn_device_boi(storage: *mut DnDeviceStorage, boi: *mut 
     };
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe { run(storage, op) }
+}
+
+/// Reads a snapshot of the device's lightweight saturating diagnostic counters.
+///
+/// Writes all counters to `*out` on [`DN_OK`]. Returns [`DN_INVALID`] if `storage` or `out` is
+/// null/misaligned, or [`DN_STATE`]/[`DN_BUSY`] on inactive/reentrant storage.
+///
+/// # Safety
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+/// - If non-null and aligned, `out` must point to a writable [`DnDeviceDiagnostics`] (may be
+///   uninitialized on entry) disjoint from `storage` for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_diagnostics(
+    storage: *mut DnDeviceStorage,
+    out: *mut DnDeviceDiagnostics,
+) -> DnStatus {
+    if !valid(out) {
+        return DN_INVALID;
+    }
+    let op = |dev: &mut FfiDevice| {
+        let diag = dev.diagnostics();
+        let snapshot = DnDeviceDiagnostics {
+            rx_frames: diag.rx_frames,
+            tx_frames: diag.tx_frames,
+            rx_busy_drops: diag.rx_busy_drops,
+            silent_drop_invalid_service: diag.silent_drop_invalid_service,
+            silent_drop_io_malformed: diag.silent_drop_io_malformed,
+            silent_drop_inactive_state: diag.silent_drop_inactive_state,
+            explicit_frag_errors: diag.explicit_frag_errors,
+            explicit_frag_retries: diag.explicit_frag_retries,
+            io_frag_errors: diag.io_frag_errors,
+            bus_off_events: diag.bus_off_events,
+        };
+        // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
+        unsafe { out.write(snapshot) };
+        DN_OK
+    };
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
+    unsafe { run(storage, op) }
+}
+
+/// Resets all device diagnostic counters to zero without affecting protocol state or `0x03/1/4`.
+///
+/// Returns [`DN_OK`] on success, or [`DN_INVALID`]/[`DN_STATE`]/[`DN_BUSY`] on storage or
+/// reentrancy errors.
+///
+/// # Safety
+///
+/// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
+///   contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_reset_diagnostics(storage: *mut DnDeviceStorage) -> DnStatus {
+    // SAFETY: Caller upholds the live, serialized `storage` contract.
+    unsafe {
+        run(storage, |dev| {
+            dev.reset_diagnostics();
+            DN_OK
+        })
+    }
 }
 
 /// Queries the next monotonic millisecond deadline at which [`dn_device_on_time`] should run.
