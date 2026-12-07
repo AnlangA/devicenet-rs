@@ -1,7 +1,9 @@
-use crate::protocol::{attr, class_id, service};
+//! Composable CIP [`ObjectDictionary`] adapters and inline [`StaticDictionary`].
+
+use crate::protocol::{IdentityStatus, attr, class_id, service};
 use crate::{
-    CipClass, CipError, ExplicitError, IoDirection, ObjectDictionary, ObjectPath, Request,
-    ResetKind,
+    CipClass, CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
+    ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
 };
 use core::error::Error;
 use core::fmt;
@@ -23,10 +25,9 @@ pub trait RoutedDictionary: ObjectDictionary {
 ///
 /// The matcher inspects only `(path, service)` and must not trigger application
 /// side effects.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DeclaredDictionary<D, M> {
-    /// Wrapped inner dictionary.
-    pub dictionary: D,
+    dictionary: D,
     matcher: M,
 }
 
@@ -38,6 +39,23 @@ impl<D, M> DeclaredDictionary<D, M> {
             dictionary,
             matcher,
         }
+    }
+
+    /// Returns a shared reference to the wrapped inner dictionary.
+    #[must_use]
+    pub const fn inner(&self) -> &D {
+        &self.dictionary
+    }
+
+    /// Returns a mutable reference to the wrapped inner dictionary.
+    pub fn inner_mut(&mut self) -> &mut D {
+        &mut self.dictionary
+    }
+
+    /// Consumes this wrapper and returns the inner dictionary.
+    #[must_use]
+    pub fn into_inner(self) -> D {
+        self.dictionary
     }
 }
 
@@ -61,44 +79,36 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> ObjectDictionary
     fn product_name(&self) -> &str {
         self.dictionary.product_name()
     }
-    fn identity_status(&self) -> u16 {
+    fn identity_status(&self) -> IdentityStatus {
         self.dictionary.identity_status()
     }
     fn reset_application(&mut self, kind: ResetKind) {
         self.dictionary.reset_application(kind);
     }
-    fn class_ids(&self, out: &mut [u16]) -> usize {
-        self.dictionary.class_ids(out)
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        self.dictionary.for_each_class_id(visit);
     }
 
-    fn validate_io_assemblies(
-        &self,
-        input: Option<u16>,
-        output: Option<u16>,
-    ) -> Result<(), CipError> {
-        self.dictionary.validate_io_assemblies(input, output)
+    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.dictionary.validate_io_assemblies(pair)
     }
-    fn io_connection_opened(&mut self, input: Option<u16>, output: Option<u16>) {
-        self.dictionary.io_connection_opened(input, output);
+    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
+        self.dictionary.io_connection_opened(pair);
     }
-    fn io_connection_closed(&mut self, input: Option<u16>, output: Option<u16>) {
-        self.dictionary.io_connection_closed(input, output);
+    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
+        self.dictionary.io_connection_closed(pair);
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
         (self.matcher)(path, service)
     }
 
-    fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
-        self.dictionary.dispatch(request, output)
-    }
-
-    fn dispatch_explicit(
+    fn dispatch(
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        self.dictionary.dispatch_explicit(request, output)
+        self.dictionary.dispatch(request, output)
     }
 }
 
@@ -107,13 +117,66 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> RoutedDictionary
 {
 }
 
+impl<D: IoAssemblyMap, M: Fn(ObjectPath, u8) -> bool> IoAssemblyMap for DeclaredDictionary<D, M> {
+    fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
+        self.dictionary.poll_mapping(pair)
+    }
+
+    fn predefined_mapping(
+        &self,
+        kind: PredefinedConnection,
+        pair: IoAssemblyPair,
+    ) -> Result<IoMapping, CipError> {
+        self.dictionary.predefined_mapping(kind, pair)
+    }
+}
+
 /// Composed dictionary that extends a base [`RoutedDictionary`] without overriding it.
 ///
 /// Operations declared by `base` always take precedence, and `base` also handles
 /// undeclared requests so its precise [`CipError`] codes are preserved. Both
 /// dictionaries are stored inline and may be wrapped in another
 /// [`ExtendedDictionary`].
-#[derive(Debug)]
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{
+///     CipClass, CipError, ExplicitError, ExtendedDictionary, ObjectDictionary, Request,
+///     StaticDictionary,
+/// };
+///
+/// struct ClassA;
+/// impl CipClass for ClassA {
+///     const CLASS_ID: u16 = 0x64;
+///     fn dispatch(&mut self, _: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+///         *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = 0xAA;
+///         Ok(1)
+///     }
+/// }
+///
+/// struct ClassB;
+/// impl CipClass for ClassB {
+///     const CLASS_ID: u16 = 0x65;
+///     fn dispatch(&mut self, _: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+///         *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = 0xBB;
+///         Ok(1)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let base = StaticDictionary::new().with(ClassA)?;
+/// let ext = StaticDictionary::new().with(ClassB)?;
+/// let mut dict = ExtendedDictionary::new(base, ext);
+/// let mut out = [0u8; 1];
+/// assert_eq!(dict.dispatch(Request::get_attribute(0x64, 1, 1), &mut out)?, 1);
+/// assert_eq!(out, [0xAA]);
+/// assert_eq!(dict.dispatch(Request::get_attribute(0x65, 1, 1), &mut out)?, 1);
+/// assert_eq!(out, [0xBB]);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExtendedDictionary<Base, Extension> {
     /// Primary dictionary whose declared operations take precedence.
     pub base: Base,
@@ -129,46 +192,29 @@ impl<Base, Extension> ExtendedDictionary<Base, Extension> {
     }
 }
 
-#[derive(Default)]
-struct Endpoints {
-    input: Option<u16>,
-    output: Option<u16>,
-}
-
-impl Endpoints {
-    fn used(&self) -> bool {
-        self.input.is_some() || self.output.is_some()
-    }
-}
-
 impl<Base: RoutedDictionary, Extension: RoutedDictionary> ExtendedDictionary<Base, Extension> {
     fn base_owns(&self, path: ObjectPath, service: u8) -> bool {
         self.base.declares(path, service) || !self.extension.declares(path, service)
     }
 
     /// Use the same class/instance ownership at I/O establishment as at data dispatch.
-    fn io_owners(&self, input: Option<u16>, output: Option<u16>) -> (Endpoints, Endpoints) {
-        let mut base = Endpoints::default();
-        let mut extension = Endpoints::default();
-        for (instance, svc) in [
-            (input, service::GET_ATTRIBUTE_SINGLE),
-            (output, service::SET_ATTRIBUTE_SINGLE),
-        ] {
-            let Some(id) = instance else { continue };
-            let path = ObjectPath {
-                class: class_id::ASSEMBLY,
-                instance: id,
-                attribute: Some(attr::assembly::DATA),
-            };
-            let owner = if self.base_owns(path, svc) {
-                &mut base
+    fn io_owners(&self, pair: IoAssemblyPair) -> (IoAssemblyPair, IoAssemblyPair) {
+        let mut base = IoAssemblyPair::EMPTY;
+        let mut extension = IoAssemblyPair::EMPTY;
+        if let Some(id) = pair.produced {
+            let path = ObjectPath::attribute(class_id::ASSEMBLY, id, attr::assembly::DATA);
+            if self.base_owns(path, service::GET_ATTRIBUTE_SINGLE) {
+                base.produced = Some(id);
             } else {
-                &mut extension
-            };
-            if svc == service::GET_ATTRIBUTE_SINGLE {
-                owner.input = Some(id);
+                extension.produced = Some(id);
+            }
+        }
+        if let Some(id) = pair.consumed {
+            let path = ObjectPath::attribute(class_id::ASSEMBLY, id, attr::assembly::DATA);
+            if self.base_owns(path, service::SET_ATTRIBUTE_SINGLE) {
+                base.consumed = Some(id);
             } else {
-                owner.output = Some(id);
+                extension.consumed = Some(id);
             }
         }
         (base, extension)
@@ -181,6 +227,7 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
     fn supports_io_path_config(&self) -> bool {
         self.base.supports_io_path_config() || self.extension.supports_io_path_config()
     }
+
     fn resolve_io_assembly_size(
         &self,
         instance: u16,
@@ -190,83 +237,65 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
             IoDirection::Produced => service::GET_ATTRIBUTE_SINGLE,
             IoDirection::Consumed => service::SET_ATTRIBUTE_SINGLE,
         };
-        let path = ObjectPath {
-            class: class_id::ASSEMBLY,
-            instance,
-            attribute: Some(attr::assembly::DATA),
-        };
+        let path = ObjectPath::attribute(class_id::ASSEMBLY, instance, attr::assembly::DATA);
         if self.base_owns(path, svc) {
             self.base.resolve_io_assembly_size(instance, direction)
         } else {
             self.extension.resolve_io_assembly_size(instance, direction)
         }
     }
+
     fn io_data_received(&mut self) {
         self.base.io_data_received();
         self.extension.io_data_received();
     }
+
     fn product_name(&self) -> &str {
         self.base.product_name()
     }
-    fn identity_status(&self) -> u16 {
+
+    fn identity_status(&self) -> IdentityStatus {
         self.base.identity_status() | self.extension.identity_status()
     }
+
     fn reset_application(&mut self, kind: ResetKind) {
         self.base.reset_application(kind);
         self.extension.reset_application(kind);
     }
-    fn class_ids(&self, out: &mut [u16]) -> usize {
-        const EXT_CLASS_ID_CAP: usize = 64;
-        let base_len = self.base.class_ids(out);
-        if base_len >= out.len() {
-            return out.len();
-        }
-        let mut ext_buf = [0u16; EXT_CLASS_ID_CAP];
-        let ext_len = self.extension.class_ids(&mut ext_buf);
-        let mut total = base_len;
-        for &class_id in &ext_buf[..ext_len.min(EXT_CLASS_ID_CAP)] {
-            if total == out.len() {
-                break;
-            }
-            if !out[..total].contains(&class_id) {
-                out[total] = class_id;
-                total += 1;
-            }
-        }
-        total
+
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        self.base.for_each_class_id(visit);
+        self.extension.for_each_class_id(visit);
     }
 
-    fn validate_io_assemblies(
-        &self,
-        input: Option<u16>,
-        output: Option<u16>,
-    ) -> Result<(), CipError> {
-        let (base, ext) = self.io_owners(input, output);
-        if base.used() {
-            self.base.validate_io_assemblies(base.input, base.output)?;
+    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        let (base, ext) = self.io_owners(pair);
+        if !base.is_empty() {
+            self.base.validate_io_assemblies(base)?;
         }
-        if ext.used() {
-            self.extension
-                .validate_io_assemblies(ext.input, ext.output)?;
+        if !ext.is_empty() {
+            self.extension.validate_io_assemblies(ext)?;
         }
         Ok(())
     }
-    fn io_connection_opened(&mut self, input: Option<u16>, output: Option<u16>) {
-        let (base, ext) = self.io_owners(input, output);
-        if base.used() {
-            self.base.io_connection_opened(base.input, base.output);
+
+    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
+        let (base, ext) = self.io_owners(pair);
+        if !base.is_empty() {
+            self.base.io_connection_opened(base);
         }
-        if ext.used() {
-            self.extension.io_connection_opened(ext.input, ext.output);
+        if !ext.is_empty() {
+            self.extension.io_connection_opened(ext);
         }
     }
-    fn io_connection_closed(&mut self, input: Option<u16>, output: Option<u16>) {
-        let (base, ext) = self.io_owners(input, output);
-        if base.used() {
-            self.base.io_connection_closed(base.input, base.output);
+
+    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
+        let (base, ext) = self.io_owners(pair);
+        if !base.is_empty() {
+            self.base.io_connection_closed(base);
         }
-        if ext.used() {
-            self.extension.io_connection_closed(ext.input, ext.output);
+        if !ext.is_empty() {
+            self.extension.io_connection_closed(ext);
         }
     }
 
@@ -274,23 +303,15 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         self.base.declares(path, service) || self.extension.declares(path, service)
     }
 
-    fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
-        if self.base_owns(request.path, request.service) {
-            self.base.dispatch(request, output)
-        } else {
-            self.extension.dispatch(request, output)
-        }
-    }
-
-    fn dispatch_explicit(
+    fn dispatch(
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         if self.base_owns(request.path, request.service) {
-            self.base.dispatch_explicit(request, output)
+            self.base.dispatch(request, output)
         } else {
-            self.extension.dispatch_explicit(request, output)
+            self.extension.dispatch(request, output)
         }
     }
 }
@@ -298,6 +319,22 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
 impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
     for ExtendedDictionary<Base, Extension>
 {
+}
+
+impl<B: IoAssemblyMap + RoutedDictionary, E: RoutedDictionary> IoAssemblyMap
+    for ExtendedDictionary<B, E>
+{
+    fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
+        self.base.poll_mapping(pair)
+    }
+
+    fn predefined_mapping(
+        &self,
+        kind: PredefinedConnection,
+        pair: IoAssemblyPair,
+    ) -> Result<IoMapping, CipError> {
+        self.base.predefined_mapping(kind, pair)
+    }
 }
 
 /// Inline CIP dispatch table built by chaining [`StaticDictionary::with`] at startup.
@@ -308,18 +345,17 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
 ///
 /// ```
 /// use devicenet_core::{
-///     CipClass, CipError, ObjectDictionary, ObjectPath, Request, StaticDictionary,
+///     CipClass, CipError, ExplicitError, ObjectDictionary, Request, StaticDictionary,
 /// };
-/// use devicenet_core::protocol::service;
 ///
 /// struct VendorObject(u8);
 ///
 /// impl CipClass for VendorObject {
 ///     const CLASS_ID: u16 = 0x64;
 ///
-///     fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+///     fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
 ///         if req.path.instance != 1 {
-///             return Err(CipError::ObjectDoesNotExist);
+///             return Err(CipError::ObjectDoesNotExist.into());
 ///         }
 ///         let slot = out.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
 ///         *slot = self.0;
@@ -329,18 +365,14 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let mut dict = StaticDictionary::new().with(VendorObject(0x2A))?;
-/// let req = Request {
-///     service: service::GET_ATTRIBUTE_SINGLE,
-///     path: ObjectPath { class: 0x64, instance: 1, attribute: Some(1) },
-///     data: &[],
-/// };
+/// let req = Request::get_attribute(0x64, 1, 1);
 /// let mut buf = [0u8; 4];
 /// let len = dict.dispatch(req, &mut buf)?;
 /// assert_eq!(&buf[..len], &[0x2A]);
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StaticDictionary<Classes = ()> {
     classes: Classes,
 }
@@ -353,20 +385,17 @@ impl StaticDictionary {
     }
 }
 
-impl Default for StaticDictionary {
-    fn default() -> Self {
-        Self::new()
+/// Error returned by [`StaticDictionary::with`] when a CIP class ID is already registered.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DuplicateClass(u16);
+
+impl DuplicateClass {
+    /// Returns the colliding 16-bit CIP class ID.
+    #[must_use]
+    pub const fn class_id(self) -> u16 {
+        self.0
     }
 }
-
-/// Error returned by [`StaticDictionary::with`] when a CIP class ID is already registered.
-///
-/// Contains the colliding 16-bit CIP class ID.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct DuplicateClass(
-    /// Duplicate CIP class identifier.
-    pub u16,
-);
 
 impl fmt::Display for DuplicateClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -376,8 +405,15 @@ impl fmt::Display for DuplicateClass {
 
 impl Error for DuplicateClass {}
 
-/// Type-level list of [`CipClass`] entries stored inline inside [`StaticDictionary`].
-pub trait ClassList {
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for () {}
+    impl<C: crate::CipClass, Rest: super::ClassList> Sealed for (C, Rest) {}
+}
+
+/// Sealed type-level list of [`CipClass`] entries stored inline inside [`StaticDictionary`].
+#[doc(hidden)]
+pub trait ClassList: sealed::Sealed {
     /// Notifies all registered classes that a valid consumed I/O image was delivered.
     fn io_data_received(&mut self) {}
     /// Validates both I/O assembly endpoint IDs across all registered classes.
@@ -385,44 +421,28 @@ pub trait ClassList {
     /// # Errors
     ///
     /// Returns the first [`CipError`] produced by any class rejecting the pairing.
-    fn validate_io_assemblies(
-        &self,
-        _input: Option<u16>,
-        _output: Option<u16>,
-    ) -> Result<(), CipError> {
+    fn validate_io_assemblies(&self, _pair: IoAssemblyPair) -> Result<(), CipError> {
         Ok(())
     }
     /// Notifies all registered classes once after an I/O connection becomes established.
-    fn io_connection_opened(&mut self, _input: Option<u16>, _output: Option<u16>) {}
+    fn io_connection_opened(&mut self, _pair: IoAssemblyPair) {}
     /// Notifies all registered classes once when an I/O connection closes or times out.
-    fn io_connection_closed(&mut self, _input: Option<u16>, _output: Option<u16>) {}
+    fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {}
 
     /// Reports whether `class` is already present in this type-level list.
     fn contains(class: u16) -> bool;
-    /// Writes all registered CIP class IDs into `out` and returns the count written.
-    fn class_ids(&self, out: &mut [u16]) -> usize;
+    /// Invokes `visit` for every registered CIP class ID.
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16));
     /// Reports whether any registered class declares ownership of `(path, service)`.
     fn declares(&self, path: ObjectPath, service: u8) -> bool;
-    /// Routes a CIP request to the matching registered class.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CipError::PathDestinationUnknown`] if no class matches, or
-    /// propagates any [`CipError`] returned by the target class.
-    fn route(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError>;
     /// Routes an explicit CIP request to the matching registered class.
     ///
     /// # Errors
     ///
-    /// Returns an [`ExplicitError`] if no class matches or the target class rejects
-    /// the request.
-    fn route_explicit(
-        &mut self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        self.route(request, output).map_err(ExplicitError::from)
-    }
+    /// Returns [`CipError::PathDestinationUnknown`] wrapped in [`ExplicitError`]
+    /// if no class matches, or propagates any [`ExplicitError`] returned by the
+    /// target class.
+    fn route(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, ExplicitError>;
 }
 
 impl ClassList for () {
@@ -434,12 +454,10 @@ impl ClassList for () {
         false
     }
 
-    fn class_ids(&self, _out: &mut [u16]) -> usize {
-        0
-    }
+    fn for_each_class_id(&self, _visit: &mut dyn FnMut(u16)) {}
 
-    fn route(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
-        Err(CipError::PathDestinationUnknown)
+    fn route(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
+        Err(CipError::PathDestinationUnknown.into())
     }
 }
 
@@ -448,21 +466,17 @@ impl<C: CipClass, Rest: ClassList> ClassList for (C, Rest) {
         self.0.io_data_received();
         self.1.io_data_received();
     }
-    fn validate_io_assemblies(
-        &self,
-        input: Option<u16>,
-        output: Option<u16>,
-    ) -> Result<(), CipError> {
-        self.0.validate_io_assemblies(input, output)?;
-        self.1.validate_io_assemblies(input, output)
+    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.0.validate_io_assemblies(pair)?;
+        self.1.validate_io_assemblies(pair)
     }
-    fn io_connection_opened(&mut self, input: Option<u16>, output: Option<u16>) {
-        self.0.io_connection_opened(input, output);
-        self.1.io_connection_opened(input, output);
+    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
+        self.0.io_connection_opened(pair);
+        self.1.io_connection_opened(pair);
     }
-    fn io_connection_closed(&mut self, input: Option<u16>, output: Option<u16>) {
-        self.0.io_connection_closed(input, output);
-        self.1.io_connection_closed(input, output);
+    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
+        self.0.io_connection_closed(pair);
+        self.1.io_connection_closed(pair);
     }
 
     fn declares(&self, path: ObjectPath, service: u8) -> bool {
@@ -477,33 +491,16 @@ impl<C: CipClass, Rest: ClassList> ClassList for (C, Rest) {
         class == C::CLASS_ID || Rest::contains(class)
     }
 
-    fn class_ids(&self, out: &mut [u16]) -> usize {
-        let written = self.1.class_ids(out);
-        if let Some(slot) = out.get_mut(written) {
-            *slot = C::CLASS_ID;
-            written + 1
-        } else {
-            written
-        }
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        self.1.for_each_class_id(visit);
+        visit(C::CLASS_ID);
     }
 
-    fn route(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
+    fn route(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, ExplicitError> {
         if request.path.class == C::CLASS_ID {
             self.0.dispatch(request, output)
         } else {
             self.1.route(request, output)
-        }
-    }
-
-    fn route_explicit(
-        &mut self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        if request.path.class == C::CLASS_ID {
-            self.0.dispatch_explicit(request, output)
-        } else {
-            self.1.route_explicit(request, output)
         }
     }
 }
@@ -531,38 +528,30 @@ impl<Classes: ClassList> ObjectDictionary for StaticDictionary<Classes> {
     fn io_data_received(&mut self) {
         self.classes.io_data_received();
     }
-    fn validate_io_assemblies(
-        &self,
-        input: Option<u16>,
-        output: Option<u16>,
-    ) -> Result<(), CipError> {
-        self.classes.validate_io_assemblies(input, output)
+    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.classes.validate_io_assemblies(pair)
     }
-    fn io_connection_opened(&mut self, input: Option<u16>, output: Option<u16>) {
-        self.classes.io_connection_opened(input, output);
+    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
+        self.classes.io_connection_opened(pair);
     }
-    fn io_connection_closed(&mut self, input: Option<u16>, output: Option<u16>) {
-        self.classes.io_connection_closed(input, output);
+    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
+        self.classes.io_connection_closed(pair);
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
         self.classes.declares(path, service)
     }
 
-    fn class_ids(&self, out: &mut [u16]) -> usize {
-        self.classes.class_ids(out)
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        self.classes.for_each_class_id(visit);
     }
 
-    fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
-        self.classes.route(request, output)
-    }
-
-    fn dispatch_explicit(
+    fn dispatch(
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        self.classes.route_explicit(request, output)
+        self.classes.route(request, output)
     }
 }
 
@@ -571,34 +560,25 @@ impl<Classes: ClassList> RoutedDictionary for StaticDictionary<Classes> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ObjectPath;
 
-    #[derive(Debug)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct Counter<const ID: u16>(u8);
 
     impl<const ID: u16> CipClass for Counter<ID> {
         const CLASS_ID: u16 = ID;
 
-        fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
+        fn dispatch(
+            &mut self,
+            request: Request<'_>,
+            output: &mut [u8],
+        ) -> Result<usize, ExplicitError> {
             if request.path.instance != 1 {
-                return Err(CipError::ObjectDoesNotExist);
+                return Err(CipError::ObjectDoesNotExist.into());
             }
             let result = output.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
             *result = self.0;
             self.0 += 1;
             Ok(1)
-        }
-    }
-
-    fn request(class: u16, instance: u16) -> Request<'static> {
-        Request {
-            service: 0x0e,
-            path: ObjectPath {
-                class,
-                instance,
-                attribute: Some(1),
-            },
-            data: &[],
         }
     }
 
@@ -612,23 +592,26 @@ mod tests {
             .unwrap();
         let mut out = [0; 1];
         for (id, expected) in [(1, 10), (0x1234, 20), (1, 11)] {
-            assert_eq!(classes.dispatch(request(id, 1), &mut out), Ok(1));
+            assert_eq!(
+                classes.dispatch(Request::get_attribute(id, 1, 1), &mut out),
+                Ok(1)
+            );
             assert_eq!(out, [expected]);
         }
         assert_eq!(
-            classes.dispatch(request(2, 1), &mut out),
-            Err(CipError::PathDestinationUnknown)
+            classes.dispatch(Request::get_attribute(2, 1, 1), &mut out),
+            Err(ExplicitError::from(CipError::PathDestinationUnknown))
         );
         assert_eq!(
-            classes.dispatch(request(1, 9), &mut out),
-            Err(CipError::ObjectDoesNotExist)
+            classes.dispatch(Request::get_attribute(1, 9, 1), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist))
         );
         assert_eq!(
-            classes.dispatch(request(1, 1), &mut []),
-            Err(CipError::ReplyDataTooLarge)
+            classes.dispatch(Request::get_attribute(1, 1, 1), &mut []),
+            Err(ExplicitError::from(CipError::ReplyDataTooLarge))
         );
-        assert_eq!(CipError::PathDestinationUnknown.code(), 0x05);
-        assert_eq!(CipError::ObjectDoesNotExist.code(), 0x16);
+        assert_eq!(CipError::PathDestinationUnknown.as_u8(), 0x05);
+        assert_eq!(CipError::ObjectDoesNotExist.as_u8(), 0x16);
     }
 
     #[test]
@@ -638,14 +621,13 @@ mod tests {
             .unwrap()
             .with(Counter::<2>(0))
             .unwrap();
-        assert_eq!(
-            classes.with(Counter::<1>(0)).unwrap_err(),
-            DuplicateClass(1)
-        );
+        let err = classes.with(Counter::<1>(0)).unwrap_err();
+        assert_eq!(err, DuplicateClass(1));
+        assert_eq!(err.class_id(), 1);
     }
 
     #[test]
-    fn enumerates_unique_class_ids_across_composed_dictionaries() {
+    fn visits_all_class_ids_across_composed_dictionaries() {
         let base = StaticDictionary::new()
             .with(Counter::<0x04>(0))
             .unwrap()
@@ -660,14 +642,15 @@ mod tests {
         let composed = ExtendedDictionary::new(base, wrapped);
 
         let mut ids = [0u16; 8];
-        let count = composed.class_ids(&mut ids);
+        let mut count = 0;
+        composed.for_each_class_id(&mut |id| {
+            if !ids[..count].contains(&id) {
+                ids[count] = id;
+                count += 1;
+            }
+        });
         assert_eq!(count, 3);
         assert_eq!(&ids[..count], &[0x04, 0x30, 0x70]);
-
-        let mut tiny = [0u16; 2];
-        assert_eq!(composed.class_ids(&mut tiny), 2);
-        assert_eq!(tiny, [0x04, 0x30]);
-        assert_eq!(composed.class_ids(&mut []), 0);
     }
 
     #[test]
@@ -699,8 +682,8 @@ mod tests {
                     _ => Err(CipError::InvalidAttributeValue),
                 }
             }
-            fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
-                Err(CipError::PathDestinationUnknown)
+            fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
+                Err(CipError::PathDestinationUnknown.into())
             }
         }
 

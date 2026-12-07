@@ -3,6 +3,8 @@ name = "devicenet-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+description = "Core no_std types, CAN framing, CIP object model, and fragmentation for DeviceNet nodes"
 
 [dependencies]
 

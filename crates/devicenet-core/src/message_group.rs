@@ -1,11 +1,36 @@
-use crate::protocol::{can_id, epath, service};
-use crate::{CipError, MacId, Request};
+//! Short explicit message body formats and UCMM message group selectors
+//! (`DeviceNet` Vol. 3 Ed. 1.16 §§2-7.2, 2-7.3).
+
+use crate::protocol::{can_id, service};
+use crate::{CanId, CipError, MacId, ObjectPath, Request};
+use core::error::Error;
+use core::fmt;
 
 const FORMAT_NIBBLE_MASK: u8 = 0x0F;
 
-/// Short explicit message body format selector (DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
+/// Error returned when converting an unrecognized byte into a [`MessageBodyFormat`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct InvalidMessageBodyFormat(u8);
+
+impl InvalidMessageBodyFormat {
+    /// Returns the rejected raw format byte outside `0..=3`.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
+impl fmt::Display for InvalidMessageBodyFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid explicit message body format 0x{:02x}", self.0)
+    }
+}
+
+impl Error for InvalidMessageBodyFormat {}
+
+/// Short explicit message body format selector (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-7.4).
 ///
-/// Selects the byte width of the Class ID and Instance ID fields in DeviceNet
+/// Selects the byte width of the Class ID and Instance ID fields in `DeviceNet`
 /// explicit message bodies.
 ///
 /// # Examples
@@ -16,15 +41,11 @@ const FORMAT_NIBBLE_MASK: u8 = 0x0F;
 ///
 /// # fn main() -> Result<(), CipError> {
 /// let fmt = MessageBodyFormat::EightSixteen;
-/// let req = Request {
-///     service: service::GET_ATTRIBUTE_SINGLE,
-///     path: ObjectPath { class: 0x04, instance: 0x0102, attribute: Some(3) },
-///     data: &[],
-/// };
+/// let req = Request::get_attribute(0x04, 0x0102, 3);
 /// let mut wire = [0u8; 8];
 /// let len = fmt.encode_request(req, &mut wire)?;
 /// assert_eq!(&wire[..len], &[0x0E, 0x04, 0x02, 0x01, 0x03]);
-/// assert_eq!(fmt.decode_path(&wire[1..len]), Some((0x04, 0x0102, &[0x03][..])));
+/// assert_eq!(fmt.decode_request(&wire[..len])?, req);
 /// # Ok(())
 /// # }
 /// ```
@@ -43,16 +64,22 @@ pub enum MessageBodyFormat {
 }
 
 impl MessageBodyFormat {
-    /// Decodes the low nibble of `byte`, ignoring the reserved high nibble (Vol. 3 §3-5.1.4).
+    /// Decodes an exact wire format selector (`0..=3`), rejecting non-zero upper bits.
     #[must_use]
-    pub const fn decode_nibble(byte: u8) -> Option<Self> {
-        match byte & FORMAT_NIBBLE_MASK {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
             0 => Some(Self::EightEight),
             1 => Some(Self::EightSixteen),
             2 => Some(Self::SixteenSixteen),
             3 => Some(Self::SixteenEight),
             _ => None,
         }
+    }
+
+    /// Decodes the low nibble of `byte`, ignoring the reserved high nibble (Vol. 3 §3-5.1.4).
+    #[must_use]
+    pub const fn decode_nibble(byte: u8) -> Option<Self> {
+        Self::from_u8(byte & FORMAT_NIBBLE_MASK)
     }
 
     /// Returns the 2-bit wire format selector (`0..=3`).
@@ -69,7 +96,7 @@ impl MessageBodyFormat {
     /// attributes on Get/Set Single, [`CipError::PathSegmentError`] if a class,
     /// instance, or attribute exceeds this format's field width, or
     /// [`CipError::ReplyDataTooLarge`] if `out` is too small.
-    pub fn encode_request(&self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    pub fn encode_request(self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
         if req.service & service::REPLY_BIT != 0
             || (matches!(
                 req.service,
@@ -80,133 +107,168 @@ impl MessageBodyFormat {
         }
         let class_wide = matches!(self, Self::SixteenSixteen | Self::SixteenEight);
         let instance_wide = matches!(self, Self::SixteenSixteen | Self::EightSixteen);
-        let mut prefix = [0; 6];
-        prefix[0] = req.service;
-        let mut len = 1;
+        let mut prefix = [0u8; 6];
+        let mut len = 1usize;
+        if let Some(slot) = prefix.first_mut() {
+            *slot = req.service;
+        }
         for (value, wide) in [
             (req.path.class, class_wide),
             (req.path.instance, instance_wide),
         ] {
             if wide {
-                prefix[len..len + 2].copy_from_slice(&value.to_le_bytes());
+                let dst = prefix
+                    .get_mut(len..len + 2)
+                    .ok_or(CipError::PathSegmentError)?;
+                dst.copy_from_slice(&value.to_le_bytes());
                 len += 2;
             } else {
-                prefix[len] = u8::try_from(value).map_err(|_| CipError::PathSegmentError)?;
+                let Ok(byte) = u8::try_from(value) else {
+                    return Err(CipError::PathSegmentError);
+                };
+                let slot = prefix.get_mut(len).ok_or(CipError::PathSegmentError)?;
+                *slot = byte;
                 len += 1;
             }
         }
         if let Some(attr) = req.path.attribute {
-            prefix[len] = u8::try_from(attr).map_err(|_| CipError::PathSegmentError)?;
+            let Ok(byte) = u8::try_from(attr) else {
+                return Err(CipError::PathSegmentError);
+            };
+            let slot = prefix.get_mut(len).ok_or(CipError::PathSegmentError)?;
+            *slot = byte;
             len += 1;
         }
         let end = len
             .checked_add(req.data.len())
             .ok_or(CipError::ReplyDataTooLarge)?;
         let dest = out.get_mut(..end).ok_or(CipError::ReplyDataTooLarge)?;
-        dest[..len].copy_from_slice(&prefix[..len]);
-        dest[len..].copy_from_slice(req.data);
+        let (head, tail) = dest
+            .split_at_mut_checked(len)
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        let src = prefix.get(..len).ok_or(CipError::ReplyDataTooLarge)?;
+        head.copy_from_slice(src);
+        tail.copy_from_slice(req.data);
         Ok(end)
     }
 
     /// Decodes `(class, instance, rest)` from a short explicit body after its service byte.
     #[must_use]
-    pub fn decode_path<'a>(&self, body: &'a [u8]) -> Option<(u16, u16, &'a [u8])> {
-        decode_explicit_path(self.as_u8(), body)
-    }
-}
-
-/// Encodes a padded CIP logical EPATH (`Class`, `Instance`, optional `Attribute`).
-///
-/// Follows CIP Vol. 1 Ed. 3.37 Appendix C §C-1.4.2, choosing 8-bit or 16-bit
-/// padded logical segments automatically for each component.
-///
-/// # Examples
-///
-/// ```
-/// use devicenet_core::{CipError, encode_padded_epath};
-///
-/// # fn main() -> Result<(), CipError> {
-/// let mut buf = [0u8; 12];
-/// let len = encode_padded_epath(0x04, 0x0007, Some(3), &mut buf)?;
-/// assert_eq!(&buf[..len], &[0x20, 0x04, 0x24, 0x07, 0x30, 0x03]);
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns [`CipError::ReplyDataTooLarge`] if `out` cannot hold the encoded path.
-pub fn encode_padded_epath(
-    class: u16,
-    instance: u16,
-    attribute: Option<u16>,
-    out: &mut [u8],
-) -> Result<usize, CipError> {
-    let mut buf = [0u8; 12];
-    let mut len = 0;
-
-    let mut push_segment = |base_type: u8, value: u16| {
-        if let Ok(byte) = u8::try_from(value) {
-            buf[len] = base_type;
-            buf[len + 1] = byte;
-            len += 2;
-        } else {
-            let [lo, hi] = value.to_le_bytes();
-            buf[len] = base_type | epath::WIDTH_16_BIT;
-            buf[len + 1] = 0;
-            buf[len + 2] = lo;
-            buf[len + 3] = hi;
-            len += 4;
+    pub const fn decode_path(self, body: &[u8]) -> Option<(u16, u16, &[u8])> {
+        match (self, body) {
+            (Self::EightEight, &[class, instance, ref rest @ ..]) => {
+                Some((class as u16, instance as u16, rest))
+            }
+            (Self::EightSixteen, &[class, instance_lo, instance_hi, ref rest @ ..]) => Some((
+                class as u16,
+                u16::from_le_bytes([instance_lo, instance_hi]),
+                rest,
+            )),
+            (
+                Self::SixteenSixteen,
+                &[class_lo, class_hi, instance_lo, instance_hi, ref rest @ ..],
+            ) => Some((
+                u16::from_le_bytes([class_lo, class_hi]),
+                u16::from_le_bytes([instance_lo, instance_hi]),
+                rest,
+            )),
+            (Self::SixteenEight, &[class_lo, class_hi, instance, ref rest @ ..]) => Some((
+                u16::from_le_bytes([class_lo, class_hi]),
+                instance as u16,
+                rest,
+            )),
+            _ => None,
         }
-    };
-
-    push_segment(epath::LOGICAL_CLASS_8, class);
-    push_segment(epath::LOGICAL_INSTANCE_8, instance);
-    if let Some(attr) = attribute {
-        push_segment(epath::LOGICAL_ATTR_8, attr);
     }
 
-    let dest = out.get_mut(..len).ok_or(CipError::ReplyDataTooLarge)?;
-    dest.copy_from_slice(&buf[..len]);
-    Ok(len)
-}
-
-/// Decodes `(class, instance, rest)` from a short explicit body after its service byte.
-///
-/// `format` is the negotiated low-nibble code (`0..=3`, DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4).
-#[must_use]
-pub fn decode_explicit_path(format: u8, body: &[u8]) -> Option<(u16, u16, &[u8])> {
-    match (format, body) {
-        (0, &[class, instance, ref rest @ ..]) => Some((class.into(), instance.into(), rest)),
-        (1, &[class, instance_low, instance_high, ref rest @ ..]) => Some((
-            class.into(),
-            u16::from_le_bytes([instance_low, instance_high]),
-            rest,
-        )),
-        (
-            2,
-            &[
-                class_low,
-                class_high,
-                instance_low,
-                instance_high,
-                ref rest @ ..,
-            ],
-        ) => Some((
-            u16::from_le_bytes([class_low, class_high]),
-            u16::from_le_bytes([instance_low, instance_high]),
-            rest,
-        )),
-        (3, &[class_low, class_high, instance, ref rest @ ..]) => Some((
-            u16::from_le_bytes([class_low, class_high]),
-            instance.into(),
-            rest,
-        )),
-        _ => None,
+    /// Decodes a complete short explicit request body (service byte + path + arguments).
+    ///
+    /// For `Get_Attribute_Single` (`0x0E`) and `Set_Attribute_Single` (`0x10`),
+    /// extracts the leading 8-bit attribute ID into [`ObjectPath::attribute`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::NotEnoughData`] if `body` is truncated before the service,
+    /// class/instance path, or required attribute byte.
+    pub const fn decode_request(self, body: &[u8]) -> Result<Request<'_>, CipError> {
+        let &[svc, ref after_service @ ..] = body else {
+            return Err(CipError::NotEnoughData);
+        };
+        let Some((class, instance, args)) = self.decode_path(after_service) else {
+            return Err(CipError::NotEnoughData);
+        };
+        let (attribute, data) = match svc {
+            service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE => {
+                let &[attr, ref rest @ ..] = args else {
+                    return Err(CipError::NotEnoughData);
+                };
+                (Some(attr as u16), rest)
+            }
+            _ => (None, args),
+        };
+        Ok(Request {
+            service: svc,
+            path: ObjectPath {
+                class,
+                instance,
+                attribute,
+            },
+            data,
+        })
     }
 }
 
-/// UCMM Open message group selector (DeviceNet Vol. 3, Tables 2-7.5 through 2-7.7).
+impl From<MessageBodyFormat> for u8 {
+    fn from(format: MessageBodyFormat) -> Self {
+        format.as_u8()
+    }
+}
+
+impl TryFrom<u8> for MessageBodyFormat {
+    type Error = InvalidMessageBodyFormat;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::from_u8(raw).ok_or(InvalidMessageBodyFormat(raw))
+    }
+}
+
+impl fmt::Display for MessageBodyFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::EightEight => "8/8",
+            Self::EightSixteen => "8/16",
+            Self::SixteenSixteen => "16/16",
+            Self::SixteenEight => "16/8",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Error returned when converting an unrecognized nibble into an [`ExplicitGroup`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct InvalidExplicitGroup(u8);
+
+impl InvalidExplicitGroup {
+    /// Returns the rejected group selector byte.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
+impl fmt::Display for InvalidExplicitGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid UCMM explicit message group selector 0x{:02x}",
+            self.0
+        )
+    }
+}
+
+impl Error for InvalidExplicitGroup {}
+
+/// UCMM Open message group selector (`DeviceNet` Vol. 3, Tables 2-7.5 through 2-7.7).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum ExplicitGroup {
@@ -219,6 +281,12 @@ pub enum ExplicitGroup {
 }
 
 impl ExplicitGroup {
+    /// Returns the 4-bit wire group selector (`0`, `1`, or `3`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
     /// Decodes the 4-bit group selector nibble from a UCMM Open request.
     #[must_use]
     pub const fn from_select(select: u8) -> Option<Self> {
@@ -240,25 +308,19 @@ impl ExplicitGroup {
         }
     }
 
-    /// Builds the 11-bit CAN identifier for this group, or `None` if `id` exceeds [`Self::max_id`].
+    /// Builds the 11-bit [`CanId`] for this group, or `None` if `id` exceeds [`Self::max_id`].
     ///
     /// Group 2 embeds `server`; Groups 1 and 3 embed `producer`.
     #[must_use]
-    pub const fn identifier(self, producer: MacId, server: MacId, id: u8) -> Option<u16> {
+    pub const fn identifier(self, producer: MacId, server: MacId, id: u8) -> Option<CanId> {
         if id > self.max_id() {
             return None;
         }
-        Some(match self {
-            Self::One => ((id as u16) << can_id::GROUP3_MSG_SHIFT) | producer.get() as u16,
-            Self::Two => {
-                can_id::GROUP2_BASE | ((server.get() as u16) << can_id::MAC_SHIFT) | id as u16
-            }
-            Self::Three => {
-                can_id::GROUP3_BASE
-                    | ((id as u16) << can_id::GROUP3_MSG_SHIFT)
-                    | producer.get() as u16
-            }
-        })
+        match self {
+            Self::One => can_id::group1_id(id, producer),
+            Self::Two => can_id::group2_id(server, id),
+            Self::Three => can_id::group3_id(id, producer),
+        }
     }
 
     /// Returns the MAC ID expected in the explicit request header byte for this group.
@@ -266,15 +328,39 @@ impl ExplicitGroup {
     pub const fn request_mac(self, client: MacId, server: MacId) -> MacId {
         match self {
             Self::Two => client,
-            _ => server,
+            Self::One | Self::Three => server,
         }
+    }
+}
+
+impl From<ExplicitGroup> for u8 {
+    fn from(group: ExplicitGroup) -> Self {
+        group.as_u8()
+    }
+}
+
+impl TryFrom<u8> for ExplicitGroup {
+    type Error = InvalidExplicitGroup;
+
+    fn try_from(select: u8) -> Result<Self, Self::Error> {
+        Self::from_select(select).ok_or(InvalidExplicitGroup(select))
+    }
+}
+
+impl fmt::Display for ExplicitGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::One => "Group 1",
+            Self::Two => "Group 2",
+            Self::Three => "Group 3",
+        };
+        f.write_str(label)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ObjectPath;
 
     #[test]
     fn short_message_format_sets_each_id_width() {
@@ -288,25 +374,28 @@ mod tests {
         ] {
             let fmt = MessageBodyFormat::decode_nibble(format | 0xf0).unwrap();
             assert_eq!(fmt.as_u8(), format);
+            assert_eq!(MessageBodyFormat::try_from(format), Ok(fmt));
             assert_eq!(
-                decode_explicit_path(format, &data),
-                Some((class, instance, &data[consumed..]))
+                MessageBodyFormat::try_from(format | 0xf0),
+                Err(InvalidMessageBodyFormat(format | 0xf0))
             );
             assert_eq!(
                 fmt.decode_path(&data),
                 Some((class, instance, &data[consumed..]))
             );
             for length in 0..consumed {
-                assert_eq!(decode_explicit_path(format, &data[..length]), None);
                 assert_eq!(fmt.decode_path(&data[..length]), None);
             }
         }
-        assert_eq!(decode_explicit_path(4, &data), None);
         assert_eq!(MessageBodyFormat::decode_nibble(0x04), None);
+        assert_eq!(
+            MessageBodyFormat::try_from(4),
+            Err(InvalidMessageBodyFormat(4))
+        );
     }
 
     #[test]
-    fn encode_request_round_trips_with_decode_path() {
+    fn encode_request_round_trips_with_decode_request_and_decode_path() {
         let cases = [
             (
                 MessageBodyFormat::EightEight,
@@ -351,6 +440,7 @@ mod tests {
             let mut buf = [0u8; 16];
             let len = fmt.encode_request(req, &mut buf).unwrap();
             assert_eq!(buf[0], service);
+            assert_eq!(fmt.decode_request(&buf[..len]), Ok(req));
             let (dec_class, dec_instance, rest) = fmt.decode_path(&buf[1..len]).unwrap();
             assert_eq!(dec_class, class);
             assert_eq!(dec_instance, instance);
@@ -366,14 +456,24 @@ mod tests {
             );
         }
 
+        // Truncated decode_request inputs.
+        assert_eq!(
+            MessageBodyFormat::EightEight.decode_request(&[]),
+            Err(CipError::NotEnoughData)
+        );
+        assert_eq!(
+            MessageBodyFormat::EightEight.decode_request(&[0x0e, 0x01]),
+            Err(CipError::NotEnoughData)
+        );
+        assert_eq!(
+            MessageBodyFormat::EightEight.decode_request(&[0x0e, 0x01, 0x01]),
+            Err(CipError::NotEnoughData)
+        );
+
         // Validation errors.
         let bad_service = Request {
             service: 0x8e,
-            path: ObjectPath {
-                class: 1,
-                instance: 1,
-                attribute: Some(1),
-            },
+            path: ObjectPath::attribute(1, 1, 1),
             data: &[],
         };
         assert_eq!(
@@ -382,26 +482,14 @@ mod tests {
         );
         let missing_attr = Request {
             service: 0x0e,
-            path: ObjectPath {
-                class: 1,
-                instance: 1,
-                attribute: None,
-            },
+            path: ObjectPath::instance(1, 1),
             data: &[],
         };
         assert_eq!(
             MessageBodyFormat::EightEight.encode_request(missing_attr, &mut [0; 8]),
             Err(CipError::InvalidParameter)
         );
-        let wide_class = Request {
-            service: 0x0e,
-            path: ObjectPath {
-                class: 0x100,
-                instance: 1,
-                attribute: Some(1),
-            },
-            data: &[],
-        };
+        let wide_class = Request::get_attribute(0x100, 1, 1);
         assert_eq!(
             MessageBodyFormat::EightEight.encode_request(wide_class, &mut [0; 8]),
             Err(CipError::PathSegmentError)
@@ -409,28 +497,19 @@ mod tests {
     }
 
     #[test]
-    fn encode_padded_epath_handles_8bit_and_16bit_segments() {
-        let mut buf = [0u8; 12];
-        let n = encode_padded_epath(4, 7, Some(3), &mut buf).unwrap();
-        assert_eq!(&buf[..n], &[0x20, 4, 0x24, 7, 0x30, 3]);
+    fn explicit_group_conversions_and_identifiers() {
+        assert_eq!(ExplicitGroup::try_from(0), Ok(ExplicitGroup::One));
+        assert_eq!(ExplicitGroup::try_from(1), Ok(ExplicitGroup::Two));
+        assert_eq!(ExplicitGroup::try_from(2), Err(InvalidExplicitGroup(2)));
+        assert_eq!(ExplicitGroup::try_from(3), Ok(ExplicitGroup::Three));
+        assert_eq!(u8::from(ExplicitGroup::Three), 3);
 
-        let n = encode_padded_epath(4, 0x1234, Some(3), &mut buf).unwrap();
-        assert_eq!(&buf[..n], &[0x20, 4, 0x25, 0, 0x34, 0x12, 0x30, 3]);
-
-        let n = encode_padded_epath(0x1234, 0xabcd, Some(0x0102), &mut buf).unwrap();
+        let producer = MacId::new(3).unwrap();
+        let server = MacId::new(7).unwrap();
         assert_eq!(
-            &buf[..n],
-            &[
-                0x21, 0, 0x34, 0x12, 0x25, 0, 0xcd, 0xab, 0x31, 0, 0x02, 0x01
-            ]
+            ExplicitGroup::Three.identifier(producer, server, 2),
+            CanId::new(0x683)
         );
-
-        let n = encode_padded_epath(1, 1, None, &mut buf).unwrap();
-        assert_eq!(&buf[..n], &[0x20, 1, 0x24, 1]);
-
-        assert_eq!(
-            encode_padded_epath(4, 7, Some(3), &mut buf[..5]),
-            Err(CipError::ReplyDataTooLarge)
-        );
+        assert_eq!(ExplicitGroup::Three.identifier(producer, server, 5), None);
     }
 }

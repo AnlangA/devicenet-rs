@@ -1,15 +1,20 @@
+//! Validated CAN identifiers, classic CAN frames, transmit tokens, and the [`Node`] trait.
+
 use crate::protocol::can_id::{MAX_CAN_ID, MAX_DLC, MAX_MAC_ID};
 use core::error::Error;
 use core::fmt;
 
 /// Error returned when converting an out-of-range byte (`> 63`) into a [`MacId`].
-///
-/// Contains the rejected raw byte value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct InvalidMacId(
-    /// Rejected raw byte value outside `0..=63`.
-    pub u8,
-);
+pub struct InvalidMacId(u8);
+
+impl InvalidMacId {
+    /// Returns the rejected raw byte value outside `0..=63`.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
 
 impl fmt::Display for InvalidMacId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -19,7 +24,7 @@ impl fmt::Display for InvalidMacId {
 
 impl Error for InvalidMacId {}
 
-/// Validated 6-bit DeviceNet node address (`0..=63`, Volume 3, Ed. 1.16, §1-4).
+/// Validated 6-bit `DeviceNet` node address (`0..=63`, Volume 3, Ed. 1.16, §1-4).
 ///
 /// # Examples
 ///
@@ -30,14 +35,23 @@ impl Error for InvalidMacId {}
 /// let mac = MacId::try_from(12)?;
 /// assert_eq!(mac.get(), 12);
 /// assert_eq!(u8::from(mac), 12);
-/// assert_eq!(MacId::try_from(64), Err(InvalidMacId(64)));
+/// assert_eq!(MacId::OUT_OF_BOX.get(), 63);
+/// assert!(MacId::try_from(64).is_err());
 /// # Ok(())
 /// # }
 /// ```
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MacId(u8);
 
 impl MacId {
+    /// Lowest valid `DeviceNet` MAC ID (`0`).
+    pub const MIN: Self = Self(0);
+    /// Highest valid `DeviceNet` MAC ID (`63`).
+    pub const MAX: Self = Self(MAX_MAC_ID);
+    /// Standard `DeviceNet` out-of-box default MAC ID (`63`, Vol. 3 §5-4.2.1).
+    pub const OUT_OF_BOX: Self = Self(MAX_MAC_ID);
+
     /// Creates a validated MAC ID in `0..=63`, returning `None` if out of range.
     #[must_use]
     pub const fn new(raw: u8) -> Option<Self> {
@@ -45,6 +59,18 @@ impl MacId {
             Some(Self(raw))
         } else {
             None
+        }
+    }
+
+    /// Creates a validated MAC ID in `0..=63`, returning [`InvalidMacId`] if out of range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidMacId`] when `raw > 63`.
+    pub const fn try_new(raw: u8) -> Result<Self, InvalidMacId> {
+        match Self::new(raw) {
+            Some(mac) => Ok(mac),
+            None => Err(InvalidMacId(raw)),
         }
     }
 
@@ -65,7 +91,7 @@ impl TryFrom<u8> for MacId {
     type Error = InvalidMacId;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value).ok_or(InvalidMacId(value))
+        Self::try_new(value)
     }
 }
 
@@ -75,14 +101,127 @@ impl From<MacId> for u8 {
     }
 }
 
-/// Error returned when converting an unrecognized byte into a [`BaudRate`].
-///
-/// Contains the rejected wire baud-rate code.
+/// Error returned when converting an out-of-range integer (`> 0x7FF`) into a [`CanId`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct InvalidBaudRate(
-    /// Rejected wire code outside `0..=2`.
-    pub u8,
-);
+pub struct InvalidCanId(u16);
+
+impl InvalidCanId {
+    /// Returns the rejected raw CAN identifier outside `0..=0x7FF`.
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for InvalidCanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CAN identifier 0x{:03x} out of 11-bit range", self.0)
+    }
+}
+
+impl Error for InvalidCanId {}
+
+/// Validated 11-bit standard CAN identifier (`0..=0x7FF`, Volume 3, Ed. 1.16, §2-2).
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CanId, InvalidCanId};
+///
+/// # fn main() -> Result<(), InvalidCanId> {
+/// let id = CanId::try_from(0x413)?;
+/// assert_eq!(id.raw(), 0x413);
+/// assert_eq!(u16::from(id), 0x413);
+/// assert!(CanId::try_from(0x800).is_err());
+/// # Ok(())
+/// # }
+/// ```
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CanId(u16);
+
+impl CanId {
+    /// Maximum 11-bit standard CAN identifier (`0x7FF`).
+    pub const MAX: Self = Self(MAX_CAN_ID);
+
+    /// Creates a validated 11-bit CAN identifier in `0..=0x7FF`, returning `None` if out of range.
+    #[must_use]
+    pub const fn new(raw: u16) -> Option<Self> {
+        if raw <= MAX_CAN_ID {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Creates a validated 11-bit CAN identifier, returning [`InvalidCanId`] if `raw > 0x7FF`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidCanId`] when `raw > 0x7FF`.
+    pub const fn try_new(raw: u16) -> Result<Self, InvalidCanId> {
+        match Self::new(raw) {
+            Some(id) => Ok(id),
+            None => Err(InvalidCanId(raw)),
+        }
+    }
+
+    /// Internal constructor for bit-masked protocol identifiers guaranteed to fit in 11 bits.
+    #[must_use]
+    pub(crate) const fn from_masked(raw: u16) -> Self {
+        Self(raw & MAX_CAN_ID)
+    }
+
+    /// Returns the raw 11-bit CAN identifier (`0..=0x7FF`).
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for CanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:03x}", self.0)
+    }
+}
+
+impl fmt::LowerHex for CanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+impl fmt::UpperHex for CanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::UpperHex::fmt(&self.0, f)
+    }
+}
+
+impl TryFrom<u16> for CanId {
+    type Error = InvalidCanId;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<CanId> for u16 {
+    fn from(value: CanId) -> Self {
+        value.raw()
+    }
+}
+
+/// Error returned when converting an unrecognized byte into a [`BaudRate`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct InvalidBaudRate(u8);
+
+impl InvalidBaudRate {
+    /// Returns the rejected wire baud-rate code outside `0..=2`.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
 
 impl fmt::Display for InvalidBaudRate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -92,7 +231,7 @@ impl fmt::Display for InvalidBaudRate {
 
 impl Error for InvalidBaudRate {}
 
-/// DeviceNet CAN bit rate selector (Volume 3, Ed. 1.16, §5-4.2.2).
+/// `DeviceNet` CAN bit rate selector (Volume 3, Ed. 1.16, §5-4.2.2).
 ///
 /// # Examples
 ///
@@ -103,7 +242,7 @@ impl Error for InvalidBaudRate {}
 /// let rate = BaudRate::try_from(2)?;
 /// assert_eq!(rate, BaudRate::Baud500k);
 /// assert_eq!(rate.as_u8(), 2);
-/// assert_eq!(BaudRate::try_from(3), Err(InvalidBaudRate(3)));
+/// assert!(BaudRate::try_from(3).is_err());
 /// # Ok(())
 /// # }
 /// ```
@@ -120,13 +259,13 @@ pub enum BaudRate {
 }
 
 impl BaudRate {
-    /// Returns the DeviceNet wire value (`0` = 125k, `1` = 250k, `2` = 500k).
+    /// Returns the `DeviceNet` wire value (`0` = 125k, `1` = 250k, `2` = 500k).
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
 
-    /// Decodes a DeviceNet wire value into a [`BaudRate`], or `None` if invalid.
+    /// Decodes a `DeviceNet` wire value into a [`BaudRate`], or `None` if invalid.
     #[must_use]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
@@ -171,21 +310,199 @@ pub enum TxOutcome {
     Retry,
 }
 
+/// Monotonic transmit generation token pairing a [`PendingTx`] frame with its completion callback.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct TxToken(u32);
+
+impl TxToken {
+    /// Wraps a raw `u32` token value (e.g., passed across an FFI boundary).
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying `u32` generation token.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Returns the next monotonic generation token (wrapping on overflow).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+impl fmt::Display for TxToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<TxToken> for u32 {
+    fn from(token: TxToken) -> Self {
+        token.raw()
+    }
+}
+
+/// Pending outgoing CAN frame paired with its monotonic [`TxToken`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PendingTx<'a> {
+    /// Generation token identifying this transmission attempt.
+    pub token: TxToken,
+    /// CAN frame queued for hardware transmission.
+    pub frame: &'a CanFrame,
+}
+
+/// Result of reporting a transmit completion to [`Node::complete_tx`].
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TxCompletion {
+    /// The token matched the active pending transmission and `outcome` was applied.
+    Applied,
+    /// The token was stale (invalidated by reset, bus-off, or prior completion) or no frame was pending.
+    Stale,
+}
+
+impl TxCompletion {
+    /// Returns `true` if the completion matched and was applied.
+    #[must_use]
+    pub const fn is_applied(self) -> bool {
+        matches!(self, Self::Applied)
+    }
+
+    /// Returns `true` if the completion was ignored as stale.
+    #[must_use]
+    pub const fn is_stale(self) -> bool {
+        matches!(self, Self::Stale)
+    }
+}
+
+/// Single-frame transmit mailbox paired with a monotonic [`TxToken`] generation counter.
+///
+/// Useful for implementing [`Node`] in drivers and protocol state machines without
+/// duplicating generation-bumping logic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxSlot {
+    frame: Option<CanFrame>,
+    token: TxToken,
+}
+
+impl Default for TxSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TxSlot {
+    /// Creates an empty transmit slot with initial token `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            frame: None,
+            token: TxToken::from_raw(0),
+        }
+    }
+
+    /// Returns `true` when a frame is currently queued in this slot.
+    #[must_use]
+    pub const fn is_occupied(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    /// Returns the current generation token.
+    #[must_use]
+    pub const fn token(&self) -> TxToken {
+        self.token
+    }
+
+    /// Returns the queued [`CanFrame`], if any.
+    #[must_use]
+    pub const fn frame(&self) -> Option<&CanFrame> {
+        self.frame.as_ref()
+    }
+
+    /// Returns the queued frame paired with its [`TxToken`], if any.
+    #[must_use]
+    pub const fn pending(&self) -> Option<PendingTx<'_>> {
+        match self.frame.as_ref() {
+            Some(frame) => Some(PendingTx {
+                token: self.token,
+                frame,
+            }),
+            None => None,
+        }
+    }
+
+    /// Places `frame` into the slot without bumping the token if the slot was already empty.
+    ///
+    /// If replacing an existing frame, bumps the generation token so stale driver completions
+    /// for the displaced frame are ignored.
+    pub fn queue(&mut self, frame: CanFrame) {
+        if self.frame.replace(frame).is_some() {
+            self.token = self.token.next();
+        }
+    }
+
+    /// Clears any queued frame and advances the generation token.
+    pub fn clear(&mut self) {
+        self.frame = None;
+        self.token = self.token.next();
+    }
+
+    /// Completes the pending transmission when `token` matches the active generation.
+    ///
+    /// On [`TxOutcome::Sent`], removes and returns the transmitted frame and bumps the token.
+    /// On [`TxOutcome::Retry`], retains the frame and returns `(TxCompletion::Applied, None)`.
+    pub fn complete(
+        &mut self,
+        token: TxToken,
+        outcome: TxOutcome,
+    ) -> (TxCompletion, Option<CanFrame>) {
+        if self.frame.is_none() || token != self.token {
+            return (TxCompletion::Stale, None);
+        }
+        let sent = if outcome == TxOutcome::Sent {
+            self.token = self.token.next();
+            self.frame.take()
+        } else {
+            None
+        };
+        (TxCompletion::Applied, sent)
+    }
+}
+
 /// Error returned when constructing a [`CanFrame`] with invalid parameters.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum FrameError {
     /// The CAN identifier exceeds the 11-bit standard range (`0..=0x7FF`).
-    IdentifierOutOfRange,
+    InvalidId {
+        /// Rejected raw CAN identifier.
+        id: u16,
+    },
     /// The payload exceeds the 8-byte classic CAN maximum length.
-    DataTooLong,
+    DataTooLong {
+        /// Rejected payload byte length.
+        len: usize,
+    },
+}
+
+impl From<InvalidCanId> for FrameError {
+    fn from(err: InvalidCanId) -> Self {
+        Self::InvalidId { id: err.raw() }
+    }
 }
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IdentifierOutOfRange => f.write_str("CAN identifier out of 11-bit range"),
-            Self::DataTooLong => f.write_str("CAN frame payload exceeds 8 bytes"),
+            Self::InvalidId { id } => write!(f, "CAN identifier 0x{id:03x} out of 11-bit range"),
+            Self::DataTooLong { len } => {
+                write!(f, "CAN frame payload length {len} exceeds 8 bytes")
+            }
         }
     }
 }
@@ -197,51 +514,133 @@ impl Error for FrameError {}
 /// # Examples
 ///
 /// ```
-/// use devicenet_core::{CanFrame, FrameError};
+/// use devicenet_core::{CanFrame, CanId, FrameError};
 ///
 /// # fn main() -> Result<(), FrameError> {
-/// let frame = CanFrame::new(0x413, &[0x01, 0x8E, 0x34, 0x12])?;
-/// assert_eq!(frame.id(), 0x413);
+/// let id = CanId::try_from(0x413)?;
+/// let frame = CanFrame::new(id, &[0x01, 0x8E, 0x34, 0x12])?;
+/// assert_eq!(frame.id(), id);
+/// assert_eq!(frame.len(), 4);
 /// assert_eq!(frame.data(), &[0x01, 0x8E, 0x34, 0x12]);
-/// assert_eq!(CanFrame::new(0x800, &[]), Err(FrameError::IdentifierOutOfRange));
+/// assert_eq!(
+///     CanFrame::from_raw(0x800, &[]),
+///     Err(FrameError::InvalidId { id: 0x800 })
+/// );
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct CanFrame {
-    id: u16,
+    id: CanId,
     len: u8,
     bytes: [u8; MAX_DLC],
 }
 
 impl CanFrame {
-    /// Constructs a standard 11-bit CAN frame with up to 8 payload bytes.
+    /// Constructs a classic CAN frame from a validated [`CanId`] and up to 8 payload bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`FrameError::IdentifierOutOfRange`] if `id > 0x7FF`, or
-    /// [`FrameError::DataTooLong`] if `data.len() > 8`.
-    pub fn new(id: u16, data: &[u8]) -> Result<Self, FrameError> {
-        if id > MAX_CAN_ID {
-            return Err(FrameError::IdentifierOutOfRange);
+    /// Returns [`FrameError::DataTooLong`] if `data.len() > 8`.
+    pub const fn new(id: CanId, data: &[u8]) -> Result<Self, FrameError> {
+        if data.len() > MAX_DLC {
+            return Err(FrameError::DataTooLong { len: data.len() });
         }
-        let len = u8::try_from(data.len()).map_err(|_| FrameError::DataTooLong)?;
-        let mut bytes = [0; MAX_DLC];
-        let payload = bytes.get_mut(..data.len()).ok_or(FrameError::DataTooLong)?;
-        payload.copy_from_slice(data);
+        let mut bytes = [0u8; MAX_DLC];
+        let mut i = 0;
+        while i < data.len() {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "i < data.len() <= MAX_DLC is guaranteed by loop bound and check above"
+            )]
+            {
+                bytes[i] = data[i];
+            }
+            i += 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "data.len() <= MAX_DLC (8), which always fits in u8"
+        )]
+        let len = data.len() as u8;
         Ok(Self { id, len, bytes })
     }
 
-    /// Returns the 11-bit standard CAN identifier.
+    /// Constructs a classic CAN frame from a raw 11-bit CAN identifier and up to 8 payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrameError::InvalidId`] if `id > 0x7FF`, or
+    /// [`FrameError::DataTooLong`] if `data.len() > 8`.
+    pub const fn from_raw(id: u16, data: &[u8]) -> Result<Self, FrameError> {
+        let Some(id) = CanId::new(id) else {
+            return Err(FrameError::InvalidId { id });
+        };
+        Self::new(id, data)
+    }
+
+    /// Infallibly constructs a classic CAN frame from a validated [`CanId`] and a fixed-size array (`N <= 8`).
+    ///
+    /// Fails to compile if `N > 8`.
     #[must_use]
-    pub const fn id(&self) -> u16 {
+    pub const fn from_array<const N: usize>(id: CanId, data: [u8; N]) -> Self {
+        const {
+            assert!(N <= MAX_DLC, "CAN frame payload array exceeds 8 bytes");
+        }
+        let mut bytes = [0u8; MAX_DLC];
+        let mut i = 0;
+        while i < N {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "i < N <= MAX_DLC is guaranteed by loop bound and compile-time assert"
+            )]
+            {
+                bytes[i] = data[i];
+            }
+            i += 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "compile-time assertion guarantees N <= MAX_DLC (8)"
+        )]
+        let len = N as u8;
+        Self { id, len, bytes }
+    }
+
+    /// Internal infallible constructor from an already-filled 8-byte buffer and `len <= 8`.
+    #[must_use]
+    pub(crate) const fn from_buf(id: CanId, bytes: [u8; MAX_DLC], len: u8) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MAX_DLC (8) always fits in u8"
+        )]
+        let max = MAX_DLC as u8;
+        let len = if len <= max { len } else { max };
+        Self { id, len, bytes }
+    }
+
+    /// Returns the validated 11-bit standard [`CanId`].
+    #[must_use]
+    pub const fn id(&self) -> CanId {
         self.id
+    }
+
+    /// Returns the payload byte length (`0..=8`).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `true` when the frame carries zero payload bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Returns the frame payload bytes (`0..=8` bytes).
     #[must_use]
     pub fn data(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&[])
     }
 }
 
@@ -264,13 +663,14 @@ impl Error for ReceiveBusy {}
 ///
 /// A single owner serializes all calls. Deliver the current monotonic time in
 /// milliseconds via [`Self::on_time`] before processing events at that time;
-/// deadlines returned by [`Self::next_deadline`] use that same clock. A driver
-/// can copy a pending frame from [`Self::pending_tx`] into its transmit mailbox,
-/// feed the completion timestamp to [`Self::on_time`], and report
-/// [`TxOutcome::Sent`] to [`Self::tx_result`] when CAN transmission succeeds.
-/// While awaiting completion, it must not enqueue the same frame twice; a busy
-/// or failed submission reports [`TxOutcome::Retry`]. See DeviceNet Vol. 3
-/// Ed. 1.16 §2-3.3 for duplicate MAC check timing.
+/// deadlines returned by [`Self::next_deadline`] use that same clock.
+///
+/// Drivers copy a pending frame from [`Self::pending_tx`] into their transmit
+/// mailbox, retain its [`TxToken`], feed the completion timestamp to
+/// [`Self::on_time`], and report the result to [`Self::complete_tx`]. Stale
+/// completions after a reset, bus-off, or prior completion return
+/// [`TxCompletion::Stale`] and are ignored. See `DeviceNet` Vol. 3 Ed. 1.16
+/// §2-3.3 for duplicate MAC check timing.
 pub trait Node {
     /// Processes an incoming CAN frame.
     ///
@@ -283,52 +683,71 @@ pub trait Node {
     /// caller should retry the same frame in receive order after outstanding
     /// work progresses.
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy>;
+
     /// Advances the node's monotonic clock to `now_ms` milliseconds.
     fn on_time(&mut self, now_ms: u64);
+
     /// Returns the next monotonic millisecond deadline at which [`Self::on_time`] should run.
     fn next_deadline(&self) -> Option<u64>;
-    /// Returns the next CAN frame queued for transmission, if any.
-    fn pending_tx(&self) -> Option<&CanFrame>;
-    /// Reports the transmit outcome for the frame returned by [`Self::pending_tx`].
-    fn tx_result(&mut self, outcome: TxOutcome);
-}
 
-/// Extension of [`Node`] pairing each pending CAN frame with a generation token.
-///
-/// Drivers pass the token returned by [`Self::pending_transmission`] back to
-/// [`Self::complete_transmission`] so stale completions after a reset, bus-off,
-/// or prior transmission are ignored.
-pub trait TaggedNode: Node {
     /// Returns the active transmission token and pending CAN frame, if any.
-    fn pending_transmission(&self) -> Option<(u32, &CanFrame)>;
+    fn pending_tx(&self) -> Option<PendingTx<'_>>;
+
     /// Completes a pending transmission only if `token` matches the current generation.
+    fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion;
+
+    /// Convenience accessor returning only the next CAN frame queued for transmission.
+    fn pending_frame(&self) -> Option<&CanFrame> {
+        self.pending_tx().map(|tx| tx.frame)
+    }
+
+    /// Convenience wrapper completing the currently pending transmission without token verification.
     ///
-    /// Returns `true` when `token` matched an active pending transmission and
-    /// `outcome` was applied, or `false` when the completion was stale or no
-    /// transmission was pending.
-    fn complete_transmission(&mut self, token: u32, outcome: TxOutcome) -> bool;
+    /// Prefer [`Self::complete_tx`] with the token returned by [`Self::pending_tx`] in drivers
+    /// where asynchronous hardware completions can race with resets or bus-off recovery.
+    fn tx_result(&mut self, outcome: TxOutcome) {
+        if let Some(tx) = self.pending_tx() {
+            let completion = self.complete_tx(tx.token, outcome);
+            debug_assert!(
+                completion.is_applied(),
+                "token from pending_tx must be accepted by complete_tx"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::fmt_to_buf;
 
     const _: () = {
         const fn assert_error_bounds<T: Error + Send + Sync + 'static>() {}
         assert_error_bounds::<InvalidMacId>();
+        assert_error_bounds::<InvalidCanId>();
         assert_error_bounds::<InvalidBaudRate>();
         assert_error_bounds::<FrameError>();
         assert_error_bounds::<ReceiveBusy>();
     };
 
     #[test]
-    fn address_baud_rate_and_frame_boundaries() {
+    fn address_can_id_baud_rate_and_frame_boundaries() {
         // DeviceNet Vol. 3 Ed. 1.16 §§1-4, 2-2, and 5-4.2.2.
+        assert_eq!(MacId::MIN.get(), 0);
+        assert_eq!(MacId::MAX.get(), 63);
+        assert_eq!(MacId::OUT_OF_BOX.get(), 63);
         assert_eq!(MacId::new(0).unwrap().get(), 0);
         assert_eq!(MacId::new(63).unwrap().get(), 63);
         assert_eq!(MacId::new(64), None);
         assert_eq!(MacId::try_from(63).map(u8::from), Ok(63));
         assert_eq!(MacId::try_from(64), Err(InvalidMacId(64)));
+        assert_eq!(InvalidMacId(64).raw(), 64);
+
+        assert_eq!(CanId::new(0).unwrap().raw(), 0);
+        assert_eq!(CanId::MAX.raw(), 0x7FF);
+        assert_eq!(CanId::new(0x800), None);
+        assert_eq!(CanId::try_from(0x800), Err(InvalidCanId(0x800)));
+        assert_eq!(InvalidCanId(0x800).raw(), 0x800);
 
         assert_eq!(BaudRate::default(), BaudRate::Baud125k);
         for (raw, expected) in [
@@ -343,15 +762,59 @@ mod tests {
         assert_eq!(BaudRate::try_from(3), Err(InvalidBaudRate(3)));
         assert_eq!(BaudRate::from_u8(255), None);
 
-        assert_eq!(CanFrame::new(0, &[]).unwrap().data(), &[] as &[u8]);
-        let frame = CanFrame::new(0x7ff, &[0x55; 8]).unwrap();
-        assert_eq!(frame.id(), 0x7ff);
+        let empty = CanFrame::from_raw(0, &[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.data(), &[] as &[u8]);
+
+        let frame = CanFrame::from_array(CanId::MAX, [0x55; 8]);
+        assert_eq!(frame.id(), CanId::MAX);
+        assert_eq!(frame.len(), 8);
+        assert!(!frame.is_empty());
         assert_eq!(frame.data(), &[0x55; 8]);
         assert_eq!(
-            CanFrame::new(0x800, &[]),
-            Err(FrameError::IdentifierOutOfRange)
+            CanFrame::from_raw(0x800, &[]),
+            Err(FrameError::InvalidId { id: 0x800 })
         );
-        assert_eq!(CanFrame::new(0, &[0; 9]), Err(FrameError::DataTooLong));
+        assert_eq!(
+            CanFrame::from_raw(0, &[0; 9]),
+            Err(FrameError::DataTooLong { len: 9 })
+        );
+    }
+
+    #[test]
+    fn tx_slot_tracks_generations_and_rejects_stale_tokens() {
+        let mut slot = TxSlot::new();
+        assert!(!slot.is_occupied());
+        assert_eq!(
+            slot.complete(slot.token(), TxOutcome::Sent),
+            (TxCompletion::Stale, None)
+        );
+        let f1 = CanFrame::from_array(CanId::new(0x413).unwrap(), [1, 2]);
+        let f2 = CanFrame::from_array(CanId::new(0x413).unwrap(), [3, 4]);
+        slot.queue(f1);
+        let t1 = slot.pending().unwrap().token;
+        assert_eq!(
+            slot.complete(t1.next(), TxOutcome::Sent),
+            (TxCompletion::Stale, None)
+        );
+        assert_eq!(
+            slot.complete(t1, TxOutcome::Retry),
+            (TxCompletion::Applied, None)
+        );
+        assert_eq!(slot.frame(), Some(&f1));
+        slot.queue(f2);
+        let t2 = slot.pending().unwrap().token;
+        assert_ne!(t1, t2);
+        assert_eq!(
+            slot.complete(t1, TxOutcome::Sent),
+            (TxCompletion::Stale, None)
+        );
+        assert_eq!(
+            slot.complete(t2, TxOutcome::Sent),
+            (TxCompletion::Applied, Some(f2))
+        );
+        assert!(!slot.is_occupied());
     }
 
     #[test]
@@ -359,14 +822,16 @@ mod tests {
         let mut buf = [0u8; 64];
         for (err, expected) in [
             (
-                FrameError::IdentifierOutOfRange,
-                "CAN identifier out of 11-bit range",
+                FrameError::InvalidId { id: 0x800 },
+                "CAN identifier 0x800 out of 11-bit range",
             ),
-            (FrameError::DataTooLong, "CAN frame payload exceeds 8 bytes"),
+            (
+                FrameError::DataTooLong { len: 9 },
+                "CAN frame payload length 9 exceeds 8 bytes",
+            ),
         ] {
             assert!(err.source().is_none());
-            let written = fmt_to_buf(&mut buf, format_args!("{err}"));
-            assert_eq!(written, expected);
+            assert_eq!(fmt_to_buf(&mut buf, format_args!("{err}")), expected);
         }
         assert!(ReceiveBusy.source().is_none());
         assert_eq!(
@@ -378,29 +843,12 @@ mod tests {
             "MAC ID 64 out of 0..=63 range"
         );
         assert_eq!(
+            fmt_to_buf(&mut buf, format_args!("{}", InvalidCanId(0x900))),
+            "CAN identifier 0x900 out of 11-bit range"
+        );
+        assert_eq!(
             fmt_to_buf(&mut buf, format_args!("{}", InvalidBaudRate(9))),
             "invalid baud rate code 9"
         );
-    }
-
-    fn fmt_to_buf<'a>(buf: &'a mut [u8], args: fmt::Arguments<'_>) -> &'a str {
-        struct Writer<'a> {
-            buf: &'a mut [u8],
-            len: usize,
-        }
-        impl fmt::Write for Writer<'_> {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                let bytes = s.as_bytes();
-                let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-                let dst = self.buf.get_mut(self.len..end).ok_or(fmt::Error)?;
-                dst.copy_from_slice(bytes);
-                self.len = end;
-                Ok(())
-            }
-        }
-        let mut writer = Writer { buf, len: 0 };
-        fmt::write(&mut writer, args).unwrap();
-        let len = writer.len;
-        core::str::from_utf8(&buf[..len]).unwrap()
     }
 }

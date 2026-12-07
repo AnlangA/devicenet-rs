@@ -1,11 +1,37 @@
-//! DeviceNet Vol. 3 Ed. 1.16 §2-9.2, unacknowledged I/O fragmentation.
+//! `DeviceNet` Vol. 3 Ed. 1.16 §2-9.2, unacknowledged I/O fragmentation.
+//!
 //! Use these helpers for a connection direction whose negotiated size exceeds eight.
-//! The caller provides storage and a connection-specific CAN identifier.
+//! The caller provides storage and a connection-specific [`CanId`].
 
 use crate::protocol::{can_id, fragment};
-use crate::{CanFrame, FrameError};
+use crate::{CanFrame, CanId};
+use core::error::Error;
+use core::fmt;
 
 const IO_FRAG_CHUNK_U16: u16 = 7;
+
+/// Error returned when fragmenting an I/O production snapshot (Vol. 3 Ed. 1.16 §2-9.2).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum IoFragmentError {
+    /// Snapshot length exceeds the `u16::MAX` maximum supported by [`IoFragmenter`].
+    SnapshotTooLong {
+        /// Rejected snapshot byte length.
+        len: usize,
+    },
+}
+
+impl fmt::Display for IoFragmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SnapshotTooLong { len } => {
+                write!(f, "I/O snapshot length {len} exceeds 65535 bytes")
+            }
+        }
+    }
+}
+
+impl Error for IoFragmentError {}
 
 /// Unacknowledged I/O fragment reassembly state for one connection (Vol. 3 §2-9.2).
 ///
@@ -35,7 +61,7 @@ impl IoReassembly {
     /// Feeds one I/O fragment frame into `buffer`, returning the complete image on the last fragment.
     ///
     /// A new first fragment starts a fresh series even if the previous series
-    /// was incomplete (DeviceNet Vol. 3 Ed. 1.16, Table 2-9.3). Out-of-sequence
+    /// was incomplete (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-9.3). Out-of-sequence
     /// or oversized fragments reset reassembly and return `None`.
     pub fn receive<'a>(&mut self, frame: &CanFrame, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
         let Some((&header, payload)) = frame.data().split_first() else {
@@ -69,7 +95,7 @@ impl IoReassembly {
         destination.copy_from_slice(payload);
         if kind == fragment::KIND_LAST || header == fragment::IO_SINGLE_HEADER {
             self.reset();
-            return Some(&buffer[..end]);
+            return buffer.get(..end);
         }
         self.used = used;
         self.next = Some((count + 1) & fragment::COUNT_MASK);
@@ -86,16 +112,17 @@ impl IoReassembly {
 /// # Examples
 ///
 /// ```
-/// use devicenet_core::{FrameError, IoFragmenter, IoReassembly};
+/// use devicenet_core::{CanId, IoFragmenter, IoReassembly};
 ///
-/// # fn main() -> Result<(), FrameError> {
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let id = CanId::try_from(0x3CA)?;
 /// let payload = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 /// let mut tx = IoFragmenter::new();
 /// let mut rx = IoReassembly::new();
 /// let mut buf = [0u8; 16];
 /// let mut completed = None;
 ///
-/// while let Some(frame) = tx.next_frame(0x3CA, &payload)? {
+/// while let Some(frame) = tx.next_frame(id, &payload)? {
 ///     completed = rx.receive(&frame, &mut buf);
 /// }
 /// assert_eq!(completed, Some(&payload[..]));
@@ -132,24 +159,31 @@ impl IoFragmenter {
     ///
     /// # Errors
     ///
-    /// Returns [`FrameError::IdentifierOutOfRange`] if `id > 0x7FF`, or
-    /// [`FrameError::DataTooLong`] if `snapshot.len() > u16::MAX`.
-    pub fn next_frame(&mut self, id: u16, snapshot: &[u8]) -> Result<Option<CanFrame>, FrameError> {
+    /// Returns [`IoFragmentError::SnapshotTooLong`] if `snapshot.len() > u16::MAX`.
+    pub fn next_frame(
+        &mut self,
+        id: CanId,
+        snapshot: &[u8],
+    ) -> Result<Option<CanFrame>, IoFragmentError> {
         if self.done {
             return Ok(None);
         }
-        if id > can_id::MAX_CAN_ID {
-            return Err(FrameError::IdentifierOutOfRange);
-        }
         if snapshot.len() > usize::from(u16::MAX) {
-            return Err(FrameError::DataTooLong);
+            return Err(IoFragmentError::SnapshotTooLong {
+                len: snapshot.len(),
+            });
         }
         let start = usize::from(self.offset);
         let Some(remaining) = snapshot.get(start..) else {
+            self.done = true;
             return Ok(None);
         };
         let n = remaining.len().min(fragment::IO_FRAG_CHUNK);
-        let n_u16 = u16::try_from(n).map_err(|_| FrameError::DataTooLong)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "n <= IO_FRAG_CHUNK (7), which always fits in u16"
+        )]
+        let n_u16 = n as u16;
         let last = n == remaining.len();
         let count = (self.offset / IO_FRAG_CHUNK_U16).to_le_bytes()[0] & fragment::COUNT_MASK;
         let header = match (start == 0, last) {
@@ -158,10 +192,18 @@ impl IoFragmenter {
             (false, true) => fragment::KIND_LAST_BITS | count,
             (false, false) => fragment::KIND_MIDDLE_BITS | count,
         };
-        let mut bytes = [0; can_id::MAX_DLC];
-        bytes[0] = header;
-        bytes[1..=n].copy_from_slice(&remaining[..n]);
-        let frame = CanFrame::new(id, &bytes[..=n])?;
+        let mut bytes = [0u8; can_id::MAX_DLC];
+        let [first, tail @ ..] = &mut bytes;
+        *first = header;
+        if let (Some(dst), Some(src)) = (tail.get_mut(..n), remaining.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "n <= IO_FRAG_CHUNK (7), so n + 1 <= 8 fits in u8"
+        )]
+        let dlc = (n + 1) as u8;
+        let frame = CanFrame::from_buf(id, bytes, dlc);
         self.offset = self.offset.saturating_add(n_u16);
         self.done = last;
         Ok(Some(frame))

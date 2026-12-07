@@ -1,51 +1,105 @@
-//! Acknowledged explicit message fragmentation (DeviceNet Vol. 3 Ed. 1.16 §2-9.3).
+//! Acknowledged explicit message fragmentation (`DeviceNet` Vol. 3 Ed. 1.16 §2-9.3).
 
 use crate::protocol::{additional_status, can_id, fragment, service};
-use crate::{CanFrame, CipError, FrameError, ReceiveBusy, TxOutcome};
+use crate::{CanFrame, CanId, CipError, ReceiveBusy, TxOutcome};
 
 const CHUNK: usize = fragment::EXPLICIT_FRAG_CHUNK;
 const CHUNK_U16: u16 = 6;
 // The interval is application-specific. This matches the CT31.4 GT-2000-D capture.
 const ACK_TIMEOUT_MS: u64 = 1_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Route {
-    id: u16,
-    // The unfragmented return header contains both the XID and the peer's MAC ID.
+/// Validated return routing information for one explicit message connection port.
+///
+/// Pairs an 11-bit response [`CanId`] with the unfragmented explicit header byte
+/// (XID bit 6 plus 6-bit peer MAC ID; fragment bit 7 is always cleared, Vol. 3 §2-7.3).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ExplicitRoute {
+    id: CanId,
     header: u8,
 }
 
-impl Route {
-    fn new(id: u16, header: u8) -> Self {
+impl ExplicitRoute {
+    /// Creates a return route for `id` and `header`, clearing fragment bit 7.
+    #[must_use]
+    pub const fn new(id: CanId, header: u8) -> Self {
         Self {
             id,
             header: header & fragment::EXPLICIT_HEADER_MASK,
         }
     }
 
-    fn acknowledgment(self, count: u8, status: u8) -> Option<CanFrame> {
-        CanFrame::new(
+    /// Returns the 11-bit CAN identifier used for outgoing responses and fragment ACKs.
+    #[must_use]
+    pub const fn id(self) -> CanId {
+        self.id
+    }
+
+    /// Returns the sanitized unfragmented explicit header byte (XID bit 6 + peer MAC ID).
+    #[must_use]
+    pub const fn header(self) -> u8 {
+        self.header
+    }
+
+    const fn acknowledgment(self, count: u8, status: u8) -> CanFrame {
+        CanFrame::from_array(
             self.id,
-            &[
+            [
                 self.header | fragment::EXPLICIT_FRAG_BIT,
                 fragment::KIND_ACK_BITS | count,
                 status,
             ],
         )
-        .ok()
+    }
+}
+
+/// Outcome of processing one fragmented explicit frame or fragment ACK (Vol. 3 Ed. 1.16 §2-9.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FragmentRx<'a> {
+    /// Final fragment arrived and completed reassembly; carries the full explicit message body.
+    Completed(&'a [u8]),
+    /// A valid non-final fragment or duplicate fragment was accepted and acknowledged.
+    Progress,
+    /// Incoming fragmented body exceeded buffer capacity `N`; a `TooMuchData` ACK was queued.
+    OverflowNackQueued,
+    /// Peer acknowledged our last transmitted fragment (`ACK_OK`); transfer advanced or completed.
+    AckAccepted,
+    /// Peer rejected our last transmitted fragment with a non-zero ACK status; transfer aborted.
+    AckRejected(u8),
+    /// Frame was malformed, out of sequence, or addressed to a different route/XID and was ignored.
+    Ignored,
+}
+
+impl<'a> FragmentRx<'a> {
+    /// Returns `true` when this event represents valid protocol traffic that should
+    /// refresh the explicit connection inactivity watchdog.
+    #[must_use]
+    pub const fn refreshes_watchdog(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed(_) | Self::Progress | Self::AckAccepted | Self::AckRejected(_)
+        )
+    }
+
+    /// Returns the reassembled message body if this fragment completed reception.
+    #[must_use]
+    pub const fn completed(&self) -> Option<&'a [u8]> {
+        match *self {
+            Self::Completed(body) => Some(body),
+            _ => None,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Reception {
-    route: Route,
+    route: ExplicitRoute,
     control: u8,
     len: u16,
 }
 
 #[derive(Debug)]
 struct Transmission {
-    route: Route,
+    route: ExplicitRoute,
     len: u16,
     offset: u16,
     deadline: Option<u64>,
@@ -57,16 +111,24 @@ impl Transmission {
         (self.offset / CHUNK_U16).to_le_bytes()[0] & fragment::COUNT_MASK
     }
 
-    fn frame(&self, body: &[u8]) -> Result<CanFrame, FrameError> {
-        let mut bytes = [0; can_id::MAX_DLC];
-        let len = usize::from(self.len);
+    fn frame(&self, body: &[u8]) -> CanFrame {
+        let mut bytes = [0u8; can_id::MAX_DLC];
+        let len = usize::from(self.len).min(body.len());
         if len <= fragment::EXPLICIT_UNFRAG_MAX {
-            bytes[0] = self.route.header;
-            bytes[1..=len].copy_from_slice(&body[..len]);
-            return CanFrame::new(self.route.id, &bytes[..=len]);
+            let [first, tail @ ..] = &mut bytes;
+            *first = self.route.header();
+            if let (Some(dst), Some(src)) = (tail.get_mut(..len), body.get(..len)) {
+                dst.copy_from_slice(src);
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "len <= EXPLICIT_UNFRAG_MAX (7), so len + 1 <= 8 fits in u8"
+            )]
+            let dlc = (len + 1) as u8;
+            return CanFrame::from_buf(self.route.id(), bytes, dlc);
         }
-        let offset = usize::from(self.offset);
-        let end = (offset + CHUNK).min(len);
+        let offset = usize::from(self.offset).min(len);
+        let end = offset.saturating_add(CHUNK).min(len);
         let kind = if offset == 0 {
             fragment::KIND_FIRST_BITS
         } else if end == len {
@@ -74,11 +136,24 @@ impl Transmission {
         } else {
             fragment::KIND_MIDDLE_BITS
         };
-        bytes[0] = self.route.header | fragment::EXPLICIT_FRAG_BIT;
-        bytes[1] = kind | self.count();
-        let chunk = &body[offset..end];
-        bytes[2..2 + chunk.len()].copy_from_slice(chunk);
-        CanFrame::new(self.route.id, &bytes[..2 + chunk.len()])
+        let [b0, b1, payload @ ..] = &mut bytes;
+        *b0 = self.route.header() | fragment::EXPLICIT_FRAG_BIT;
+        *b1 = kind | self.count();
+        let chunk_len = if let (Some(src), Some(dst)) = (
+            body.get(offset..end),
+            payload.get_mut(..end.saturating_sub(offset)),
+        ) {
+            dst.copy_from_slice(src);
+            src.len()
+        } else {
+            0
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "chunk_len <= CHUNK (6), so 2 + chunk_len <= 8 fits in u8"
+        )]
+        let dlc = (2 + chunk_len) as u8;
+        CanFrame::from_buf(self.route.id(), bytes, dlc)
     }
 }
 
@@ -87,6 +162,30 @@ impl Transmission {
 /// The const generic `N` sets the compile-time capacity in bytes for both
 /// reassembled requests and outgoing response bodies (including the CIP service
 /// byte). `N` must lie in `7..=65535`.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{
+///     CanId, ExplicitFragmentEngine, ExplicitRoute, FragmentRx, InvalidCanId, TxOutcome,
+/// };
+///
+/// # fn main() -> Result<(), InvalidCanId> {
+/// let route = ExplicitRoute::new(CanId::try_from(0x413)?, 0x01);
+/// let mut engine = ExplicitFragmentEngine::<16>::new();
+///
+/// // Receive a 2-fragment explicit message (8 bytes total).
+/// let first = [0x81, 0x00, 0x10, 0x04, 0x02, 0x03, 0x11, 0x22];
+/// let last = [0x81, 0x81, 0x33, 0x44];
+/// assert_eq!(engine.receive_fragment(&first, route), Ok(FragmentRx::Progress));
+/// engine.tx_result(TxOutcome::Sent, 10);
+///
+/// let rx = engine.receive_fragment(&last, route).unwrap();
+/// assert_eq!(rx.completed(), Some(&[0x10, 0x04, 0x02, 0x03, 0x11, 0x22, 0x33, 0x44][..]));
+/// assert!(rx.refreshes_watchdog());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct ExplicitFragmentEngine<const N: usize> {
     input: [u8; N],
@@ -95,7 +194,6 @@ pub struct ExplicitFragmentEngine<const N: usize> {
     transmission: Option<Transmission>,
     ack: Option<CanFrame>,
     outgoing: Option<CanFrame>,
-    received_activity: bool,
     ack_timeout_ms: u64,
 }
 
@@ -130,9 +228,14 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             transmission: None,
             ack: None,
             outgoing: None,
-            received_activity: false,
             ack_timeout_ms,
         }
+    }
+
+    /// Returns the compile-time body buffer capacity in bytes (`N`).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        N
     }
 
     /// Clears all in-flight reception, transmission, and queued frames.
@@ -141,7 +244,6 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         self.transmission = None;
         self.ack = None;
         self.outgoing = None;
-        self.received_activity = false;
     }
 
     /// Reports whether an outgoing response transfer is currently in progress.
@@ -149,7 +251,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     /// Remains `true` for multi-frame sends waiting for a peer ACK after CAN
     /// transmission completes.
     #[must_use]
-    pub fn transmitting(&self) -> bool {
+    pub const fn transmitting(&self) -> bool {
         self.transmission.is_some()
     }
 
@@ -200,7 +302,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         } else {
             tx.deadline = None; // Start the next interval when the retry actually leaves CAN.
             tx.retried = true;
-            self.outgoing = tx.frame(&self.output).ok();
+            self.outgoing = Some(tx.frame(&self.output));
         }
     }
 
@@ -210,20 +312,12 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         self.transmission.as_ref().and_then(|tx| tx.deadline)
     }
 
-    /// Takes and clears the latched connection-activity flag from the last fragment call.
-    ///
-    /// Returns `true` when the latest [`Self::receive_fragment`] accepted valid
-    /// protocol traffic that should refresh the explicit connection watchdog.
-    pub fn take_received_activity(&mut self) -> bool {
-        core::mem::take(&mut self.received_activity)
-    }
-
     /// Returns `(route_header, fragment_control)` for the latest accepted fragment.
     ///
     /// Enables per-port duplicate final fragment detection by upper layers.
     #[must_use]
     pub fn last_rx_receipt(&self) -> Option<(u8, u8)> {
-        self.reception.map(|rx| (rx.route.header, rx.control))
+        self.reception.map(|rx| (rx.route.header(), rx.control))
     }
 
     /// Cancels any partial fragment state before dispatching an unfragmented request.
@@ -240,65 +334,74 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         Ok(())
     }
 
+    /// Returns the currently reassembled input slice (empty when no reception is recorded).
+    #[must_use]
+    pub fn input_data(&self) -> &[u8] {
+        let len = self.reception.map_or(0, |rx| usize::from(rx.len));
+        self.input.get(..len).unwrap_or(&[])
+    }
+
     /// Returns mutable access to the outgoing response body buffer.
     pub fn response_buffer(&mut self) -> &mut [u8] {
         &mut self.output
     }
 
-    /// Returns the currently reassembled input slice and mutable response buffer.
+    /// Returns the currently reassembled input slice and mutable response buffer simultaneously.
     pub fn buffers(&mut self) -> (&[u8], &mut [u8]) {
         let len = self.reception.map_or(0, |rx| usize::from(rx.len));
-        (&self.input[..len], &mut self.output)
+        (self.input.get(..len).unwrap_or(&[]), &mut self.output)
     }
 
-    /// Starts sending the first `len` bytes of [`Self::response_buffer`] on `reply_id`.
+    /// Starts sending the first `len` bytes of [`Self::response_buffer`] on `route`.
     ///
     /// If `len` is zero or exceeds the compile-time buffer capacity `N`, the
     /// engine substitutes a 3-byte `ReplyDataTooLarge` (`0x11`) error response
     /// instead of indexing out of bounds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FrameError::IdentifierOutOfRange`] if `reply_id` exceeds the
-    /// 11-bit standard CAN range, leaving the engine state untouched.
-    pub fn finish_response(
-        &mut self,
-        len: usize,
-        reply_id: u16,
-        reply_header: u8,
-    ) -> Result<(), FrameError> {
-        if reply_id > can_id::MAX_CAN_ID {
-            return Err(FrameError::IdentifierOutOfRange);
-        }
+    pub fn finish_response(&mut self, len: usize, route: ExplicitRoute) {
         let len = match u16::try_from(len) {
             Ok(n) if n > 0 && usize::from(n) <= N => n,
             _ => {
                 // Even a misreported application length must not index outside the send buffer.
-                // The adapter requires N >= 7 when constructing this engine.
-                self.output[..3].copy_from_slice(&[
-                    service::ERROR_RESPONSE,
-                    CipError::ReplyDataTooLarge.code(),
-                    additional_status::NONE,
-                ]);
+                // Construction guarantees N >= 7.
+                if let Some(dst) = self.output.get_mut(..3) {
+                    dst.copy_from_slice(&[
+                        service::ERROR_RESPONSE,
+                        CipError::ReplyDataTooLarge.as_u8(),
+                        additional_status::NONE,
+                    ]);
+                }
                 3
             }
         };
         let tx = Transmission {
-            route: Route::new(reply_id, reply_header),
+            route,
             len,
             offset: 0,
             deadline: None,
             retried: false,
         };
-        let frame = tx.frame(&self.output)?;
-        self.outgoing = Some(frame);
+        self.outgoing = Some(tx.frame(&self.output));
         self.transmission = Some(tx);
-        Ok(())
     }
 
-    /// Processes one fragmented explicit frame or fragment ACK.
+    /// Populates the outgoing response buffer from the current input slice and starts sending on `route`.
     ///
-    /// Returns `Ok(Some(body))` once a final fragment completes reassembly.
+    /// Convenience wrapper over [`Self::buffers`] and [`Self::finish_response`].
+    pub fn send_response(
+        &mut self,
+        route: ExplicitRoute,
+        build: impl FnOnce(&[u8], &mut [u8]) -> usize,
+    ) {
+        let len = {
+            let (input, output) = self.buffers();
+            build(input, output)
+        };
+        self.finish_response(len, route);
+    }
+
+    /// Processes one fragmented explicit frame or fragment ACK addressed to `route`.
+    ///
+    /// Returns [`FragmentRx::Completed`] once a final fragment completes reassembly.
     ///
     /// # Errors
     ///
@@ -307,27 +410,24 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     pub fn receive_fragment(
         &mut self,
         bytes: &[u8],
-        reply_id: u16,
-        reply_header: u8,
-    ) -> Result<Option<&[u8]>, ReceiveBusy> {
-        self.received_activity = false;
+        route: ExplicitRoute,
+    ) -> Result<FragmentRx<'_>, ReceiveBusy> {
         let &[header, control, ref data @ ..] = bytes else {
-            return Ok(None);
+            return Ok(FragmentRx::Ignored);
         };
         if header & fragment::EXPLICIT_FRAG_BIT == 0
-            || (header ^ reply_header) & fragment::EXPLICIT_XID_BIT != 0
+            || (header ^ route.header()) & fragment::EXPLICIT_XID_BIT != 0
             || data.len() > CHUNK
         {
-            return Ok(None);
+            return Ok(FragmentRx::Ignored);
         }
-        let route = Route::new(reply_id, reply_header);
         let kind = control >> fragment::KIND_SHIFT;
         let count = control & fragment::COUNT_MASK;
         if kind == fragment::KIND_ACK {
-            if let [status] = *data {
-                self.received_activity = self.receive_ack(route, count, status)?;
-            }
-            return Ok(None);
+            return match *data {
+                [status] => self.receive_ack(route, count, status),
+                _ => Ok(FragmentRx::Ignored),
+            };
         }
         if self.pending().is_some() {
             return Err(ReceiveBusy);
@@ -336,28 +436,27 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             // Table 2-9.6 requires count zero for the first explicit fragment.
             self.reception = None;
             if count != 0 {
-                return Ok(None);
+                return Ok(FragmentRx::Ignored);
             }
             self.transmission = None;
             0
         } else {
             let Some(rx) = self.reception else {
-                return Ok(None);
+                return Ok(FragmentRx::Ignored);
             };
             if rx.route != route {
-                return Ok(None);
+                return Ok(FragmentRx::Ignored);
             }
             if rx.control == control {
                 // Includes retransmission of a completed final fragment, without redelivery.
-                self.ack = route.acknowledgment(count, fragment::ACK_OK);
-                self.received_activity = true;
-                return Ok(None);
+                self.ack = Some(route.acknowledgment(count, fragment::ACK_OK));
+                return Ok(FragmentRx::Progress);
             }
             if rx.control >> fragment::KIND_SHIFT == fragment::KIND_LAST
                 || count != (rx.control.wrapping_add(1) & fragment::COUNT_MASK)
             {
                 self.reception = None;
-                return Ok(None);
+                return Ok(FragmentRx::Ignored);
             }
             usize::from(rx.len)
         };
@@ -367,9 +466,9 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             let dest = self.input.get_mut(offset..end)?;
             Some((end, end_u16, dest))
         }) else {
-            self.ack = route.acknowledgment(count, fragment::ACK_TOO_MUCH_DATA);
+            self.ack = Some(route.acknowledgment(count, fragment::ACK_TOO_MUCH_DATA));
             self.reception = None;
-            return Ok(None);
+            return Ok(FragmentRx::OverflowNackQueued);
         };
         dest.copy_from_slice(data);
         self.reception = Some(Reception {
@@ -377,38 +476,50 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             control,
             len: end_u16,
         });
-        self.ack = route.acknowledgment(count, fragment::ACK_OK);
-        self.received_activity = true;
-        Ok((kind == fragment::KIND_LAST).then_some(&self.input[..end]))
+        self.ack = Some(route.acknowledgment(count, fragment::ACK_OK));
+        Ok(if kind == fragment::KIND_LAST {
+            FragmentRx::Completed(self.input.get(..end).unwrap_or(&[]))
+        } else {
+            FragmentRx::Progress
+        })
     }
 
-    fn receive_ack(&mut self, route: Route, count: u8, status: u8) -> Result<bool, ReceiveBusy> {
+    fn receive_ack(
+        &mut self,
+        route: ExplicitRoute,
+        count: u8,
+        status: u8,
+    ) -> Result<FragmentRx<'_>, ReceiveBusy> {
         let Some(tx) = self.transmission.as_mut() else {
-            return Ok(false);
+            return Ok(FragmentRx::Ignored);
         };
         if tx.route != route
             || usize::from(tx.len) <= fragment::EXPLICIT_UNFRAG_MAX
             || tx.count() != count
         {
-            return Ok(false);
+            return Ok(FragmentRx::Ignored);
         }
         if self.outgoing.is_some() {
             // A driver may have already submitted this fragment; keep its completion valid.
             return Err(ReceiveBusy);
         }
         if tx.deadline.is_none() {
-            return Ok(false);
+            return Ok(FragmentRx::Ignored);
         }
         let end = tx.offset.saturating_add(CHUNK_U16);
-        if status != fragment::ACK_OK || end >= tx.len {
+        if status != fragment::ACK_OK {
+            self.transmission = None;
+            return Ok(FragmentRx::AckRejected(status));
+        }
+        if end >= tx.len {
             self.transmission = None;
         } else {
             tx.offset = end;
             tx.retried = false;
             tx.deadline = None;
-            self.outgoing = tx.frame(&self.output).ok();
+            self.outgoing = Some(tx.frame(&self.output));
         }
-        Ok(true)
+        Ok(FragmentRx::AckAccepted)
     }
 }
 
@@ -416,15 +527,16 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 mod tests {
     use super::*;
 
-    const PORT: u16 = 0x413;
+    const PORT: CanId = CanId::new(0x413).unwrap();
     const HEADER: u8 = 1;
+    const ROUTE: ExplicitRoute = ExplicitRoute::new(PORT, HEADER);
 
     #[test]
     fn retries_once_after_wire_completion_and_ignores_stale_acks() {
         // Vol. 3 Ed. 1.16 table 2-9.5; CT31.4 GT-2000-D records 55–63.
         let mut engine = ExplicitFragmentEngine::<23>::new();
         engine.response_buffer()[..10].copy_from_slice(&[0x8e, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        engine.finish_response(10, PORT, HEADER).unwrap();
+        engine.finish_response(10, ROUTE);
         let first = CanFrame::new(PORT, &[0x81, 0, 0x8e, 1, 2, 3, 4, 5]).unwrap();
         assert_eq!(engine.pending(), Some(&first));
         engine.tx_result(TxOutcome::Retry, 1);
@@ -432,16 +544,20 @@ mod tests {
         assert_eq!(engine.next_deadline(), None);
         engine.tx_result(TxOutcome::Sent, 7_000);
         for (bytes, header) in [([0x81, 0xc3, 0], 1), ([0xc1, 0xc0, 0], 0x41)] {
-            engine.receive_fragment(&bytes, PORT, header).unwrap();
+            assert_eq!(
+                engine.receive_fragment(&bytes, ExplicitRoute::new(PORT, header)),
+                Ok(FragmentRx::Ignored)
+            );
             assert!(engine.pending().is_none());
         }
         assert_eq!(engine.next_deadline(), Some(8_000));
         engine.on_time(8_000);
         assert_eq!(engine.pending(), Some(&first));
         engine.tx_result(TxOutcome::Sent, 8_020);
-        engine
-            .receive_fragment(&[0x81, 0xc0, 0], PORT, HEADER)
-            .unwrap();
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0xc0, 0], ROUTE),
+            Ok(FragmentRx::AckAccepted)
+        );
         let last = CanFrame::new(PORT, &[0x81, 0x81, 6, 7, 8, 9]).unwrap();
         assert_eq!(engine.pending(), Some(&last));
         engine.tx_result(TxOutcome::Sent, 8_030);
@@ -449,9 +565,10 @@ mod tests {
         assert_eq!(engine.pending(), Some(&last));
         engine.tx_result(TxOutcome::Sent, 9_031);
         engine.on_time(10_031);
-        engine
-            .receive_fragment(&[0x81, 0xc1, 0], PORT, HEADER)
-            .unwrap();
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0xc1, 0], ROUTE),
+            Ok(FragmentRx::Ignored)
+        );
         assert!(engine.pending().is_none());
         assert!(engine.next_deadline().is_none());
     }
@@ -462,33 +579,27 @@ mod tests {
         let mut engine = ExplicitFragmentEngine::<16>::new();
         let first = [0x81, 0, 0x10, 4, 2, 3, 11, 22];
         let last = [0x81, 0x81, 33, 44];
-        engine.receive_fragment(&first, PORT, HEADER).unwrap();
         assert_eq!(
-            engine.receive_fragment(&last, PORT, HEADER),
-            Err(ReceiveBusy)
+            engine.receive_fragment(&first, ROUTE),
+            Ok(FragmentRx::Progress)
         );
+        assert_eq!(engine.receive_fragment(&last, ROUTE), Err(ReceiveBusy));
         engine.tx_result(TxOutcome::Sent, 100);
-        let completed = engine
-            .receive_fragment(&last, PORT, HEADER)
-            .unwrap()
-            .unwrap();
-        assert_eq!(completed, &[0x10, 4, 2, 3, 11, 22, 33, 44]);
-        let (input, output) = engine.buffers();
-        output[0] = input[0] | 0x80;
-        engine.finish_response(1, PORT, HEADER).unwrap();
+        let rx = engine.receive_fragment(&last, ROUTE).unwrap();
+        assert_eq!(rx.completed(), Some(&[0x10, 4, 2, 3, 11, 22, 33, 44][..]));
+        assert_eq!(engine.input_data(), &[0x10, 4, 2, 3, 11, 22, 33, 44]);
+        engine.send_response(ROUTE, |input, output| {
+            output[0] = input[0] | 0x80;
+            1
+        });
         assert_eq!(engine.pending().unwrap().data(), &[0x81, 0xc1, 0]);
         engine.tx_result(TxOutcome::Sent, 101);
-        assert_eq!(
-            engine.receive_fragment(&last, PORT, HEADER),
-            Err(ReceiveBusy)
-        );
+        assert_eq!(engine.receive_fragment(&last, ROUTE), Err(ReceiveBusy));
         assert_eq!(engine.pending().unwrap().data(), &[1, 0x90]);
         engine.tx_result(TxOutcome::Sent, 102);
-        assert!(
-            engine
-                .receive_fragment(&last, PORT, HEADER)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            engine.receive_fragment(&last, ROUTE),
+            Ok(FragmentRx::Progress)
         );
         assert_eq!(engine.pending().unwrap().data(), &[0x81, 0xc1, 0]);
         engine.tx_result(TxOutcome::Sent, 103);
@@ -499,17 +610,20 @@ mod tests {
     fn wrong_count_overflow_and_sequence_wrap_obey_the_actual_body_capacity() {
         // Vol. 3 Ed. 1.16 §§2-9.1, 2-9.3; CT31.4 GT-2000-D records 210–219, 244–286.
         let mut engine = ExplicitFragmentEngine::<400>::new();
+        assert_eq!(engine.capacity(), 400);
         for ordinal in 0u16..=66 {
-            let count = (ordinal % 64) as u8;
+            let count = u8::try_from(ordinal % 64).expect("modulo 64 fits in u8");
             let kind = if ordinal == 0 { 0 } else { 0x40 };
             let mut bytes = [42; 8];
             bytes[..2].copy_from_slice(&[0x81, kind | count]);
-            assert!(
-                engine
-                    .receive_fragment(&bytes, PORT, HEADER)
-                    .unwrap()
-                    .is_none()
-            );
+            let rx = engine.receive_fragment(&bytes, ROUTE).unwrap();
+            if ordinal == 66 {
+                assert_eq!(rx, FragmentRx::OverflowNackQueued);
+                assert!(!rx.refreshes_watchdog());
+            } else {
+                assert_eq!(rx, FragmentRx::Progress);
+                assert!(rx.refreshes_watchdog());
+            }
             let status = u8::from(ordinal == 66);
             assert_eq!(
                 engine.pending().unwrap().data(),
@@ -519,15 +633,12 @@ mod tests {
         }
         for control in [0, 0x41, 0x81, 0x82] {
             let bytes = [0x81, control, 1];
-            assert!(
-                engine
-                    .receive_fragment(&bytes, PORT, HEADER)
-                    .unwrap()
-                    .is_none()
-            );
+            let rx = engine.receive_fragment(&bytes, ROUTE).unwrap();
             if control <= 0x41 {
+                assert_eq!(rx, FragmentRx::Progress);
                 assert!(engine.pending().is_some());
             } else {
+                assert_eq!(rx, FragmentRx::Ignored);
                 assert!(engine.pending().is_none());
             }
             engine.tx_result(TxOutcome::Sent, 0);
@@ -538,33 +649,30 @@ mod tests {
     fn watchdog_activity_tracks_accepted_frames_and_unfragmented_requests_cancel_partial_data() {
         // Vol. 3 Ed. 1.16 tables 2-9.5 and 2-9.6; CT31.4 GT-2000-D records 200–209.
         let mut engine = ExplicitFragmentEngine::<8>::new();
-        engine
-            .receive_fragment(&[0x81, 0, 0x10], PORT, HEADER)
-            .unwrap();
-        assert!(engine.take_received_activity());
-        assert!(!engine.take_received_activity());
+        let rx = engine.receive_fragment(&[0x81, 0, 0x10], ROUTE).unwrap();
+        assert_eq!(rx, FragmentRx::Progress);
+        assert!(rx.refreshes_watchdog());
         assert_eq!(engine.accept_unfragmented(), Err(ReceiveBusy));
         engine.tx_result(TxOutcome::Sent, 100);
-        engine
-            .receive_fragment(&[0xc1, 0x81, 42], PORT, 0x41)
+        let wrong_xid = ExplicitRoute::new(PORT, 0x41);
+        let rx = engine
+            .receive_fragment(&[0xc1, 0x81, 42], wrong_xid)
             .unwrap();
-        assert!(!engine.take_received_activity());
+        assert_eq!(rx, FragmentRx::Ignored);
+        assert!(!rx.refreshes_watchdog());
         assert!(engine.pending().is_none());
         engine.accept_unfragmented().unwrap();
         assert!(engine.buffers().0.is_empty());
-        assert!(
-            engine
-                .receive_fragment(&[0x81, 0x81, 42], PORT, HEADER)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0x81, 42], ROUTE),
+            Ok(FragmentRx::Ignored)
         );
         assert!(engine.pending().is_none());
-        engine.finish_response(8, PORT, HEADER).unwrap();
+        engine.finish_response(8, ROUTE);
         engine.tx_result(TxOutcome::Sent, 101);
-        engine
-            .receive_fragment(&[0x81, 0xc0, 0x0f], PORT, HEADER)
-            .unwrap();
-        assert!(engine.take_received_activity());
+        let rx = engine.receive_fragment(&[0x81, 0xc0, 0x0f], ROUTE).unwrap();
+        assert_eq!(rx, FragmentRx::AckRejected(0x0f));
+        assert!(rx.refreshes_watchdog());
         assert!(engine.next_deadline().is_none());
         assert!(engine.pending().is_none());
     }
@@ -574,27 +682,23 @@ mod tests {
         let mut engine = ExplicitFragmentEngine::<16>::with_ack_timeout(250);
         assert_eq!(engine.last_rx_receipt(), None);
 
+        let xid_route = ExplicitRoute::new(PORT, 0x40 | HEADER);
         let first = [0xc1, 0x00, 0x0e, 4, 2, 3, 11, 22];
         let last = [0xc1, 0x81, 33];
-        assert!(
-            engine
-                .receive_fragment(&first, PORT, 0x40 | HEADER)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            engine.receive_fragment(&first, xid_route),
+            Ok(FragmentRx::Progress)
         );
         assert_eq!(engine.last_rx_receipt(), Some((0x40 | HEADER, 0x00)));
         engine.tx_result(TxOutcome::Sent, 10);
 
-        let completed = engine
-            .receive_fragment(&last, PORT, 0x40 | HEADER)
-            .unwrap()
-            .unwrap();
-        assert_eq!(completed.len(), 7);
+        let rx = engine.receive_fragment(&last, xid_route).unwrap();
+        assert_eq!(rx.completed().unwrap().len(), 7);
         assert_eq!(engine.last_rx_receipt(), Some((0x40 | HEADER, 0x81)));
         engine.tx_result(TxOutcome::Sent, 11);
 
         engine.response_buffer()[..8].copy_from_slice(&[0x8e, 1, 2, 3, 4, 5, 6, 7]);
-        engine.finish_response(8, PORT, 0x40 | HEADER).unwrap();
+        engine.finish_response(8, xid_route);
         engine.tx_result(TxOutcome::Sent, 100);
         assert_eq!(engine.next_deadline(), Some(350));
 
@@ -603,20 +707,19 @@ mod tests {
     }
 
     #[test]
-    fn finish_response_with_invalid_can_id_does_not_wedge_engine() {
+    fn finish_response_substitutes_reply_too_large_for_invalid_lengths() {
         let mut engine = ExplicitFragmentEngine::<16>::new();
-        engine.response_buffer()[..2].copy_from_slice(&[0x8e, 0x42]);
+        engine.finish_response(0, ROUTE);
         assert_eq!(
-            engine.finish_response(2, 0x800, HEADER),
-            Err(FrameError::IdentifierOutOfRange)
+            engine.pending().unwrap().data(),
+            &[HEADER, service::ERROR_RESPONSE, 0x11, 0xFF]
         );
-        assert!(engine.pending().is_none());
-        assert!(!engine.transmitting());
-        assert_eq!(engine.next_deadline(), None);
+        engine.tx_result(TxOutcome::Sent, 1);
 
-        // Subsequent valid response still works cleanly.
-        engine.finish_response(2, PORT, HEADER).unwrap();
-        assert!(engine.transmitting());
-        assert_eq!(engine.pending().unwrap().data(), &[HEADER, 0x8e, 0x42]);
+        engine.finish_response(17, ROUTE);
+        assert_eq!(
+            engine.pending().unwrap().data(),
+            &[HEADER, service::ERROR_RESPONSE, 0x11, 0xFF]
+        );
     }
 }
