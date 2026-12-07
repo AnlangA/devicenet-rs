@@ -3,6 +3,8 @@ name = "devicenet-device"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "Zero-heap no_std DeviceNet server implementing CIP core objects and transports"
+license.workspace = true
 
 [features]
 default = ["group2-only", "poll"]

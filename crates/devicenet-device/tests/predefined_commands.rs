@@ -1,3 +1,4 @@
+//! Predefined Bit-Strobe and Multicast Poll command tests (`DeviceNet` Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-10, 3-12, 3-16).
 #![cfg(any(
     all(
         feature = "group2-only",
@@ -5,13 +6,15 @@
     ),
     all(feature = "ucmm", feature = "bit-strobe")
 ))]
-//! DeviceNet Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-10, 3-12, 3-16.
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
+use devicenet_core::{
+    AssemblyEndpoint, CanFrame, CipError, ExplicitError, IoMapping, MacId, ObjectDictionary,
+    Request, TxOutcome,
+};
 #[cfg(feature = "group2-only")]
 use devicenet_device::ReceiveBusy;
 use devicenet_device::{
-    Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig, PredefinedConnection,
+    Device, DeviceConfig, DeviceMode, Identity, NoStorage, PredefinedConnection,
 };
 
 #[derive(Default)]
@@ -28,7 +31,7 @@ impl ObjectDictionary for Process {
         self.runs += 1;
     }
 
-    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         match (
             req.path.class,
             req.path.instance,
@@ -36,7 +39,10 @@ impl ObjectDictionary for Process {
             req.service,
         ) {
             (4, 9, Some(3), 0x10) => {
-                self.last[..req.data.len()].copy_from_slice(req.data);
+                self.last
+                    .get_mut(..req.data.len())
+                    .ok_or(CipError::TooMuchData)?
+                    .copy_from_slice(req.data);
                 self.writes += 1;
                 Ok(0)
             }
@@ -45,7 +51,7 @@ impl ObjectDictionary for Process {
                 out.fill(self.sample);
                 Ok(out.len())
             }
-            _ => Err(CipError::PathDestinationUnknown),
+            _ => Err(CipError::PathDestinationUnknown.into()),
         }
     }
 }
@@ -55,7 +61,7 @@ type TestDevice = Device<Process, NoStorage, 64, 16>;
 fn online_mode(mode: DeviceMode) -> TestDevice {
     let mut device = TestDevice::new(
         DeviceConfig::new(
-            MacId::new(9).unwrap(),
+            MacId::new(9).expect("valid MAC ID"),
             Identity {
                 vendor_id: 1,
                 device_type: 1,
@@ -80,23 +86,27 @@ fn online() -> TestDevice {
     online_mode(DeviceMode::Group2Only)
 }
 
-fn config(input_size: u8, output_size: u8) -> PollConfig {
-    PollConfig {
-        input_instance: 8,
-        output_instance: if output_size == 0 { 0 } else { 9 },
-        input_size,
-        output_size,
-    }
+fn config(input_size: u8, output_size: u8) -> IoMapping {
+    IoMapping::new(
+        AssemblyEndpoint::new(8, u16::from(input_size)),
+        AssemblyEndpoint::new(9, u16::from(output_size)),
+    )
 }
 
 fn frame(id: u16, data: &[u8]) -> CanFrame {
-    CanFrame::new(id, data).unwrap()
+    CanFrame::from_raw(id, data).expect("valid test CAN frame")
 }
 
 #[cfg(feature = "group2-only")]
 fn explicit(device: &mut TestDevice, id: u16, request: &[u8], response: &[u8]) {
-    device.on_frame(&frame(id, request)).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x44b, response)));
+    device
+        .on_frame(&frame(id, request))
+        .expect("frame accepted");
+    assert_eq!(
+        device.pending_frame(),
+        Some(&frame(0x44b, response)),
+        "expected explicit response on 0x44b"
+    );
     device.tx_result(TxOutcome::Sent);
 }
 
@@ -106,7 +116,7 @@ fn allocate_ucmm_strobe() -> TestDevice {
     let mut device = online_mode(DeviceMode::Ucmm);
     device
         .configure_predefined(PredefinedConnection::BitStrobe, config(1, 1))
-        .unwrap();
+        .expect("bit-strobe config succeeds");
     for (id, request, response) in [
         (
             0x781,
@@ -115,8 +125,14 @@ fn allocate_ucmm_strobe() -> TestDevice {
         ),
         (0x701, &[9, 0x4b, 3, 1, 4, 1], frame(0x609, &[1, 0xcb, 0])),
     ] {
-        device.on_frame(&frame(id, request)).unwrap();
-        assert_eq!(device.pending_tx(), Some(&response));
+        device
+            .on_frame(&frame(id, request))
+            .expect("frame accepted");
+        assert_eq!(
+            device.pending_frame(),
+            Some(&response),
+            "expected UCMM response frame"
+        );
         device.tx_result(TxOutcome::Sent);
     }
     device
@@ -131,11 +147,14 @@ fn dynamic_parent_close_reaps_configuring_strobe_and_preserves_established_strob
             device
                 .on_frame(&frame(0x701, &[9, 0x10, 5, 3, 9, 0, 0]))
                 .unwrap();
-            assert_eq!(device.pending_tx(), Some(&frame(0x609, &[1, 0x90, 0, 0])));
+            assert_eq!(
+                device.pending_frame(),
+                Some(&frame(0x609, &[1, 0x90, 0, 0]))
+            );
             device.tx_result(TxOutcome::Sent);
         }
         device.on_frame(&frame(0x781, &[9, 0x4c, 6, 0])).unwrap();
-        assert_eq!(device.pending_tx(), Some(&frame(0x749, &[1, 0xcc])));
+        assert_eq!(device.pending_frame(), Some(&frame(0x749, &[1, 0xcc])));
         device.tx_result(TxOutcome::Sent);
         let mut owner = [0; 2];
         let allocation = Request {
@@ -151,7 +170,7 @@ fn dynamic_parent_close_reaps_configuring_strobe_and_preserves_established_strob
         device.on_frame(&frame(0x408, &[0xff; 8])).unwrap();
         if establish {
             assert_eq!(owner, [4, 1]);
-            assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0])));
+            assert_eq!(device.pending_frame(), Some(&frame(0x389, &[0])));
             assert_eq!(device.dictionary().last[0], 1);
         } else {
             assert_eq!(owner, [0, 0xff]);
@@ -172,16 +191,19 @@ fn ucmm_close_or_connected_delete_can_address_a_predefined_io_instance() {
             (0x701, &[9, 0x09, 5, 3][..], 0x609, &[1, 0x89][..])
         };
         device.on_frame(&frame(id, request)).unwrap();
-        assert_eq!(device.pending_tx(), Some(&frame(reply_id, response)));
+        assert_eq!(device.pending_frame(), Some(&frame(reply_id, response)));
         device.tx_result(TxOutcome::Sent);
         device.on_frame(&frame(id, request)).unwrap();
         assert_eq!(
-            device.pending_tx(),
+            device.pending_frame(),
             Some(&frame(reply_id, &[response[0], 0x94, 0x16, 0xff]))
         );
         device.tx_result(TxOutcome::Sent);
         device.on_frame(&frame(0x701, &[9, 0x0e, 1, 1, 1])).unwrap();
-        assert_eq!(device.pending_tx(), Some(&frame(0x609, &[1, 0x8e, 1, 0])));
+        assert_eq!(
+            device.pending_frame(),
+            Some(&frame(0x609, &[1, 0x8e, 1, 0]))
+        );
     }
 }
 
@@ -211,10 +233,10 @@ fn strobe_consumes_only_its_bit_and_retries_without_repeating_a_write() {
     device.on_frame(&frame(0x408, &[0; 7])).unwrap();
     assert!(device.pending_tx().is_none());
     device.on_frame(&run).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0xa5; 2])));
+    assert_eq!(device.pending_frame(), Some(&frame(0x389, &[0xa5; 2])));
     device.tx_result(TxOutcome::Retry);
     device.on_frame(&frame(0x408, &[9; 7])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0xa5; 2])));
+    assert_eq!(device.pending_frame(), Some(&frame(0x389, &[0xa5; 2])));
     assert_eq!(device.on_frame(&run), Err(ReceiveBusy));
     assert_eq!(device.dictionary().last[0], 1);
     assert_eq!(device.dictionary().writes, 1);
@@ -222,7 +244,7 @@ fn strobe_consumes_only_its_bit_and_retries_without_repeating_a_write() {
     device.tx_result(TxOutcome::Sent);
     // Idle holds outputs and still samples input. A cleared bit is a new run command.
     device.on_frame(&frame(0x408, &[])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0xa5; 2])));
+    assert_eq!(device.pending_frame(), Some(&frame(0x389, &[0xa5; 2])));
     assert_eq!(device.dictionary().runs, 1);
     assert_eq!(
         (device.dictionary().reads, device.dictionary().writes),
@@ -266,7 +288,7 @@ fn strobe_can_trigger_a_sample_without_consuming_the_bit() {
         &[1, 0x90, 0, 0],
     );
     device.on_frame(&frame(0x408, &[0xff; 8])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x389, &[0; 8])));
+    assert_eq!(device.pending_frame(), Some(&frame(0x389, &[0; 8])));
     assert_eq!(
         (device.dictionary().reads, device.dictionary().writes),
         (1, 0)
@@ -278,7 +300,7 @@ fn multicast_device(input: u8, output: u8) -> TestDevice {
     let mut device = online();
     device
         .configure_predefined(PredefinedConnection::MulticastPoll, config(input, output))
-        .unwrap();
+        .expect("multicast config succeeds");
     explicit(&mut device, 0x44e, &[1, 0x4b, 3, 1, 9, 1], &[1, 0xcb, 0]);
     explicit(
         &mut device,
@@ -287,10 +309,31 @@ fn multicast_device(input: u8, output: u8) -> TestDevice {
         &[1, 0x8e, 0xff, 0xff],
     );
     // §3-12.3: initial 0xffff cannot establish. The controller must assign a group first.
+    // Both local dispatch and on-wire explicit messaging report the exact same (0x09, 0x05) status.
+    assert_eq!(
+        device.dispatch(
+            Request {
+                service: 0x10,
+                path: devicenet_core::ObjectPath {
+                    class: 5,
+                    instance: 5,
+                    attribute: Some(9),
+                },
+                data: &[0, 0],
+            },
+            &mut [0; 2],
+        ),
+        Err(CipError::InvalidAttributeValue.with_additional(5)),
+        "establishing multicast with 0xffff group ID must return (0x09, 0x05)"
+    );
     device
         .on_frame(&frame(0x44c, &[1, 0x10, 5, 5, 9, 0, 0]))
-        .unwrap();
-    assert_eq!(device.pending_tx().unwrap().data(), &[1, 0x94, 9, 5]);
+        .expect("frame accepted");
+    assert_eq!(
+        device.pending_frame().expect("error reply queued").data(),
+        &[1, 0x94, 9, 5],
+        "wire multicast establish before group assignment must return (0x09, 0x05)"
+    );
     device.tx_result(TxOutcome::Sent);
     explicit(&mut device, 0x44c, &[1, 0x10, 5, 5, 5, 0x61, 4], &[1, 0x90]);
     explicit(
@@ -310,13 +353,13 @@ fn multicast_checks_its_assigned_group_and_holds_output_on_idle() {
     device
         .on_frame(&frame(0x44c, &[1, 0x10, 5, 5, 5, 0x62, 4]))
         .unwrap();
-    assert_eq!(&device.pending_tx().unwrap().data()[..3], &[1, 0x94, 9]);
+    assert_eq!(&device.pending_frame().unwrap().data()[..3], &[1, 0x94, 9]);
     device.tx_result(TxOutcome::Sent);
     explicit(&mut device, 0x44c, &[1, 0x0e, 5, 5, 5], &[1, 0x8e, 0x61, 4]);
     device.on_frame(&frame(0x449, &[88])).unwrap();
     assert!(device.pending_tx().is_none());
     device.on_frame(&frame(0x461, &[42])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x309, &[0])));
+    assert_eq!(device.pending_frame(), Some(&frame(0x309, &[0])));
     assert_eq!(device.dictionary().last[0], 42);
     assert_eq!(device.on_frame(&frame(0x461, &[44])), Err(ReceiveBusy));
     assert_eq!(device.dictionary().writes, 1);
@@ -326,7 +369,7 @@ fn multicast_checks_its_assigned_group_and_holds_output_on_idle() {
     assert!(device.pending_tx().is_none());
     device.dictionary_mut().sample = 7;
     device.on_frame(&frame(0x5f1, &[])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x309, &[7])));
+    assert_eq!(device.pending_frame(), Some(&frame(0x309, &[7])));
     assert_eq!(
         (device.dictionary().reads, device.dictionary().writes),
         (2, 1)
@@ -351,13 +394,13 @@ fn multicast_freezes_one_sample_and_reassembles_only_within_the_same_group() {
     device.on_frame(&frame(0x5f1, &[0x81, 8, 9])).unwrap();
     assert_eq!(&device.dictionary().last[..9], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(0x309, &[0, 77, 77, 77, 77, 77, 77, 77]))
     );
     device.dictionary_mut().sample = 91;
     device.tx_result(TxOutcome::Sent);
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(0x309, &[0x81, 77, 77, 77]))
     );
     device.tx_result(TxOutcome::Sent);

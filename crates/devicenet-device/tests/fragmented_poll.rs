@@ -1,10 +1,11 @@
+//! Fragmented Polled I/O integration tests (`DeviceNet` Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-11.1/2).
 #![cfg(all(feature = "poll", feature = "group2-only"))]
-//! DeviceNet Vol. 3 Ed. 1.16 §§2-9.2, 3-8.2, 3-11.1/2.
 
 use devicenet_core::{
-    CanFrame, CipError, MacId, Node, ObjectDictionary, ObjectPath, Request, TxOutcome,
+    AssemblyEndpoint, CanFrame, CipError, ExplicitError, IoMapping, MacId, ObjectDictionary,
+    ObjectPath, Request, TxOutcome,
 };
-use devicenet_device::{Device, DeviceConfig, Identity, NoStorage, PollConfig, ReceiveBusy};
+use devicenet_device::{Device, DeviceConfig, Identity, NoStorage, ReceiveBusy};
 
 #[derive(Default)]
 struct Process {
@@ -15,7 +16,7 @@ struct Process {
 }
 
 impl ObjectDictionary for Process {
-    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         match (
             req.path.class,
             req.path.instance,
@@ -32,19 +33,19 @@ impl ObjectDictionary for Process {
                 out.fill(self.sample);
                 Ok(out.len())
             }
-            _ => Err(CipError::PathDestinationUnknown),
+            _ => Err(CipError::PathDestinationUnknown.into()),
         }
     }
 }
 
 fn frame(id: u16, data: &[u8]) -> CanFrame {
-    CanFrame::new(id, data).unwrap()
+    CanFrame::from_raw(id, data).expect("valid test CAN frame")
 }
 
 fn online(input_size: u8, output_size: u8) -> Device<Process> {
     let mut device = Device::new(
         DeviceConfig::group2_only(
-            MacId::new(2).unwrap(),
+            MacId::new(2).expect("valid MAC ID"),
             Identity {
                 vendor_id: 1,
                 device_type: 1,
@@ -57,13 +58,11 @@ fn online(input_size: u8, output_size: u8) -> Device<Process> {
         Process::default(),
     );
     device
-        .configure_poll(PollConfig {
-            input_instance: 8,
-            output_instance: if output_size == 0 { 0 } else { 9 },
-            input_size,
-            output_size,
-        })
-        .unwrap();
+        .configure_poll(IoMapping::new(
+            AssemblyEndpoint::new(8, u16::from(input_size)),
+            AssemblyEndpoint::new(9, u16::from(output_size)),
+        ))
+        .expect("poll configuration succeeds");
     device.tx_result(TxOutcome::Sent);
     device.on_time(1_000);
     device.tx_result(TxOutcome::Sent);
@@ -79,8 +78,12 @@ fn online(input_size: u8, output_size: u8) -> Device<Process> {
 }
 
 fn exchange(device: &mut Device<Process>, id: u16, data: &[u8], expected: &[u8]) {
-    device.on_frame(&frame(id, data)).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x413, expected)));
+    device.on_frame(&frame(id, data)).expect("frame accepted");
+    assert_eq!(
+        device.pending_frame(),
+        Some(&frame(0x413, expected)),
+        "expected explicit response frame on 0x413"
+    );
     device.tx_result(TxOutcome::Sent);
 }
 
@@ -114,7 +117,7 @@ fn fragmented_poll_freezes_one_snapshot_and_commits_one_complete_output() {
         &[0x41, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa],
         &[0x82, 0xaa],
     ] {
-        assert_eq!(device.pending_tx(), Some(&frame(0x3c2, expect)));
+        assert_eq!(device.pending_frame(), Some(&frame(0x3c2, expect)));
         device.tx_result(TxOutcome::Sent);
     }
     device.on_frame(&last).unwrap();
@@ -131,11 +134,11 @@ fn idle_and_short_polls_follow_the_negotiated_image_length() {
     device.on_frame(&frame(0x415, &[])).unwrap();
     assert!(device.pending_tx().is_none()); // Missing fragment header.
     device.on_frame(&frame(0x415, &[0x3f, 1])).unwrap();
-    assert_eq!(device.pending_tx(), Some(&frame(0x3c2, &[0x3f]))); // No valid Poll data.
+    assert_eq!(device.pending_frame(), Some(&frame(0x3c2, &[0x3f]))); // No valid Poll data.
     device.tx_result(TxOutcome::Sent);
     device.on_frame(&frame(0x415, &[0x3f])).unwrap(); // Idle, retain output and sample input.
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(0x3c2, &[0, 0, 0, 0, 0, 0, 0, 0]))
     );
     assert_eq!(
@@ -152,7 +155,7 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
     device.dictionary_mut().sample = 0x55;
     device.on_frame(&frame(0x415, &[])).unwrap();
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(0x3c2, &[0x55, 0x55, 0x55]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -177,7 +180,7 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
     device.dictionary_mut().sample = 0x66;
     device.on_frame(&frame(0x415, &[])).unwrap();
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(0x3c2, &[0x66, 0x66, 0x66]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -197,13 +200,8 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
         ),
         Process::default(),
     );
-    wide.configure_poll(PollConfig {
-        input_instance: 8,
-        output_instance: 0,
-        input_size: 24,
-        output_size: 0,
-    })
-    .unwrap();
+    wide.configure_poll(IoMapping::new(AssemblyEndpoint::new(8, 24), None))
+        .unwrap();
 }
 
 #[test]

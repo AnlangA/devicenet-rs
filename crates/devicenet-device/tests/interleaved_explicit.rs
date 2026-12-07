@@ -1,11 +1,15 @@
+//! Concurrent explicit messaging over predefined Instance 1 and dynamic UCMM Instance 6 ports.
 #![cfg(feature = "ucmm")]
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
+use devicenet_core::{
+    CanFrame, CipError, ExplicitError, MacId, ObjectDictionary, Request, TxOutcome,
+};
 #[cfg(feature = "poll")]
-use devicenet_device::PollConfig;
+use devicenet_device::{AssemblyEndpoint, IoMapping};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
 
 const N: usize = 34;
+const N_U8: u8 = 34;
 type Endpoint = Device<Application, NoStorage, N, 16>;
 
 #[derive(Default)]
@@ -18,7 +22,7 @@ struct Application {
 }
 
 impl ObjectDictionary for Application {
-    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         match (
             req.service,
             req.path.class,
@@ -29,7 +33,7 @@ impl ObjectDictionary for Application {
                 self.value = req
                     .data
                     .try_into()
-                    .map_err(|_| CipError::InvalidParameter)?;
+                    .map_err(|_err| CipError::InvalidParameter)?;
                 self.writes += 1;
                 Ok(0)
             }
@@ -37,7 +41,7 @@ impl ObjectDictionary for Application {
                 self.aux_value = req
                     .data
                     .try_into()
-                    .map_err(|_| CipError::InvalidParameter)?;
+                    .map_err(|_err| CipError::InvalidParameter)?;
                 self.aux_writes += 1;
                 Ok(0)
             }
@@ -49,10 +53,10 @@ impl ObjectDictionary for Application {
             }
             (0x0e, 4, 8, Some(3)) => {
                 self.poll_reads += 1;
-                out[0] = self.value[0];
+                *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = self.value[0];
                 Ok(1)
             }
-            _ => Err(CipError::PathDestinationUnknown),
+            _ => Err(CipError::PathDestinationUnknown.into()),
         }
     }
 }
@@ -79,16 +83,21 @@ const PREDEFINED: Route = Route {
 };
 
 fn frame(id: u16, bytes: &[u8]) -> CanFrame {
-    CanFrame::new(id, bytes).unwrap()
+    CanFrame::from_raw(id, bytes).expect("valid test CAN frame")
 }
 
 fn expect_tx(node: &mut Endpoint, id: u16, bytes: &[u8]) {
-    assert_eq!(node.pending_tx(), Some(&frame(id, bytes)));
+    assert_eq!(
+        node.pending_frame(),
+        Some(&frame(id, bytes)),
+        "expected pending CAN frame on 0x{id:03x}"
+    );
     node.tx_result(TxOutcome::Sent);
 }
 
 fn exchange(node: &mut Endpoint, route: Route, bytes: &[u8], response: &[u8]) {
-    node.on_frame(&frame(route.request, bytes)).unwrap();
+    node.on_frame(&frame(route.request, bytes))
+        .expect("frame accepted");
     expect_tx(node, route.response, response);
 }
 
@@ -99,7 +108,7 @@ fn connected() -> Endpoint {
 fn connected_on(dynamic: Route, selector: u8, negotiated_ids: u8) -> Endpoint {
     let mut node = Endpoint::new(
         DeviceConfig::new(
-            MacId::new(5).unwrap(),
+            MacId::new(5).expect("valid MAC ID"),
             Identity {
                 vendor_id: 0x1234,
                 device_type: 1,
@@ -117,7 +126,7 @@ fn connected_on(dynamic: Route, selector: u8, negotiated_ids: u8) -> Endpoint {
     node.tx_result(TxOutcome::Sent);
     node.on_time(2000);
     node.on_frame(&frame(0x781, &[5, 0x4b, 0, selector]))
-        .unwrap();
+        .expect("UCMM open accepted");
     expect_tx(
         &mut node,
         0x745,
@@ -192,7 +201,7 @@ fn negotiated_group_one_and_group_two_use_their_assigned_ids_alongside_predefine
             &mut node,
             PREDEFINED,
             &[1, 0x0e, 5, 1, 7],
-            &[1, 0x8e, N as u8, 0],
+            &[1, 0x8e, N_U8, 0],
         );
     }
 }
@@ -208,7 +217,7 @@ fn both_explicit_connections_advertise_the_attached_message_body_capacity() {
                     &mut node,
                     route,
                     &[route.header, 0x0e, 5, instance, attr],
-                    &[1, 0x8e, N as u8, 0],
+                    &[1, 0x8e, N_U8, 0],
                 );
             }
         }
@@ -280,13 +289,8 @@ fn ucmm_device_natively_runs_predefined_poll_alongside_ucmm_explicit() {
         .with_mode(DeviceMode::Ucmm),
         Application::default(),
     );
-    node.configure_poll(PollConfig {
-        input_instance: 8,
-        output_instance: 0,
-        input_size: 1,
-        output_size: 0,
-    })
-    .unwrap();
+    node.configure_poll(IoMapping::new(AssemblyEndpoint::new(8, 1), None))
+        .unwrap();
     node.tx_result(TxOutcome::Sent);
     node.on_time(1000);
     node.tx_result(TxOutcome::Sent);

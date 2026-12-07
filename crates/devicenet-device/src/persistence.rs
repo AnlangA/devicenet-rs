@@ -1,9 +1,47 @@
+//! Nonvolatile storage trait and built-in `DeviceNet` attribute keys.
+
 use devicenet_core::protocol::{attr, class_id};
 use devicenet_core::{CipError, ObjectPath};
 
 /// Synchronous, instance-local storage for nonvolatile CIP attributes.
 ///
 /// A missing key selects its factory default; a failed save must preserve the previous value.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CipError, ObjectPath};
+/// use devicenet_device::NonvolatileStore;
+///
+/// #[derive(Default)]
+/// struct BoiStore {
+///     boi: Option<u8>,
+/// }
+///
+/// impl NonvolatileStore for BoiStore {
+///     fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+///         if key == ObjectPath::attribute(0x03, 1, 3) {
+///             if let Some(value) = self.boi {
+///                 *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = value;
+///                 return Ok(Some(1));
+///             }
+///         }
+///         Ok(None)
+///     }
+///
+///     fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+///         if key == ObjectPath::attribute(0x03, 1, 3) {
+///             self.boi = data.first().copied();
+///         }
+///         Ok(())
+///     }
+///
+///     fn clear_all(&mut self) -> Result<(), CipError> {
+///         self.boi = None;
+///         Ok(())
+///     }
+/// }
+/// ```
 pub trait NonvolatileStore {
     /// Loads the persisted bytes for `key` into `out`, returning `Ok(None)` if unset.
     ///
@@ -47,20 +85,11 @@ impl NonvolatileStore for NoStorage {
     }
 }
 
-pub(crate) const DEVICENET_MAC: ObjectPath = ObjectPath {
-    class: class_id::DEVICENET,
-    instance: 1,
-    attribute: Some(attr::devicenet::MAC_ID),
-};
+pub(crate) const DEVICENET_MAC: ObjectPath =
+    ObjectPath::attribute(class_id::DEVICENET, 1, attr::devicenet::MAC_ID);
 
-pub(crate) const DEVICENET_BAUD: ObjectPath = ObjectPath {
-    class: class_id::DEVICENET,
-    instance: 1,
-    attribute: Some(attr::devicenet::BAUD_RATE),
-};
+pub(crate) const DEVICENET_BAUD: ObjectPath =
+    ObjectPath::attribute(class_id::DEVICENET, 1, attr::devicenet::BAUD_RATE);
 
-pub(crate) const BUS_OFF_INTERRUPT: ObjectPath = ObjectPath {
-    class: class_id::DEVICENET,
-    instance: 1,
-    attribute: Some(attr::devicenet::BOI),
-};
+pub(crate) const BUS_OFF_INTERRUPT: ObjectPath =
+    ObjectPath::attribute(class_id::DEVICENET, 1, attr::devicenet::BOI);

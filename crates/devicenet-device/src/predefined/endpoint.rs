@@ -1,0 +1,212 @@
+//! Predefined connection endpoint state, Instance 2 slot ownership, and active I/O bindings.
+
+use core::num::NonZeroU64;
+use devicenet_core::protocol::{ConnectionState, WatchdogTimeoutAction, connection};
+use devicenet_core::{CanId, IoAssemblyPair, PredefinedConnection as Kind};
+
+pub(super) const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
+const PRE_CONSUMPTION_MS: u64 = connection::PRE_CONSUMPTION_MS;
+const WATCHDOG_MULTIPLIER: u64 = connection::WATCHDOG_MULTIPLIER;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchdogArm {
+    Initial,
+    Refresh,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AckSuppression {
+    Acknowledged,
+    #[cfg(any(feature = "cos", feature = "cyclic"))]
+    Suppressed,
+}
+
+impl AckSuppression {
+    pub(super) const fn is_suppressed(self) -> bool {
+        match self {
+            Self::Acknowledged => false,
+            #[cfg(any(feature = "cos", feature = "cyclic"))]
+            Self::Suppressed => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Endpoint {
+    pub(super) state: ConnectionState,
+    pub(super) rate: u16,
+    pub(super) action: WatchdogTimeoutAction,
+    pub(super) deadline: Option<NonZeroU64>,
+}
+
+impl Endpoint {
+    pub(super) const fn new(rate: u16, action: WatchdogTimeoutAction) -> Self {
+        Self {
+            state: ConnectionState::NonExistent,
+            rate,
+            action,
+            deadline: None,
+        }
+    }
+
+    pub(super) fn arm(&mut self, now: u64, mode: WatchdogArm) {
+        self.deadline = if self.state == ConnectionState::Established && self.rate != 0 {
+            let interval = u64::from(self.rate) * WATCHDOG_MULTIPLIER;
+            let span = match mode {
+                WatchdogArm::Initial => interval.max(PRE_CONSUMPTION_MS),
+                WatchdogArm::Refresh => interval,
+            };
+            NonZeroU64::new(now.saturating_add(span))
+        } else {
+            None
+        };
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<u64> {
+        self.deadline.map(NonZeroU64::get)
+    }
+
+    pub(super) fn expire_io(&mut self, now: u64) {
+        if self.next_deadline().is_none_or(|deadline| now < deadline) {
+            return;
+        }
+        match self.action {
+            WatchdogTimeoutAction::AutoDelete => {
+                *self = Self::new(0, WatchdogTimeoutAction::TimedOut);
+            }
+            WatchdogTimeoutAction::AutoReset => self.arm(now, WatchdogArm::Refresh),
+            WatchdogTimeoutAction::TimedOut | WatchdogTimeoutAction::DeferredDelete => {
+                self.state = ConnectionState::TimedOut;
+                self.deadline = None;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct IoEndpoint {
+    pub(super) connection: Endpoint,
+    pub(super) trigger: u8,
+    pub(super) pit: u16,
+    pub(super) consumed_id: Option<CanId>,
+}
+
+impl IoEndpoint {
+    pub(super) const fn new() -> Self {
+        Self {
+            connection: Endpoint::new(0, WatchdogTimeoutAction::TimedOut),
+            trigger: 0,
+            pit: 0,
+            consumed_id: None,
+        }
+    }
+
+    pub(super) fn allocate(&mut self, trigger: u8) {
+        *self = Self::new();
+        self.trigger = trigger;
+        self.connection.state = ConnectionState::Configuring;
+    }
+
+    pub(super) const fn is_present(&self) -> bool {
+        !matches!(self.connection.state, ConnectionState::NonExistent)
+    }
+
+    pub(super) const fn is_allocated(&self) -> bool {
+        matches!(
+            self.connection.state,
+            ConnectionState::Configuring | ConnectionState::Established
+        )
+    }
+
+    pub(super) const fn is_established(&self) -> bool {
+        matches!(self.connection.state, ConnectionState::Established)
+    }
+
+    pub(super) const fn is_timed_out(&self) -> bool {
+        matches!(self.connection.state, ConnectionState::TimedOut)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Instance2Owner {
+    Poll,
+    #[cfg(any(feature = "cos", feature = "cyclic"))]
+    EventCompanion {
+        ack: AckSuppression,
+    },
+}
+
+/// Single source of truth for Connection Instance 2 (Poll or COS/Cyclic companion consumer).
+pub(super) struct IoSlot<const IO_CAP: usize> {
+    pub(super) endpoint: IoEndpoint,
+    pub(super) owner: Option<Instance2Owner>,
+    #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
+    pub(super) io: crate::poll::PollIo<IO_CAP>,
+}
+
+impl<const IO_CAP: usize> IoSlot<IO_CAP> {
+    pub(super) const fn new() -> Self {
+        const {
+            crate::assert_io_cap::<IO_CAP>();
+        }
+        Self {
+            endpoint: IoEndpoint::new(),
+            owner: None,
+            #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
+            io: crate::poll::PollIo::new(),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.endpoint = IoEndpoint::new();
+        self.owner = None;
+        #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
+        self.io.reset();
+    }
+
+    pub(super) fn allocate(&mut self, owner: Instance2Owner, trigger: u8) {
+        self.endpoint.allocate(trigger);
+        self.owner = Some(owner);
+        #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
+        self.io.reset();
+    }
+
+    pub(super) fn expire(&mut self, now: u64) {
+        self.endpoint.connection.expire_io(now);
+        if !self.endpoint.is_present() {
+            self.owner = None;
+        }
+        #[cfg(any(feature = "poll", feature = "cos", feature = "cyclic"))]
+        if !self.endpoint.is_established() {
+            self.io.reset();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Bindings {
+    pub(crate) poll: Option<IoAssemblyPair>,
+    pub(crate) bit_strobe: Option<IoAssemblyPair>,
+    pub(crate) cos: Option<IoAssemblyPair>,
+    pub(crate) cyclic: Option<IoAssemblyPair>,
+    pub(crate) multicast: Option<IoAssemblyPair>,
+}
+
+impl Bindings {
+    pub(crate) const fn entries(self) -> [(Kind, Option<IoAssemblyPair>); 5] {
+        [
+            (Kind::Poll, self.poll),
+            (Kind::BitStrobe, self.bit_strobe),
+            (Kind::ChangeOfState, self.cos),
+            (Kind::Cyclic, self.cyclic),
+            (Kind::MulticastPoll, self.multicast),
+        ]
+    }
+
+    pub(crate) fn has_active_output(self, instance: u16) -> bool {
+        self.entries()
+            .into_iter()
+            .filter_map(|(_, pair)| pair)
+            .any(|pair| pair.consumed == Some(instance))
+    }
+}

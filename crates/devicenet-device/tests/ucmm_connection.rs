@@ -1,6 +1,9 @@
+//! UCMM dynamic explicit connection lifecycle, watchdog, and cooldown integration tests.
 #![cfg(feature = "ucmm")]
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
+use devicenet_core::{
+    CanFrame, CipError, ExplicitError, MacId, ObjectDictionary, Request, TxOutcome,
+};
 use devicenet_device::{
     Device, DeviceConfig, DeviceMode, Identity, NetworkState, NoStorage, ReceiveBusy,
 };
@@ -16,7 +19,11 @@ struct Application {
 }
 
 impl ObjectDictionary for Application {
-    fn dispatch(&mut self, request: Request<'_>, output: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
         if request.path.class == 0x64
             && request.path.instance == 1
             && request.path.attribute == Some(2)
@@ -35,19 +42,19 @@ impl ObjectDictionary for Application {
             self.writes += 1;
             Ok(0)
         } else {
-            Err(CipError::PathDestinationUnknown)
+            Err(CipError::PathDestinationUnknown.into())
         }
     }
 }
 
 fn frame(id: u16, data: &[u8]) -> CanFrame {
-    CanFrame::new(id, data).unwrap()
+    CanFrame::from_raw(id, data).expect("valid test CAN frame")
 }
 
 fn online_with_cap<const EXP_CAP: usize>() -> Device<Application, NoStorage, EXP_CAP> {
     let mut device = Device::new(
         DeviceConfig::new(
-            MacId::new(5).unwrap(),
+            MacId::new(5).expect("valid MAC ID"),
             Identity {
                 vendor_id: 0x1234,
                 product_code: 8,
@@ -64,7 +71,11 @@ fn online_with_cap<const EXP_CAP: usize>() -> Device<Application, NoStorage, EXP
     device.on_time(1000);
     device.tx_result(TxOutcome::Sent);
     device.on_time(2000);
-    assert_eq!(device.state(), NetworkState::Online);
+    assert_eq!(
+        device.state(),
+        NetworkState::Online,
+        "UCMM device must transition Online after duplicate MAC check"
+    );
     device
 }
 
@@ -78,8 +89,14 @@ fn exchange<const EXP_CAP: usize>(
     request: &[u8],
     reply: CanFrame,
 ) {
-    device.on_frame(&frame(id, request)).unwrap();
-    assert_eq!(device.pending_tx(), Some(&reply));
+    device
+        .on_frame(&frame(id, request))
+        .expect("frame accepted");
+    assert_eq!(
+        device.pending_frame(),
+        Some(&reply),
+        "expected UCMM response frame"
+    );
     device.tx_result(TxOutcome::Sent);
 }
 
@@ -194,7 +211,7 @@ fn full_tx_mailbox_keeps_pending_reply_and_defers_application_mutation() {
     assert_eq!(device.on_frame(&write), Err(ReceiveBusy));
     assert_eq!(device.dictionary().writes, 0);
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -204,7 +221,7 @@ fn full_tx_mailbox_keeps_pending_reply_and_defers_application_mutation() {
     let close = frame(OPEN_PORT, &[5, 0x4c, 6, 0]);
     assert_eq!(device.on_frame(&close), Err(ReceiveBusy));
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(SERVER_DATA_PORT, &[0, 0x90]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -392,14 +409,14 @@ fn node_ping_while_tx_is_pending_does_not_replace_open_or_refresh_watchdog() {
     let ping = frame(OPEN_PORT | 1, &[0x45, 0x4b, 0, 0xf3]);
     assert_eq!(device.on_frame(&ping), Err(ReceiveBusy));
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
     );
     device.tx_result(TxOutcome::Sent);
     device.on_time(11_999);
     exchange(
         &mut device,
-        ping.id(),
+        ping.id().raw(),
         ping.data(),
         frame(REPLY_PORT, &[0x41, 0x94, 0x20, 1]),
     );
@@ -421,7 +438,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         .on_frame(&frame(OPEN_PORT, &[5, 0x4b, 0, 0x34]))
         .unwrap();
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -429,7 +446,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         .on_frame(&frame(CLIENT_DATA_PORT, &[5, 0x0e, 5, 6, 8]))
         .unwrap();
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(SERVER_DATA_PORT, &[0, 0x8e, 34, 0]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -437,7 +454,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         .on_frame(&frame(CLIENT_DATA_PORT, &[0x45, 0x0e, 0x64, 1, 2]))
         .unwrap();
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(SERVER_DATA_PORT, &[0xc0, 0, 0x8e, 1, 2, 3, 4, 5]))
     );
     device.tx_result(TxOutcome::Sent);
@@ -449,7 +466,7 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         .on_frame(&frame(CLIENT_DATA_PORT, &[0xc5, 0xc0, 0]))
         .unwrap();
     assert_eq!(
-        device.pending_tx(),
+        device.pending_frame(),
         Some(&frame(SERVER_DATA_PORT, &[0xc0, 0x81, 6, 7, 8]))
     );
     device.tx_result(TxOutcome::Sent);

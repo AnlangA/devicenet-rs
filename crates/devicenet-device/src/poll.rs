@@ -1,13 +1,21 @@
 //! One half-duplex Poll exchange (Volume 3 Ed. 1.16 §§2-9.2, 3-11).
 
-use crate::PollConfig;
-use devicenet_core::protocol::{attr, can_id, class_id, service};
-use devicenet_core::{CanFrame, IoFragmenter, IoReassembly, ObjectDictionary, ObjectPath, Request};
+use devicenet_core::protocol::{attr, can_id, class_id};
+use devicenet_core::{
+    CanFrame, CanId, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
+};
+
+/// Whether an I/O command carried active run data or an idle zero-length trigger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IoRunState {
+    Idle,
+    Run,
+}
 
 pub(crate) struct PollIo<const IO_CAP: usize> {
     image: [u8; IO_CAP],
     sequence: Sequence,
-    event: Option<bool>,
+    event: Option<IoRunState>,
 }
 
 enum Sequence {
@@ -18,18 +26,6 @@ enum Sequence {
 impl Default for Sequence {
     fn default() -> Self {
         Self::Receiving(IoReassembly::default())
-    }
-}
-
-fn assembly(instance: u16, service: u8, data: &[u8]) -> Request<'_> {
-    Request {
-        service,
-        path: ObjectPath {
-            class: class_id::ASSEMBLY,
-            instance,
-            attribute: Some(attr::assembly::DATA),
-        },
-        data,
     }
 }
 
@@ -45,7 +41,7 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         }
     }
 
-    pub(crate) fn event(&self) -> Option<bool> {
+    pub(crate) const fn event(&self) -> Option<IoRunState> {
         self.event
     }
 
@@ -59,12 +55,12 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
     pub(crate) fn receive<D: ObjectDictionary>(
         &mut self,
         frame: &CanFrame,
-        config: PollConfig,
+        mapping: IoMapping,
         application: &mut D,
-        response_id: u16,
+        response_id: CanId,
     ) -> Option<CanFrame> {
         self.event = None;
-        let limit = usize::from(config.output_size);
+        let limit = mapping.consumed.map_or(0, |ep| usize::from(ep.size()));
         let data = if limit > can_id::MAX_DLC {
             let Sequence::Receiving(rx) = &mut self.sequence else {
                 return None;
@@ -76,43 +72,66 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
             return None;
         };
         // Zero-length data is an idle command (Vol. 3 §3-11.2), even when
-        // output_size == 0. The endpoint holds the previous output; a nonempty
+        // consumed is None. The endpoint holds the previous output; a nonempty
         // command must match the application's static layout.
-        let valid = data.is_empty()
-            || (data.len() == limit
-                && application.dispatch(
-                    assembly(config.output_instance, service::SET_ATTRIBUTE_SINGLE, data),
+        let valid = match (data.is_empty(), mapping.consumed) {
+            (true, _) => true,
+            (false, Some(consumed)) if data.len() == limit => {
+                application.dispatch(
+                    Request::set_attribute(
+                        class_id::ASSEMBLY,
+                        consumed.instance(),
+                        attr::assembly::DATA,
+                        data,
+                    ),
                     &mut [],
-                ) == Ok(0));
+                ) == Ok(0)
+            }
+            _ => false,
+        };
 
         if valid {
-            self.event = Some(!data.is_empty());
-            if !data.is_empty() {
+            if data.is_empty() {
+                self.event = Some(IoRunState::Idle);
+            } else {
+                self.event = Some(IoRunState::Run);
                 application.io_data_received();
             }
         }
-        let input_len = usize::from(config.input_size);
-        let input = self.image.get_mut(..input_len)?;
+        let produced_len = mapping.produced.map_or(0, |ep| usize::from(ep.size()));
+        let input = self.image.get_mut(..produced_len)?;
         let sampled = valid
-            && (input.is_empty()
-                || application.dispatch(
-                    assembly(config.input_instance, service::GET_ATTRIBUTE_SINGLE, &[]),
-                    input,
-                ) == Ok(input.len()));
-        let len = if sampled { config.input_size } else { 0 };
-        if usize::from(config.input_size) > can_id::MAX_DLC {
+            && match mapping.produced {
+                None => true,
+                Some(produced) => {
+                    application.dispatch(
+                        Request::get_attribute(
+                            class_id::ASSEMBLY,
+                            produced.instance(),
+                            attr::assembly::DATA,
+                        ),
+                        input,
+                    ) == Ok(input.len())
+                }
+            };
+        let len_u8 = if sampled {
+            u8::try_from(produced_len).ok()?
+        } else {
+            0
+        };
+        if produced_len > can_id::MAX_DLC {
             self.sequence = Sequence::Producing {
                 cursor: IoFragmenter::new(),
-                len,
+                len: len_u8,
             };
             self.next_response(response_id)
         } else {
-            let payload = self.image.get(..usize::from(len))?;
+            let payload = self.image.get(..usize::from(len_u8))?;
             CanFrame::new(response_id, payload).ok()
         }
     }
 
-    pub(crate) fn next_response(&mut self, response_id: u16) -> Option<CanFrame> {
+    pub(crate) fn next_response(&mut self, response_id: CanId) -> Option<CanFrame> {
         let Sequence::Producing { cursor, len } = &mut self.sequence else {
             return None;
         };

@@ -1,8 +1,12 @@
+//! Predefined Change-of-State and Cyclic I/O integration tests (`DeviceNet` Vol. 3 Ed. 1.16 §3-13).
 #![cfg(all(feature = "group2-only", any(feature = "cos", feature = "cyclic")))]
 
-use devicenet_core::{CanFrame, CipError, MacId, Node, ObjectDictionary, Request, TxOutcome};
+use devicenet_core::{
+    AssemblyEndpoint, CanFrame, CipError, ExplicitError, IoMapping, MacId, ObjectDictionary,
+    Request, TxOutcome,
+};
 use devicenet_device::{
-    Device, DeviceConfig, DeviceMode, Identity, NoStorage, PollConfig, PredefinedConnection,
+    Device, DeviceConfig, DeviceMode, Identity, NoStorage, PredefinedConnection,
 };
 
 #[derive(Default)]
@@ -14,7 +18,7 @@ struct Process {
 }
 
 impl ObjectDictionary for Process {
-    fn dispatch(&mut self, request: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, request: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         match (
             request.service,
             request.path.class,
@@ -28,10 +32,13 @@ impl ObjectDictionary for Process {
             (0x10, 4, 43 | 45, Some(3)) if matches!(request.data.len(), 2 | 12) => {
                 self.writes += 1;
                 self.last_output = request.path.instance;
-                self.outputs = u16::from_le_bytes([request.data[0], request.data[1]]);
+                let [lo, hi, ..] = *request.data else {
+                    return Err(CipError::NotEnoughData.into());
+                };
+                self.outputs = u16::from_le_bytes([lo, hi]);
                 Ok(0)
             }
-            _ => Err(CipError::PathDestinationUnknown),
+            _ => Err(CipError::PathDestinationUnknown.into()),
         }
     }
 }
@@ -41,12 +48,10 @@ impl ObjectDictionary for Process {
 fn ack_payloads_route_in_both_directions_and_commit_only_on_complete_reassembly() {
     // Vol. 3 Ed. 1.16 §§3-13.3, 3-13.5 and §2-9.2; Vol. 1 Ed. 3.37 §5A-31.6.1.
     let mut node = setup(PredefinedConnection::Cyclic, 2, 2);
-    node.configure_ack(PollConfig {
-        input_instance: 44,
-        output_instance: 45,
-        input_size: 12,
-        output_size: 12,
-    })
+    node.configure_ack(IoMapping::new(
+        AssemblyEndpoint::new(44, 12),
+        AssemblyEndpoint::new(45, 12),
+    ))
     .unwrap();
     // Configured forwarding paths survive a port reset. No connection survives it.
     node.reset();
@@ -129,12 +134,7 @@ fn acknowledged_poll_remains_independent_of_ack_suppressed_cos() {
     let mut node = setup(PredefinedConnection::ChangeOfState, 2, 2);
     node.configure_predefined(
         PredefinedConnection::Poll,
-        PollConfig {
-            input_instance: 44,
-            output_instance: 43,
-            input_size: 3,
-            output_size: 2,
-        },
+        IoMapping::new(AssemblyEndpoint::new(44, 3), AssemblyEndpoint::new(43, 2)),
     )
     .unwrap();
     explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x53, 1], &[1, 0xcb, 0]);
@@ -169,12 +169,7 @@ fn poll_and_cos_instance2_rules_are_symmetric_in_both_allocation_orders() {
         let mut node = setup(PredefinedConnection::ChangeOfState, 2, output_cos);
         node.configure_predefined(
             PredefinedConnection::Poll,
-            PollConfig {
-                input_instance: 44,
-                output_instance: 43,
-                input_size: 3,
-                output_size: 2,
-            },
+            IoMapping::new(AssemblyEndpoint::new(44, 3), AssemblyEndpoint::new(43, 2)),
         )
         .unwrap();
         node
@@ -262,12 +257,7 @@ fn cos_sample_period_zero_wakes_only_on_notify_or_heartbeat() {
     node.on_time(2000);
     node.configure_predefined(
         PredefinedConnection::ChangeOfState,
-        PollConfig {
-            input_instance: 42,
-            output_instance: 0,
-            input_size: 2,
-            output_size: 0,
-        },
+        IoMapping::new(AssemblyEndpoint::new(42, 2), None),
     )
     .unwrap();
     explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x51, 1], &[1, 0xcb, 0]);
@@ -293,7 +283,7 @@ fn cos_sample_period_zero_wakes_only_on_notify_or_heartbeat() {
 type Endpoint = Device<Process, NoStorage, 64, 16>;
 fn setup(kind: PredefinedConnection, size: u8, output_size: u8) -> Endpoint {
     let config = DeviceConfig::new(
-        MacId::new(9).unwrap(),
+        MacId::new(9).expect("valid MAC ID"),
         Identity {
             vendor_id: 1,
             device_type: 1,
@@ -312,24 +302,28 @@ fn setup(kind: PredefinedConnection, size: u8, output_size: u8) -> Endpoint {
     device
         .configure_predefined(
             kind,
-            PollConfig {
-                input_instance: 42,
-                output_instance: if output_size == 0 { 0 } else { 43 },
-                input_size: size,
-                output_size,
-            },
+            IoMapping::new(
+                AssemblyEndpoint::new(42, u16::from(size)),
+                AssemblyEndpoint::new(43, u16::from(output_size)),
+            ),
         )
-        .unwrap();
+        .expect("predefined configuration succeeds");
     device
 }
 fn frame(id: u16, data: &[u8]) -> CanFrame {
-    CanFrame::new(id, data).unwrap()
+    CanFrame::from_raw(id, data).expect("valid test CAN frame")
 }
 fn send(device: &mut Endpoint, id: u16, data: &[u8]) {
-    device.on_frame(&frame(id, data)).unwrap();
+    device
+        .on_frame(&frame(id, data))
+        .expect("test frame accepted");
 }
 fn deliver(device: &mut Endpoint, id: u16, data: &[u8]) {
-    assert_eq!(device.pending_tx(), Some(&frame(id, data)));
+    assert_eq!(
+        device.pending_frame(),
+        Some(&frame(id, data)),
+        "expected pending CAN frame 0x{id:03x}"
+    );
     device.tx_result(TxOutcome::Sent);
 }
 fn explicit(device: &mut Endpoint, id: u16, req: &[u8], response: &[u8]) {

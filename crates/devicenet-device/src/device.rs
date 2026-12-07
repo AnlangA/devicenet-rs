@@ -1,0 +1,1100 @@
+//! Core [`Device`] server state, constructors, getters, configuration, and [`Node`] implementation.
+
+use crate::builtin_objects::DispatchOrigin;
+use crate::config::{DeviceConfig, DeviceMode, IndicatorStatus, ModuleFaults, SwitchMismatches};
+use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
+#[cfg(all(
+    any(feature = "group2-only", feature = "ucmm"),
+    any(feature = "cos", feature = "cyclic")
+))]
+use crate::predefined::PredefinedSet;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use crate::predefined::TxAvailability;
+use crate::switches::{ActiveBaudMode, ActiveMacMode, HardwareSwitches};
+use crate::transport::CoreTransport;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use crate::transport::ExplicitPorts;
+use crate::{NoStorage, assert_exp_cap, assert_io_cap, exp_cap_u16};
+use core::fmt;
+use core::mem::MaybeUninit;
+use devicenet_core::NetworkAccess as Network;
+use devicenet_core::protocol::{AllocationChoice, IdentityStatus};
+use devicenet_core::{
+    BaudRate, CanFrame, CipError, DuplicateFrame, ExplicitError, Identity, IoAssemblyMap,
+    IoAssemblyPair, IoMapping, MacId, NetworkState, Node, ObjectDictionary, PendingTx,
+    PredefinedConnection, ReceiveBusy, Request, StaticDictionary, TxCompletion, TxOutcome, TxToken,
+    UcmmBodyFormats,
+};
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExplicitOrigin {
+    Predefined,
+    #[cfg(feature = "ucmm")]
+    Ucmm,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingReplyAction {
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    Reset {
+        origin: ExplicitOrigin,
+        kind: devicenet_core::ResetKind,
+    },
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    ChangeMac {
+        origin: ExplicitOrigin,
+        new_mac: MacId,
+    },
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+impl PendingReplyAction {
+    pub(crate) const fn origin(self) -> ExplicitOrigin {
+        match self {
+            Self::Reset { origin, .. } | Self::ChangeMac { origin, .. } => origin,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TxSource {
+    Reply,
+    Predefined,
+    #[cfg(feature = "ucmm")]
+    Ucmm,
+    Network,
+    Producer,
+}
+
+/// Internal device state disjoint from [`ExplicitPorts`], enabling zero-copy explicit dispatch.
+pub(crate) struct DeviceCore<D, S, const IO_CAP: usize> {
+    pub(crate) mac: MacId,
+    pub(crate) default_mac: MacId,
+    pub(crate) baud_rate: BaudRate,
+    pub(crate) configured_baud_rate: BaudRate,
+    pub(crate) switches: HardwareSwitches,
+    pub(crate) identity: Identity,
+    pub(crate) transport: CoreTransport<IO_CAP>,
+    pub(crate) dictionary: D,
+    pub(crate) store: Option<S>,
+    pub(crate) restart_on_bus_off: bool,
+    pub(crate) boi_accessed: bool,
+    pub(crate) bus_off_counter: u8,
+    pub(crate) pending_reply_action: Option<PendingReplyAction>,
+    pub(crate) tx_token: TxToken,
+    pub(crate) head_tx: Option<TxSource>,
+    pub(crate) network: Network,
+    pub(crate) reply: Option<CanFrame>,
+    pub(crate) now: u64,
+}
+
+impl<D, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
+    pub(crate) const fn mode(&self) -> DeviceMode {
+        self.transport.mode()
+    }
+
+    pub(crate) const fn state(&self) -> NetworkState {
+        self.network.state()
+    }
+
+    pub(crate) const fn has_ack_handler(&self) -> bool {
+        !matches!(self.mode(), DeviceMode::Local)
+            && cfg!(all(
+                any(feature = "group2-only", feature = "ucmm"),
+                any(feature = "cos", feature = "cyclic")
+            ))
+    }
+
+    pub(crate) fn supported_choices(&self) -> AllocationChoice {
+        self.transport.supported_choices()
+    }
+
+    pub(crate) fn allocation_information(&self) -> [u8; 2] {
+        self.transport.allocation_information()
+    }
+
+    pub(crate) fn capacity(&self) -> u16 {
+        self.transport.capacity()
+    }
+
+    pub(crate) const fn predefined_instance_present(&self, instance: u16) -> bool {
+        self.transport.predefined_instance_present(instance)
+    }
+
+    #[cfg(feature = "ucmm")]
+    pub(crate) const fn ucmm_is_open(&self) -> bool {
+        if let CoreTransport::Ucmm(u) = &self.transport {
+            return u.ucmm.is_open();
+        }
+        false
+    }
+
+    pub(crate) fn connection_max_instance(&self) -> u16 {
+        self.transport.connection_instance_stats().0
+    }
+
+    pub(crate) fn connection_instance_count(&self) -> u16 {
+        self.transport.connection_instance_stats().1
+    }
+}
+
+/// Synchronous, zero-heap `DeviceNet` server with compile-time buffer capacities.
+///
+/// `EXP_CAP` sets the maximum explicit message body size (`7..=65535` bytes), and
+/// `IO_CAP` sets the maximum I/O assembly image size (`16..=255` bytes).
+pub struct Device<D, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 16> {
+    pub(crate) core: DeviceCore<D, S, IO_CAP>,
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    pub(crate) ports: ExplicitPorts<EXP_CAP>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Device<StaticDictionary, NoStorage>>();
+};
+
+impl<D: fmt::Debug, S, const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug
+    for Device<D, S, EXP_CAP, IO_CAP>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Device")
+            .field("mac", &self.core.mac)
+            .field("baud_rate", &self.core.baud_rate)
+            .field("configured_baud_rate", &self.core.configured_baud_rate)
+            .field("mode", &self.core.transport.mode())
+            .field("state", &self.core.network.state())
+            .field("identity", &self.core.identity)
+            .field("bus_off_counter", &self.core.bus_off_counter)
+            .field("restart_on_bus_off", &self.core.restart_on_bus_off)
+            .field("has_storage", &self.core.store.is_some())
+            .field("dictionary", &self.core.dictionary)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Constructors and pure getters requiring no [`ObjectDictionary`] or [`NonvolatileStore`] bounds.
+impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_CAP> {
+    /// Constructs a `DeviceNet` server with compile-time static capacities.
+    ///
+    /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
+    #[must_use]
+    pub fn new(config: DeviceConfig, dictionary: D) -> Self {
+        const {
+            assert_exp_cap::<EXP_CAP>();
+            assert_io_cap::<IO_CAP>();
+        }
+        let mut device = Self::base_local(config, dictionary);
+        device.finish_init(config);
+        device
+    }
+
+    /// Initializes a [`Device`] inside caller-owned [`MaybeUninit`] storage.
+    ///
+    /// Because this crate enforces `#![forbid(unsafe_code)]`, Rust cannot perform unsafe
+    /// field-by-field raw-pointer writes (`core::ptr::write`). To minimize stack pressure on
+    /// constrained targets such as Cortex-M, this constructor first writes a zero-payload
+    /// [`DeviceMode::Local`] transport into `slot` and then populates the selected transport
+    /// mode directly from `const` templates inside `slot`; avoiding a full `Device` temporary
+    /// on the stack still relies on LLVM copy elision in optimized builds.
+    ///
+    /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
+    #[inline]
+    #[must_use]
+    pub fn init_in_place(
+        slot: &mut MaybeUninit<Self>,
+        config: DeviceConfig,
+        dictionary: D,
+    ) -> &mut Self {
+        const {
+            assert_exp_cap::<EXP_CAP>();
+            assert_io_cap::<IO_CAP>();
+        }
+        let device = slot.write(Self::base_local(config, dictionary));
+        device.finish_init(config);
+        device
+    }
+
+    #[inline]
+    fn base_local(config: DeviceConfig, dictionary: D) -> Self {
+        Self {
+            core: DeviceCore {
+                mac: config.mac,
+                default_mac: config.mac,
+                baud_rate: config.baud_rate,
+                configured_baud_rate: config.baud_rate,
+                switches: HardwareSwitches::hardware_locked(config.mac, config.baud_rate),
+                identity: config.identity,
+                transport: CoreTransport::Local,
+                dictionary,
+                store: None,
+                restart_on_bus_off: false,
+                boi_accessed: false,
+                bus_off_counter: 0,
+                pending_reply_action: None,
+                tx_token: TxToken::from_raw(1),
+                head_tx: None,
+                network: Network::awaiting_identity(config.mac),
+                reply: None,
+                now: 0,
+            },
+            #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+            ports: ExplicitPorts::Local,
+        }
+    }
+
+    fn finish_init(&mut self, config: DeviceConfig) {
+        self.core.transport.init_mode(config.mode);
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        self.ports.init_mode(config.mode);
+        if let Some(sw) = config.switches {
+            let (hw_mac, hw_baud) = self.core.switches.apply_config(sw);
+            if let Some(hw_mac) = hw_mac {
+                self.core.mac = hw_mac;
+                self.core.network = Network::awaiting_identity(hw_mac);
+            }
+            if let Some(hw_baud) = hw_baud {
+                self.core.baud_rate = hw_baud;
+                self.core.configured_baud_rate = hw_baud;
+            }
+        }
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            predefined.set_cos_sample_period_ms(config.cos_sample_period_ms, 0);
+        }
+        #[cfg(feature = "ucmm")]
+        self.core
+            .transport
+            .init_ucmm_formats(config.ucmm_body_formats);
+        if self.mode() != DeviceMode::Local {
+            self.core
+                .network
+                .set_identity(config.identity.vendor_id, config.identity.serial_number);
+        }
+        self.refresh_tx_head();
+    }
+
+    /// Returns the configured baud rate that takes effect on the next reset.
+    #[must_use]
+    pub const fn pending_baud_rate(&self) -> BaudRate {
+        self.core.configured_baud_rate
+    }
+
+    /// Returns `true` if a [`NonvolatileStore`] has been bound to this device.
+    #[must_use]
+    pub const fn has_storage(&self) -> bool {
+        self.core.store.is_some()
+    }
+
+    /// Returns a shared reference to the bound [`NonvolatileStore`], if any.
+    #[must_use]
+    pub const fn storage(&self) -> Option<&S> {
+        self.core.store.as_ref()
+    }
+
+    /// Returns a mutable reference to the bound [`NonvolatileStore`], if any.
+    pub const fn storage_mut(&mut self) -> Option<&mut S> {
+        self.core.store.as_mut()
+    }
+
+    /// Returns the active Bus-Off Interrupt (`0x03/1/3`) auto-recover setting (`true` = Reset/Restart).
+    #[must_use]
+    pub const fn restart_on_bus_off(&self) -> bool {
+        self.core.restart_on_bus_off
+    }
+
+    /// Returns `true` once Bus-Off Interrupt (`0x03/1/3`) has been read or written via explicit dispatch.
+    #[must_use]
+    pub const fn boi_accessed(&self) -> bool {
+        self.core.boi_accessed
+    }
+
+    /// Returns the active node MAC ID.
+    #[must_use]
+    pub const fn mac(&self) -> MacId {
+        self.core.mac
+    }
+
+    /// Returns the active CAN bus bit rate.
+    #[must_use]
+    pub const fn baud_rate(&self) -> BaudRate {
+        self.core.baud_rate
+    }
+
+    /// Returns the device's CIP Identity Object metadata.
+    #[must_use]
+    pub const fn identity(&self) -> &Identity {
+        &self.core.identity
+    }
+
+    /// Returns the current duplicate-MAC / network access state.
+    #[must_use]
+    pub const fn state(&self) -> NetworkState {
+        self.core.state()
+    }
+
+    /// Returns the active [`DeviceMode`].
+    #[must_use]
+    pub const fn mode(&self) -> DeviceMode {
+        self.core.mode()
+    }
+
+    /// Returns the saturating CAN bus-off counter (`0x03/1/4`).
+    #[must_use]
+    pub const fn bus_off_counter(&self) -> u8 {
+        self.core.bus_off_counter
+    }
+
+    /// Returns a shared reference to the application object dictionary.
+    #[must_use]
+    pub const fn dictionary(&self) -> &D {
+        &self.core.dictionary
+    }
+
+    /// Returns a mutable reference to the application object dictionary.
+    pub const fn dictionary_mut(&mut self) -> &mut D {
+        &mut self.core.dictionary
+    }
+
+    /// Returns the currently configured Poll [`IoMapping`], if Poll is enabled and configured.
+    #[must_use]
+    pub const fn poll_mapping(&self) -> Option<IoMapping> {
+        #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll"))]
+        if let Some(predefined) = self.core.transport.predefined() {
+            return predefined.poll_mapping();
+        }
+        None
+    }
+
+    /// Returns the offered UCMM short message-body formats if running in [`DeviceMode::Ucmm`].
+    #[must_use]
+    pub const fn ucmm_body_formats(&self) -> Option<UcmmBodyFormats> {
+        #[cfg(feature = "ucmm")]
+        if let CoreTransport::Ucmm(u) = &self.core.transport {
+            return Some(u.ucmm.body_formats());
+        }
+        None
+    }
+
+    /// Returns the next timer deadline in milliseconds, if any watchdog or producer timer is armed.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<u64> {
+        let base = self
+            .core
+            .network
+            .next_deadline()
+            .into_iter()
+            .chain(self.core.transport.next_deadline());
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        {
+            base.chain(self.ports.next_deadline()).min()
+        }
+        #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
+        {
+            base.min()
+        }
+    }
+
+    /// Returns the next pending CAN frame paired with its monotonic [`TxToken`].
+    #[must_use]
+    pub fn pending_tx(&self) -> Option<PendingTx<'_>> {
+        self.pending_frame().map(|frame| PendingTx {
+            token: self.core.tx_token,
+            frame,
+        })
+    }
+
+    /// Returns the next pending CAN frame without its transmit token.
+    #[must_use]
+    pub fn pending_frame(&self) -> Option<&CanFrame> {
+        self.core.head_tx.and_then(|src| self.source_frame(src))
+    }
+
+    pub(crate) fn source_frame(&self, source: TxSource) -> Option<&CanFrame> {
+        match source {
+            TxSource::Reply => self.core.reply.as_ref(),
+            TxSource::Predefined => {
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                {
+                    self.ports.predefined().and_then(|p| p.engine.pending())
+                }
+                #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
+                {
+                    None
+                }
+            }
+            #[cfg(feature = "ucmm")]
+            TxSource::Ucmm => self.ports.ucmm().and_then(|p| p.engine.pending()),
+            TxSource::Network => self.core.network.pending_frame(),
+            TxSource::Producer => {
+                #[cfg(all(
+                    any(feature = "group2-only", feature = "ucmm"),
+                    any(feature = "cos", feature = "cyclic")
+                ))]
+                {
+                    self.core
+                        .transport
+                        .predefined()
+                        .and_then(PredefinedSet::producer_frame)
+                }
+                #[cfg(not(all(
+                    any(feature = "group2-only", feature = "ucmm"),
+                    any(feature = "cos", feature = "cyclic")
+                )))]
+                {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_tx_head(&mut self) {
+        if let Some(current) = self.core.head_tx
+            && self.source_frame(current).is_some()
+        {
+            return;
+        }
+        let candidates = [
+            TxSource::Reply,
+            TxSource::Predefined,
+            #[cfg(feature = "ucmm")]
+            TxSource::Ucmm,
+            TxSource::Network,
+            TxSource::Producer,
+        ];
+        self.core.head_tx = candidates
+            .into_iter()
+            .find(|&src| self.source_frame(src).is_some());
+    }
+}
+
+impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
+    Device<D, S, EXP_CAP, IO_CAP>
+{
+    /// Activates optional nonvolatile attributes after loading their persisted values.
+    ///
+    /// Must be called at most once before BOI (`0x03/1/3`) is accessed and before the node
+    /// reaches [`NetworkState::Online`] or [`NetworkState::CommunicationFault`]. All
+    /// fallible storage reads and hardware-switch sync writes complete before live device
+    /// state is modified; on error, the device remains unchanged with `has_storage() == false`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use devicenet_core::{CipError, MacId, ObjectPath, StaticDictionary};
+    /// use devicenet_device::{Device, DeviceConfig, Identity, NonvolatileStore};
+    ///
+    /// struct MemoryStore(Option<u8>);
+    /// impl NonvolatileStore for MemoryStore {
+    ///     fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+    ///         if key == ObjectPath::attribute(3, 1, 3) && let Some(v) = self.0 {
+    ///             *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = v;
+    ///             return Ok(Some(1));
+    ///         }
+    ///         Ok(None)
+    ///     }
+    ///     fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+    ///         if key == ObjectPath::attribute(3, 1, 3) {
+    ///             self.0 = data.first().copied();
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let identity = Identity {
+    ///     vendor_id: 1, device_type: 0x1A, product_code: 1,
+    ///     major_revision: 1, minor_revision: 0, serial_number: 1,
+    /// };
+    /// let mut device: Device<_, MemoryStore> =
+    ///     Device::new(DeviceConfig::new(MacId::try_from(2)?, identity), StaticDictionary::new());
+    /// device.bind_storage(MemoryStore(Some(1)))?;
+    /// assert!(device.restart_on_bus_off());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ObjectStateConflict`] if storage is already bound, BOI was
+    /// already accessed, or the device is already [`NetworkState::Online`] or
+    /// [`NetworkState::CommunicationFault`], [`CipError::StoreOperationFailure`] if
+    /// persisted bytes are malformed, or any error propagated from [`NonvolatileStore::load`]
+    /// or [`NonvolatileStore::save`].
+    pub fn bind_storage(&mut self, mut store: S) -> Result<(), CipError> {
+        if self.core.store.is_some()
+            || self.core.boi_accessed
+            || matches!(
+                self.state(),
+                NetworkState::Online | NetworkState::CommunicationFault
+            )
+        {
+            return Err(CipError::ObjectStateConflict);
+        }
+        let mut byte = [0u8; 1];
+        let restart = match store.load(BUS_OFF_INTERRUPT, &mut byte)? {
+            None => false,
+            Some(1) if byte[0] <= 1 => byte[0] == 1,
+            _ => return Err(CipError::StoreOperationFailure),
+        };
+        let nv_mac = match store.load(DEVICENET_MAC, &mut byte)? {
+            None => None,
+            Some(1) => Some(byte[0]),
+            _ => return Err(CipError::StoreOperationFailure),
+        };
+        let nv_baud = match store.load(DEVICENET_BAUD, &mut byte)? {
+            None => None,
+            Some(1) => Some(byte[0]),
+            _ => return Err(CipError::StoreOperationFailure),
+        };
+
+        // Run all fallible NV hardware-sync writes BEFORE mutating live device state.
+        let next_mac = match self.core.switches.mac.mode {
+            ActiveMacMode::Software => nv_mac.and_then(MacId::new),
+            ActiveMacMode::Hardware { mac, sync_nv: true } => {
+                // Vol. 3 Ed. 1.16 §5-4.2.1: sync valid HW switch MAC into NV on boot/reset if changed.
+                let raw = mac.get();
+                if nv_mac != Some(raw) {
+                    store.save(DEVICENET_MAC, &[raw])?;
+                }
+                None
+            }
+            ActiveMacMode::Hardware { sync_nv: false, .. } => None,
+        };
+        let next_baud = match self.core.switches.baud.mode {
+            ActiveBaudMode::Software => nv_baud.and_then(BaudRate::from_u8),
+            ActiveBaudMode::Hardware {
+                baud,
+                sync_nv: true,
+            } => {
+                // Vol. 3 Ed. 1.16 §5-4.2.2: sync valid HW switch baud into NV on boot/reset if changed.
+                let raw = baud.as_u8();
+                if nv_baud != Some(raw) {
+                    store.save(DEVICENET_BAUD, &[raw])?;
+                }
+                None
+            }
+            ActiveBaudMode::Hardware { sync_nv: false, .. } => None,
+        };
+
+        // Commit live state atomically once all storage I/O succeeded.
+        self.core.switches.mac.changed = false;
+        self.core.switches.baud.changed = false;
+        if let Some(new_mac) = next_mac {
+            self.core.mac = new_mac;
+            if self.mode() != DeviceMode::Local {
+                self.core.network.set_mac(new_mac);
+            }
+        }
+        if let Some(new_baud) = next_baud {
+            self.core.baud_rate = new_baud;
+            self.core.configured_baud_rate = new_baud;
+        }
+        self.core.restart_on_bus_off = restart;
+        self.core.store = Some(store);
+        self.refresh_tx_head();
+        Ok(())
+    }
+
+    /// Updates live hardware MAC and baud switch readings (`0x03/1/6..=9`).
+    ///
+    /// Per `DeviceNet` Vol. 3 Ed. 1.16 §5-4.2.1/.2:
+    /// - Keeps the active boot/reset `Hardware`/`Software` mode intact until reset.
+    /// - Updates live switch values (`Attr 8` / `Attr 9`).
+    /// - Latches `Attr 6` (`MACID_Switch_Changed`) when `mac_switch != boot_mac_value`, and
+    ///   `Attr 7` (`BaudRate_Switch_Changed`) when `baud_switch <= 2 && baud_switch != boot_baud_value`
+    ///   (dialing baud to PGM `> 2` is ignored at runtime).
+    /// - Recomputes live mismatch flags (`mac_switch <= 63 && mac_switch != active_mac`,
+    ///   `baud_switch <= 2 && baud_switch != active_baud`) without latching so dialing back or
+    ///   to PGM clears Identity Bit 8 (`0x0100` `MINOR_RECOVERABLE_FAULT`) immediately.
+    pub fn update_hardware_switches(&mut self, mac_switch: u8, baud_switch: u8) {
+        self.core
+            .switches
+            .update_live(mac_switch, baud_switch, self.core.mac, self.core.baud_rate);
+    }
+
+    /// Returns structured indicator status inputs for driving ODVA Vol. 3 Ch. 9 MS/NS LEDs.
+    ///
+    /// Module fault flags exclude network-only [`NetworkState::CommunicationFault`], and
+    /// `has_io_timed_out` reads the connection table directly so it is never masked by
+    /// Extended Device Status faults.
+    #[must_use]
+    pub fn indicator_status(&self) -> IndicatorStatus {
+        let net_state = self.state();
+        let online = net_state == NetworkState::Online;
+        let app_status = self
+            .core
+            .dictionary
+            .identity_status()
+            .intersection(IdentityStatus::APPLICATION_MASK);
+        let mut switch_mismatches = SwitchMismatches::NONE;
+        if self.core.switches.mac.mismatch {
+            switch_mismatches |= SwitchMismatches::MAC;
+        }
+        if self.core.switches.baud.mismatch {
+            switch_mismatches |= SwitchMismatches::BAUD;
+        }
+        let mut module_faults = ModuleFaults::NONE;
+        if app_status.contains(IdentityStatus::MINOR_RECOVERABLE_FAULT)
+            || !switch_mismatches.is_empty()
+        {
+            module_faults |= ModuleFaults::MINOR_RECOVERABLE;
+        }
+        if app_status.contains(IdentityStatus::MAJOR_RECOVERABLE_FAULT) {
+            module_faults |= ModuleFaults::MAJOR_RECOVERABLE;
+        }
+        if app_status.contains(IdentityStatus::MAJOR_UNRECOVERABLE_FAULT) {
+            module_faults |= ModuleFaults::UNRECOVERABLE;
+        }
+        IndicatorStatus {
+            net_state,
+            has_established_conn: online && self.core.transport.has_established_connection(),
+            has_io_timed_out: online && self.core.transport.has_io_timed_out(),
+            module_faults,
+            switch_mismatches,
+        }
+    }
+
+    /// Selects the short message-body formats offered for dynamic UCMM connections
+    /// (`DeviceNet` Vol. 3 Table 2-7.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] if this instance is not in UCMM mode
+    /// (`DeviceMode::Ucmm`, requires the `ucmm` feature), or
+    /// [`CipError::ObjectStateConflict`] if a dynamic connection is already open.
+    pub fn set_ucmm_body_formats(&mut self, formats: UcmmBodyFormats) -> Result<(), CipError> {
+        #[cfg(feature = "ucmm")]
+        if let CoreTransport::Ucmm(u) = &mut self.core.transport {
+            return u.ucmm.set_body_formats(formats);
+        }
+        let _ = formats;
+        Err(CipError::ServiceNotSupported)
+    }
+
+    /// Updates the COS sampling period in milliseconds (`0` = sample on `notify_cos_dirty()` or heartbeat).
+    pub fn set_cos_sample_period_ms(&mut self, period_ms: u64) {
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            predefined.set_cos_sample_period_ms(period_ms, self.core.now);
+        }
+        let _ = period_ms;
+    }
+
+    /// Notifies an established Change-of-State producer that application inputs changed.
+    pub fn notify_cos_dirty(&mut self) {
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            predefined.mark_cos_dirty();
+            self.synchronize_io();
+            self.refresh_tx_head();
+        }
+    }
+
+    /// Takes the latched Acknowledge Handler Retry Limit Reached event (Vol. 1 Table 5A-31.7).
+    pub fn take_retry_limit_reached(&mut self) -> bool {
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            return predefined.take_retry_limit_reached();
+        }
+        false
+    }
+
+    /// Configures a predefined endpoint before it has been allocated.
+    ///
+    /// For [`PredefinedConnection::Poll`], the first valid mapping configured is also
+    /// retained as the factory-default Poll mapping restored on
+    /// [`devicenet_core::ResetKind::RestoreDefaults`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] when the transport or feature is disabled,
+    /// [`CipError::ObjectStateConflict`] if the predefined set is already owned, or
+    /// [`CipError::InvalidParameter`] if sizes exceed `IO_CAP` or Bit-Strobe limits.
+    pub fn configure_predefined(
+        &mut self,
+        kind: PredefinedConnection,
+        mapping: IoMapping,
+    ) -> Result<(), CipError> {
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            return predefined.configure(kind, mapping);
+        }
+        let _ = (kind, mapping);
+        Err(CipError::ServiceNotSupported)
+    }
+
+    /// Resolves and configures a predefined connection's Assembly pair via [`IoAssemblyMap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`IoAssemblyMap::predefined_mapping`],
+    /// [`CipError::InvalidParameter`] if returned instances do not match `pair`,
+    /// or any error from [`Self::configure_predefined`].
+    pub fn select_predefined(
+        &mut self,
+        kind: PredefinedConnection,
+        pair: IoAssemblyPair,
+    ) -> Result<(), CipError>
+    where
+        D: IoAssemblyMap,
+    {
+        let map = self.core.dictionary.predefined_mapping(kind, pair)?;
+        if map.instances() != pair {
+            return Err(CipError::InvalidParameter);
+        }
+        self.configure_predefined(kind, map)
+    }
+
+    /// Binds manually described Poll Assembly Data endpoints before allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`Self::configure_predefined`].
+    pub fn configure_poll(&mut self, mapping: IoMapping) -> Result<(), CipError> {
+        self.configure_predefined(PredefinedConnection::Poll, mapping)
+    }
+
+    /// Binds a Poll input/output pair with sizes and directions verified by the dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`IoAssemblyMap::poll_mapping`],
+    /// [`CipError::InvalidParameter`] if instances mismatch, or any error from
+    /// [`Self::configure_poll`].
+    pub fn select_poll(&mut self, pair: IoAssemblyPair) -> Result<(), CipError>
+    where
+        D: IoAssemblyMap,
+    {
+        let map = self.core.dictionary.poll_mapping(pair)?;
+        if map.instances() != pair {
+            return Err(CipError::InvalidParameter);
+        }
+        self.configure_poll(map)
+    }
+
+    /// Binds optional Assembly images on the two COS/cyclic acknowledgement paths.
+    ///
+    /// Passing [`IoMapping::EMPTY`] clears any previously configured ACK Assembly mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ServiceNotSupported`] when COS/cyclic is disabled or the device is
+    /// in [`DeviceMode::Local`], [`CipError::ObjectStateConflict`] if owned, or
+    /// [`CipError::InvalidParameter`] if sizes exceed `IO_CAP`.
+    pub fn configure_ack(&mut self, mapping: IoMapping) -> Result<(), CipError> {
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            return predefined.configure_ack(mapping);
+        }
+        let _ = mapping;
+        Err(CipError::ServiceNotSupported)
+    }
+
+    /// Resolves and binds optional COS/cyclic ACK Assembly images via [`IoAssemblyMap`].
+    ///
+    /// Passing [`IoAssemblyPair::EMPTY`] clears any previously configured ACK Assembly mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`CipError`] from [`IoAssemblyMap::predefined_mapping`],
+    /// [`CipError::InvalidParameter`] on instance mismatch, or any error from
+    /// [`Self::configure_ack`].
+    pub fn select_ack(&mut self, pair: IoAssemblyPair) -> Result<(), CipError>
+    where
+        D: IoAssemblyMap,
+    {
+        if pair.is_empty() {
+            return self.configure_ack(IoMapping::EMPTY);
+        }
+        #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "cos"))]
+        let cos_configured = self
+            .core
+            .transport
+            .predefined()
+            .is_some_and(PredefinedSet::has_cos_config);
+        #[cfg(not(all(any(feature = "group2-only", feature = "ucmm"), feature = "cos")))]
+        let cos_configured = false;
+        #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "cyclic"))]
+        let cyclic_configured = self
+            .core
+            .transport
+            .predefined()
+            .is_some_and(PredefinedSet::has_cyclic_config);
+        #[cfg(not(all(any(feature = "group2-only", feature = "ucmm"), feature = "cyclic")))]
+        let cyclic_configured = false;
+
+        let map = if cos_configured {
+            self.core
+                .dictionary
+                .predefined_mapping(PredefinedConnection::ChangeOfState, pair)?
+        } else if cyclic_configured {
+            self.core
+                .dictionary
+                .predefined_mapping(PredefinedConnection::Cyclic, pair)?
+        } else if cfg!(feature = "cos") {
+            match self
+                .core
+                .dictionary
+                .predefined_mapping(PredefinedConnection::ChangeOfState, pair)
+            {
+                Ok(map) => map,
+                Err(CipError::ServiceNotSupported) if cfg!(feature = "cyclic") => self
+                    .core
+                    .dictionary
+                    .predefined_mapping(PredefinedConnection::Cyclic, pair)?,
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.core
+                .dictionary
+                .predefined_mapping(PredefinedConnection::Cyclic, pair)?
+        };
+        if map.instances() != pair {
+            return Err(CipError::InvalidParameter);
+        }
+        self.configure_ack(map)
+    }
+
+    /// Handles a local request without synthesizing CAN ownership or watchdog activity.
+    ///
+    /// Uses the same unified [`ExplicitError`] representation as on-wire explicit messaging,
+    /// preserving additional CIP status bytes for both built-in and vendor objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExplicitError`] if the addressed class, instance, attribute, service, or
+    /// payload is unsupported or conflicts with active I/O state, or if `output` is too small.
+    pub fn dispatch(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        let res = self.core.dispatch_request(
+            exp_cap_u16::<EXP_CAP>(),
+            request,
+            output,
+            DispatchOrigin::Local,
+        );
+        self.reconcile_closed_ports();
+        self.refresh_tx_head();
+        res
+    }
+
+    /// Accepts a received CAN frame, returning [`ReceiveBusy`] before mutating application state.
+    ///
+    /// Driver loopback of local transmissions must be filtered by the adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReceiveBusy`] when the device already holds a pending transmit frame
+    /// that must be drained before accepting a frame requiring a reply.
+    pub fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        if self.core.network.receive_duplicate(frame)? == DuplicateFrame::Matched {
+            if self.state() == NetworkState::CommunicationFault {
+                self.clear_connections();
+            }
+            self.refresh_tx_head();
+            return Ok(());
+        }
+        if self.state() != NetworkState::Online {
+            return Ok(());
+        }
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        let result = self.dispatch_online_frame(frame);
+        #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
+        let result = Ok(());
+        self.refresh_tx_head();
+        result
+    }
+
+    /// Advances all duplicate-MAC, connection watchdog, fragment retry, and I/O producer timers to `now_ms`.
+    pub fn on_time(&mut self, now_ms: u64) {
+        self.core.now = self.core.now.max(now_ms);
+        let prev_frame = self.pending_frame().copied();
+        self.core.network.on_time(self.core.now);
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        let before = self.core.io_bindings();
+        self.core.transport.on_time(self.core.now);
+        self.reconcile_closed_ports();
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        {
+            self.ports.on_time(self.core.now);
+            self.core.bindings_changed(before);
+            #[cfg(any(feature = "cos", feature = "cyclic"))]
+            self.synchronize_io();
+        }
+        if let Some(head) = self.core.head_tx
+            && self.source_frame(head) != prev_frame.as_ref()
+        {
+            self.core.tx_token = self.core.tx_token.next();
+        }
+        self.refresh_tx_head();
+    }
+
+    /// Completes a pending transmission if `token` matches the active [`TxToken`].
+    ///
+    /// Returns [`TxCompletion::Stale`] for completions invalidated by reset, bus-off,
+    /// or a prior transmission.
+    pub fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
+        if token != self.core.tx_token || self.pending_frame().is_none() {
+            return TxCompletion::Stale;
+        }
+        self.tx_result(outcome);
+        TxCompletion::Applied
+    }
+
+    /// Reports the CAN transmission result for the currently pending frame returned by [`Self::pending_tx`].
+    pub fn tx_result(&mut self, outcome: TxOutcome) {
+        let Some(head) = self.core.head_tx else {
+            return;
+        };
+        let sent = outcome == TxOutcome::Sent;
+        if sent && self.source_frame(head).is_some() {
+            self.core.tx_token = self.core.tx_token.next();
+        }
+        match head {
+            TxSource::Reply => {
+                if sent && let Some(previous) = self.core.reply.take() {
+                    #[cfg(all(
+                        any(feature = "group2-only", feature = "ucmm"),
+                        any(
+                            feature = "poll",
+                            feature = "multicast-poll",
+                            feature = "cos",
+                            feature = "cyclic"
+                        )
+                    ))]
+                    if let Some(predefined) = self.core.transport.predefined_mut() {
+                        self.core.reply =
+                            predefined.next_io_continuation(previous.id(), self.core.mac);
+                    }
+                    #[cfg(not(all(
+                        any(feature = "group2-only", feature = "ucmm"),
+                        any(
+                            feature = "poll",
+                            feature = "multicast-poll",
+                            feature = "cos",
+                            feature = "cyclic"
+                        )
+                    )))]
+                    let _ = previous;
+                }
+            }
+            TxSource::Predefined => {
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                self.complete_explicit_port(crate::explicit::ExplicitPort::Predefined, outcome);
+            }
+            #[cfg(feature = "ucmm")]
+            TxSource::Ucmm => {
+                let format = if let CoreTransport::Ucmm(u) = &self.core.transport {
+                    u.ucmm.body_format().unwrap_or_default()
+                } else {
+                    devicenet_core::MessageBodyFormat::default()
+                };
+                self.complete_explicit_port(
+                    crate::explicit::ExplicitPort::Dynamic(format),
+                    outcome,
+                );
+            }
+            TxSource::Network => {
+                self.core.network.tx_result(outcome);
+            }
+            TxSource::Producer => {
+                #[cfg(all(
+                    any(feature = "group2-only", feature = "ucmm"),
+                    any(feature = "cos", feature = "cyclic")
+                ))]
+                {
+                    let mac = self.core.mac;
+                    let now = self.core.now;
+                    if let Some(predefined) = self.core.transport.predefined_mut() {
+                        predefined.producer_sent(outcome, now, &mut self.core.dictionary);
+                        predefined.synchronize_io(mac, now, &mut self.core.dictionary);
+                    }
+                }
+            }
+        }
+        self.refresh_tx_head();
+    }
+
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    fn dispatch_online_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        let tx_state = if self.pending_frame().is_some() {
+            TxAvailability::Busy
+        } else {
+            TxAvailability::Ready
+        };
+        if let Some(predefined) = self.core.transport.predefined_mut() {
+            #[cfg(any(feature = "cos", feature = "cyclic"))]
+            if predefined.consume_ack(
+                self.core.mac,
+                frame,
+                self.core.now,
+                &mut self.core.dictionary,
+            ) {
+                // Must-fix #1: immediately advance COS/Cyclic producer when ACK unblocks a dirty change.
+                self.synchronize_io();
+                return Ok(());
+            }
+            if let Some(res) = predefined.receive_io(
+                self.core.mac,
+                frame,
+                self.core.now,
+                tx_state,
+                &mut self.core.dictionary,
+            ) {
+                if let Some(reply) = res? {
+                    self.core.reply = Some(reply);
+                }
+                return Ok(());
+            }
+        }
+        match self.mode() {
+            DeviceMode::Local => Ok(()),
+            #[cfg(feature = "group2-only")]
+            DeviceMode::Group2Only => self.receive_group2(frame),
+            #[cfg(feature = "ucmm")]
+            DeviceMode::Ucmm => self.receive_ucmm(frame),
+        }
+    }
+}
+
+impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize> Node
+    for Device<D, S, EXP_CAP, IO_CAP>
+{
+    fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        Self::on_frame(self, frame)
+    }
+
+    fn on_time(&mut self, now_ms: u64) {
+        Self::on_time(self, now_ms);
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        Self::next_deadline(self)
+    }
+
+    fn pending_tx(&self) -> Option<PendingTx<'_>> {
+        Self::pending_tx(self)
+    }
+
+    fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
+        Self::complete_tx(self, token, outcome)
+    }
+}

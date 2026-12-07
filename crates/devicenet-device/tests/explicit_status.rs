@@ -1,3 +1,4 @@
+//! Explicit general/additional CIP error status preservation across local, connected, and fragmented dispatch.
 #![cfg(feature = "group2-only")]
 
 use core::cell::Cell;
@@ -12,24 +13,16 @@ struct VendorClass<'a>(&'a Cell<u8>);
 impl CipClass for VendorClass<'_> {
     const CLASS_ID: u16 = 0x64;
 
-    fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, CipError> {
-        Err(CipError::ServiceNotSupported)
-    }
-
-    fn dispatch_explicit(
-        &mut self,
-        request: Request<'_>,
-        out: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
+    fn dispatch(&mut self, request: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
         match request.service {
             0x60 => {
                 self.0.set(self.0.get() + 1);
                 // Both codes are defined by this vendor's service, not by the transport.
                 let general = if request.data.is_empty() { 0x1f } else { 0xd2 };
-                Err(ExplicitError::from_codes(general, 0x47).unwrap())
+                Err(ExplicitError::from_codes(general, 0x47).expect("non-zero general status"))
             }
             0x61 => Ok(usize::MAX), // Exercise the outer response capacity guard.
-            _ => self.dispatch(request, out).map_err(ExplicitError::from),
+            _ => Err(CipError::ServiceNotSupported.into()),
         }
     }
 }
@@ -37,13 +30,15 @@ impl CipClass for VendorClass<'_> {
 fn device<const EXP_CAP: usize>(
     calls: &Cell<u8>,
 ) -> Device<impl ObjectDictionary + '_, NoStorage, EXP_CAP> {
-    let classes = StaticDictionary::new().with(VendorClass(calls)).unwrap();
+    let classes = StaticDictionary::new()
+        .with(VendorClass(calls))
+        .expect("unique vendor class");
     let extension = DeclaredDictionary::new(classes, |path: ObjectPath, _| {
         matches!(path.class, 0x01 | 0x64)
     });
     Device::new(
         DeviceConfig::group2_only(
-            MacId::new(2).unwrap(),
+            MacId::new(2).expect("valid MAC ID"),
             Identity {
                 vendor_id: 1,
                 device_type: 0,
@@ -58,13 +53,15 @@ fn device<const EXP_CAP: usize>(
 }
 
 fn receive(node: &mut impl Node, id: u16, data: &[u8]) {
-    node.on_frame(&CanFrame::new(id, data).unwrap()).unwrap();
+    node.on_frame(&CanFrame::from_raw(id, data).expect("valid CAN frame"))
+        .expect("frame accepted");
 }
 
 fn sent(node: &mut impl Node, data: &[u8]) {
     assert_eq!(
-        node.pending_tx(),
-        Some(&CanFrame::new(0x413, data).unwrap())
+        node.pending_frame(),
+        Some(&CanFrame::from_raw(0x413, data).expect("valid CAN frame")),
+        "expected explicit response frame on 0x413"
     );
     node.tx_result(TxOutcome::Sent);
 }
@@ -84,6 +81,25 @@ fn class_status_survives_connected_and_fragmented_dispatch() {
     assert_eq!(ExplicitError::from_codes(0, 0x47), None);
     let calls = Cell::new(0);
     let mut simple = device::<7>(&calls);
+    // Local Device::dispatch shares the exact same ExplicitError representation as wire dispatch.
+    assert_eq!(
+        simple.dispatch(
+            Request {
+                service: 0x60,
+                path: ObjectPath {
+                    class: 0x64,
+                    instance: 1,
+                    attribute: None,
+                },
+                data: &[],
+            },
+            &mut [],
+        ),
+        Err(ExplicitError::from_codes(0x1f, 0x47).unwrap())
+    );
+    assert_eq!(calls.get(), 1);
+    calls.set(0);
+
     allocate(&mut simple);
     receive(&mut simple, 0x414, &[1, 0x60, 0x64, 1]);
     sent(&mut simple, &[1, 0x94, 0x1f, 0x47]);

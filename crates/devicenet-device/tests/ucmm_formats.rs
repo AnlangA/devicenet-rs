@@ -1,10 +1,10 @@
-//! DeviceNet Vol. 3 Ed. 1.16, Table 2-7.4 and §§2-7.2, 2-7.3, 2-9.3, 3-5.1.
+//! UCMM short message-body format negotiation (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-7.4 and §§2-7.2, 2-7.3, 2-9.3, 3-5.1).
 #![cfg(feature = "ucmm")]
 
 use devicenet_core::{
-    CanFrame, CipClass, CipError, MacId, Node, Request, StaticDictionary, TxOutcome,
+    CanFrame, CipClass, CipError, ExplicitError, MacId, Node, Request, StaticDictionary, TxOutcome,
 };
-use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage};
+use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, NoStorage, UcmmBodyFormats};
 
 #[derive(Default)]
 struct Register<const CLASS: u16> {
@@ -14,44 +14,56 @@ struct Register<const CLASS: u16> {
 impl<const CLASS: u16> CipClass for Register<CLASS> {
     const CLASS_ID: u16 = CLASS;
 
-    fn dispatch(&mut self, request: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+    fn dispatch(&mut self, request: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         let index = match request.path.instance {
             0x33 => 0,
             0x7833 => 1,
-            _ => return Err(CipError::ObjectDoesNotExist),
+            _ => return Err(CipError::ObjectDoesNotExist.into()),
         };
+        let class_hi = CLASS.to_le_bytes()[1];
+        let inst_hi = request.path.instance.to_le_bytes()[1];
         match (request.service, request.path.attribute) {
             (0x0e, Some(1)) => {
-                out[..2].copy_from_slice(&[(CLASS >> 8) as u8, (request.path.instance >> 8) as u8]);
+                out.get_mut(..2)
+                    .ok_or(CipError::ReplyDataTooLarge)?
+                    .copy_from_slice(&[class_hi, inst_hi]);
                 Ok(2)
             }
             (0x10, Some(2)) => {
-                self.values[index] = request
+                let slot = self
+                    .values
+                    .get_mut(index)
+                    .ok_or(CipError::ObjectDoesNotExist)?;
+                *slot = request
                     .data
                     .try_into()
-                    .map_err(|_| CipError::InvalidParameter)?;
+                    .map_err(|_err| CipError::InvalidParameter)?;
                 Ok(0)
             }
             (0x0e, Some(2)) => {
-                out[..4].copy_from_slice(&self.values[index]);
+                let slot = self.values.get(index).ok_or(CipError::ObjectDoesNotExist)?;
+                out.get_mut(..4)
+                    .ok_or(CipError::ReplyDataTooLarge)?
+                    .copy_from_slice(slot);
                 Ok(4)
             }
             (0x0e, Some(3)) => {
                 let mut data = [0u8, 0, 3, 4, 5, 6, 7, 8];
-                data[..2]
-                    .copy_from_slice(&[(CLASS >> 8) as u8, (request.path.instance >> 8) as u8]);
+                data[0] = class_hi;
+                data[1] = inst_hi;
                 out.get_mut(..8)
                     .ok_or(CipError::ReplyDataTooLarge)?
                     .copy_from_slice(&data);
                 Ok(8)
             }
-            _ => Err(CipError::AttributeNotSupported),
+            _ => Err(CipError::AttributeNotSupported.into()),
         }
     }
 }
 
 type Dictionary = StaticDictionary<(Register<0x1264>, (Register<0x64>, ()))>;
 const CAPACITY: usize = 34;
+const CAPACITY_U8: u8 = 34;
 type Server = Device<Dictionary, NoStorage, CAPACITY, 16>;
 
 fn identity() -> Identity {
@@ -68,11 +80,12 @@ fn identity() -> Identity {
 fn server() -> Server {
     let dictionary = StaticDictionary::new()
         .with(Register::<0x64>::default())
-        .unwrap()
+        .expect("unique register class 0x64")
         .with(Register::<0x1264>::default())
-        .unwrap();
+        .expect("unique register class 0x1264");
     let mut server = Server::new(
-        DeviceConfig::new(MacId::new(5).unwrap(), identity()).with_mode(DeviceMode::Ucmm),
+        DeviceConfig::new(MacId::new(5).expect("valid MAC ID"), identity())
+            .with_mode(DeviceMode::Ucmm),
         dictionary,
     );
     server.tx_result(TxOutcome::Sent);
@@ -117,11 +130,16 @@ const GROUPS: [Route; 3] = [
 ];
 
 fn receive(node: &mut impl Node, id: u16, bytes: &[u8]) {
-    node.on_frame(&CanFrame::new(id, bytes).unwrap()).unwrap();
+    node.on_frame(&CanFrame::from_raw(id, bytes).expect("valid CAN frame"))
+        .expect("frame accepted");
 }
 
 fn expect(node: &mut impl Node, id: u16, bytes: &[u8]) {
-    assert_eq!(node.pending_tx(), Some(&CanFrame::new(id, bytes).unwrap()));
+    assert_eq!(
+        node.pending_frame(),
+        Some(&CanFrame::from_raw(id, bytes).expect("valid CAN frame")),
+        "expected pending CAN frame on 0x{id:03x}"
+    );
     node.tx_result(TxOutcome::Sent);
 }
 
@@ -136,27 +154,29 @@ fn configure_and_negotiate_a_short_format_while_no_connection_is_active() {
         DeviceConfig::new(MacId::new(5).unwrap(), identity()).with_mode(DeviceMode::Local),
         StaticDictionary::new(),
     );
+    assert_eq!(local.ucmm_body_formats(), None);
     assert_eq!(
-        local.set_ucmm_body_formats(1),
+        local.set_ucmm_body_formats(UcmmBodyFormats::EIGHT_EIGHT),
         Err(CipError::ServiceNotSupported)
     );
     let mut node = server();
+    assert_eq!(node.ucmm_body_formats(), Some(UcmmBodyFormats::EIGHT_EIGHT));
     let route = GROUPS[2];
     // Default accepts the preferred short format if supported, otherwise returns its 8/8 alternative.
     open(&mut node, route, 2, 0);
     assert_eq!(
-        node.set_ucmm_body_formats(0xf),
+        node.set_ucmm_body_formats(UcmmBodyFormats::ALL),
         Err(CipError::ObjectStateConflict)
     );
     receive(&mut node, 0x781, &[5, 0x4c, 6, 0]);
     expect(&mut node, 0x745, &[1, 0xcc]);
     for invalid in [0, 0x10, 0x81] {
-        assert_eq!(
-            node.set_ucmm_body_formats(invalid),
-            Err(CipError::InvalidParameter)
-        );
+        assert_eq!(UcmmBodyFormats::from_bits(invalid), None);
     }
-    node.set_ucmm_body_formats(0b1010).unwrap();
+    let formats = UcmmBodyFormats::EIGHT_SIXTEEN.union(UcmmBodyFormats::SIXTEEN_EIGHT);
+    assert_eq!(formats.bits(), 0b1010);
+    node.set_ucmm_body_formats(formats).unwrap();
+    assert_eq!(node.ucmm_body_formats(), Some(formats));
     // Source ID 0 is cooling down after Close, so the second connection produces on ID 1.
     let reopened = Route {
         assigned: 1,
@@ -180,7 +200,7 @@ fn all_short_formats_route_single_and_multiframe_reads_without_address_aliasing(
     for route in GROUPS {
         for &(format, path, marker) in formats {
             let mut node = server();
-            node.set_ucmm_body_formats(0x0f).unwrap();
+            node.set_ucmm_body_formats(UcmmBodyFormats::ALL).unwrap();
             open(&mut node, route, format, format);
             let mut get = vec![route.header, 0x0e];
             get.extend_from_slice(path);
@@ -209,7 +229,7 @@ fn all_short_formats_route_single_and_multiframe_reads_without_address_aliasing(
 fn dynamic_wide_fragments_and_predefined_narrow_frames_reach_distinct_registers() {
     for route in GROUPS {
         let mut node = server();
-        node.set_ucmm_body_formats(0x0f).unwrap();
+        node.set_ucmm_body_formats(UcmmBodyFormats::ALL).unwrap();
         open(&mut node, route, 2, 2);
         // Allocate over the wide dynamic connection. Its reply reports the dynamic format.
         receive(
@@ -225,9 +245,9 @@ fn dynamic_wide_fragments_and_predefined_narrow_frames_reach_distinct_registers(
                     route.request,
                     &[route.header, 0x0e, 5, 0, instance, 0, attribute],
                 );
-                expect(&mut node, route.response, &[1, 0x8e, CAPACITY as u8, 0]);
+                expect(&mut node, route.response, &[1, 0x8e, CAPACITY_U8, 0]);
                 receive(&mut node, 0x42c, &[1, 0x0e, 5, instance, attribute]);
-                expect(&mut node, 0x42b, &[1, 0x8e, CAPACITY as u8, 0]);
+                expect(&mut node, 0x42b, &[1, 0x8e, CAPACITY_U8, 0]);
             }
         }
         // Reassembly remembers each port's format independently through final-ACK completion.

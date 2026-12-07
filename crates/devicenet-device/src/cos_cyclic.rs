@@ -1,12 +1,12 @@
 //! The device-to-controller half of predefined COS/cyclic I/O (connection 4).
 //! Controller output uses connection 2. See `DeviceNet` Vol. 3 Ed. 1.16 §3-13.
 
-use crate::objects::{GET, SET, read_only, write_value};
-use crate::{PollConfig, PredefinedConnection};
-use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment};
+use crate::poll::IoRunState;
+use devicenet_core::objects::{dispatch_class_object, write_value};
+use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment, service};
 use devicenet_core::{
-    CanFrame, CipError, IoFragmenter, IoReassembly, MacId, ObjectDictionary, ObjectPath, Request,
-    TxOutcome, encode_padded_epath,
+    AssemblyEndpoint, CanFrame, CanId, CipError, IoFragmenter, IoMapping, IoReassembly, MacId,
+    ObjectDictionary, ObjectPath, PredefinedConnection, Request, TxOutcome,
 };
 
 const DEFAULT_COS_SAMPLE_MS: u64 = 1;
@@ -18,7 +18,7 @@ const ACK_HANDLER_SINGLE_PATH_CAP: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Production {
     pub kind: PredefinedConnection,
-    pub mapping: PollConfig,
+    pub mapping: IoMapping,
     pub epr: u16,
     pub pit: u16,
     pub ack_suppressed: bool,
@@ -36,21 +36,22 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
         len: 0,
     };
 
-    fn sample(config: PollConfig, application: &mut impl ObjectDictionary) -> Self {
+    fn clear(&mut self) {
+        self.bytes.fill(0);
+        self.len = 0;
+    }
+
+    fn sample(mapping: IoMapping, application: &mut impl ObjectDictionary) -> Self {
         let mut image = Self::EMPTY;
-        if config.input_size == 0 {
+        let Some(produced) = mapping.produced else {
             return image;
-        }
-        let request = Request {
-            service: GET,
-            path: ObjectPath {
-                class: class_id::ASSEMBLY,
-                instance: config.input_instance,
-                attribute: Some(attr::assembly::DATA),
-            },
-            data: &[],
         };
-        let Some(buffer) = image.bytes.get_mut(..usize::from(config.input_size)) else {
+        let request = Request::get_attribute(
+            class_id::ASSEMBLY,
+            produced.instance(),
+            attr::assembly::DATA,
+        );
+        let Some(buffer) = image.bytes.get_mut(..usize::from(produced.size())) else {
             return Self::EMPTY;
         };
         if let Ok(len) = application.dispatch(request, buffer)
@@ -90,6 +91,13 @@ impl<const IO_CAP: usize> SamplingState<IO_CAP> {
             next_at: None,
         }
     }
+
+    fn reset_preserving_period(&mut self) {
+        self.sampled.clear();
+        self.changed = false;
+        self.dirty = false;
+        self.next_at = None;
+    }
 }
 
 /// Fixed-size acknowledged producer and its preinstantiated Ack Handler (class 0x2B).
@@ -107,8 +115,7 @@ pub(crate) struct CosCyclic<const IO_CAP: usize> {
     retries: u8,
     retry_limit_reached: bool,
     ack_seen: bool,
-    ack_output_instance: u16,
-    ack_output_size: u8,
+    ack_output: Option<AssemblyEndpoint>,
     ack_rx: IoReassembly,
     ack_image: [u8; IO_CAP],
     generation: u32,
@@ -135,8 +142,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             retries: 0,
             retry_limit_reached: false,
             ack_seen: false,
-            ack_output_instance: 0,
-            ack_output_size: 0,
+            ack_output: None,
             ack_rx: IoReassembly::new(),
             ack_image: [0; IO_CAP],
             generation: 0,
@@ -146,27 +152,32 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     }
 
     pub(crate) fn reset(&mut self) {
-        let mapping = (self.ack_output_instance, self.ack_output_size);
-        let sample_period_ms = self.sampling.period_ms;
-        let generation = self
+        self.generation = self
             .generation
             .wrapping_add(u32::from(self.pending.is_some()));
-        *self = Self::new();
-        self.generation = generation;
-        self.sampling.period_ms = sample_period_ms;
-        (self.ack_output_instance, self.ack_output_size) = mapping;
+        self.active = None;
+        self.sent.clear();
+        self.sampling.reset_preserving_period();
+        self.last_production = 0;
+        self.last_new = 0;
+        self.heartbeat_at = None;
+        self.inhibit_until = 0;
+        self.ack_at = None;
+        self.ack_ms = DEFAULT_ACK_TIMER_MS;
+        self.retry_limit = DEFAULT_RETRY_LIMIT;
+        self.retries = 0;
+        self.retry_limit_reached = false;
+        self.ack_seen = false;
+        self.ack_rx.reset();
+        self.ack_image.fill(0);
+        self.cursor = IoFragmenter::new();
+        self.pending = None;
     }
 
     /// The outer device validates both sizes and binds connection 2's return path.
     /// Connection 4 forwards controller ACK data to this fixed output Assembly.
-    pub(crate) fn configure_ack(&mut self, config: Option<PollConfig>) {
-        if let Some(config) = config {
-            self.ack_output_size = config.output_size;
-            self.ack_output_instance = config.output_instance;
-        } else {
-            self.ack_output_size = 0;
-            self.ack_output_instance = 0;
-        }
+    pub(crate) fn configure_ack(&mut self, config: Option<IoMapping>) {
+        self.ack_output = config.and_then(|map| map.consumed);
         self.ack_rx.reset();
     }
 
@@ -195,7 +206,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
 
     /// Tracks invalidations of an existing CAN mailbox independently of byte contents.
     /// Positive TX completions are already counted by the owning device.
-    pub(crate) fn generation(&self) -> u32 {
+    pub(crate) const fn generation(&self) -> u32 {
         self.generation
     }
 
@@ -218,18 +229,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             }
             return;
         };
-        let initial = self.active.is_none_or(|previous| {
-            previous.kind != config.kind
-                || previous.mapping != config.mapping
-                || previous.ack_suppressed != config.ack_suppressed
-        });
-        if initial {
-            self.stop();
-        } else if self.active != active {
-            self.heartbeat_at = deadline(self.last_production, config.epr);
-            self.inhibit_until = self.last_new.saturating_add(u64::from(config.pit));
-        }
-        self.active = active;
+        let initial = self.reconcile_config(config);
         if self.pending.is_some() {
             return;
         }
@@ -240,22 +240,14 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let cos_sample_due =
             cos && (self.sampling.dirty || self.sampling.next_at.is_some_and(|at| now >= at));
         if initial || cos_sample_due || (!cos && heartbeat) {
-            let next = Image::sample(config.mapping, application);
-            self.sampling.changed |= next != self.sampling.sampled;
-            self.sampling.sampled = next;
-            self.sampling.dirty = false;
-            self.sampling.next_at = if cos && self.sampling.period_ms > 0 {
-                Some(now.saturating_add(self.sampling.period_ms))
-            } else {
-                None
-            };
+            self.sample_input(config, now, application);
         }
         if ack_expired {
             self.ack_at = None;
         }
         let new_allowed = self.ack_at.is_none() && now >= self.inhibit_until;
         let new_event = cos && self.sampling.changed && new_allowed;
-        let id = can_id::GROUP1_COS_CYCLIC_BASE | u16::from(local.get());
+        let id = can_id::Group1Message::CosCyclic.can_id(local);
         if initial || new_event || heartbeat {
             // A transmission-trigger expiry while inhibited or awaiting acknowledgment
             // repeats the frozen production (Vol. 1 Ed. 3.37 §§3-4.6.1, 5A-31.6.3).
@@ -281,30 +273,76 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         }
     }
 
-    fn begin_send(&mut self, id: u16, config: Production) {
+    fn reconcile_config(&mut self, config: Production) -> bool {
+        let initial = self.active.is_none_or(|previous| {
+            previous.kind != config.kind
+                || previous.mapping != config.mapping
+                || previous.ack_suppressed != config.ack_suppressed
+        });
+        if initial {
+            self.stop();
+        } else if self.active != Some(config) {
+            self.heartbeat_at = deadline(self.last_production, config.epr);
+            self.inhibit_until = self.last_new.saturating_add(u64::from(config.pit));
+        }
+        self.active = Some(config);
+        initial
+    }
+
+    fn sample_input(
+        &mut self,
+        config: Production,
+        now: u64,
+        application: &mut impl ObjectDictionary,
+    ) {
+        let next = Image::sample(config.mapping, application);
+        self.sampling.changed |= next != self.sampling.sampled;
+        self.sampling.sampled = next;
+        self.sampling.dirty = false;
+        let cos = config.kind == PredefinedConnection::ChangeOfState;
+        self.sampling.next_at = if cos && self.sampling.period_ms > 0 {
+            Some(now.saturating_add(self.sampling.period_ms))
+        } else {
+            None
+        };
+    }
+
+    fn begin_send(&mut self, id: CanId, config: Production) {
         self.ack_seen = false;
         self.cursor = IoFragmenter::new();
-        self.pending = if usize::from(config.mapping.input_size) > can_id::MAX_DLC {
+        let produced_size = config
+            .mapping
+            .produced
+            .map_or(0, |ep| usize::from(ep.size()));
+        self.pending = if produced_size > can_id::MAX_DLC {
             self.cursor.next_frame(id, self.sent.data()).ok().flatten()
         } else {
             CanFrame::new(id, self.sent.data()).ok()
         };
     }
 
-    pub(crate) fn pending_tx(&self) -> Option<&CanFrame> {
+    pub(crate) const fn pending_tx(&self) -> Option<&CanFrame> {
         self.pending.as_ref()
     }
 
     /// A complete production becomes observable when its final CAN frame succeeds.
-    pub(crate) fn completion_run(&self) -> Option<bool> {
+    pub(crate) fn completion_run(&self) -> Option<IoRunState> {
         let frame = self.pending.as_ref()?;
         let config = self.active?;
-        let last = usize::from(config.mapping.input_size) <= can_id::MAX_DLC
+        let produced_size = config
+            .mapping
+            .produced
+            .map_or(0, |ep| usize::from(ep.size()));
+        let last = produced_size <= can_id::MAX_DLC
             || frame.data().first().is_some_and(|h| {
                 *h == fragment::IO_SINGLE_HEADER
                     || (h >> fragment::KIND_SHIFT) == fragment::KIND_LAST
             });
-        last.then_some(self.sent.len != 0)
+        last.then_some(if self.sent.len != 0 {
+            IoRunState::Run
+        } else {
+            IoRunState::Idle
+        })
     }
 
     pub(crate) fn tx_result(&mut self, outcome: TxOutcome, now: u64) {
@@ -314,7 +352,11 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let (Some(frame), Some(config)) = (self.pending.take(), self.active) else {
             return;
         };
-        if usize::from(config.mapping.input_size) > can_id::MAX_DLC {
+        let produced_size = config
+            .mapping
+            .produced
+            .map_or(0, |ep| usize::from(ep.size()));
+        if produced_size > can_id::MAX_DLC {
             self.pending = self
                 .cursor
                 .next_frame(frame.id(), self.sent.data())
@@ -336,12 +378,11 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         application: &mut impl ObjectDictionary,
     ) -> bool {
         if self.active.is_none_or(|config| config.ack_suppressed)
-            || frame.id()
-                != (can_id::GROUP2_COS_ACK_BASE | (u16::from(local.get()) << can_id::MAC_SHIFT))
+            || frame.id() != can_id::Group2Message::CosCyclicAck.can_id(local)
         {
             return false;
         }
-        let size = usize::from(self.ack_output_size);
+        let size = self.ack_output.map_or(0, |ep| usize::from(ep.size()));
         let payload = if size > can_id::MAX_DLC {
             let Some(buffer) = self.ack_image.get_mut(..size) else {
                 return false;
@@ -357,16 +398,16 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         };
         // Vol. 1 Ed. 3.37 §§3-4.5.8, 5A-31.6.1: a valid consumption counts as
         // an ACK even if its data is shorter than the application's fixed layout.
-        if !payload.is_empty() && payload.len() == size {
-            let set = Request {
-                service: SET,
-                path: ObjectPath {
-                    class: class_id::ASSEMBLY,
-                    instance: self.ack_output_instance,
-                    attribute: Some(attr::assembly::DATA),
-                },
-                data: payload,
-            };
+        if !payload.is_empty()
+            && payload.len() == size
+            && let Some(ack_out) = self.ack_output
+        {
+            let set = Request::set_attribute(
+                class_id::ASSEMBLY,
+                ack_out.instance(),
+                attr::assembly::DATA,
+                payload,
+            );
             if application.dispatch(set, &mut []) == Ok(0) {
                 application.io_data_received();
             }
@@ -384,10 +425,13 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         if self.pending.is_some() {
             return None;
         }
-        let sample = (config.kind == PredefinedConnection::ChangeOfState)
-            .then_some(self.sampling.next_at)
-            .flatten();
-        [sample, self.ack_at, self.heartbeat_at]
+        let cos = config.kind == PredefinedConnection::ChangeOfState;
+        let sample = cos.then_some(self.sampling.next_at).flatten();
+        // Vol. 1 §3-4.6.1 / Vol. 3 §3-13: wake at `inhibit_until` when a pending COS
+        // change is waiting solely on PIT expiry (especially with `cos_sample_period_ms == 0`).
+        let inhibit =
+            (cos && self.sampling.changed && self.ack_at.is_none()).then_some(self.inhibit_until);
+        [sample, inhibit, self.ack_at, self.heartbeat_at]
             .into_iter()
             .flatten()
             .min()
@@ -403,41 +447,43 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             return Err(CipError::ObjectDoesNotExist);
         }
         if req.path.instance == 0 {
-            if !matches!(req.service, GET | SET) {
-                return Err(CipError::ServiceNotSupported);
-            }
-            if !matches!(
-                req.path.attribute,
-                Some(attr::CLASS_REVISION..=attr::CLASS_NUM_INSTANCES)
-            ) {
-                return Err(CipError::AttributeNotSupported);
-            }
-            read_only(req)?;
-            return write_value(out, &1u16.to_le_bytes());
+            return dispatch_class_object(1, 1, 1, req, out);
         }
-        if !matches!(req.service, GET | SET) {
+        if !matches!(
+            req.service,
+            service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
+        ) {
             return Err(CipError::ServiceNotSupported);
         }
         let attr = req.path.attribute.ok_or(CipError::NotEnoughData)?;
-        if req.service == GET {
-            if !req.data.is_empty() {
-                return Err(CipError::TooMuchData);
-            }
-            return match attr {
-                attr::ack_handler::ACK_TIMER => write_value(out, &self.ack_ms.to_le_bytes()),
-                attr::ack_handler::RETRY_LIMIT => write_value(out, &[self.retry_limit]),
-                attr::ack_handler::COS_PRODUCING_CONN_INST => {
-                    write_value(out, &connection::INSTANCE_COS_CYCLIC.to_le_bytes())
-                }
-                attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE => write_value(out, &[1]), // One statically configurable forwarding entry.
-                attr::ack_handler::DATA_WITH_ACK_PATH_LIST => self.ack_paths(out),
-                _ => Err(CipError::AttributeNotSupported),
-            };
+        if req.service == service::GET_ATTRIBUTE_SINGLE {
+            self.get_ack_attr(req.data, attr, out)
+        } else {
+            self.set_ack_attr(req.data, attr, out)
+        }
+    }
+
+    fn get_ack_attr(&self, data: &[u8], attr: u16, out: &mut [u8]) -> Result<usize, CipError> {
+        if !data.is_empty() {
+            return Err(CipError::TooMuchData);
         }
         match attr {
+            attr::ack_handler::ACK_TIMER => write_value(out, &self.ack_ms.to_le_bytes()),
+            attr::ack_handler::RETRY_LIMIT => write_value(out, &[self.retry_limit]),
+            attr::ack_handler::COS_PRODUCING_CONN_INST => {
+                write_value(out, &connection::INSTANCE_COS_CYCLIC.to_le_bytes())
+            }
+            attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE => write_value(out, &[1]),
+            attr::ack_handler::DATA_WITH_ACK_PATH_LIST => self.ack_paths(out),
+            _ => Err(CipError::AttributeNotSupported),
+        }
+    }
+
+    fn set_ack_attr(&mut self, data: &[u8], attr: u16, out: &mut [u8]) -> Result<usize, CipError> {
+        match attr {
             attr::ack_handler::ACK_TIMER => {
-                let [lo, hi] = *req.data else {
-                    return Err(if req.data.len() < 2 {
+                let [lo, hi] = *data else {
+                    return Err(if data.len() < 2 {
                         CipError::NotEnoughData
                     } else {
                         CipError::TooMuchData
@@ -452,8 +498,8 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 Ok(len)
             }
             attr::ack_handler::RETRY_LIMIT => {
-                let [limit] = *req.data else {
-                    return Err(if req.data.is_empty() {
+                let [limit] = *data else {
+                    return Err(if data.is_empty() {
                         CipError::NotEnoughData
                     } else {
                         CipError::TooMuchData
@@ -473,19 +519,22 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     /// Vol. 1 Ed. 3.37 table 5A-31.3: count, receiving connection instance,
     /// path length in words, then the padded logical path to Assembly Data.
     fn ack_paths(&self, out: &mut [u8]) -> Result<usize, CipError> {
-        if self.ack_output_size == 0 {
+        let Some(ack_out) = self.ack_output else {
             return write_value(out, &[0]);
-        }
+        };
         let mut buf = [0u8; ACK_HANDLER_SINGLE_PATH_CAP];
-        buf[0] = 1;
-        buf[1..3].copy_from_slice(&connection::INSTANCE_COS_CYCLIC.to_le_bytes());
-        let path_len = encode_padded_epath(
-            class_id::ASSEMBLY,
-            self.ack_output_instance,
-            Some(attr::assembly::DATA),
-            &mut buf[4..],
-        )?;
-        buf[3] = u8::try_from(path_len / 2).map_err(|_| CipError::ReplyDataTooLarge)?;
+        let [count_byte, inst_lo, inst_hi, words_byte, path_buf @ ..] = &mut buf;
+        *count_byte = 1;
+        let [lo, hi] = connection::INSTANCE_COS_CYCLIC.to_le_bytes();
+        *inst_lo = lo;
+        *inst_hi = hi;
+        let path_len =
+            ObjectPath::attribute(class_id::ASSEMBLY, ack_out.instance(), attr::assembly::DATA)
+                .encode_padded_epath(path_buf)?;
+        let Ok(words) = u8::try_from(path_len / 2) else {
+            return Err(CipError::ReplyDataTooLarge);
+        };
+        *words_byte = words;
         let total = 4usize
             .checked_add(path_len)
             .ok_or(CipError::ReplyDataTooLarge)?;
@@ -501,6 +550,7 @@ fn deadline(start: u64, interval: u16) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devicenet_core::ExplicitError;
 
     struct Source {
         bytes: [u8; 16],
@@ -517,21 +567,21 @@ mod tests {
         }
     }
     impl ObjectDictionary for Source {
-        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
-            assert_eq!(req.service, GET);
-            assert_eq!(
-                req.path,
-                ObjectPath {
-                    class: 4,
-                    instance: 42,
-                    attribute: Some(3)
-                }
-            );
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            if req.service != service::GET_ATTRIBUTE_SINGLE
+                || req.path != ObjectPath::attribute(4, 42, 3)
+            {
+                return Err(CipError::PathDestinationUnknown.into());
+            }
             self.reads += 1;
             if !self.valid {
-                return Err(CipError::ResourceUnavailable);
+                return Err(CipError::ResourceUnavailable.into());
             }
-            out.copy_from_slice(&self.bytes[..out.len()]);
+            let src = self
+                .bytes
+                .get(..out.len())
+                .ok_or(CipError::ReplyDataTooLarge)?;
+            out.copy_from_slice(src);
             Ok(out.len())
         }
     }
@@ -539,22 +589,17 @@ mod tests {
     fn local() -> MacId {
         MacId::new(9).unwrap()
     }
-    fn config(kind: PredefinedConnection, size: u8) -> Production {
+    fn config(kind: PredefinedConnection, size: u16) -> Production {
         Production {
             kind,
-            mapping: PollConfig {
-                input_instance: 42,
-                output_instance: 7,
-                input_size: size,
-                output_size: 2,
-            },
+            mapping: IoMapping::new(AssemblyEndpoint::new(42, size), AssemblyEndpoint::new(7, 2)),
             epr: 100,
             pit: 0,
             ack_suppressed: false,
         }
     }
     fn frame(id: u16, data: &[u8]) -> CanFrame {
-        CanFrame::new(id, data).unwrap()
+        CanFrame::from_raw(id, data).unwrap()
     }
 
     #[cfg(feature = "cos")]
@@ -589,6 +634,34 @@ mod tests {
 
     #[cfg(feature = "cos")]
     #[test]
+    fn cos_next_deadline_wakes_at_inhibit_until_when_sample_period_is_zero() {
+        // Vol. 1 §3-4.6.1, Vol. 3 §3-13: dirty change during PIT window with
+        // cos_sample_period_ms == 0 must schedule wakeup at inhibit_until even when EPR == 0.
+        let mut producer = CosCyclic::<16>::new();
+        producer.set_sample_period_ms(0, 0);
+        let mut data = Source::new();
+        let mut cfg = config(PredefinedConnection::ChangeOfState, 2);
+        cfg.epr = 0;
+        cfg.pit = 40;
+        cfg.ack_suppressed = true;
+
+        producer.update(Some(cfg), local(), 0, &mut data);
+        assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
+        producer.tx_result(TxOutcome::Sent, 0);
+        assert_eq!(producer.next_deadline(), None);
+
+        data.bytes[0] = 9;
+        producer.mark_dirty();
+        producer.update(Some(cfg), local(), 10, &mut data);
+        assert!(producer.pending_tx().is_none());
+        assert_eq!(producer.next_deadline(), Some(40));
+
+        producer.update(Some(cfg), local(), 40, &mut data);
+        assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[9, 0])));
+    }
+
+    #[cfg(feature = "cos")]
+    #[test]
     fn cos_configurable_sample_period_and_dirty_notification() {
         let mut producer = CosCyclic::<16>::new();
         producer.set_sample_period_ms(0, 0);
@@ -615,8 +688,8 @@ mod tests {
         // Vol. 3 Ed. 1.16 §§2-9.2, 3-13.4 and Vol. 1 Ed. 3.37 §3-4.6.1.
         let mut producer = CosCyclic::<16>::new();
         let mut data = Source::new();
-        for (i, b) in data.bytes.iter_mut().enumerate() {
-            *b = i as u8;
+        for (i, b) in (0u8..).zip(&mut data.bytes) {
+            *b = i;
         }
         let mut cfg = config(PredefinedConnection::Cyclic, 12);
         cfg.ack_suppressed = true;
@@ -677,37 +750,21 @@ mod tests {
         let mut producer = CosCyclic::<16>::new();
         let mut out = [0; 2];
         for attr in 1..=3 {
-            let req = Request {
-                path: ObjectPath {
-                    class: 0x2b,
-                    instance: 0,
-                    attribute: Some(attr),
-                },
-                service: GET,
-                data: &[],
-            };
+            let req = Request::get_attribute(0x2b, 0, attr);
             assert_eq!(producer.ack_object(req, &mut out), Ok(2));
             assert_eq!(out, [1, 0]);
         }
 
-        let mut req = Request {
-            path: ObjectPath {
-                class: 0x2b,
-                instance: 1,
-                attribute: Some(1),
-            },
-            service: SET,
-            data: &[10, 0],
-        };
+        let mut req = Request::set_attribute(0x2b, 1, 1, &[10, 0]);
         assert_eq!(
             producer.ack_object(req, &mut []),
             Err(CipError::ReplyDataTooLarge)
         );
-        req.service = GET;
+        req.service = service::GET_ATTRIBUTE_SINGLE;
         req.data = &[];
         assert_eq!(producer.ack_object(req, &mut out), Ok(2));
         assert_eq!(out, [16, 0]);
-        req.service = SET;
+        req.service = service::SET_ATTRIBUTE_SINGLE;
         req.data = &[0, 0];
         assert_eq!(
             producer.ack_object(req, &mut out),
@@ -725,17 +782,15 @@ mod tests {
             producer.ack_object(req, &mut out),
             Err(CipError::AttributeNotSettable)
         );
-        req.service = GET;
+        req.service = service::GET_ATTRIBUTE_SINGLE;
         req.path.attribute = Some(7);
         req.data = &[];
         let mut paths = [0; 12];
         assert_eq!(producer.ack_object(req, &mut paths), Ok(1));
-        producer.configure_ack(Some(PollConfig {
-            input_instance: 7,
-            input_size: 2,
-            output_instance: 0x1234,
-            output_size: 4,
-        }));
+        producer.configure_ack(Some(IoMapping::new(
+            AssemblyEndpoint::new(7, 2),
+            AssemblyEndpoint::new(0x1234, 4),
+        )));
         producer.reset();
         assert_eq!(producer.ack_object(req, &mut paths), Ok(12));
         assert_eq!(paths, [1, 4, 0, 4, 0x20, 4, 0x25, 0, 0x34, 0x12, 0x30, 3]);

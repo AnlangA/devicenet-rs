@@ -1,22 +1,20 @@
+//! Split transport state separating explicit fragment buffers ([`ExplicitPorts`])
+//! from connection/protocol state ([`CoreTransport`]) so explicit dispatch borrows both
+//! without allocating stack buffers.
+
 use crate::DeviceMode;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::PredefinedSet;
+use devicenet_core::protocol::AllocationChoice;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::ExplicitFragmentEngine;
+use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute};
 #[cfg(feature = "ucmm")]
-use devicenet_core::UcmmResponder;
-
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
-#[derive(Clone, Copy)]
-pub(crate) struct ReplyRoute {
-    pub(crate) id: u16,
-    pub(crate) header: u8,
-}
+use devicenet_core::{UcmmBodyFormats, UcmmResponder};
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 pub(crate) struct ExplicitPortState<const EXP_CAP: usize> {
     pub(crate) engine: ExplicitFragmentEngine<EXP_CAP>,
-    pub(crate) pending_dispatch: Option<ReplyRoute>,
+    pub(crate) pending_dispatch: Option<ExplicitRoute>,
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -44,67 +42,178 @@ impl<const EXP_CAP: usize> ExplicitPortState<EXP_CAP> {
     }
 }
 
-#[cfg(feature = "group2-only")]
-pub(crate) struct Group2Transport<const EXP_CAP: usize, const IO_CAP: usize> {
-    pub(crate) predefined: PredefinedSet<IO_CAP>,
-    pub(crate) port: ExplicitPortState<EXP_CAP>,
+/// Explicit fragment engine slots owned directly by [`crate::Device`], disjoint from
+/// [`crate::device::DeviceCore`] so explicit dispatch runs zero-copy in place.
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+pub(crate) enum ExplicitPorts<const EXP_CAP: usize> {
+    Local,
+    #[cfg(feature = "group2-only")]
+    Group2(ExplicitPortState<EXP_CAP>),
+    #[cfg(feature = "ucmm")]
+    Ucmm {
+        predefined: ExplicitPortState<EXP_CAP>,
+        ucmm: ExplicitPortState<EXP_CAP>,
+    },
 }
 
-#[cfg(feature = "group2-only")]
-impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Transport<EXP_CAP, IO_CAP> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            predefined: PredefinedSet::new(),
-            port: ExplicitPortState::new(),
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
+    const LOCAL_TEMPLATE: Self = Self::Local;
+    #[cfg(feature = "group2-only")]
+    const GROUP2_TEMPLATE: Self = Self::Group2(ExplicitPortState::new());
+    #[cfg(feature = "ucmm")]
+    const UCMM_TEMPLATE: Self = Self::Ucmm {
+        predefined: ExplicitPortState::new(),
+        ucmm: ExplicitPortState::new(),
+    };
+
+    #[inline]
+    pub(crate) fn init_mode(&mut self, mode: DeviceMode) {
+        *self = match mode {
+            DeviceMode::Local => Self::LOCAL_TEMPLATE,
+            #[cfg(feature = "group2-only")]
+            DeviceMode::Group2Only => Self::GROUP2_TEMPLATE,
+            #[cfg(feature = "ucmm")]
+            DeviceMode::Ucmm => Self::UCMM_TEMPLATE,
+        };
+    }
+
+    pub(crate) const fn predefined(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
+        match self {
+            Self::Local => None,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(port) => Some(port),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm { predefined, .. } => Some(predefined),
+        }
+    }
+
+    pub(crate) const fn predefined_mut(&mut self) -> Option<&mut ExplicitPortState<EXP_CAP>> {
+        match self {
+            Self::Local => None,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(port) => Some(port),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm { predefined, .. } => Some(predefined),
+        }
+    }
+
+    #[cfg(feature = "ucmm")]
+    pub(crate) const fn ucmm(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
+        match self {
+            Self::Ucmm { ucmm, .. } => Some(ucmm),
+            Self::Local => None,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(_) => None,
+        }
+    }
+
+    #[cfg(feature = "ucmm")]
+    pub(crate) const fn ucmm_mut(&mut self) -> Option<&mut ExplicitPortState<EXP_CAP>> {
+        match self {
+            Self::Ucmm { ucmm, .. } => Some(ucmm),
+            Self::Local => None,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(_) => None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        match self {
+            Self::Local => {}
+            #[cfg(feature = "group2-only")]
+            Self::Group2(port) => port.reset(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm { predefined, ucmm } => {
+                predefined.reset();
+                ucmm.reset();
+            }
+        }
+    }
+
+    pub(crate) fn on_time(&mut self, now: u64) {
+        match self {
+            Self::Local => {
+                let _ = now;
+            }
+            #[cfg(feature = "group2-only")]
+            Self::Group2(port) => port.engine.on_time(now),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm { predefined, ucmm } => {
+                predefined.engine.on_time(now);
+                ucmm.engine.on_time(now);
+            }
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<u64> {
+        match self {
+            Self::Local => None,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(port) => port.engine.next_deadline(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm { predefined, ucmm } => predefined
+                .engine
+                .next_deadline()
+                .into_iter()
+                .chain(ucmm.engine.next_deadline())
+                .min(),
         }
     }
 }
 
 #[cfg(feature = "ucmm")]
-pub(crate) struct UcmmTransport<const EXP_CAP: usize, const IO_CAP: usize> {
+pub(crate) struct UcmmState<const IO_CAP: usize> {
     pub(crate) ucmm: UcmmResponder,
     pub(crate) predefined: PredefinedSet<IO_CAP>,
-    pub(crate) predefined_port: ExplicitPortState<EXP_CAP>,
-    pub(crate) ucmm_port: ExplicitPortState<EXP_CAP>,
 }
 
 #[cfg(feature = "ucmm")]
-impl<const EXP_CAP: usize, const IO_CAP: usize> UcmmTransport<EXP_CAP, IO_CAP> {
+impl<const IO_CAP: usize> UcmmState<IO_CAP> {
     pub(crate) const fn new() -> Self {
         Self {
             ucmm: UcmmResponder::new(),
             predefined: PredefinedSet::new(),
-            predefined_port: ExplicitPortState::new(),
-            ucmm_port: ExplicitPortState::new(),
         }
     }
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "no_std fixed-capacity transport avoids heap allocation; variant size delta depends on compiled features and target pointer width"
-)]
-pub(crate) enum Transport<const EXP_CAP: usize, const IO_CAP: usize> {
+/// Protocol connection state (Predefined Master/Slave + optional UCMM responder),
+/// separated from [`ExplicitPorts`].
+pub(crate) enum CoreTransport<const IO_CAP: usize> {
     Local,
     #[cfg(feature = "group2-only")]
-    Group2(Group2Transport<EXP_CAP, IO_CAP>),
+    Group2(PredefinedSet<IO_CAP>),
     #[cfg(feature = "ucmm")]
-    Ucmm(UcmmTransport<EXP_CAP, IO_CAP>),
+    Ucmm(UcmmState<IO_CAP>),
 }
 
-impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
+impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
+    const LOCAL_TEMPLATE: Self = Self::Local;
+    #[cfg(feature = "group2-only")]
+    const GROUP2_TEMPLATE: Self = Self::Group2(PredefinedSet::new());
+    #[cfg(feature = "ucmm")]
+    const UCMM_TEMPLATE: Self = Self::Ucmm(UcmmState::new());
+
     #[inline]
-    pub(crate) const fn empty(mode: DeviceMode) -> Self {
-        match mode {
-            DeviceMode::Local => Self::Local,
+    pub(crate) fn init_mode(&mut self, mode: DeviceMode) {
+        *self = match mode {
+            DeviceMode::Local => Self::LOCAL_TEMPLATE,
             #[cfg(feature = "group2-only")]
-            DeviceMode::Group2Only => Self::Group2(const { Group2Transport::new() }),
+            DeviceMode::Group2Only => Self::GROUP2_TEMPLATE,
             #[cfg(feature = "ucmm")]
-            DeviceMode::Ucmm => Self::Ucmm(const { UcmmTransport::new() }),
+            DeviceMode::Ucmm => Self::UCMM_TEMPLATE,
+        };
+    }
+
+    #[cfg(feature = "ucmm")]
+    pub(crate) fn init_ucmm_formats(&mut self, formats: UcmmBodyFormats) {
+        if let Self::Ucmm(u) = self {
+            u.ucmm = UcmmResponder::with_body_formats(formats);
         }
     }
 
-    pub(crate) fn mode(&self) -> DeviceMode {
+    pub(crate) const fn mode(&self) -> DeviceMode {
         match self {
             Self::Local => DeviceMode::Local,
             #[cfg(feature = "group2-only")]
@@ -114,23 +223,66 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
         }
     }
 
-    pub(crate) fn has_established_connection(&self) -> bool {
+    pub(crate) const fn has_established_connection(&self) -> bool {
         match self {
             Self::Local => false,
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => g.predefined.has_established_connection(),
+            Self::Group2(predefined) => predefined.has_established_connection(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => u.ucmm.is_open() || u.predefined.has_established_connection(),
         }
     }
 
-    pub(crate) fn has_io_timed_out(&self) -> bool {
+    pub(crate) const fn has_io_timed_out(&self) -> bool {
         match self {
             Self::Local => false,
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => g.predefined.has_io_timed_out(),
+            Self::Group2(predefined) => predefined.has_io_timed_out(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => u.predefined.has_io_timed_out(),
+        }
+    }
+
+    pub(crate) fn supported_choices(&self) -> AllocationChoice {
+        match self {
+            Self::Local => AllocationChoice::EMPTY,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(predefined) => predefined.supported_choices(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.predefined.supported_choices(),
+        }
+    }
+
+    pub(crate) fn allocation_information(&self) -> [u8; 2] {
+        match self {
+            Self::Local => [0, devicenet_core::protocol::additional_status::NONE],
+            #[cfg(feature = "group2-only")]
+            Self::Group2(predefined) => predefined.allocation_information(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.predefined.allocation_information(),
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> u16 {
+        match self {
+            Self::Local => 0,
+            #[cfg(feature = "group2-only")]
+            Self::Group2(predefined) => predefined.capacity_slots(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.predefined.capacity_slots() + 1,
+        }
+    }
+
+    pub(crate) const fn predefined_instance_present(&self, instance: u16) -> bool {
+        match self {
+            Self::Local => {
+                let _ = instance;
+                false
+            }
+            #[cfg(feature = "group2-only")]
+            Self::Group2(predefined) => predefined.instance_present(instance),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.predefined.instance_present(instance),
         }
     }
 
@@ -138,7 +290,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
         match self {
             Self::Local => (0, 0),
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => g.predefined.instance_stats(),
+            Self::Group2(predefined) => predefined.instance_stats(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => {
                 let (mut max_id, mut count) = u.predefined.instance_stats();
@@ -152,62 +304,24 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    pub(crate) fn predefined(&self) -> Option<&PredefinedSet<IO_CAP>> {
+    pub(crate) const fn predefined(&self) -> Option<&PredefinedSet<IO_CAP>> {
         match self {
             Self::Local => None,
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => Some(&g.predefined),
+            Self::Group2(predefined) => Some(predefined),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => Some(&u.predefined),
         }
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    pub(crate) fn predefined_mut(&mut self) -> Option<&mut PredefinedSet<IO_CAP>> {
+    pub(crate) const fn predefined_mut(&mut self) -> Option<&mut PredefinedSet<IO_CAP>> {
         match self {
             Self::Local => None,
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => Some(&mut g.predefined),
+            Self::Group2(predefined) => Some(predefined),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => Some(&mut u.predefined),
-        }
-    }
-
-    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    pub(crate) fn predefined_port(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Local => None,
-            #[cfg(feature = "group2-only")]
-            Self::Group2(g) => Some(&g.port),
-            #[cfg(feature = "ucmm")]
-            Self::Ucmm(u) => Some(&u.predefined_port),
-        }
-    }
-
-    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    pub(crate) fn predefined_port_mut(&mut self) -> Option<&mut ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Local => None,
-            #[cfg(feature = "group2-only")]
-            Self::Group2(g) => Some(&mut g.port),
-            #[cfg(feature = "ucmm")]
-            Self::Ucmm(u) => Some(&mut u.predefined_port),
-        }
-    }
-
-    #[cfg(feature = "ucmm")]
-    pub(crate) fn ucmm_port(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Ucmm(u) => Some(&u.ucmm_port),
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "ucmm")]
-    pub(crate) fn ucmm_port_mut(&mut self) -> Option<&mut ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Ucmm(u) => Some(&mut u.ucmm_port),
-            _ => None,
         }
     }
 
@@ -217,17 +331,22 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
                 let _ = now;
             }
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => {
-                g.predefined.reset();
-                g.port.reset();
-            }
+            Self::Group2(predefined) => predefined.reset(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => {
                 u.ucmm.close(now);
                 u.predefined.reset();
-                u.predefined_port.reset();
-                u.ucmm_port.reset();
             }
+        }
+    }
+
+    pub(crate) fn restore_defaults(&mut self) {
+        match self {
+            Self::Local => {}
+            #[cfg(feature = "group2-only")]
+            Self::Group2(predefined) => predefined.restore_defaults(),
+            #[cfg(feature = "ucmm")]
+            Self::Ucmm(u) => u.predefined.restore_defaults(),
         }
     }
 
@@ -237,27 +356,15 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
                 let _ = now;
             }
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => {
-                g.predefined.on_time(now);
-                if !g.predefined.explicit_available() {
-                    g.port.on_connection_closed();
-                }
-                g.port.engine.on_time(now);
-            }
+            Self::Group2(predefined) => predefined.on_time(now),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => {
                 let was_open = u.ucmm.is_open();
                 u.ucmm.on_time(now);
                 if was_open && !u.ucmm.is_open() {
-                    u.ucmm_port.on_connection_closed();
                     u.predefined.dynamic_parent_closed();
                 }
                 u.predefined.on_time(now);
-                if !u.predefined.explicit_available() {
-                    u.predefined_port.on_connection_closed();
-                }
-                u.predefined_port.engine.on_time(now);
-                u.ucmm_port.engine.on_time(now);
             }
         }
     }
@@ -266,20 +373,13 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Transport<EXP_CAP, IO_CAP> {
         match self {
             Self::Local => None,
             #[cfg(feature = "group2-only")]
-            Self::Group2(g) => g
-                .predefined
-                .next_deadline()
-                .into_iter()
-                .chain(g.port.engine.next_deadline())
-                .min(),
+            Self::Group2(predefined) => predefined.next_deadline(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => u
                 .ucmm
                 .next_deadline()
                 .into_iter()
                 .chain(u.predefined.next_deadline())
-                .chain(u.predefined_port.engine.next_deadline())
-                .chain(u.ucmm_port.engine.next_deadline())
                 .min(),
         }
     }
