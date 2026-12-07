@@ -816,220 +816,226 @@
       "area": ">0x7F Explicit Service Drop",
       "requirement": "CT31.4 CCommonObjTest::UnusedServices (0x099e98): drop svc > 0x7F with no reply (0x7FF).",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/lib.rs:1123",
-        "crates/devicenet-device/src/lib.rs:1166",
-        "crates/devicenet-device/src/lib.rs:1268-1274",
-        "crates/devicenet-device/src/lib.rs:1620"
+        "crates/devicenet-device/src/explicit.rs:226-228",
+        "crates/devicenet-device/src/explicit.rs:302-307",
+        "crates/devicenet-device/src/explicit.rs:395-401",
+        "crates/devicenet-device/src/explicit.rs:426-440",
+        "crates/devicenet-device/src/explicit.rs:544-560"
       ],
-      "devicenet_rs_status": "PASS (implemented; needs CT31.4 catalog regression)",
+      "devicenet_rs_status": "PASS (implemented and covered by ct31_4_emfc_catalog_regression)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:783-844",
-        "APP/ucp_devicenet.c:859-880"
+        "APP/devicenet/adapter/devicenet_port.c:320-372"
       ],
-      "firmware_status": "FAIL (replies 0x94 08/16 on svc > 0x7F)",
+      "firmware_status": "PASS (legacy ucp_devicenet.c replaced by devicenet-ffi adapter routing RX frames through dn_device_on_frame)",
       "severity": "P0",
       "target_milestone": "M3, M4",
-      "action_required": "Add CT31.4 regression in devicenet-rs (M3); replace ucp_devicenet.c with devicenet-ffi in h06 (M4)."
+      "action_required": "Done in software (M3/M4); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-02",
       "area": "0x03 DeviceNet Attrs 6..=9, MsgID 6 & Switch >63 Fault",
       "requirement": "CDNObjTest 0x0502dd..0x05035e requires Attrs 6..=9 if switches can differ; 0x051f35 requires fault on switch >63; 5.4 expects 94 02 03 on invalid MsgID 6.",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/lib.rs:785-809",
-        "crates/devicenet-device/src/lib.rs:1117-1133"
+        "crates/devicenet-device/src/builtin_objects.rs:379-454",
+        "crates/devicenet-device/src/switches.rs:148-182",
+        "crates/devicenet-device/src/explicit.rs:128-157"
       ],
-      "devicenet_rs_status": "PARTIAL (MsgID 6 compliant; Attrs 6..=9 missing unless custom dictionary override, not exposed in FFI)",
+      "devicenet_rs_status": "PASS (Attrs 1..=9, live/latched switch tracking, PGM mode, and MsgID 6 implemented & exposed in devicenet-ffi)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:2149-2169",
-        "APP/ucp_devicenet.c:2404-2423",
-        "BSP/drv_address.c:137-146"
+        "APP/devicenet/adapter/devicenet_port.c:133-197",
+        "APP/devicenet/adapter/devicenet_port.c:374-452",
+        "BSP/drv_address.c:183-203"
       ],
-      "firmware_status": "FAIL (drv_address.c clamps >0x3F to 0; ucp_devicenet.c MsgID 6 skips header/class/inst checks)",
+      "firmware_status": "PASS (drv_address_get_dnet_mac_raw preserves raw 0..=99 incl. >63 PGM; devicenet_port.c wires boot & debounced live switches to devicenet-ffi)",
       "severity": "P1",
       "target_milestone": "M3, M4",
-      "action_required": "Expose DeviceNet switch attrs 6..=9 & invalid switch fault hook in devicenet-device/devicenet-ffi (M3); update drv_address.c & port in h06 (M4)."
+      "action_required": "Done in software (M3/M4); verify 500K3 switch sweep on bench with DNetCT.exe."
     },
     {
       "id": "GAP-03",
       "area": "0x04 Assembly & 0x05 Connection Edge Cases",
       "requirement": "CCxnObjTest (0x048a70, 0x046576): WTA Attr 12 guarded in Configuring; EPR rounded UP; PIT<=EPR enforced in Configuring & Established/SET(Attr 9); Reset(0x05)/Apply(0x0D) match STC; EMFC 0x27 sizing/IO (0x01bdaf..0x01bee0, 0x01be41, 0x01dfc2..0x01e02b); recommended Poll defaults Input 2/6 & Output 7 (0x01f05c..0x01f1c1 gated by 0x01f033 on DevProfile=0x1A MFC only).",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/predefined.rs:1224-1238",
-        "crates/devicenet-device/src/predefined.rs:1465-1476",
-        "crates/devicenet-device/src/predefined.rs:1482-1486",
-        "crates/devicenet-device/src/predefined.rs:1489-1499",
-        "crates/cip-semiconductor-objects/src/profile.rs:266-323"
+        "crates/devicenet-device/src/predefined/connection_obj.rs:86-125",
+        "crates/devicenet-device/src/predefined/connection_obj.rs:320-347",
+        "crates/devicenet-device/src/predefined/connection_obj.rs:348-362",
+        "crates/devicenet-device/src/predefined/connection_obj.rs:363-371",
+        "crates/cip-semiconductor-objects/src/profile.rs:259-329"
       ],
-      "devicenet_rs_status": "PARTIAL (Assembly clean; predefined.rs:1482 allows WTA SET outside Configuring; :1465-1476 & :1489-1499 enforce PIT<=EPR only on SET(Attr 17) in Established, not in Configuring or when SET(Attr 9) lowers EPR below PIT; Reset/Apply return 0x08)",
+      "devicenet_rs_status": "PASS (Assembly sizing/exclusivity, EPR/PIT/WTA guards, and Reset/Apply 0x08 implemented & regression-tested)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:230-231",
-        "APP/ucp_devicenet.c:591-602",
-        "APP/ucp_devicenet.c:896",
-        "APP/ucp_devicenet.c:1105"
+        "APP/devicenet/adapter/devicenet_port.c:45-78",
+        "APP/devicenet/adapter/devicenet_port.c:199-230",
+        "APP/devicenet/adapter/dnet_port_process.c:59-232"
       ],
-      "firmware_status": "FAIL (Assembly service_num=0, dup attr 0x01, EPR floor(), Poll unconditionally sets Established)",
+      "firmware_status": "PASS (delegates 0x04/0x05 handling to devicenet-ffi; Connection Reset/Apply disabled in h06_emfc.stc)",
       "severity": "P1",
       "target_milestone": "M3, M4, M5",
-      "action_required": "Guard WTA/EPR/PIT state transitions in predefined.rs (M3); replace ucp_devicenet.c (M4); disable Connection Reset/Apply in .stc (M5)."
+      "action_required": "Done in software (M3/M4/M5); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-04",
       "area": "Group 2 Only Explicit+Poll Concurrency & 0x2B Ack Handler",
       "requirement": "CG2SrvrTest Test 3 (0x061c70): concurrent Explicit+Poll; CAckObjTest (0x009e80): 16ms default Ack_Timer & retry limit.",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/lib.rs:1027-1037",
-        "crates/devicenet-device/src/lib.rs:1126-1133",
-        "crates/devicenet-ffi/src/device.rs:32-33"
+        "crates/devicenet-device/src/device.rs:907-924",
+        "crates/devicenet-device/src/explicit.rs:216-249",
+        "crates/devicenet-ffi/src/device.rs:63-66"
       ],
       "devicenet_rs_status": "PASS (independent ports + ReceiveBusy backpressure + 0x2B implemented)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:783-844",
-        "APP/ucp_devicenet.c:938-964",
-        "APP/ucp_devicenet.c:2379-2428"
+        "APP/devicenet/adapter/devicenet_port.c:320-372",
+        "APP/devicenet/adapter/devicenet_port.c:479-496",
+        "APP/devicenet/adapter/devicenet_port.c:636-697"
       ],
-      "firmware_status": "FAIL (shared global RX buffer across MsgID 4/6, blocking TX loop, no 0x2B)",
+      "firmware_status": "PASS (devicenet_port.c preserves RX frame on DN_BUSY and drains non-blocking tagged CAN TX)",
       "severity": "P1",
       "target_milestone": "M4",
-      "action_required": "Replace ucp_devicenet.c with devicenet-ffi and preserve RX frame on DN_BUSY in devicenet_port."
+      "action_required": "Done in software (M4); verify concurrent Explicit+Poll on bench with DNetCT.exe."
     },
     {
       "id": "GAP-05",
       "area": "Dup MAC Power Cycle, BOI/Bus-Off, CAN Filters & Reset TX Confirm",
       "requirement": "CDupMacTest (0x057de4), CDNObjTest 5.3/6.3, CIdObjTest 0x063370 (<3.3s after 0x85 TX), Group 1/2/3/4 CAN reception.",
       "devicenet_rs_locations": [
-        "crates/devicenet-core/src/network.rs:97-176",
-        "crates/devicenet-device/src/lib.rs:767-784",
-        "crates/devicenet-device/src/lib.rs:888-900",
-        "crates/devicenet-device/src/lib.rs:955-964"
+        "crates/devicenet-core/src/network.rs:109-193",
+        "crates/devicenet-device/src/builtin_objects.rs:456-481",
+        "crates/devicenet-device/src/lifecycle.rs:200-247",
+        "crates/devicenet-device/src/lifecycle.rs:333-364",
+        "crates/devicenet-device/src/device.rs:954-1017"
       ],
-      "devicenet_rs_status": "PASS (Dup MAC, BOI, Bus-Off counter, TX-confirmed Reset implemented)",
+      "devicenet_rs_status": "PASS (Dup MAC, BOI, Bus-Off counter, TX-confirmed Reset & token completion implemented)",
       "firmware_locations": [
         "BSP/drv_can.c:332-399",
         "BSP/drv_can.c:534-631",
         "MainBoard_DNET/Core/Src/can.c:41-93",
-        "APP/ucp_devicenet.c:575-578",
-        "APP/ucp_devicenet.c:2259",
-        "APP/ucp_devicenet.c:2431-2440"
+        "APP/devicenet/adapter/devicenet_port.c:232-318",
+        "APP/devicenet/adapter/dnet_port_process.c:604-634"
       ],
-      "firmware_status": "PARTIAL (M2 added drv_can_config_devicenet_filters, tagged TX IRQs, BusOff SCE in drv_can.c; legacy ucp_devicenet.c still uses mask 0x01F8, lacks 0x01 Reset, breaks bit7 DupMAC)",
+      "firmware_status": "PASS (devicenet_port.c wired to drv_can_config_devicenet_filters, tagged TX completions, BOI bus-off recovery, and TX-confirmed Reset)",
       "severity": "P0",
       "target_milestone": "M4",
-      "action_required": "Wire M4 devicenet_port to drv_can_config_devicenet_filters, drv_can_transmit_tagged, drv_can_poll_tx_complete, and drv_can_poll_busoff_event."
+      "action_required": "Done in software (M4); verify power-cycle DupMAC & Bus-Off on bench with DNetCT.exe."
     },
     {
       "id": "GAP-06",
       "area": "0x30 Supervisor Opcodes, Attr 8 RO & Exception Detail",
       "requirement": "CSDSObjTest: 0x05 Reset, 0x06 Start, 0x07 Stop, 0x4B Abort, 0x4C Recover, 0x4E Perform_Diagnostics; Attr 8 RO; EMFC Exception Detail 2B+2B+1B.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/standard.rs:397-431",
-        "crates/cip-semiconductor-objects/src/standard.rs:475"
+        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:203-275",
+        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:277-340"
       ],
-      "devicenet_rs_status": "FAIL (P0: opcodes shifted 0x4B->Start, 0x4C->Stop, 0x4D->Abort, 0x4F->Recover; Attr 8 missing from RO guard)",
+      "devicenet_rs_status": "PASS (0x05/0x06/0x07/0x4B/0x4C/0x4E opcodes, Attr 8 RO guard, and EMFC 2B+2B+1B Exception Detail implemented)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:606-613",
+        "APP/devicenet/adapter/dnet_port_objects.c:249-261",
+        "APP/devicenet/adapter/dnet_port_process.c:281-403",
         "APP/application.c:857-880",
         "APP/application.c:994-1097"
       ],
-      "firmware_status": "FAIL (lacks 0x4B Abort, 0x4C Recover, 0x4E Perform_Diagnostics; Exception detail sizes unverified)",
+      "firmware_status": "PASS (dnet_port_process.c & dnet_port_objects.c wire all 0x30 FSM commands and typed EMFC Exception Detail)",
       "severity": "P0",
       "target_milestone": "M3, M4",
-      "action_required": "Fix 0x30 opcodes (0x06/0x07/0x4B/0x4C) & Attr 8 RO in standard.rs (M3); wire h06 FSM callbacks (M4)."
+      "action_required": "Done in software (M3/M4); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-07",
       "area": "0x31 Sensor Zero_Adjust/Gain_Adjust, Attr 35, Units & Subclass 01",
       "requirement": "CSASObjTest (0x0c1897, 0x0bfb50, 0x0c29a0): Attr 35 UINT (0..max_gas_inst) cross-checked with 0x34/<id>/4; 0x4B/0x4C + 0x15 on 5B; per-instance units; unsupported Attr 99 returns 0x14.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/standard.rs:540-564",
-        "crates/cip-semiconductor-objects/src/standard.rs:565"
+        "crates/cip-semiconductor-objects/src/standard/sensor.rs:86-125",
+        "crates/cip-semiconductor-objects/src/standard/sensor.rs:142-220"
       ],
-      "devicenet_rs_status": "FAIL (P0: Attr 35 USINT <= 1 & checks 0x34/1/3; 0x4B/0x4C missing; standard.rs:565 returns 0x0E instead of 0x14 on SET(Attr 99) for unsupported insts 2..3)",
+      "devicenet_rs_status": "PASS (UINT Attr 35 cross-check, 0x4B/0x4C calibration services, and Attr 99 0x14 implemented)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:1999",
+        "APP/devicenet/adapter/dnet_port_objects.c:1253-1268",
+        "APP/devicenet/adapter/dnet_port_objects.c:1439-1482",
+        "APP/devicenet/adapter/dnet_port_process.c:236-279",
         "APP/sensor.c:416-482",
         "APP/sensor.c:823-920"
       ],
-      "firmware_status": "FAIL (Zero_Adjust returns true with no CAN reply; no Gain_Adjust; P/T Subclass/DataType issues)",
+      "firmware_status": "PASS (dnet_port_process.c & dnet_port_objects.c wire Zero_Adjust/Gain_Adjust, per-instance units, and UINT Attr 35)",
       "severity": "P0",
       "target_milestone": "M3, M4",
-      "action_required": "Implement UINT Attr 35 + 0x4B/0x4C and Attr 99 unsupported 0x14 in standard.rs & FFI callbacks (M3); wire sensor.c AZP/units in h06 (M4)."
+      "action_required": "Done in software (M3/M4); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-08",
       "area": "0x32 Actuator & 0x33 Controller Attr 7, Attr 8/9 & State Conflict",
       "requirement": "CSSCObjTest (0x3ba3d8, 0x0d4ea0) & CSAAObjTest (0x0b95c0): 0x33 Attr 7 PV supported; Attr 8/9 forbidden (0x14); 0x0C Object_State_Conflict on 0x33 Attr 3 (& Attr 8 if enabled) & 0x32 in wrong Supervisor state; unsupported Attr 99 returns 0x14.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/numeric.rs:518-580",
-        "crates/cip-semiconductor-objects/src/standard.rs:608",
-        "crates/cip-semiconductor-objects/src/standard.rs:625-672",
-        "crates/cip-semiconductor-objects/src/standard.rs:652"
+        "crates/cip-semiconductor-objects/src/numeric.rs:501-585",
+        "crates/cip-semiconductor-objects/src/standard/actuator.rs:28-55",
+        "crates/cip-semiconductor-objects/src/standard/controller.rs:12-82"
       ],
-      "devicenet_rs_status": "PARTIAL (missing 0x33 Attr 7 PV, explicit Attr 8/9 rejection, Attr 3 Executing conflict, and standard.rs:608/652 return 0x0E instead of 0x14 on SET(Attr 99))",
+      "devicenet_rs_status": "PASS (0x33 Attr 7 PV, Attr 8/9/99 0x14 rejection, and Supervisor state conflict guards implemented)",
       "firmware_locations": [
+        "APP/devicenet/adapter/dnet_port_process.c:131-194",
+        "APP/devicenet/adapter/dnet_port_objects.c:1506-1650",
         "APP/control.c:570-632"
       ],
-      "firmware_status": "FAIL (TODO comments in actuator/controller mode setters; no 0x0C state enforcement)",
+      "firmware_status": "PASS (dnet_port_process.c enforces Supervisor Idle/Executing state checks before actuator/valve writes)",
       "severity": "P1",
       "target_milestone": "M3, M4",
-      "action_required": "Add 0x33 Attr 7 & Attr 8/9 rejection + state conflict + Attr 99 0x14 in numeric.rs/standard.rs (M3); enforce Supervisor state in control.c/devicenet_port (M4)."
+      "action_required": "Done in software (M3/M4); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-09",
       "area": "0x34 Gas Calibration 0x4B Gas_List, Multi-Instance & Buffer Sizing",
       "requirement": "CSGCObjTest (0x0d3970, 0x0e715d, 0x0e7192): multi-instance 1..N, Attr 3 RO UINT GasStd, Attr 4 RO UINT ValidSensor, Attr 5 SHORT_STRING, Attrs 6..10,95,96,99=1; 0x4B [count:u16]+N*6B; Bytes >= 64B.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/standard.rs:153",
-        "crates/cip-semiconductor-objects/src/standard.rs:674-748",
-        "crates/cip-semiconductor-objects/src/standard.rs:696",
-        "crates/cip-semiconductor-objects/src/standard.rs:738",
-        "crates/cip-semiconductor-objects/src/standard.rs:846-870",
-        "crates/devicenet-emfc/src/lib.rs:891-922",
-        "crates/devicenet-ffi/include/devicenet_profiles.h:81-91"
+        "crates/cip-semiconductor-objects/src/standard/types.rs:338-371",
+        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:18-142",
+        "crates/cip-semiconductor-objects/src/standard/mod.rs:140-205",
+        "crates/devicenet-emfc/src/lib.rs:102-131",
+        "crates/devicenet-ffi/include/devicenet_profiles.h:401-464"
       ],
-      "devicenet_rs_status": "FAIL (P0: inst!=1 rejected, Attr 3/4 swapped, Attr 5 REAL, standard.rs:696/738 return 0x14/0x0E on Attr 99 instead of Subclass 01 (1), 0x4B 2B fixtures, Bytes capped at 32B)",
+      "devicenet_rs_status": "PASS (64B StandardBytes, multi-instance 0x34, Subclass 01, typed GasFullScale, and visitor-based 0x4B 6B records implemented)",
       "firmware_locations": [
-        "APP/ucp_devicenet.c:2002-2030"
+        "APP/devicenet/adapter/dnet_port_objects.c:940-1040",
+        "APP/devicenet/adapter/dnet_port_objects.c:1042-1183"
       ],
-      "firmware_status": "FAIL (0x81 reply opcode, 1B count, 0-based IDs, extra trailing byte)",
+      "firmware_status": "PASS (5 h06 gas slots wired via dnet_obj_visit_gas_calibrations and typed GasFullScale)",
       "severity": "P0",
       "target_milestone": "M3, M4",
-      "action_required": "Expand Bytes to 64B, fix 0x34 multi-instance/attrs/0x4B 6B records in standard.rs & devicenet-emfc (M3); wire 5 h06 gas slots (M4)."
+      "action_required": "Done in software (M3/M4); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-10",
       "area": "h06 Device Type Identity (0x001A -> 0x0027 EMFC)",
       "requirement": "CProfileTest & CSDSObjTest (0x0c6623): Identity Device Type 0x0027, Supervisor Device Type 'EMFC', EMFC assemblies.",
       "devicenet_rs_locations": [
-        "crates/devicenet-emfc/src/lib.rs:805-835"
+        "crates/devicenet-emfc/src/lib.rs:102-131",
+        "crates/devicenet-emfc/src/lib.rs:288-344"
       ],
-      "devicenet_rs_status": "PASS (0x0027 & all EMFC assemblies supported)",
+      "devicenet_rs_status": "PASS (0x0027 & all 10 EMFC assemblies supported)",
       "firmware_locations": [
-        "APP/parameter.c:87",
-        "APP/parameter.c:92"
+        "APP/parameter.c:88",
+        "APP/parameter.c:93",
+        "APP/devicenet/adapter/devicenet_port.c:98",
+        "APP/devicenet/adapter/devicenet_port.c:618-624"
       ],
-      "firmware_status": "FAIL (hardcodes 0x001A and 'MFC')",
+      "firmware_status": "PASS (parameter_device_info updated to 0x0027/'EMFC' and bound via dn_emfc_init)",
       "severity": "P0",
       "target_milestone": "M4",
-      "action_required": "Update h06 parameter_device_info to 0x0027 / 'EMFC' and bind dn_emfc_init in devicenet_port."
+      "action_required": "Done in software (M4); verify on bench with DNetCT.exe."
     },
     {
       "id": "GAP-11",
       "area": "scripts/test-ffi.ps1 Stale Filenames & Header Compatibility",
       "requirement": "Working Windows C ABI & Cortex-M compilation verification script; C99/C11/ArmClang header compatibility.",
       "devicenet_rs_locations": [
-        "scripts/test-ffi.ps1:18-28",
-        "scripts/test-ffi.ps1:64",
-        "crates/devicenet-ffi/include/devicenet.h:8-12"
+        "scripts/test-ffi.ps1:45-68",
+        "scripts/test-ffi.ps1:69-144",
+        "crates/devicenet-ffi/include/devicenet.h:120-132"
       ],
-      "devicenet_rs_status": "FAIL (test-ffi.ps1 references deleted profile_v2.c, profile_v3.c, profile_v1_guard.c; devicenet.h uses C11 _Alignas)",
+      "devicenet_rs_status": "PASS (all 7 cbindgen headers portable across C99/C11/C++17/AC6; scripts/test-ffi.ps1 -CortexM0 passes)",
       "firmware_locations": [
         "MainBoard_DNET/MDK-ARM/BD_H06_MainBoard_DNET.uvprojx"
       ],
-      "firmware_status": "PARTIAL (M2 migrating Keil project to AC6 C11)",
+      "firmware_status": "PASS (Keil MDK AC6 ARMCLANG V6.24 builds with 0 errors, 0 warnings)",
       "severity": "P1",
       "target_milestone": "M2, M3",
-      "action_required": "Update scripts/test-ffi.ps1 to profile_int.c, profile_isolation.c, profile_real.c, session_fragments.c, cortex_m4_firmware.c (M3); align Keil AC6 C11 flags (M2)."
+      "action_required": "Done (M2/M3)."
     },
     {
       "id": "GAP-12",
@@ -1038,12 +1044,14 @@
       "devicenet_rs_locations": [],
       "devicenet_rs_status": "N/A (external testware configs)",
       "firmware_locations": [
+        "APP/devicenet/DeviceNet/h06_emfc.eds",
+        "APP/devicenet/DeviceNet/h06_emfc.stc",
         "MainBoard_DNET/MDK-ARM/BD_H06_MainBoard_DNET.uvprojx"
       ],
-      "firmware_status": "FAIL (legacy GT-2000-D-0X27.stc uses 16B frag buf, 0x001A-era IDs, no recreated h06_emfc.eds/.stc yet)",
+      "firmware_status": "PARTIAL (clean APP/devicenet/DeviceNet/h06_emfc.{eds,stc} created & software-verified; live DNetCT.exe 5-run hardware logs pending bench execution)",
       "severity": "P1",
       "target_milestone": "M5",
-      "action_required": "Create clean MainBoard_DNET/DeviceNet/h06_emfc.eds & h06_emfc.stc and validate in DNetCT.exe across 5-run matrix."
+      "action_required": "Execute DNetCT.exe 5-run hardware matrix on DUT and archive logs."
     }
   ]
 }

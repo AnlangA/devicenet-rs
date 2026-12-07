@@ -53,10 +53,10 @@ CT 日志声明其测试依据为卷 1 Ed. 3.38 与卷 3 Ed. 1.16。遇到与本
 | Group 2 Only 分配、显式访问、Poll、释放 | 卷 3 §3-5、§3-11、§3-14、§3-15 | [主从站报文测试](crates/devicenet-host/tests/group2.rs)，[C 双端示例](crates/devicenet-ffi/examples/group2_session.c) |
 | UCMM 打开与关闭、四种短格式的高位地址、三个消息组内的单帧与分片访问 | 卷 3 §2-7.2、表 2-7.4、§2-7.3、§2-9.3、§3-3、§3-5.1.3 | [UCMM 设备端](crates/devicenet-device/tests/ucmm_connection.rs)，[短格式及高位地址](crates/devicenet-device/tests/ucmm_formats.rs)，[UCMM 主从站](crates/devicenet-host/tests/ucmm.rs) |
 | 两种分片、快照和重复末片处理 | 卷 3 §2-9.2、§2-9.3 及上述 CT ACK 记录 | [Poll 分片](crates/devicenet-device/tests/fragmented_poll.rs)，[EMFC 对象显式分片](crates/devicenet-emfc/tests/explicit_transport.rs)，[C 显式分片](crates/devicenet-ffi/tests/c/explicit_fragments.c) |
-| INT Assembly 6/8 的输入和输出映射 | 卷 1 §6-29、§6-39 的 Assembly 数据格式和映射表 | [MFC 执行器读写](crates/devicenet-mfc/tests/actuator.rs)，[C v2 组合更新](crates/devicenet-ffi/tests/c/profile_v2.c) |
+| INT Assembly 6/8 的输入和输出映射 | 卷 1 §6-29、§6-39 的 Assembly 数据格式和映射表 | [MFC 执行器读写](crates/devicenet-mfc/tests/actuator.rs)，[C INT 过程数据与组合更新](crates/devicenet-ffi/tests/c/profile_int.c) |
 | Bit-Strobe、Multicast Poll、COS、Cyclic，确认和超时 | 卷 3 §3-5、§3-8、§3-10 至 §3-13 | [命令与组播](crates/devicenet-device/tests/predefined_commands.rs)，[COS/Cyclic](crates/devicenet-device/tests/cos_cyclic.rs)，[五模式主从互操作](crates/devicenet-host/tests/io.rs)，[纯 C 入口](crates/devicenet-ffi/tests/c/predefined_io.c) |
 | 主站入网、混合节点调度、掉线恢复和配置工具访问 | 卷 3 §2-3、§3-15，特别是 §3-15.2/.3 | [入网与故障](crates/devicenet-host/tests/scanner_network.rs)，[代理](crates/devicenet-host/tests/proxy.rs)，[混合节点](crates/devicenet-host/tests/scanner_mixed.rs)，[C 多节点回归](crates/devicenet-ffi/tests/c/scanner_mesh.c) |
-| MFC/EMFC 的必选 Assembly、INT/REAL 互斥及标准 S 系列对象 | 卷 1 §5A-35 至 §5A-39、§6-29、§6-39，CIP PCTS §4.33 至 §4.37 | [对象及条件项矩阵](crates/cip-semiconductor-objects/README.md)，[REAL 布局与生命周期](crates/devicenet-emfc/tests/real_profile.rs)，[C v3 过程数据与服务](crates/devicenet-ffi/tests/c/profile_v3.c) |
+| MFC/EMFC 的必选 Assembly、INT/REAL 互斥及标准 S 系列对象 | 卷 1 §5A-35 至 §5A-39、§6-29、§6-39，CIP PCTS §4.33 至 §4.37 | [对象及条件项矩阵](crates/cip-semiconductor-objects/README.md)，[REAL 布局与生命周期](crates/devicenet-emfc/tests/real_profile.rs)，[C REAL 过程数据与服务](crates/devicenet-ffi/tests/c/profile_real.c) |
 | Identity 的七个必选属性、整组读取及响应后复位 | 卷 1 §5A-2.3/.4、卷 3 §5-3 | [产品身份 C 回归](crates/devicenet-ffi/tests/c/product_identity.c)，[动态连接上的复位](crates/devicenet-host/tests/ucmm.rs) |
 
-Windows C ABI 和 Cortex-M0 可复验入口为 [test-ffi.ps1](scripts/test-ffi.ps1)。[Kvaser 驱动级回归](scripts/test-kvaser-virtual.py) 在两个虚拟通道间传输真正的经典 CAN 帧。物理 CAN 总线的电气和时序测试、DUT 上电与断电保持、完整 CT 一致性报告属于实机验收。
+Windows C ABI 和 Cortex-M0 / Cortex-M4F 可复验入口为 [test-ffi.ps1](scripts/test-ffi.ps1)。[Kvaser 驱动级回归](scripts/test-kvaser-virtual.py) 在两个虚拟通道间传输真正的经典 CAN 帧。物理 CAN 总线的电气和时序测试、DUT 上电与断电保持、完整 CT 一致性报告属于实机验收。
