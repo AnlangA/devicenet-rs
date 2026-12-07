@@ -824,7 +824,7 @@
       ],
       "devicenet_rs_status": "PASS (implemented and covered by ct31_4_emfc_catalog_regression)",
       "firmware_locations": [
-        "APP/devicenet/adapter/devicenet_port.c:320-372"
+        "APP/devicenet/adapter/devicenet_port.c:324-376"
       ],
       "firmware_status": "PASS (legacy ucp_devicenet.c replaced by devicenet-ffi adapter routing RX frames through dn_device_on_frame)",
       "severity": "P0",
@@ -842,8 +842,8 @@
       ],
       "devicenet_rs_status": "PASS (Attrs 1..=9, live/latched switch tracking, PGM mode, and MsgID 6 implemented & exposed in devicenet-ffi)",
       "firmware_locations": [
-        "APP/devicenet/adapter/devicenet_port.c:133-197",
-        "APP/devicenet/adapter/devicenet_port.c:374-452",
+        "APP/devicenet/adapter/devicenet_port.c:137-201",
+        "APP/devicenet/adapter/devicenet_port.c:378-456",
         "BSP/drv_address.c:183-203"
       ],
       "firmware_status": "PASS (drv_address_get_dnet_mac_raw preserves raw 0..=99 incl. >63 PGM; devicenet_port.c wires boot & debounced live switches to devicenet-ffi)",
@@ -864,8 +864,8 @@
       ],
       "devicenet_rs_status": "PASS (Assembly sizing/exclusivity, EPR/PIT/WTA guards, and Reset/Apply 0x08 implemented & regression-tested)",
       "firmware_locations": [
-        "APP/devicenet/adapter/devicenet_port.c:45-78",
-        "APP/devicenet/adapter/devicenet_port.c:199-230",
+        "APP/devicenet/adapter/devicenet_port.c:45-82",
+        "APP/devicenet/adapter/devicenet_port.c:203-234",
         "APP/devicenet/adapter/dnet_port_process.c:59-232"
       ],
       "firmware_status": "PASS (delegates 0x04/0x05 handling to devicenet-ffi; Connection Reset/Apply disabled in h06_emfc.stc)",
@@ -884,9 +884,9 @@
       ],
       "devicenet_rs_status": "PASS (independent ports + ReceiveBusy backpressure + 0x2B implemented)",
       "firmware_locations": [
-        "APP/devicenet/adapter/devicenet_port.c:320-372",
-        "APP/devicenet/adapter/devicenet_port.c:479-496",
-        "APP/devicenet/adapter/devicenet_port.c:636-697"
+        "APP/devicenet/adapter/devicenet_port.c:324-376",
+        "APP/devicenet/adapter/devicenet_port.c:483-500",
+        "APP/devicenet/adapter/devicenet_port.c:640-701"
       ],
       "firmware_status": "PASS (devicenet_port.c preserves RX frame on DN_BUSY and drains non-blocking tagged CAN TX)",
       "severity": "P1",
@@ -909,7 +909,7 @@
         "BSP/drv_can.c:332-399",
         "BSP/drv_can.c:534-631",
         "MainBoard_DNET/Core/Src/can.c:41-93",
-        "APP/devicenet/adapter/devicenet_port.c:232-318",
+        "APP/devicenet/adapter/devicenet_port.c:236-322",
         "APP/devicenet/adapter/dnet_port_process.c:604-634"
       ],
       "firmware_status": "PASS (devicenet_port.c wired to drv_can_config_devicenet_filters, tagged TX completions, BOI bus-off recovery, and TX-confirmed Reset)",
@@ -1010,9 +1010,9 @@
       "devicenet_rs_status": "PASS (0x0027 & all 10 EMFC assemblies supported)",
       "firmware_locations": [
         "APP/parameter.c:88",
-        "APP/parameter.c:93",
-        "APP/devicenet/adapter/devicenet_port.c:98",
-        "APP/devicenet/adapter/devicenet_port.c:618-624"
+        "APP/parameter.c:97",
+        "APP/devicenet/adapter/devicenet_port.c:102",
+        "APP/devicenet/adapter/devicenet_port.c:622-628"
       ],
       "firmware_status": "PASS (parameter_device_info updated to 0x0027/'EMFC' and bound via dn_emfc_init)",
       "severity": "P0",
