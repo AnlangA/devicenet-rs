@@ -2,7 +2,7 @@
 
 use devicenet_core::protocol::{attr, can_id, class_id};
 use devicenet_core::{
-    CanFrame, CanId, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
+    CanFrame, CanId, IoFragmentRx, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
 };
 
 /// Whether an I/O command carried active run data or an idle zero-length trigger.
@@ -10,6 +10,18 @@ use devicenet_core::{
 pub(crate) enum IoRunState {
     Idle,
     Run,
+}
+
+/// Outcome of processing one Poll or Multicast Poll command frame.
+pub(crate) enum PollRxOutcome {
+    /// Complete command processed; carries the outgoing response frame.
+    Replied(CanFrame),
+    /// Valid non-final I/O fragment accepted; awaiting subsequent fragments.
+    FragmentProgress,
+    /// Malformed unfragmented command or command received while still producing.
+    Malformed,
+    /// Malformed, out-of-sequence, or overflowing I/O fragment discarded by [`IoReassembly`].
+    FragmentError,
 }
 
 pub(crate) struct PollIo<const IO_CAP: usize> {
@@ -58,18 +70,25 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         mapping: IoMapping,
         application: &mut D,
         response_id: CanId,
-    ) -> Option<CanFrame> {
+    ) -> PollRxOutcome {
         self.event = None;
         let limit = mapping.consumed.map_or(0, |ep| usize::from(ep.size()));
         let data = if limit > can_id::MAX_DLC {
             let Sequence::Receiving(rx) = &mut self.sequence else {
-                return None;
+                return PollRxOutcome::Malformed;
             };
-            rx.receive(frame, self.image.get_mut(..limit)?)?
+            let Some(buf) = self.image.get_mut(..limit) else {
+                return PollRxOutcome::Malformed;
+            };
+            match rx.receive_checked(frame, buf) {
+                IoFragmentRx::Complete(assembled) => assembled,
+                IoFragmentRx::Progress => return PollRxOutcome::FragmentProgress,
+                IoFragmentRx::Error => return PollRxOutcome::FragmentError,
+            }
         } else if frame.data().len() <= limit {
             frame.data()
         } else {
-            return None;
+            return PollRxOutcome::Malformed;
         };
         // Zero-length data is an idle command (Vol. 3 §3-11.2), even when
         // consumed is None. The endpoint holds the previous output; a nonempty
@@ -99,7 +118,9 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
             }
         }
         let produced_len = mapping.produced.map_or(0, |ep| usize::from(ep.size()));
-        let input = self.image.get_mut(..produced_len)?;
+        let Some(input) = self.image.get_mut(..produced_len) else {
+            return PollRxOutcome::Malformed;
+        };
         let sampled = valid
             && match mapping.produced {
                 None => true,
@@ -115,19 +136,28 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
                 }
             };
         let len_u8 = if sampled {
-            u8::try_from(produced_len).ok()?
+            let Ok(len) = u8::try_from(produced_len) else {
+                return PollRxOutcome::Malformed;
+            };
+            len
         } else {
             0
         };
-        if produced_len > can_id::MAX_DLC {
+        let reply = if produced_len > can_id::MAX_DLC {
             self.sequence = Sequence::Producing {
                 cursor: IoFragmenter::new(),
                 len: len_u8,
             };
             self.next_response(response_id)
         } else {
-            let payload = self.image.get(..usize::from(len_u8))?;
+            let Some(payload) = self.image.get(..usize::from(len_u8)) else {
+                return PollRxOutcome::Malformed;
+            };
             CanFrame::new(response_id, payload).ok()
+        };
+        match reply {
+            Some(frame) => PollRxOutcome::Replied(frame),
+            None => PollRxOutcome::Malformed,
         }
     }
 

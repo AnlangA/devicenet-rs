@@ -33,6 +33,18 @@ impl fmt::Display for IoFragmentError {
 
 impl Error for IoFragmentError {}
 
+/// Outcome of feeding one unacknowledged I/O fragment frame into [`IoReassembly`]
+/// (`DeviceNet` Vol. 3 Ed. 1.16 §2-9.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoFragmentRx<'a> {
+    /// Final or single fragment completed reassembly; carries the full I/O image.
+    Complete(&'a [u8]),
+    /// Valid non-final fragment accepted; awaiting subsequent fragments.
+    Progress,
+    /// Frame was empty, malformed, out of sequence, or exceeded buffer capacity; reassembly reset.
+    Error,
+}
+
 /// Unacknowledged I/O fragment reassembly state for one connection (Vol. 3 §2-9.2).
 ///
 /// The caller supplies the same receive buffer (sized to
@@ -64,42 +76,58 @@ impl IoReassembly {
     /// was incomplete (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-9.3). Out-of-sequence
     /// or oversized fragments reset reassembly and return `None`.
     pub fn receive<'a>(&mut self, frame: &CanFrame, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+        match self.receive_checked(frame, buffer) {
+            IoFragmentRx::Complete(data) => Some(data),
+            IoFragmentRx::Progress | IoFragmentRx::Error => None,
+        }
+    }
+
+    /// Feeds one I/O fragment frame into `buffer`, distinguishing valid multi-frame progress
+    /// from malformed, out-of-sequence, or overflowing fragments (`DeviceNet` Vol. 3 §2-9.2).
+    pub fn receive_checked<'a>(
+        &mut self,
+        frame: &CanFrame,
+        buffer: &'a mut [u8],
+    ) -> IoFragmentRx<'a> {
         let Some((&header, payload)) = frame.data().split_first() else {
             self.reset();
-            return None;
+            return IoFragmentRx::Error;
         };
         let kind = header >> fragment::KIND_SHIFT;
         let count = header & fragment::COUNT_MASK;
         if kind == fragment::KIND_FIRST {
             self.reset();
             if count != 0 && count != fragment::IO_SINGLE_HEADER {
-                return None;
+                return IoFragmentRx::Error;
             }
         } else if kind == fragment::KIND_ACK || self.next != Some(count) {
             self.reset();
-            return None;
+            return IoFragmentRx::Error;
         }
         let start = usize::from(self.used);
         let Some(end) = start.checked_add(payload.len()) else {
             self.reset();
-            return None;
+            return IoFragmentRx::Error;
         };
         let Some(destination) = buffer.get_mut(start..end) else {
             self.reset();
-            return None;
+            return IoFragmentRx::Error;
         };
         let Ok(used) = u16::try_from(end) else {
             self.reset();
-            return None;
+            return IoFragmentRx::Error;
         };
         destination.copy_from_slice(payload);
         if kind == fragment::KIND_LAST || header == fragment::IO_SINGLE_HEADER {
             self.reset();
-            return buffer.get(..end);
+            return match buffer.get(..end) {
+                Some(data) => IoFragmentRx::Complete(data),
+                None => IoFragmentRx::Error,
+            };
         }
         self.used = used;
         self.next = Some((count + 1) & fragment::COUNT_MASK);
-        None
+        IoFragmentRx::Progress
     }
 }
 

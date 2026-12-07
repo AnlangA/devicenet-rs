@@ -630,7 +630,9 @@ pub fn encode_gas_calibration_list(
         .checked_add(payload_bytes)
         .ok_or(CipError::ReplyDataTooLarge)?;
     let dst = output.get_mut(..total).ok_or(CipError::ReplyDataTooLarge)?;
-    let (head, entries) = dst.split_at_mut(2);
+    let (head, entries) = dst
+        .split_at_mut_checked(2)
+        .ok_or(CipError::ReplyDataTooLarge)?;
     head.copy_from_slice(&count.to_le_bytes());
     let (chunks, _) = entries.as_chunks_mut::<{ limits::GAS_LIST_ENTRY_BYTES }>();
     for (slot, chunk) in slots.iter().zip(chunks) {

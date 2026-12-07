@@ -89,8 +89,10 @@ pub use dictionary::ClassList;
 pub use dictionary::{
     DeclaredDictionary, DuplicateClass, ExtendedDictionary, RoutedDictionary, StaticDictionary,
 };
-pub use explicit_fragment::{ExplicitFragmentEngine, ExplicitRoute, FragmentRx};
-pub use io_fragment::{IoFragmentError, IoFragmenter, IoReassembly};
+pub use explicit_fragment::{
+    ExplicitFragmentEngine, ExplicitRoute, FragmentRx, FragmentTimerEvent,
+};
+pub use io_fragment::{IoFragmentError, IoFragmentRx, IoFragmenter, IoReassembly};
 pub use message_group::{
     ExplicitGroup, InvalidExplicitGroup, InvalidMessageBodyFormat, MessageBodyFormat,
 };

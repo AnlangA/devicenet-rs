@@ -2,6 +2,7 @@
 
 use crate::builtin_objects::DispatchOrigin;
 use crate::config::{DeviceConfig, DeviceMode, IndicatorStatus, ModuleFaults, SwitchMismatches};
+use crate::diagnostics::DeviceDiagnostics;
 use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
 #[cfg(all(
     any(feature = "group2-only", feature = "ucmm"),
@@ -87,6 +88,7 @@ pub(crate) struct DeviceCore<D, S, const IO_CAP: usize> {
     pub(crate) network: Network,
     pub(crate) reply: Option<CanFrame>,
     pub(crate) now: u64,
+    pub(crate) diagnostics: DeviceDiagnostics,
 }
 
 impl<D, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
@@ -237,6 +239,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
                 network: Network::awaiting_identity(config.mac),
                 reply: None,
                 now: 0,
+                diagnostics: DeviceDiagnostics::ZERO,
             },
             #[cfg(any(feature = "group2-only", feature = "ucmm"))]
             ports: ExplicitPorts::Local,
@@ -346,6 +349,17 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
     #[must_use]
     pub const fn bus_off_counter(&self) -> u8 {
         self.core.bus_off_counter
+    }
+
+    /// Returns a snapshot of the device's lightweight saturating diagnostic counters.
+    #[must_use]
+    pub const fn diagnostics(&self) -> DeviceDiagnostics {
+        self.core.diagnostics
+    }
+
+    /// Resets all diagnostic counters returned by [`Self::diagnostics`] back to zero.
+    pub const fn reset_diagnostics(&mut self) {
+        self.core.diagnostics = DeviceDiagnostics::ZERO;
     }
 
     /// Returns a shared reference to the application object dictionary.
@@ -905,20 +919,32 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// Returns [`ReceiveBusy`] when the device already holds a pending transmit frame
     /// that must be drained before accepting a frame requiring a reply.
     pub fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
-        if self.core.network.receive_duplicate(frame)? == DuplicateFrame::Matched {
-            if self.state() == NetworkState::CommunicationFault {
-                self.clear_connections();
+        self.core.diagnostics.inc_rx_frames();
+        match self.core.network.receive_duplicate(frame) {
+            Ok(DuplicateFrame::Matched) => {
+                if self.state() == NetworkState::CommunicationFault {
+                    self.clear_connections();
+                }
+                self.refresh_tx_head();
+                return Ok(());
             }
-            self.refresh_tx_head();
-            return Ok(());
+            Ok(DuplicateFrame::Ignored) => {}
+            Err(ReceiveBusy) => {
+                self.core.diagnostics.inc_rx_busy_drops();
+                return Err(ReceiveBusy);
+            }
         }
         if self.state() != NetworkState::Online {
+            self.core.diagnostics.inc_silent_drop_inactive_state();
             return Ok(());
         }
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         let result = self.dispatch_online_frame(frame);
         #[cfg(not(any(feature = "group2-only", feature = "ucmm")))]
         let result = Ok(());
+        if result.is_err() {
+            self.core.diagnostics.inc_rx_busy_drops();
+        }
         self.refresh_tx_head();
         result
     }
@@ -934,7 +960,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.reconcile_closed_ports();
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         {
-            self.ports.on_time(self.core.now);
+            self.ports
+                .on_time(self.core.now, &mut self.core.diagnostics);
             self.core.bindings_changed(before);
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             self.synchronize_io();
@@ -966,6 +993,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         };
         let sent = outcome == TxOutcome::Sent;
         if sent && self.source_frame(head).is_some() {
+            self.core.diagnostics.inc_tx_frames();
             self.core.tx_token = self.core.tx_token.next();
         }
         match head {
@@ -1047,6 +1075,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 frame,
                 self.core.now,
                 &mut self.core.dictionary,
+                &mut self.core.diagnostics,
             ) {
                 // Must-fix #1: immediately advance COS/Cyclic producer when ACK unblocks a dirty change.
                 self.synchronize_io();
@@ -1058,6 +1087,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 self.core.now,
                 tx_state,
                 &mut self.core.dictionary,
+                &mut self.core.diagnostics,
             ) {
                 if let Some(reply) = res? {
                     self.core.reply = Some(reply);

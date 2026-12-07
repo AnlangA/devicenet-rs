@@ -17,7 +17,7 @@ use devicenet_core::protocol::{
 #[cfg(feature = "ucmm")]
 use devicenet_core::protocol::{connection, ucmm_status};
 use devicenet_core::{
-    CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, MacId, MessageBodyFormat,
+    CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, FragmentRx, MacId, MessageBodyFormat,
     ObjectDictionary, ObjectPath, ReceiveBusy, Request, TxOutcome,
 };
 
@@ -223,7 +223,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let &[header, svc, ref body @ ..] = frame.data() else {
             return Ok(());
         };
-        if header & fragment::EXPLICIT_FRAG_BIT != 0 || svc & service::REPLY_BIT != 0 {
+        if header & fragment::EXPLICIT_FRAG_BIT != 0 {
+            self.core.diagnostics.inc_explicit_frag_errors();
+            return Ok(());
+        }
+        if svc & service::REPLY_BIT != 0 {
+            self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
         if self.pending_frame().is_some() {
@@ -299,10 +304,15 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         svc: u8,
         args: &[u8],
     ) -> Result<(), ReceiveBusy> {
-        if header & can_id::MAC_MASK != self.core.mac.get()
-            || header & fragment::EXPLICIT_FRAG_BIT != 0
-            || svc & service::REPLY_BIT != 0
-        {
+        if header & can_id::MAC_MASK != self.core.mac.get() {
+            return Ok(());
+        }
+        if header & fragment::EXPLICIT_FRAG_BIT != 0 {
+            self.core.diagnostics.inc_explicit_frag_errors();
+            return Ok(());
+        }
+        if svc & service::REPLY_BIT != 0 {
+            self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
         if self.pending_frame().is_some() {
@@ -397,6 +407,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 && second == 0
                 && args.first().is_some_and(|s| s & service::REPLY_BIT != 0))
         {
+            self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
 
@@ -418,11 +429,15 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         if !is_ack && self.pending_frame().is_some() {
             return Err(ReceiveBusy);
         }
-        let (complete, activity, drop_gt_7f) = {
+        let (complete, activity, drop_gt_7f, frag_error) = {
             let port = self.port_mut(port_kind).ok_or(ReceiveBusy)?;
             let rx = port.engine.receive_fragment(bytes, route)?;
             let complete = rx.completed().is_some();
             let refreshes = rx.refreshes_watchdog();
+            let frag_error = matches!(
+                rx,
+                FragmentRx::OverflowNackQueued | FragmentRx::AckRejected(_) | FragmentRx::Ignored
+            );
             let drop_gt_7f = !is_ack
                 && port
                     .engine
@@ -433,9 +448,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 port.engine.reset();
                 port.pending_dispatch = None;
             }
-            (complete, !drop_gt_7f && refreshes, drop_gt_7f)
+            (complete, !drop_gt_7f && refreshes, drop_gt_7f, frag_error)
         };
+        if frag_error {
+            self.core.diagnostics.inc_explicit_frag_errors();
+        }
         if drop_gt_7f {
+            self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
         if activity {
@@ -462,6 +481,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let (core, port) = self.split_port_mut(port_kind).ok_or(ReceiveBusy)?;
         port.engine.accept_unfragmented()?;
         port.pending_dispatch = None;
+        if let Some(origin) = port_kind.origin() {
+            crate::lifecycle::clear_pending_action_for(&mut core.pending_reply_action, origin);
+        }
         core.touch_explicit_port(port_kind);
         let resp_buf = port.engine.response_buffer();
         let result = core.explicit_service(
@@ -540,6 +562,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             return;
         };
         let (input, resp_buf) = port.engine.buffers();
+        if let Some(origin) = port_kind.origin() {
+            crate::lifecycle::clear_pending_action_for(&mut core.pending_reply_action, origin);
+        }
         let len = match input.split_first() {
             Some((&svc, args)) if svc & service::REPLY_BIT == 0 => {
                 let res = core.explicit_service(

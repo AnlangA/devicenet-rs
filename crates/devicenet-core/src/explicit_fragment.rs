@@ -90,6 +90,18 @@ impl<'a> FragmentRx<'a> {
     }
 }
 
+/// Outcome of advancing [`ExplicitFragmentEngine`]'s acknowledgment retry timer
+/// (`DeviceNet` Vol. 3 Ed. 1.16 §2-9.3).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FragmentTimerEvent {
+    /// No acknowledgment timeout elapsed.
+    None,
+    /// An unacknowledged fragment was queued for its one-time retransmission.
+    Retried,
+    /// Retransmission also timed out without acknowledgment; transfer aborted.
+    Aborted,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Reception {
     route: ExplicitRoute,
@@ -291,18 +303,26 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Advances the fragment acknowledgment retry timer to `now` milliseconds.
     pub fn on_time(&mut self, now: u64) {
+        let _ = self.on_time_checked(now);
+    }
+
+    /// Advances the fragment acknowledgment retry timer to `now` milliseconds and reports
+    /// whether a retransmission was queued or the transfer aborted after exhausting retries.
+    pub fn on_time_checked(&mut self, now: u64) -> FragmentTimerEvent {
         let Some(tx) = self.transmission.as_mut() else {
-            return;
+            return FragmentTimerEvent::None;
         };
         if tx.deadline.is_none_or(|deadline| now < deadline) {
-            return;
+            return FragmentTimerEvent::None;
         }
         if tx.retried {
             self.transmission = None;
+            FragmentTimerEvent::Aborted
         } else {
             tx.deadline = None; // Start the next interval when the retry actually leaves CAN.
             tx.retried = true;
             self.outgoing = Some(tx.frame(&self.output));
+            FragmentTimerEvent::Retried
         }
     }
 

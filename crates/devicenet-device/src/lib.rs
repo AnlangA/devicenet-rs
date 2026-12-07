@@ -117,6 +117,7 @@ mod config;
 ))]
 mod cos_cyclic;
 mod device;
+mod diagnostics;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 mod explicit;
 mod lifecycle;
@@ -153,6 +154,7 @@ pub use devicenet_core::{
     NetworkState, Node, ObjectDictionary, ObjectPath, PendingTx, PredefinedConnection, ReceiveBusy,
     Request, ResetKind, TxCompletion, TxOutcome, TxToken, UcmmBodyFormats,
 };
+pub use diagnostics::DeviceDiagnostics;
 pub use persistence::{NoStorage, NonvolatileStore};
 
 pub(crate) const fn assert_exp_cap<const EXP_CAP: usize>() {

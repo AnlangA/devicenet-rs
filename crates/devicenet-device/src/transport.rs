@@ -4,10 +4,12 @@
 
 use crate::DeviceMode;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use crate::diagnostics::DeviceDiagnostics;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::PredefinedSet;
 use devicenet_core::protocol::AllocationChoice;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute};
+use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute, FragmentTimerEvent};
 #[cfg(feature = "ucmm")]
 use devicenet_core::{UcmmBodyFormats, UcmmResponder};
 
@@ -131,17 +133,22 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
         }
     }
 
-    pub(crate) fn on_time(&mut self, now: u64) {
+    pub(crate) fn on_time(&mut self, now: u64, diag: &mut DeviceDiagnostics) {
+        let mut record = |event: FragmentTimerEvent| match event {
+            FragmentTimerEvent::None => {}
+            FragmentTimerEvent::Retried => diag.inc_explicit_frag_retries(),
+            FragmentTimerEvent::Aborted => diag.inc_explicit_frag_errors(),
+        };
         match self {
             Self::Local => {
                 let _ = now;
             }
             #[cfg(feature = "group2-only")]
-            Self::Group2(port) => port.engine.on_time(now),
+            Self::Group2(port) => record(port.engine.on_time_checked(now)),
             #[cfg(feature = "ucmm")]
             Self::Ucmm { predefined, ucmm } => {
-                predefined.engine.on_time(now);
-                ucmm.engine.on_time(now);
+                record(predefined.engine.on_time_checked(now));
+                record(ucmm.engine.on_time_checked(now));
             }
         }
     }

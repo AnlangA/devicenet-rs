@@ -153,6 +153,12 @@ impl AssemblyEndpoint {
         }
     }
 
+    /// Infallibly creates an endpoint from already validated non-zero `instance` and `size` values.
+    #[must_use]
+    pub const fn from_non_zero(instance: NonZeroU16, size: NonZeroU16) -> Self {
+        Self { instance, size }
+    }
+
     /// Returns the non-zero CIP Assembly instance ID.
     #[must_use]
     pub const fn instance(self) -> u16 {
@@ -636,6 +642,8 @@ pub enum CipError {
     ObjectDoesNotExist = CipGeneralStatus::ObjectDoesNotExist.as_u8(),
     /// Non-volatile attribute storage failed before the service completed (`0x19`).
     StoreOperationFailure = CipGeneralStatus::StoreOperationFailure.as_u8(),
+    /// An embedded service in `Multiple_Service_Packet` returned an error (`0x1E`).
+    EmbeddedServiceError = CipGeneralStatus::EmbeddedServiceError.as_u8(),
     /// Vendor-specific error occurred; see additional status for details (`0x1F`).
     VendorSpecificError = CipGeneralStatus::VendorSpecificError.as_u8(),
     /// Service request parameter did not meet specification requirements (`0x20`).
@@ -689,6 +697,7 @@ impl CipError {
             0x15 => Some(Self::TooMuchData),
             0x16 => Some(Self::ObjectDoesNotExist),
             0x19 => Some(Self::StoreOperationFailure),
+            0x1e => Some(Self::EmbeddedServiceError),
             0x1f => Some(Self::VendorSpecificError),
             0x20 => Some(Self::InvalidParameter),
             0x2c => Some(Self::AttributeNotGettable),
@@ -738,6 +747,7 @@ impl fmt::Display for CipError {
             Self::TooMuchData => "too much data",
             Self::ObjectDoesNotExist => "object does not exist",
             Self::StoreOperationFailure => "store operation failure",
+            Self::EmbeddedServiceError => "embedded service error",
             Self::VendorSpecificError => "vendor specific error",
             Self::InvalidParameter => "invalid parameter",
             Self::AttributeNotGettable => "attribute not gettable",
@@ -1121,6 +1131,11 @@ mod tests {
             0x19,
             CipError::StoreOperationFailure,
             CipGeneralStatus::StoreOperationFailure,
+        ),
+        (
+            0x1e,
+            CipError::EmbeddedServiceError,
+            CipGeneralStatus::EmbeddedServiceError,
         ),
         (
             0x1f,

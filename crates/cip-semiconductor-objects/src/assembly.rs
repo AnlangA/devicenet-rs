@@ -5,7 +5,7 @@
 //! and zero-allocation little-endian encoders and decoders per CIP Vol. 1 Ed. 3.37 §5A-5,
 //! §6-29, and §6-39.
 
-use core::num::NonZeroU8;
+use core::num::NonZeroU16;
 
 use devicenet_core::objects::write_value;
 use devicenet_core::{AssemblyEndpoint, CipError, IoAssemblyPair, IoDirection, IoMapping};
@@ -104,9 +104,53 @@ impl AssemblyLayout {
     /// Returns the validated [`AssemblyEndpoint`] for this layout.
     #[must_use]
     pub const fn endpoint(self) -> AssemblyEndpoint {
-        match AssemblyEndpoint::new(self.instance(), self.byte_len_u16()) {
-            Some(ep) => ep,
-            None => unreachable!(),
+        const fn nz(value: u16) -> NonZeroU16 {
+            match NonZeroU16::new(value) {
+                Some(v) => v,
+                None => panic!("standard assembly instance and byte length must be non-zero"),
+            }
+        }
+        match self {
+            Self::Input2 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::INPUT_2) },
+                const { nz(assembly::LEN_INPUT_2 as u16) },
+            ),
+            Self::Input6 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::INPUT_6) },
+                const { nz(assembly::LEN_INPUT_6 as u16) },
+            ),
+            Self::Input14 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::INPUT_14) },
+                const { nz(assembly::LEN_INPUT_14 as u16) },
+            ),
+            Self::Input18 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::INPUT_18) },
+                const { nz(assembly::LEN_INPUT_18 as u16) },
+            ),
+            Self::Input21 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::INPUT_21) },
+                const { nz(assembly::LEN_INPUT_21 as u16) },
+            ),
+            Self::Input23 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::INPUT_23) },
+                const { nz(assembly::LEN_INPUT_23 as u16) },
+            ),
+            Self::Output7 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::OUTPUT_7) },
+                const { nz(assembly::LEN_OUTPUT_7 as u16) },
+            ),
+            Self::Output8 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::OUTPUT_8) },
+                const { nz(assembly::LEN_OUTPUT_8 as u16) },
+            ),
+            Self::Output19 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::OUTPUT_19) },
+                const { nz(assembly::LEN_OUTPUT_19 as u16) },
+            ),
+            Self::Output20 => AssemblyEndpoint::from_non_zero(
+                const { nz(assembly::OUTPUT_20) },
+                const { nz(assembly::LEN_OUTPUT_20 as u16) },
+            ),
         }
     }
 
@@ -223,9 +267,8 @@ impl AssemblyLayout {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VendorAssemblySpec {
-    instance: u16,
+    endpoint: AssemblyEndpoint,
     direction: IoDirection,
-    byte_len: NonZeroU8,
 }
 
 impl VendorAssemblySpec {
@@ -249,20 +292,19 @@ impl VendorAssemblySpec {
         if instance < Self::MIN_INSTANCE || instance > Self::MAX_INSTANCE {
             return Err(CipError::InvalidAttributeValue);
         }
-        let Some(byte_len) = NonZeroU8::new(byte_len) else {
+        let Some(endpoint) = AssemblyEndpoint::new(instance, byte_len as u16) else {
             return Err(CipError::InvalidAttributeValue);
         };
         Ok(Self {
-            instance,
+            endpoint,
             direction,
-            byte_len,
         })
     }
 
     /// Returns the vendor Assembly (`0x04`) instance ID (`100..=199`).
     #[must_use]
     pub const fn instance(self) -> u16 {
-        self.instance
+        self.endpoint.instance()
     }
 
     /// Returns whether this assembly is device-produced (`Input`) or device-consumed (`Output`).
@@ -274,22 +316,25 @@ impl VendorAssemblySpec {
     /// Returns the fixed non-zero wire image length in bytes (`1..=255`).
     #[must_use]
     pub const fn byte_len(self) -> u8 {
-        self.byte_len.get()
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "try_new constructs endpoint from u8 byte_len, so size is always 1..=255"
+        )]
+        {
+            self.endpoint.size() as u8
+        }
     }
 
     /// Returns the fixed wire image length as `usize`.
     #[must_use]
     pub const fn byte_len_usize(self) -> usize {
-        self.byte_len.get() as usize
+        self.endpoint.size() as usize
     }
 
     /// Returns the validated [`AssemblyEndpoint`] for this vendor assembly.
     #[must_use]
     pub const fn endpoint(self) -> AssemblyEndpoint {
-        match AssemblyEndpoint::new(self.instance, self.byte_len.get() as u16) {
-            Some(ep) => ep,
-            None => unreachable!(),
-        }
+        self.endpoint
     }
 }
 

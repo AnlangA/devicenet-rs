@@ -5,9 +5,24 @@ use crate::poll::IoRunState;
 use devicenet_core::objects::{dispatch_class_object, write_value};
 use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment, service};
 use devicenet_core::{
-    AssemblyEndpoint, CanFrame, CanId, CipError, IoFragmenter, IoMapping, IoReassembly, MacId,
-    ObjectDictionary, ObjectPath, PredefinedConnection, Request, TxOutcome,
+    AssemblyEndpoint, CanFrame, CanId, CipError, IoFragmentRx, IoFragmenter, IoMapping,
+    IoReassembly, MacId, ObjectDictionary, ObjectPath, PredefinedConnection, Request, TxOutcome,
 };
+
+/// Outcome of inspecting an incoming frame against the COS/Cyclic ACK consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AckConsumeOutcome {
+    /// Frame did not match an active acknowledged COS/Cyclic ACK CAN ID.
+    NotAddressed,
+    /// Complete valid ACK accepted and watchdog refreshed.
+    Accepted,
+    /// Valid non-final fragmented ACK piece accepted; awaiting more fragments.
+    FragmentProgress,
+    /// Unfragmented ACK payload exceeded configured ACK output assembly size.
+    Malformed,
+    /// Fragmented ACK rejected by [`IoReassembly`] (bad header/sequence/overflow).
+    FragmentError,
+}
 
 const DEFAULT_COS_SAMPLE_MS: u64 = 1;
 const DEFAULT_ACK_TIMER_MS: u16 = 16;
@@ -376,25 +391,26 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         local: MacId,
         frame: &CanFrame,
         application: &mut impl ObjectDictionary,
-    ) -> bool {
+    ) -> AckConsumeOutcome {
         if self.active.is_none_or(|config| config.ack_suppressed)
             || frame.id() != can_id::Group2Message::CosCyclicAck.can_id(local)
         {
-            return false;
+            return AckConsumeOutcome::NotAddressed;
         }
         let size = self.ack_output.map_or(0, |ep| usize::from(ep.size()));
         let payload = if size > can_id::MAX_DLC {
             let Some(buffer) = self.ack_image.get_mut(..size) else {
-                return false;
+                return AckConsumeOutcome::Malformed;
             };
-            let Some(payload) = self.ack_rx.receive(frame, buffer) else {
-                return false;
-            };
-            payload
+            match self.ack_rx.receive_checked(frame, buffer) {
+                IoFragmentRx::Complete(payload) => payload,
+                IoFragmentRx::Progress => return AckConsumeOutcome::FragmentProgress,
+                IoFragmentRx::Error => return AckConsumeOutcome::FragmentError,
+            }
         } else if frame.data().len() <= size {
             frame.data()
         } else {
-            return false;
+            return AckConsumeOutcome::Malformed;
         };
         // Vol. 1 Ed. 3.37 §§3-4.5.8, 5A-31.6.1: a valid consumption counts as
         // an ACK even if its data is shorter than the application's fixed layout.
@@ -417,7 +433,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         // A CAN driver can deliver the peer's ACK shortly before reporting the final
         // successful TX callback. Preserve that ordering without retracting its mailbox.
         self.ack_seen = self.completion_run().is_some();
-        true
+        AckConsumeOutcome::Accepted
     }
 
     pub(crate) fn next_deadline(&self) -> Option<u64> {
@@ -622,9 +638,18 @@ mod tests {
         producer.update(Some(cfg), local(), 20, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
         producer.tx_result(TxOutcome::Sent, 20);
-        assert!(!producer.consume_ack(local(), &frame(0x44b, &[]), &mut data));
-        assert!(!producer.consume_ack(local(), &frame(0x44a, &[0]), &mut data));
-        assert!(producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
+        assert_eq!(
+            producer.consume_ack(local(), &frame(0x44b, &[]), &mut data),
+            AckConsumeOutcome::NotAddressed
+        );
+        assert_eq!(
+            producer.consume_ack(local(), &frame(0x44a, &[0]), &mut data),
+            AckConsumeOutcome::Malformed
+        );
+        assert_eq!(
+            producer.consume_ack(local(), &frame(0x44a, &[]), &mut data),
+            AckConsumeOutcome::Accepted
+        );
         data.bytes[0] = 7;
         producer.update(Some(cfg), local(), 39, &mut data);
         assert!(producer.pending_tx().is_none());
@@ -670,7 +695,10 @@ mod tests {
         producer.update(Some(cfg), local(), 0, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
         producer.tx_result(TxOutcome::Sent, 0);
-        assert!(producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
+        assert_eq!(
+            producer.consume_ack(local(), &frame(0x44a, &[]), &mut data),
+            AckConsumeOutcome::Accepted
+        );
         // With sample_period_ms == 0, next_deadline is only the EPR heartbeat (100), not 1 ms!
         assert_eq!(producer.next_deadline(), Some(100));
         data.bytes[0] = 5;
@@ -707,7 +735,10 @@ mod tests {
         );
         producer.tx_result(TxOutcome::Sent, 7);
         assert_eq!(producer.next_deadline(), Some(100));
-        assert!(!producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
+        assert_eq!(
+            producer.consume_ack(local(), &frame(0x44a, &[]), &mut data),
+            AckConsumeOutcome::NotAddressed
+        );
         producer.update(Some(cfg), local(), 99, &mut data);
         assert!(producer.pending_tx().is_none());
         assert_eq!(data.reads, 1);
@@ -738,7 +769,10 @@ mod tests {
         assert!(producer.pending_tx().is_none());
         assert_eq!(producer.next_deadline(), Some(100));
         producer.update(Some(cfg), local(), 100, &mut data);
-        assert!(producer.consume_ack(local(), &frame(0x44a, &[]), &mut data));
+        assert_eq!(
+            producer.consume_ack(local(), &frame(0x44a, &[]), &mut data),
+            AckConsumeOutcome::Accepted
+        );
         producer.tx_result(TxOutcome::Sent, 100);
         assert_eq!(producer.next_deadline(), Some(200));
         assert_eq!(data.reads, 2);

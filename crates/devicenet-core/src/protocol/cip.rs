@@ -213,6 +213,7 @@ impl CipGeneralStatus {
             crate::CipError::TooMuchData => Self::TooMuchData,
             crate::CipError::ObjectDoesNotExist => Self::ObjectDoesNotExist,
             crate::CipError::StoreOperationFailure => Self::StoreOperationFailure,
+            crate::CipError::EmbeddedServiceError => Self::EmbeddedServiceError,
             crate::CipError::VendorSpecificError => Self::VendorSpecificError,
             crate::CipError::InvalidParameter => Self::InvalidParameter,
             crate::CipError::AttributeNotGettable => Self::AttributeNotGettable,
@@ -773,6 +774,8 @@ pub mod general_status {
     pub const OBJECT_DOES_NOT_EXIST: u8 = CipGeneralStatus::ObjectDoesNotExist.as_u8();
     /// Non-volatile attribute storage failed (`0x19`).
     pub const STORE_OPERATION_FAILURE: u8 = CipGeneralStatus::StoreOperationFailure.as_u8();
+    /// An embedded service returned an error (`0x1E`).
+    pub const EMBEDDED_SERVICE_ERROR: u8 = CipGeneralStatus::EmbeddedServiceError.as_u8();
     /// Vendor-specific error occurred (`0x1F`).
     pub const VENDOR_SPECIFIC_ERROR: u8 = CipGeneralStatus::VendorSpecificError.as_u8();
     /// Service request parameter was invalid (`0x20`).
