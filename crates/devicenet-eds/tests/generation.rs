@@ -1,4 +1,4 @@
-//! Integration tests for `devicenet-eds` (EDS Vol. 3 Ch. 7 & CT31.4-DN STC generation).
+//! Integration tests for `devicenet-eds` (EDS Vol. 3 Ch. 7 & CT31.5-DN STC generation).
 //!
 //! Works under both `--no-default-features` (streaming via `core::fmt::Write`) and
 //! `--all-features` (`alloc` convenience helpers `generate_eds` / `generate_stc_baseline`).
@@ -121,7 +121,7 @@ fn parse_eds_io_entries(eds: &str) -> Vec<(IoDirection, u8, u16, u16)> {
     out
 }
 
-/// Finds a specific key's pipe-delimited cells inside a named CT31.4 `.stc` block (`"03"`, `"51a"`, etc.).
+/// Finds a specific key's pipe-delimited cells inside a named CT31.5 `.stc` block (`"03"`, `"51a"`, etc.).
 fn stc_block_fields<'a>(stc: &'a str, block_id: &str, key: &str) -> Option<Vec<&'a str>> {
     let header_prefix = format!("[<{block_id}>]");
     let mut in_block = false;
@@ -254,15 +254,19 @@ fn emfc_full_profile_eds_matches_vol3_ch7_and_canonical_sizes() {
 }
 
 #[test]
-fn emfc_full_profile_stc_matches_ct31_4_rules_and_dpo_profile_039() {
-    // CT31.4-DN dpo.dat Profile 039 & docs/ct31_4_emfc_catalog.json.
+fn emfc_full_profile_stc_matches_ct31_5_rules_and_dpo_profile_039() {
+    // CT31.5-DN dpo.dat Profile 039 & docs/ct31_5_emfc_catalog.json.
     let stc = render_stc(&full_emfc_descriptor()).expect("valid EMFC STC");
 
     assert!(
         stc.starts_with(
-            " StcRev Data |1.26|CT31.4-DN|h06_emfc|1796000000| DevData |2|0|0|500|15000|X||DNet|"
+            " StcRev Data |1.26|CT31.5-DN|h06_emfc|1796000000| DevData |2|0|0|500|15000|X||DNet|"
         ),
         "STC header mismatch"
+    );
+    assert!(
+        stc.contains("General    |3.40|DeviceNet Vol 3, Ed 1.16|"),
+        "STC General row must declare CIP Vol. 1 Ed. 3.40"
     );
     assert!(
         stc.contains("[<00>]-------|DP-6000-D||"),
@@ -964,6 +968,26 @@ fn validates_vendor_classes_and_vendor_params() {
         base.with_vendor_params(&bad_path).validate(),
         Err(Error::InvalidVendorParam { name: "path" })
     );
+
+    for (literal, bad_ch) in [("1, 2", ','), ("0;", ';'), ("0$comment", '$')] {
+        let bad_default = [VendorParam {
+            name: "BadDefault",
+            help: "",
+            path: (0x64, 1, 1),
+            cip_data_type: 0xC6,
+            byte_len: 1,
+            access: ParamAccess::ReadOnly,
+            default_decimal: literal,
+        }];
+        assert_eq!(
+            base.with_vendor_params(&bad_default).validate(),
+            Err(Error::ForbiddenCharacter {
+                field: "vendor_param.default_decimal",
+                ch: bad_ch,
+            }),
+            "EDS delimiter {bad_ch:?} in default_decimal must be rejected"
+        );
+    }
 
     // Disabling Multiple_Service_Packet clears [<02>] Message Router IS slot 2.
     let no_msp = base.with_multiple_service_packet(MultipleServiceSupport::Unsupported);

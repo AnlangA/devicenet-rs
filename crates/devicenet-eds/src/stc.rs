@@ -1,7 +1,7 @@
-//! ODVA CT31.4-DN Statement of Conformance (`.stc`) baseline emitter.
+//! ODVA CT31.5-DN Statement of Conformance (`.stc`) baseline emitter.
 //!
-//! Matches `DNetCT.exe` (SHA-256 `5446C9AC3858661613ED9E8C2B19AD74E9596F160ACF942D97274269111BFDFA`),
-//! `dpo.dat` rev. `1.23` Profiles `026` (MFC) and `039` (EMFC), and `docs/ct31_4_emfc_catalog.json`.
+//! Matches `DNetCT.exe` (SHA-256 `292B98AB72CA007395309CE4D00B8CA9F337C9B9FFE4188F53943614E734C8E8`),
+//! `dpo.dat` rev. `1.23` Profiles `026` (MFC) and `039` (EMFC), and `docs/ct31_5_emfc_catalog.json`.
 
 use core::fmt;
 
@@ -17,8 +17,8 @@ macro_rules! mark {
 }
 
 const STC_REV: &str = "1.26";
-const TOOL_REV: &str = "CT31.4-DN";
-const CIP_VOL1_ED: &str = "3.38";
+const TOOL_REV: &str = "CT31.5-DN";
+const CIP_VOL1_ED: &str = "3.40";
 const DNET_VOL3_ED: &str = "DeviceNet Vol 3, Ed 1.16";
 const FRAG_ACK_TIMEOUT_MS: u16 = 1000;
 
@@ -302,7 +302,7 @@ fn write_devicenet_block<W: fmt::Write>(
     writeln!(out, "  CS         |X|")?;
     writeln!(out, "  CSP        | |")?;
     // Attrs 1..=5 always supported; Attrs 6..=9 required when hardware switches can differ
-    // from online address/baud (CT31.4 CDNObjTest 0x0502dd..0x05035e).
+    // from online address/baud (CT31.5 CDNObjTest 0x05042d..0x0504ae).
     writeln!(
         out,
         "  IAG        |X|X|X|X|X|{sw_mark}|{sw_mark}|{sw_mark}|{sw_mark}| | | | |"
@@ -339,7 +339,7 @@ fn write_connection_blocks<W: fmt::Write>(
     };
 
     // [<05a>]: Explicit Messaging Connection (Instance 1, plus Instance 6 under UCMM).
-    // CSP/ISP Reset (0x05) & Apply_Attributes (0x0D) left unchecked per CT31.4 0x046576.
+    // CSP/ISP Reset (0x05) & Apply_Attributes (0x0D) left unchecked per CT31.5 0x046576.
     writeln!(
         out,
         "[<05a>]--------------------------------------------------"
@@ -390,7 +390,7 @@ fn write_connection_blocks<W: fmt::Write>(
 }
 
 fn write_ack_handler_block<W: fmt::Write>(out: &mut W) -> Result<(), Error> {
-    // Class 0x2B (43) Acknowledge Handler (CIP Vol. 1 §5A-31, CT31.4 CAckObjTest 0x009e80).
+    // Class 0x2B (43) Acknowledge Handler (CIP Vol. 1 §5A-31, CT31.5 CAckObjTest 0x009e80).
     writeln!(
         out,
         "[<43>]--------------------------------------------------"
@@ -576,7 +576,7 @@ fn write_controller_block<W: fmt::Write>(
     writeln!(out, "  CAL        | | | | | | | | |")?;
     writeln!(out, "  CS         |X|")?;
     writeln!(out, "  CSP        | |")?;
-    // Vol. 1 §6-39.9.5 Table 6-39.14 / CT31.4 0x3ba3d8:
+    // Vol. 1 §6-39.9.5 Table 6-39.14 / CT31.5 0x3ba6d8:
     // Attr 8 (CV Data Type, index 7) and Attr 9 (Control Variable, index 8) MUST remain blank.
     writeln!(
         out,

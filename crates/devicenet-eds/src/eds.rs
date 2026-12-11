@@ -400,7 +400,9 @@ fn write_vendor_params<W: fmt::Write>(
 ) -> Result<(), Error> {
     for param in desc.vendor_params {
         write_vendor_param(out, *param_id, param)?;
-        *param_id += 1;
+        *param_id = param_id
+            .checked_add(1)
+            .ok_or(Error::InvalidVendorParam { name: "param_id" })?;
     }
     Ok(())
 }

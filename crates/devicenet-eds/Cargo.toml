@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Single-source no_std DeviceNet EDS (Vol. 3 Ch. 7) and CT31.4-DN STC baseline generator"
+description = "Single-source no_std DeviceNet EDS (Vol. 3 Ch. 7) and CT31.5-DN STC baseline generator"
 
 [features]
 default = ["alloc"]

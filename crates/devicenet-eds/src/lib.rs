@@ -1,19 +1,19 @@
-//! Single-source `#![no_std]` `DeviceNet` EDS (Vol. 3 Ch. 7) and CT31.4-DN `.stc` baseline generator.
+//! Single-source `#![no_std]` `DeviceNet` EDS (Vol. 3 Ch. 7) and CT31.5-DN `.stc` baseline generator.
 //!
 //! `devicenet-eds` derives all CIP Identity (`0x01`), `DeviceNet` (`0x03`), Assembly (`0x04`),
 //! Connection (`0x05`), Acknowledge Handler (`0x2B`), and Semiconductor S-series (`0x30..=0x34`)
 //! metadata directly from [`devicenet_core`] and [`cip_semiconductor_objects`] types so that
-//! firmware descriptors, ODVA Electronic Data Sheets (`.eds`), and CT31.4-DN Statement of
+//! firmware descriptors, ODVA Electronic Data Sheets (`.eds`), and CT31.5-DN Statement of
 //! Conformance files (`.stc`) cannot drift apart.
 //!
 //! # References
 //!
-//! - CIP Vol. 1 Ed. 3.37 §5A-2, §5A-5, §5A-35..§5A-39, §6-29 (MFC `0x1A`), §6-39 (EMFC `0x27`),
+//! - CIP Vol. 1 Ed. 3.37 / Ed. 3.40 §5A-2, §5A-5, §5A-35..§5A-39, §6-29 (MFC `0x1A`), §6-39 (EMFC `0x27`),
 //!   and Ch. 7 (`[Params]`, `[Assembly]`, Common Object Class sections).
 //! - `DeviceNet` Vol. 3 Ed. 1.16 §3-5..§3-15, §5-4, and Ch. 7 (`[File]`, `[Device]`,
 //!   `[Device Classification]`, `[IO_Info]`, `[DeviceNet Class]`).
-//! - ODVA CT31.4-DN (`DNetCT.exe` SHA-256 `5446C9AC3858661613ED9E8C2B19AD74E9596F160ACF942D97274269111BFDFA`,
-//!   `dpo.dat` rev. `1.23`, `DeviceNet_PCTS.pdf` PUB00167, `CIP_PCTS.pdf` PUB00166R27).
+//! - ODVA CT31.5-DN (`DNetCT.exe` SHA-256 `292B98AB72CA007395309CE4D00B8CA9F337C9B9FFE4188F53943614E734C8E8`,
+//!   `dpo.dat` rev. `1.23`, `DeviceNet_PCTS.pdf` PUB00167 Rev. CT-31.5, `CIP_PCTS.pdf` PUB00166R28).
 //!
 //! # `no_std` and `alloc`
 //!
@@ -136,8 +136,8 @@ pub enum Error {
         /// Maximum permitted byte length.
         max: usize,
     },
-    /// A text field contained a character rejected by CT31.4 `.stc` or ODVA `.eds` syntax
-    /// (such as `'|'`, `'"'`, or non-printable ASCII control characters).
+    /// A text field contained a character rejected by CT31.5 `.stc` or ODVA `.eds` syntax
+    /// (such as `'|'`, `'"'`, EDS delimiters in decimal literals, or non-printable ASCII control characters).
     ForbiddenCharacter {
         /// Name of the invalid field.
         field: &'static str,
@@ -432,7 +432,7 @@ impl fmt::Binary for SupportedBaudRates {
 
 /// How a `DeviceNet` MAC ID or baud rate can be configured (`DeviceNet` Vol. 3 §5-4.2).
 ///
-/// Drives both CT31.4 `.stc` `MAC Set` / `CRate Set` / `[<03>]` Attributes `6..=9` and EDS
+/// Drives both CT31.5 `.stc` `MAC Set` / `CRate Set` / `[<03>]` Attributes `6..=9` and EDS
 /// `[DeviceNet Class]` / `[Params]` read-only vs. read-write descriptors.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SettingMechanism {
@@ -441,7 +441,7 @@ pub enum SettingMechanism {
     /// Fixed by physical rotary/DIP switches only (not writable over the network).
     HardwareSwitchOnly,
     /// Physical hardware switches with a software/PGM position (switches can differ from online
-    /// values, requiring `0x03` Attributes `6..=9` per CT31.4 `CDNObjTest` `0x0502dd..0x05035e`).
+    /// values, requiring `0x03` Attributes `6..=9` per CT31.5 `CDNObjTest` `0x05042d..0x0504ae`).
     #[default]
     HardwareSwitchAndSoftware,
 }
@@ -463,7 +463,7 @@ impl SettingMechanism {
     }
 }
 
-/// `DeviceNet` messaging personality declared in the CT31.4 `.stc` `Net Behavi` block.
+/// `DeviceNet` messaging personality declared in the CT31.5 `.stc` `Net Behavi` block.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum TransportMode {
     /// Group 2 Only Server using the Predefined Master/Slave Connection Set (Vol. 3 §3-5).
@@ -596,7 +596,7 @@ pub struct AssemblyDescriptor {
     pub standard: Option<AssemblyLayout>,
 }
 
-/// Single-source device profile metadata used to emit both `.eds` and CT31.4 `.stc` baselines.
+/// Single-source device profile metadata used to emit both `.eds` and CT31.5 `.stc` baselines.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceDescriptor<'a> {
     profile: ProfileKind,
@@ -860,7 +860,7 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Sets the CT31.4 `.stc` reset recovery delay in milliseconds (default `15_000`).
+    /// Sets the CT31.5 `.stc` reset recovery delay in milliseconds (default `15_000`).
     #[must_use]
     pub const fn with_reset_wait_ms(mut self, reset_wait_ms: u32) -> Self {
         self.reset_wait_ms = reset_wait_ms;
@@ -936,7 +936,7 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     /// Returns `true` when hardware switches can differ from online MAC/baud values, requiring
-    /// `DeviceNet` (`0x03`) Attributes `6..=9` (CT31.4 `CDNObjTest` `0x0502dd..0x05035e`).
+    /// `DeviceNet` (`0x03`) Attributes `6..=9` (CT31.5 `CDNObjTest` `0x05042d..0x0504ae`).
     #[must_use]
     pub const fn exposes_switch_attributes(&self) -> bool {
         self.mac_setting.has_hardware_switch() || self.baud_setting.has_hardware_switch()
@@ -991,7 +991,7 @@ impl<'a> DeviceDescriptor<'a> {
         }
     }
 
-    /// Validates all cross-field CIP, `DeviceNet`, EDS, and CT31.4 `.stc` invariants.
+    /// Validates all cross-field CIP, `DeviceNet`, EDS, and CT31.5 `.stc` invariants.
     ///
     /// # Errors
     ///
@@ -1148,6 +1148,14 @@ impl<'a> DeviceDescriptor<'a> {
             validate_text("vendor_param.name", param.name, Some(MAX_PARAM_NAME_LEN))?;
             validate_printable_chars("vendor_param.help", param.help)?;
             validate_text("vendor_param.default_decimal", param.default_decimal, None)?;
+            for ch in param.default_decimal.chars() {
+                if matches!(ch, ',' | ';' | '$') {
+                    return Err(Error::ForbiddenCharacter {
+                        field: "vendor_param.default_decimal",
+                        ch,
+                    });
+                }
+            }
             if param.byte_len == 0 {
                 return Err(Error::InvalidVendorParam { name: "byte_len" });
             }
@@ -1220,7 +1228,7 @@ pub fn write_eds<W: fmt::Write>(desc: &DeviceDescriptor<'_>, out: &mut W) -> Res
     eds::write_eds_body(desc, out)
 }
 
-/// Writes a CT31.4-DN Statement of Conformance baseline (`.stc`) to `out`.
+/// Writes a CT31.5-DN Statement of Conformance baseline (`.stc`) to `out`.
 ///
 /// Validates `desc` before emitting any bytes.
 ///
@@ -1247,7 +1255,7 @@ pub fn generate_eds(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
     Ok(out)
 }
 
-/// Generates a CT31.4-DN Statement of Conformance baseline (`.stc`) as a [`String`].
+/// Generates a CT31.5-DN Statement of Conformance baseline (`.stc`) as a [`String`].
 ///
 /// # Errors
 ///
@@ -1311,7 +1319,7 @@ fn validate_text(field: &'static str, text: &str, max_len: Option<usize>) -> Res
 
 fn validate_printable_chars(field: &'static str, text: &str) -> Result<(), Error> {
     for ch in text.chars() {
-        // CT31.4 CStcData (0x0e44e0..0x0e4517) forbids '|' in STC text fields;
+        // CT31.5 CStcData (0x0e4650..0x0e4687) forbids '|' in STC text fields;
         // '"' and non-printable ASCII break EDS quoted string syntax.
         if ch == '|' || ch == '"' || !ch.is_ascii() || (ch as u8) < 0x20 || (ch as u8) > 0x7E {
             return Err(Error::ForbiddenCharacter { field, ch });
