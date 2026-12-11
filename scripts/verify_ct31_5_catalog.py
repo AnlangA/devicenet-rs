@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Reproducible verifier for CT31.4-DN EMFC catalog (docs/ct31_4_emfc_catalog.json).
+"""Reproducible verifier for CT31.5-DN EMFC catalog (docs/ct31_5_emfc_catalog.json).
 
 Validates:
 1. DNetCT.exe SHA-256, ImageBase (0x400000), and PE sections.
 2. Catalog JSON schema completeness across all 18 required classes.
 3. Every vtable RVA/VA, slot pointer, disassembled instruction mnemonic, and .rdata string
-   cited in ct31_4_emfc_catalog.json directly against DNetCT.exe via pefile + capstone.
+   cited in ct31_5_emfc_catalog.json directly against DNetCT.exe via pefile + capstone.
 4. dpo.dat Profile 039 rule and CLI .cfg keys.
 5. Structured test cases, Gap Matrix schema completeness, and every file:line citation
    across devicenet-rs and bd_h06_firmware.
-6. Every .text 0xA..0xB RVA range in ct31_4_emfc_catalog.json decodes cleanly at start
+6. Every .text 0xA..0xB RVA range in ct31_5_emfc_catalog.json decodes cleanly at start
    and end instruction boundaries.
 """
 
@@ -28,9 +28,9 @@ from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEVICENET_RS_ROOT = SCRIPT_DIR.parent
 BD_H06_ROOT = Path(r"e:\workspace\bd_h06_firmware")
-DNETCT_EXE = Path(r"C:\ODVA\CT31.4_DeviceNetConform\DNetCT.exe")
-DPO_DAT = Path(r"C:\ODVA\CT31.4_DeviceNetConform\dpo.dat")
-CATALOG_JSON = DEVICENET_RS_ROOT / "docs" / "ct31_4_emfc_catalog.json"
+DNETCT_EXE = Path(r"C:\ODVA\CT31.5_DeviceNetConform\DNetCT.exe")
+DPO_DAT = Path(r"C:\ODVA\CT31.5_DeviceNetConform\dpo.dat")
+CATALOG_JSON = DEVICENET_RS_ROOT / "docs" / "ct31_5_emfc_catalog.json"
 
 REQUIRED_CLASSES = {
     "CDupMacTest",
@@ -233,11 +233,20 @@ def main() -> int:
         0x01f033,
         0x01f065,
         0x01f146,
-        0x0e43e0,
-        0x0e4453,
-        0x0e715d,
-        0x0e7192,
-        0x0c3c50,
+        0x0e4550,
+        0x0e45c3,
+        0x0e72cd,
+        0x0e7302,
+        0x0c3dc0,
+        0x09a067,
+        0x0ffab0,
+        0x100a43,
+        0x100aa4,
+        0x04bdfd,
+        0x04c236,
+        0x04e7fa,
+        0x062626,
+        0x063917,
     }
     missing_remediated = required_remediated_landmarks - seen_landmark_rvas
     if missing_remediated:

@@ -1,6 +1,6 @@
-//! Automated 30-case CT31.4-DN EMFC conformance catalog regression suite.
+//! Automated 30-case CT31.5-DN EMFC conformance catalog regression suite.
 //!
-//! Covers every test case in `docs/ct31_4_emfc_catalog.json` (`DUPMAC-01..05`,
+//! Covers every test case in `docs/ct31_5_emfc_catalog.json` (`DUPMAC-01..05`,
 //! `XPRT-01..04`, `G2SRVR-01`, `UCMM-01`, `PROF-01`, `ID-01..02`, `MR-01`,
 //! `DN-01..03`, `ASM-01`, `CXN-01`, `ACK-01`, `SDS-01..02`, `SAS-01..02`,
 //! `SAA-01`, `SSC-01`, `SGC-01`, `STC-01`, `CFG-01`) with a zero-dependency
@@ -13,14 +13,18 @@ use cip_semiconductor_objects::{
     SupervisorState, ValveOverride,
 };
 use devicenet_core::{
-    BaudRate, CipError, IoReassembly, ObjectPath, Request, ResetKind, TxCompletion, TxOutcome,
+    BaudRate, CipError, IoReassembly, Node, ObjectPath, Request, ResetKind, TxCompletion, TxOutcome,
 };
 use devicenet_device::{
     DeviceConfig, DeviceMode, NetworkState, PredefinedConnection, SwitchConfig,
 };
 use devicenet_emfc::DEFAULT_POLL_MAPPING;
-use devicenet_host::io::{AckPolicy, IoChannelConfig, IoMode, IoScanner, TriggerDirection};
-use devicenet_host::{Group2Admission, Group2Client, Group2Outcome, Group2State, PollSizes};
+use devicenet_emfc::EmfcDevice;
+use devicenet_host::io::{AckPolicy, IoChannelConfig, IoKind, IoMode, IoScanner, TriggerDirection};
+use devicenet_host::{
+    Group2Admission, Group2Client, Group2Outcome, Group2Proxy, Group2State, MessageBodyFormat,
+    PollSizes,
+};
 
 use crate::harness::{
     ALT_MASTER_MAC, CatalogBus, CatalogNvStore, DUT_MAC, MASTER_MAC, PRODUCT_CODE, PRODUCT_NAME,
@@ -29,7 +33,7 @@ use crate::harness::{
     ucmm_req_id,
 };
 
-const CATALOG_JSON: &str = include_str!("../../../docs/ct31_4_emfc_catalog.json");
+const CATALOG_JSON: &str = include_str!("../../../docs/ct31_5_emfc_catalog.json");
 
 const COVERED_CASE_IDS: [&str; 30] = [
     "DUPMAC-01",
@@ -1441,6 +1445,21 @@ fn catalog_completeness_and_schema_invariants() {
     let root = json_catalog::parse(CATALOG_JSON);
     assert_eq!(root.get("schema_version").as_str(), "1.0");
     assert_eq!(root.get("binary").get("image_base").as_str(), "0x00400000");
+    assert_eq!(
+        root.get("binary").get("sha256").as_str(),
+        "292B98AB72CA007395309CE4D00B8CA9F337C9B9FFE4188F53943614E734C8E8"
+    );
+    assert!(
+        root.get("specs").get("ct_vol1").as_str().contains("3.40"),
+        "CT31.5 catalog must record CIP Vol 1 Ed. 3.40"
+    );
+    assert!(
+        root.get("specs")
+            .get("devicenet_pcts")
+            .as_str()
+            .contains("CT-31.5"),
+        "CT31.5 catalog must record DeviceNet_PCTS Rev CT-31.5"
+    );
 
     let classes = root.get("classes").as_arr();
     assert_eq!(classes.len(), 18, "catalog must document all 18 classes");
@@ -1488,7 +1507,7 @@ fn catalog_completeness_and_schema_invariants() {
     );
     assert_eq!(
         unique_json_ids, covered_ids,
-        "COVERED_CASE_IDS must be a 1:1 bijection with docs/ct31_4_emfc_catalog.json test_cases"
+        "COVERED_CASE_IDS must be a 1:1 bijection with docs/ct31_5_emfc_catalog.json test_cases"
     );
 
     // Hardened JSON parser edge cases: UTF-16 surrogate pairs, unpaired surrogates, strict numbers.
@@ -1512,7 +1531,7 @@ fn catalog_completeness_and_schema_invariants() {
 }
 
 #[test]
-fn ct31_4_dupmac_01_startup_2x_1000ms_and_online_transition() {
+fn ct31_5_dupmac_01_startup_2x_1000ms_and_online_transition() {
     let mut bus = CatalogBus::new(DUT_MAC);
     assert_eq!(bus.dut.state(), NetworkState::Checking);
 
@@ -1560,7 +1579,7 @@ fn ct31_4_dupmac_01_startup_2x_1000ms_and_online_transition() {
 }
 
 #[test]
-fn ct31_4_dupmac_02_silence_in_waiting_and_11s_fault_window() {
+fn ct31_5_dupmac_02_silence_in_waiting_and_11s_fault_window() {
     let mut bus = CatalogBus::new(DUT_MAC);
     let _ = bus.pop_tx().expect("1st DupMAC Req");
 
@@ -1609,7 +1628,7 @@ fn ct31_4_dupmac_02_silence_in_waiting_and_11s_fault_window() {
 }
 
 #[test]
-fn ct31_4_dupmac_03_online_and_connected_defense_vs_other_mac_silence() {
+fn ct31_5_dupmac_03_online_and_connected_defense_vs_other_mac_silence() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
 
@@ -1662,7 +1681,7 @@ fn ct31_4_dupmac_03_online_and_connected_defense_vs_other_mac_silence() {
 }
 
 #[test]
-fn ct31_4_dupmac_04_network_power_cycle_reentry_and_collision() {
+fn ct31_5_dupmac_04_network_power_cycle_reentry_and_collision() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -1698,7 +1717,7 @@ fn ct31_4_dupmac_04_network_power_cycle_reentry_and_collision() {
 }
 
 #[test]
-fn ct31_4_dupmac_05_tx_retry_on_no_ack_boi_recovery_and_ocs_silence() {
+fn ct31_5_dupmac_05_tx_retry_on_no_ack_boi_recovery_and_ocs_silence() {
     let mut bus = CatalogBus::new(DUT_MAC);
     let pending1 = bus.dut.pending_tx().expect("DupMAC token");
     let (tok1, frame1) = (pending1.token, *pending1.frame);
@@ -1749,7 +1768,7 @@ fn ct31_4_dupmac_05_tx_retry_on_no_ack_boi_recovery_and_ocs_silence() {
 }
 
 #[test]
-fn ct31_4_xprt_01_service_gt_7f_silent_drop_vs_le_7f_0x08() {
+fn ct31_5_xprt_01_service_gt_7f_silent_drop_vs_le_7f_0x08() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
 
@@ -1810,10 +1829,57 @@ fn ct31_4_xprt_01_service_gt_7f_silent_drop_vs_le_7f_0x08() {
     assert_eq!(f1.len(), 2);
     assert_eq!(f1[0].data(), &[0x80 | MASTER_MAC, 0xc1, 0x00]);
     assert_eq!(f1[1].data(), &[MASTER_MAC, 0x90]);
+
+    // CT31.5 (waiver removed, RVA 0x09a067 / VA 0x007af390): host-side Group2Proxy must also
+    // silently drop unfragmented and fragmented (3B+ frag 0 and 2B frag 0 + frag 1) >0x7F requests.
+    let mut proxy =
+        Group2Proxy::<2, 16>::new(mac(MASTER_MAC), mac(DUT_MAC), MessageBodyFormat::EightEight)
+            .expect("proxy");
+    proxy
+        .on_frame(&can_frame(
+            ucmm_req_id(ALT_MASTER_MAC),
+            &[DUT_MAC, 0x4b, 2, 0x30],
+        ))
+        .expect("open proxy tool");
+    let open_rsp = proxy.pending_tx().expect("open rsp");
+    let open_tok = open_rsp.token;
+    assert_eq!(open_rsp.frame.data(), &[ALT_MASTER_MAC, 0xcb, 0, 4, 1, 0]);
+    assert_eq!(
+        proxy.complete_tx(open_tok, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    // Unfragmented >0x7F -> silent drop (Group 3 MsgID 0 = 0x600 | ALT_MASTER_MAC)
+    let tool_req_id = 0x600 | u16::from(ALT_MASTER_MAC);
+    proxy
+        .on_frame(&can_frame(tool_req_id, &[DUT_MAC, 0x80, 1, 1]))
+        .expect("proxy unfrag >0x7F");
+    assert!(proxy.pending_tx().is_none());
+    // 3B+ frag 0 >0x7F -> silent drop (no ACK or 0x94)
+    proxy
+        .on_frame(&can_frame(tool_req_id, &[0x80 | DUT_MAC, 0x00, 0x99, 1, 1]))
+        .expect("proxy frag0 >=3B >0x7F");
+    assert!(proxy.pending_tx().is_none());
+    // 2B frag 0 + frag 1 >0x7F -> silent drop on completion
+    proxy
+        .on_frame(&can_frame(tool_req_id, &[0x80 | DUT_MAC, 0x00]))
+        .expect("proxy 2B frag0");
+    let ack = proxy.pending_tx().expect("2B frag0 ack");
+    let ack_tok = ack.token;
+    assert_eq!(
+        proxy.complete_tx(ack_tok, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    proxy
+        .on_frame(&can_frame(tool_req_id, &[0x80 | DUT_MAC, 0x81, 0xff, 1, 1]))
+        .expect("proxy frag1 >0x7F");
+    assert!(
+        proxy.pending_tx().is_none(),
+        "proxy must drop fragmented >0x7F silently"
+    );
 }
 
 #[test]
-fn ct31_4_xprt_02_fragmented_explicit_prod_bad_ack_retransmit_gt2000d() {
+fn ct31_5_xprt_02_fragmented_explicit_prod_bad_ack_retransmit_gt2000d() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     bus.allocate_group2(MASTER_MAC, 0x01);
@@ -1867,7 +1933,7 @@ fn ct31_4_xprt_02_fragmented_explicit_prod_bad_ack_retransmit_gt2000d() {
 }
 
 #[test]
-fn ct31_4_xprt_03_fragmented_explicit_consumption_errors_and_overflow() {
+fn ct31_5_xprt_03_fragmented_explicit_consumption_errors_and_overflow() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     bus.allocate_group2(MASTER_MAC, 0x01);
@@ -2083,10 +2149,77 @@ fn verify_xprt_03_overflow(bus: &mut CatalogBus) {
         &[0x80 | MASTER_MAC, 0xca, 0x01],
         "11th fragment must return Too_Much_Data ACK status 0x01"
     );
+
+    verify_xprt_03_cap7_non_frag();
+}
+
+fn verify_xprt_03_cap7_non_frag() {
+    // CT31.5 CXprtLyrTest (RVA 0x0ffab0 / 0x100a43, DeviceNet_PCTS §2.0.2 Step 15):
+    // non-fragmented device (EXP_CAP == 7 < 8) must reject fragment 0 immediately with Too_Much_Data (0x01).
+    let caps7 = DeviceCapabilities::emfc();
+    let plant7 = harness::CatalogEmfcPlant::new(caps7);
+    let cfg7 =
+        DeviceConfig::new(mac(DUT_MAC), default_emfc_identity()).with_mode(DeviceMode::Group2Only);
+    let mut dut7: EmfcDevice<harness::CatalogEmfcPlant, CatalogNvStore, 7, 16> =
+        devicenet_emfc::new_device(cfg7, plant7, caps7);
+    let mut t7 = 0u64;
+    let drain7 = |dev: &mut EmfcDevice<harness::CatalogEmfcPlant, CatalogNvStore, 7, 16>| {
+        let mut frames = Vec::new();
+        while let Some(p) = dev.pending_tx() {
+            let (tok, fr) = (p.token, *p.frame);
+            assert_eq!(
+                dev.complete_tx(tok, TxOutcome::Sent),
+                TxCompletion::Applied,
+                "cap7 TX token must apply"
+            );
+            frames.push(fr);
+        }
+        frames
+    };
+    let _ = drain7(&mut dut7);
+    t7 += 1_000;
+    dut7.on_time(t7);
+    let _ = drain7(&mut dut7);
+    t7 += 1_000;
+    dut7.on_time(t7);
+    let _ = drain7(&mut dut7);
+    assert_eq!(
+        dut7.state(),
+        NetworkState::Online,
+        "EXP_CAP=7 EMFC must come Online after DupMAC"
+    );
+    dut7.on_frame(&can_frame(
+        g2_id(DUT_MAC, 6),
+        &[MASTER_MAC, 0x4b, 3, 1, 0x01, MASTER_MAC],
+    ))
+    .expect("alloc cap7");
+    let _ = drain7(&mut dut7);
+    dut7.on_frame(&can_frame(
+        g2_id(DUT_MAC, 4),
+        &[0x80 | MASTER_MAC, 0x00, 0x0e, 0x01, 0x01, 0x01],
+    ))
+    .expect("frag0 cap7");
+    let nack7 = drain7(&mut dut7);
+    let [nack7_frame] = nack7.as_slice() else {
+        panic!(
+            "expected single Too_Much_Data ACK on frag 0 for EXP_CAP=7, got {}",
+            nack7.len()
+        );
+    };
+    assert_eq!(
+        nack7_frame.id().raw(),
+        g2_id(DUT_MAC, 3),
+        "Too_Much_Data ACK must arrive on Group 2 MsgID 3"
+    );
+    assert_eq!(
+        nack7_frame.data(),
+        &[0x80 | MASTER_MAC, 0xc0, 0x01],
+        "EXP_CAP=7 must return Too_Much_Data (0x01) on fragment 0"
+    );
 }
 
 #[test]
-fn ct31_4_xprt_04_fragmented_io_prod_cons_snapshot_idle_and_overflow() {
+fn ct31_5_xprt_04_fragmented_io_prod_cons_snapshot_idle_and_overflow() {
     // Poll (18, 20): 14B REAL input, 5B REAL output
     let mut bus = CatalogBus::new(DUT_MAC);
     {
@@ -2224,7 +2357,7 @@ fn verify_xprt_04_asm_23_19_and_gt8_idle() {
 }
 
 #[test]
-fn ct31_4_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
+fn ct31_5_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
 
@@ -2317,7 +2450,7 @@ fn ct31_4_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
 }
 
 #[test]
-fn ct31_4_ucmm_01_group3_probe_silence_and_group2_fallback() {
+fn ct31_5_ucmm_01_group3_probe_silence_and_group2_fallback() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
 
@@ -2357,7 +2490,7 @@ fn ct31_4_ucmm_01_group3_probe_silence_and_group2_fallback() {
 }
 
 #[test]
-fn ct31_4_prof_01_emfc_0x27_class_scan_and_prohibited_classes() {
+fn ct31_5_prof_01_emfc_0x27_class_scan_and_prohibited_classes() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -2399,7 +2532,7 @@ fn ct31_4_prof_01_emfc_0x27_class_scan_and_prohibited_classes() {
 }
 
 #[test]
-fn ct31_4_id_01_attrs_1_to_7_gaa_and_error_precedence() {
+fn ct31_5_id_01_attrs_1_to_7_gaa_and_error_precedence() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -2467,7 +2600,7 @@ fn ct31_4_id_01_attrs_1_to_7_gaa_and_error_precedence() {
 }
 
 #[test]
-fn ct31_4_id_02_reset_0_1_2_tx_confirm_and_immediate_em_stop() {
+fn ct31_5_id_02_reset_0_1_2_tx_confirm_and_immediate_em_stop() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -2560,7 +2693,7 @@ fn ct31_4_id_02_reset_0_1_2_tx_confirm_and_immediate_em_stop() {
 }
 
 #[test]
-fn ct31_4_mr_01_object_list_capacity_and_exact_length() {
+fn ct31_5_mr_01_object_list_capacity_and_exact_length() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -2612,7 +2745,7 @@ fn ct31_4_mr_01_object_list_capacity_and_exact_length() {
 }
 
 #[test]
-fn ct31_4_dn_01_invalid_attrs_and_msgid6_port_sweep() {
+fn ct31_5_dn_01_invalid_attrs_and_msgid6_port_sweep() {
     // Hardware switch mode: MAC/Baud SET -> 0x0E; BOI=2 -> 0x09
     let mut hw_bus = CatalogBus::new(DUT_MAC);
     hw_bus.bring_online();
@@ -2685,7 +2818,7 @@ fn ct31_4_dn_01_invalid_attrs_and_msgid6_port_sweep() {
 }
 
 #[test]
-fn ct31_4_dn_02_alloc_release_errors_and_10s_em_timeout() {
+fn ct31_5_dn_02_alloc_release_errors_and_10s_em_timeout() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
 
@@ -2757,10 +2890,110 @@ fn ct31_4_dn_02_alloc_release_errors_and_10s_em_timeout() {
             .data(),
         &[MASTER_MAC, 0x94, 0x02, 0x04]
     );
+
+    verify_dn_02_ct31_5_ucmm_and_io_len();
+}
+
+fn verify_dn_02_ct31_5_ucmm_and_io_len() {
+    // CT31.5 CDNObjTest 0x04c236 & CG2SrvrTest 0x062626: UCMM-capable device supporting
+    // Predefined Master/Slave must accept 0x4B Predefined Explicit (choice=0x01) over UCMM
+    // and serve MsgID 4 -> MsgID 3.
+    let ucmm_cfg =
+        DeviceConfig::new(mac(DUT_MAC), default_emfc_identity()).with_mode(DeviceMode::Ucmm);
+    let mut ucmm_bus = CatalogBus::with_config(
+        ucmm_cfg,
+        DeviceCapabilities::emfc().with_real(),
+        CatalogNvStore::new(),
+    );
+    ucmm_bus.bring_online();
+    let ucmm_open =
+        ucmm_bus.send_raw_and_collect(ucmm_req_id(MASTER_MAC), &[DUT_MAC, 0x4b, 0, 0x30]);
+    let [open_frame] = ucmm_open.as_slice() else {
+        panic!("UCMM open must produce 1 reply, got {}", ucmm_open.len());
+    };
+    assert_eq!(
+        open_frame.data(),
+        &[MASTER_MAC, 0xcb, 0, 0, 6, 0],
+        "UCMM open reply must allocate Instance 6"
+    );
+    let ucmm_alloc = ucmm_bus.send_raw_and_collect(
+        0x600 | u16::from(MASTER_MAC),
+        &[DUT_MAC, 0x4b, 3, 1, 0x01, MASTER_MAC],
+    );
+    let [alloc_frame] = ucmm_alloc.as_slice() else {
+        panic!(
+            "UCMM 0x4B allocate must produce 1 reply, got {}",
+            ucmm_alloc.len()
+        );
+    };
+    assert_eq!(
+        alloc_frame.data(),
+        &[MASTER_MAC, 0xcb, 0x00],
+        "UCMM 0x4B allocate choice 0x01 must succeed"
+    );
+    let ucmm_gas =
+        ucmm_bus.send_raw_and_collect(g2_id(DUT_MAC, 4), &[MASTER_MAC, 0x0e, 0x01, 0x01, 0x01]);
+    let [gas_frame] = ucmm_gas.as_slice() else {
+        panic!(
+            "Predefined MsgID 4 GAS must produce 1 reply, got {}",
+            ucmm_gas.len()
+        );
+    };
+    assert_eq!(
+        gas_frame.data(),
+        &[
+            MASTER_MAC,
+            0x8e,
+            VENDOR_ID.to_le_bytes()[0],
+            VENDOR_ID.to_le_bytes()[1]
+        ],
+        "Predefined MsgID 4 GAS must return Identity Vendor ID"
+    );
+
+    // CT31.5 CDNObjTest 0x04e7fa: produced I/O length <= Produced_connection_size accepted, > rejected.
+    let mut io_scanner = IoScanner::<2, 16>::new(mac(MASTER_MAC));
+    io_scanner
+        .attach_established(IoChannelConfig::poll(mac(DUT_MAC), 3, 2, 100, 100))
+        .expect("attach poll");
+    io_scanner.on_time(0);
+    let poll_cmd = io_scanner.pending_tx().expect("initial poll command");
+    let poll_tok = poll_cmd.token;
+    assert_eq!(
+        io_scanner.complete_tx(poll_tok, TxOutcome::Sent),
+        TxCompletion::Applied,
+        "initial poll command TX must apply"
+    );
+    io_scanner
+        .on_frame(&can_frame(g1_poll_rsp_id(DUT_MAC), &[0x01, 0x02]))
+        .expect("shorter <= 3 accepted");
+    assert_eq!(
+        io_scanner.input(mac(DUT_MAC), IoKind::Poll),
+        Some([0x01, 0x02].as_slice()),
+        "produced I/O frame <= Produced_connection_size must be accepted"
+    );
+    io_scanner.on_time(100);
+    let poll_cmd2 = io_scanner.pending_tx().expect("second poll command");
+    let poll_tok2 = poll_cmd2.token;
+    assert_eq!(
+        io_scanner.complete_tx(poll_tok2, TxOutcome::Sent),
+        TxCompletion::Applied,
+        "second poll command TX must apply"
+    );
+    io_scanner
+        .on_frame(&can_frame(
+            g1_poll_rsp_id(DUT_MAC),
+            &[0xaa, 0xbb, 0xcc, 0xdd],
+        ))
+        .expect("oversize > 3 ignored");
+    assert_eq!(
+        io_scanner.input(mac(DUT_MAC), IoKind::Poll),
+        Some([0x01, 0x02].as_slice()),
+        "produced I/O frame > Produced_connection_size must be rejected"
+    );
 }
 
 #[test]
-fn ct31_4_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
+fn ct31_5_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
     // Hardware switch addresses {0, 21, 42, 63} verify Attrs 6..=9
     for sw_mac in [0u8, 21, 42, 63] {
         let cfg = DeviceConfig::new(mac(sw_mac), default_emfc_identity())
@@ -2906,7 +3139,7 @@ fn verify_dn_03_software_pgm_mode() {
 }
 
 #[test]
-fn ct31_4_asm_01_class0_attr3_4_sync_emfc_sizes_and_int_real_lock() {
+fn ct31_5_asm_01_class0_attr3_4_sync_emfc_sizes_and_int_real_lock() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -3033,7 +3266,7 @@ fn verify_asm_01_real_poll_lockout() {
 }
 
 #[test]
-fn ct31_4_cxn_01_states_pit_epr_wta_deferred_delete_and_services() {
+fn ct31_5_cxn_01_states_pit_epr_wta_deferred_delete_and_services() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.dut
         .configure_predefined(PredefinedConnection::ChangeOfState, DEFAULT_POLL_MAPPING)
@@ -3323,7 +3556,7 @@ fn verify_cxn_01_non10ms_epr_and_reap() {
 }
 
 #[test]
-fn ct31_4_ack_01_timer_16ms_retry_limit_and_invalid_ack() {
+fn ct31_5_ack_01_timer_16ms_retry_limit_and_invalid_ack() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.dut
         .configure_predefined(PredefinedConnection::ChangeOfState, DEFAULT_POLL_MAPPING)
@@ -3412,7 +3645,7 @@ fn ct31_4_ack_01_timer_16ms_retry_limit_and_invalid_ack() {
 }
 
 #[test]
-fn ct31_4_sds_01_emfc_strings_e54_0997_and_attr8_ro() {
+fn ct31_5_sds_01_emfc_strings_e54_0997_and_attr8_ro() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -3458,7 +3691,7 @@ fn ct31_4_sds_01_emfc_strings_e54_0997_and_attr8_ro() {
 }
 
 #[test]
-fn ct31_4_sds_02_services_self_test_diag_and_exception_detail() {
+fn ct31_5_sds_02_services_self_test_diag_and_exception_detail() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -3668,7 +3901,7 @@ fn verify_sds_02_details_and_datatype(bus: &mut CatalogBus, client: &mut Group2C
 }
 
 #[test]
-fn ct31_4_sas_01_three_instances_subclass01_units_and_attr35() {
+fn ct31_5_sas_01_three_instances_subclass01_units_and_attr35() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -3746,7 +3979,7 @@ fn ct31_4_sas_01_three_instances_subclass01_units_and_attr35() {
 }
 
 #[test]
-fn ct31_4_sas_02_zero_adjust_0x4b_and_gain_adjust_0x4c() {
+fn ct31_5_sas_02_zero_adjust_0x4b_and_gain_adjust_0x4c() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -3831,7 +4064,7 @@ fn ct31_4_sas_02_zero_adjust_0x4b_and_gain_adjust_0x4c() {
 }
 
 #[test]
-fn ct31_4_saa_01_invalid_values_ro_status_and_0x0c_state_conflict() {
+fn ct31_5_saa_01_invalid_values_ro_status_and_0x0c_state_conflict() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -3909,7 +4142,7 @@ fn ct31_4_saa_01_invalid_values_ro_status_and_0x0c_state_conflict() {
 }
 
 #[test]
-fn ct31_4_ssc_01_attr8_9_prohibition_attr7_pv_and_state_conflict() {
+fn ct31_5_ssc_01_attr8_9_prohibition_attr7_pv_and_state_conflict() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.plant.borrow_mut().expose_forbidden_controller_attrs = true;
     bus.plant.borrow_mut().flow_int = 765;
@@ -3981,7 +4214,7 @@ fn ct31_4_ssc_01_attr8_9_prohibition_attr7_pv_and_state_conflict() {
 }
 
 #[test]
-fn ct31_4_sgc_01_get_all_instances_6b_records_and_cross_check() {
+fn ct31_5_sgc_01_get_all_instances_6b_records_and_cross_check() {
     let mut bus = CatalogBus::new(DUT_MAC);
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
@@ -4059,8 +4292,21 @@ fn ct31_4_sgc_01_get_all_instances_6b_records_and_cross_check() {
 }
 
 #[test]
-fn ct31_4_stc_01_profile_039_and_cross_object_stc_invariants() {
+fn ct31_5_stc_01_profile_039_and_cross_object_stc_invariants() {
     let root = json_catalog::parse(CATALOG_JSON);
+    let stc_case = root
+        .get("test_cases")
+        .as_arr()
+        .iter()
+        .find(|tc| tc.get("id").as_str() == "STC-01")
+        .expect("STC-01 in catalog");
+    assert!(
+        stc_case
+            .get("stc_prerequisites")
+            .as_str()
+            .contains("|1.26|CT31.5-DN|"),
+        "STC-01 must require CT31.5-DN header"
+    );
     let dpo_line = root
         .get("stc_eds_cfg_rules")
         .get("dpo_profile_039")
@@ -4134,7 +4380,7 @@ fn ct31_4_stc_01_profile_039_and_cross_object_stc_invariants() {
 }
 
 #[test]
-fn ct31_4_cfg_01_five_run_matrix_mac63_and_cli_cfg_keys() {
+fn ct31_5_cfg_01_five_run_matrix_mac63_and_cli_cfg_keys() {
     let root = json_catalog::parse(CATALOG_JSON);
     let rules = root.get("stc_eds_cfg_rules");
 
