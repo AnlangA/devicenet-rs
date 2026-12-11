@@ -466,6 +466,14 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
                 return Ok(FragmentRx::Ignored);
             }
             self.transmission = None;
+            if N <= fragment::EXPLICIT_UNFRAG_MAX {
+                // Vol. 3 Ed. 1.16 §§2-4.1, 2-9.3 & DeviceNet PCTS §2.0.2 Step 15 (CT31.5
+                // CXprtLyrTest 0x0ffab0 / 0x100960): when Consumed_connection_size < 8 (N == 7),
+                // fragmented explicit consumption is unsupported and the first fragment must
+                // immediately return ACK status 0x01 (Too_Much_Data).
+                self.ack = Some(route.acknowledgment(0, fragment::ACK_TOO_MUCH_DATA));
+                return Ok(FragmentRx::OverflowNackQueued);
+            }
             0
         } else {
             let Some(rx) = self.reception else {
@@ -747,6 +755,51 @@ mod tests {
         assert_eq!(
             engine.pending().unwrap().data(),
             &[HEADER, service::ERROR_RESPONSE, 0x11, 0xFF]
+        );
+    }
+
+    #[test]
+    fn capacity_seven_rejects_first_fragment_immediately_with_too_much_data() {
+        // Vol. 3 Ed. 1.16 §§2-4.1, 2-9.3; DeviceNet PCTS §2.0.2 Step 15; CT31.5 CXprtLyrTest
+        // 0x0ffab0 & 0x100960: Consumed_connection_size < 8 (N == 7) does not support fragmented
+        // explicit consumption and immediately NACKs fragment 0 with ACK_TOO_MUCH_DATA (0x01).
+        let mut small = ExplicitFragmentEngine::<7>::new();
+        assert_eq!(
+            small.receive_fragment(&[0x81, 0x00, 0x0e, 1, 1, 1, 0, 0], ROUTE),
+            Ok(FragmentRx::OverflowNackQueued)
+        );
+        assert_eq!(
+            small.pending().unwrap().data(),
+            &[0x81, 0xc0, fragment::ACK_TOO_MUCH_DATA]
+        );
+        small.tx_result(TxOutcome::Sent, 1);
+        assert_eq!(
+            small.receive_fragment(&[0x81, 0x81, 0, 0], ROUTE),
+            Ok(FragmentRx::Ignored)
+        );
+        assert!(small.pending().is_none());
+
+        // N == 8 supports fragmented explicit consumption and reassembles an 8-byte body.
+        let mut frag = ExplicitFragmentEngine::<8>::new();
+        assert_eq!(
+            frag.receive_fragment(&[0x81, 0x00, 0x10, 4, 8, 3, 1, 2], ROUTE),
+            Ok(FragmentRx::Progress)
+        );
+        assert_eq!(
+            frag.pending().unwrap().data(),
+            &[0x81, 0xc0, fragment::ACK_OK]
+        );
+        frag.tx_result(TxOutcome::Sent, 2);
+        let completed = frag
+            .receive_fragment(&[0x81, 0x81, 3, 4], ROUTE)
+            .expect("second fragment accepted");
+        assert_eq!(
+            completed.completed(),
+            Some(&[0x10, 4, 8, 3, 1, 2, 3, 4][..])
+        );
+        assert_eq!(
+            frag.pending().unwrap().data(),
+            &[0x81, 0xc1, fragment::ACK_OK]
         );
     }
 }

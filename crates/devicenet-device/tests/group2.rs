@@ -153,17 +153,35 @@ fn predefined_capabilities_match_group2_allocation() {
 
 #[test]
 fn group2_ownership_routing_and_errors() {
-    // Vol. 3 Ed. 1.16 §§2-7.3, 3-5, 3-14. GT-2000-D.log records 44–45, 150–151.
-    // 7-byte capacity accepts up to 7 body bytes and rejects the overflowing fragment with ACK status 1 (Vol. 3 §2-9.3).
+    // Vol. 3 Ed. 1.16 §§2-4.1, 2-7.3, 2-9.3, 3-5, 3-14; DeviceNet PCTS §2.0.2 Step 15;
+    // CT31.5 CXprtLyrTest 0x0ffab0 / 0x100960:
+    // 7-byte capacity (< 8) does not support fragmented explicit consumption and immediately
+    // NACKs fragment 0 with ACK_TOO_MUCH_DATA (status 1), while unfragmented <= 7B succeeds.
     let mut small = online_with_cap::<7>();
     exchange(&mut small, 0x416, &[1, 0x4b, 3, 1, 1, 1], &[1, 0xcb, 0]);
+    exchange(&mut small, 0x414, &[1, 0x0e, 5, 1, 8], &[1, 0x8e, 7, 0]);
     exchange(
         &mut small,
         0x414,
         &[0xc1, 0, 0x0e, 1, 1, 1, 0, 0],
+        &[0xc1, 0xc0, 1],
+    );
+    small.on_frame(&frame(0x414, &[0xc1, 0x81, 0, 0])).unwrap();
+    assert!(
+        small.pending_tx().is_none(),
+        "follow-up fragment after non-fragmented Too_Much_Data NACK must be ignored"
+    );
+
+    // 8-byte capacity supports fragmented consumption up to 8B and NACKs the overflowing 2nd fragment.
+    let mut cap8 = online_with_cap::<8>();
+    exchange(&mut cap8, 0x416, &[1, 0x4b, 3, 1, 1, 1], &[1, 0xcb, 0]);
+    exchange(
+        &mut cap8,
+        0x414,
+        &[0xc1, 0, 0x0e, 1, 1, 1, 0, 0],
         &[0xc1, 0xc0, 0],
     );
-    exchange(&mut small, 0x414, &[0xc1, 0x81, 0, 0], &[0xc1, 0xc1, 1]);
+    exchange(&mut cap8, 0x414, &[0xc1, 0x81, 0, 0, 0], &[0xc1, 0xc1, 1]);
 
     // Default 64-byte capacity supports fragmented explicit requests natively while preserving routing/errors.
     let mut device = online();
@@ -391,4 +409,68 @@ fn ucmm_discovery_and_predefined_group2_are_distinct_ports() {
         Some(&frame(0x742, &[0x41, 0x94, 0x20, 1]))
     );
     assert_eq!(device.on_frame(&ping), Err(ReceiveBusy));
+}
+
+#[cfg(feature = "ucmm")]
+#[test]
+fn ucmm_device_supports_predefined_explicit_allocation_and_use() {
+    // Vol. 3 Ed. 1.16 §3-5.2; CT31.5 CDNObjTest 0x04c236 & CG2SrvrTest 0x062626:
+    // UCMM-capable devices supporting the Predefined M/S Connection Set must support
+    // allocating (0x4B choice 0x01), using (Group 2 MsgID 4/3), and releasing (0x4C)
+    // the Predefined Explicit Messaging connection.
+    use devicenet_device::DeviceMode;
+    let mut device: Device<Application> = Device::new(
+        DeviceConfig::new(
+            MacId::new(2).unwrap(),
+            Identity {
+                vendor_id: 0x1234,
+                device_type: 2,
+                product_code: 3,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 4,
+            },
+        )
+        .with_mode(DeviceMode::Ucmm),
+        Application::default(),
+    );
+    device.tx_result(TxOutcome::Sent);
+    device.on_time(1_000);
+    device.tx_result(TxOutcome::Sent);
+    device.on_time(2_000);
+    assert_eq!(device.state(), NetworkState::Online);
+
+    // Open dynamic UCMM Group 3 link from controller MAC 1 (source ID 0 -> req 0x601, rsp 0x602).
+    device.on_frame(&frame(0x781, &[2, 0x4b, 0, 0x30])).unwrap();
+    assert_eq!(
+        device.pending_frame(),
+        Some(&frame(0x742, &[1, 0xcb, 0, 0, 6, 0]))
+    );
+    device.tx_result(TxOutcome::Sent);
+
+    // Allocate Predefined Explicit Messaging (0x4B, choice = 0x01) over UCMM.
+    device
+        .on_frame(&frame(0x601, &[2, 0x4b, 3, 1, 1, 1]))
+        .unwrap();
+    assert_eq!(device.pending_frame(), Some(&frame(0x602, &[1, 0xcb, 0])));
+    device.tx_result(TxOutcome::Sent);
+
+    // Use the allocated Predefined Explicit connection (Group 2 MsgID 4 -> MsgID 3).
+    exchange(
+        &mut device,
+        0x414,
+        &[1, 0x0e, 1, 1, 1],
+        &[1, 0x8e, 0x34, 0x12],
+    );
+
+    // Release Predefined Explicit (0x4C, choice = 0x01) over UCMM and confirm MsgID 4 closes.
+    device.on_frame(&frame(0x601, &[2, 0x4c, 3, 1, 1])).unwrap();
+    assert_eq!(device.pending_frame(), Some(&frame(0x602, &[1, 0xcc])));
+    device.tx_result(TxOutcome::Sent);
+
+    device.on_frame(&frame(0x414, &[1, 0x0e, 1, 1, 1])).unwrap();
+    assert!(
+        device.pending_tx().is_none(),
+        "released Predefined Explicit port must stop replying"
+    );
 }

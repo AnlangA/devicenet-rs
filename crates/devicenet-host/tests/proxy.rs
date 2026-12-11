@@ -477,21 +477,46 @@ fn fragmented_empty_explicit_and_proxy_reply_bit_error_responses() {
     tx(&mut local, 0x703, &[0x85, 0xc1, 0]);
     tx(&mut local, 0x703, &[5, 0x94, 0x13, 0xff]);
 
-    // Group2Proxy fragmented request with REPLY_BIT set (0x8E) returns SERVICE_NOT_SUPPORTED.
+    // CT31.5 CCommonObjTest::UnusedServices (RVA 0x099ec0 / 0x3af390): Group2Proxy must drop
+    // explicit service requests > 0x7F silently (0 CAN reply) on unfragmented, 3B+ first fragment
+    // (including Connection 0x05/1 and downstream classes), and 2B-frag0-then-final sequences.
     let mut proxy = new_proxy();
     open(&mut proxy, 5, 0);
-    rx(&mut proxy, 0x605, &[0x90, 0x00, 0x8e, 0x31, 1, 1, 2, 3]);
+    for svc in [0x80u8, 0x8e, 0xff] {
+        // Unfragmented > 0x7F targeting downstream & virtual Connection 0x05/1.
+        rx(&mut proxy, 0x605, &[0x10, svc, 0x31, 1, 1]);
+        assert!(
+            proxy.pending_tx().is_none(),
+            "unfragmented svc 0x{svc:02x} must drop silently"
+        );
+        rx(&mut proxy, 0x605, &[0x10, svc, 0x05, 1, 1]);
+        assert!(
+            proxy.pending_tx().is_none(),
+            "unfragmented 0x05/1 svc 0x{svc:02x} must drop silently"
+        );
+        // 3B+ first fragment carrying svc > 0x7F.
+        rx(&mut proxy, 0x605, &[0x90, 0x00, svc, 0x31, 1, 1, 2, 3]);
+        assert!(
+            proxy.pending_tx().is_none(),
+            "3B+ first fragment svc 0x{svc:02x} must drop silently without ACK"
+        );
+        rx(&mut proxy, 0x605, &[0x90, 0x00, svc, 0x05, 1, 1, 0, 0]);
+        assert!(
+            proxy.pending_tx().is_none(),
+            "3B+ first fragment 0x05/1 svc 0x{svc:02x} must drop silently without ACK"
+        );
+    }
+    // 2-byte empty fragment 0 ACKs, then fragment 1 carrying svc 0x80 drops with 0 TX.
+    rx(&mut proxy, 0x605, &[0x90, 0x00]);
     tx(&mut proxy, 0x710, &[0x85, 0xc0, 0]);
-    rx(&mut proxy, 0x605, &[0x90, 0x81, 4, 5]);
-    tx(&mut proxy, 0x710, &[0x85, 0xc1, 0]);
-    tx(&mut proxy, 0x710, &[5, 0x94, 0x08, 0xff]);
-    assert!(
-        !proxy.is_downstream_busy(),
-        "reply-bit error must stay local to tool link"
-    );
+    rx(&mut proxy, 0x605, &[0x90, 0x81, 0x80, 0x31, 1, 1]);
     assert!(
         proxy.pending_tx().is_none(),
-        "no frames should remain pending after reply-bit error"
+        "completed fragmented >0x7F request must drop silently without final ACK or 0x94"
+    );
+    assert!(
+        !proxy.is_downstream_busy(),
+        "dropped >0x7F request must never occupy downstream link"
     );
 
     // Group2Proxy fragmented 0-byte explicit request returns NOT_ENOUGH_DATA.

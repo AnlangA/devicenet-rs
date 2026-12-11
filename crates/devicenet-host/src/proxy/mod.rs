@@ -377,6 +377,72 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         Ok(())
     }
 
+    fn receive_tool_fragment(
+        &mut self,
+        slot: usize,
+        xid: u8,
+        frame: &CanFrame,
+        body: &[u8],
+    ) -> Result<(), ReceiveBusy> {
+        let Some(&ctrl) = body.first() else {
+            return Ok(());
+        };
+        let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        let active = self.forward.as_ref().is_some_and(|f| f.slot == Some(slot)) || tool.len != 0;
+        // CT31.5 CCommonObjTest::UnusedServices (RVA 0x099ec0 / 0x3af390): drop
+        // fragmented explicit requests with service > 0x7F silently with no ACK or reply.
+        if !active && ctrl == 0 && body.get(1).is_some_and(|s| s & service::REPLY_BIT != 0) {
+            return Ok(());
+        }
+        // An ACK or a retransmitted last fragment can belong to the current
+        // operation. A new request cannot displace a queued/in-flight one.
+        if active
+            && ctrl >> fragment::KIND_SHIFT != fragment::KIND_ACK
+            && !(ctrl >> fragment::KIND_SHIFT == fragment::KIND_LAST
+                && xid == tool.xid
+                && tool.request_source == RequestSource::Fragmented
+                && tool.port.last_rx_receipt() == Some((tool.mac.get() | xid, ctrl)))
+        {
+            return Ok(());
+        }
+        let is_ack = ctrl >> fragment::KIND_SHIFT == fragment::KIND_ACK;
+        let reply_route = ExplicitRoute::new(proxy_server_id(self.server), tool.mac.get() | xid);
+        let rx = tool.port.receive_fragment(frame.data(), reply_route)?;
+        let refreshes = rx.refreshes_watchdog();
+        let completed_len = match rx {
+            FragmentRx::Completed(message) => Some(message.len()),
+            _ => None,
+        };
+        if !active
+            && !is_ack
+            && tool
+                .port
+                .input_data()
+                .first()
+                .is_some_and(|s| s & service::REPLY_BIT != 0)
+        {
+            tool.port.reset();
+            tool.len = 0;
+            return Ok(());
+        }
+        if let Some(msg_len) = completed_len
+            && !active
+        {
+            tool.len = u16::try_from(msg_len).unwrap_or(u16::MAX);
+            tool.xid = xid;
+            tool.request_source = RequestSource::Fragmented;
+        }
+        if refreshes {
+            tool.touch(self.clock);
+        }
+        if completed_len == Some(0) && !active {
+            tool.error(self.server, general_status::NOT_ENOUGH_DATA);
+        }
+        Ok(())
+    }
+
     fn tool_frame(&mut self, slot: usize, frame: &CanFrame) -> Result<(), ReceiveBusy> {
         let Some((&header, body)) = frame.data().split_first() else {
             return Ok(());
@@ -384,52 +450,24 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         if header & can_id::MAC_MASK != self.server.get() {
             return Ok(());
         }
-        let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
-            return Ok(());
-        };
-        if tool.retiring {
+        if self
+            .tools
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_none_or(|tool| tool.retiring)
+        {
             return Ok(());
         }
         let xid = header & fragment::EXPLICIT_XID_BIT;
-        let active = self.forward.as_ref().is_some_and(|f| f.slot == Some(slot)) || tool.len != 0;
         let is_fragment = header & fragment::EXPLICIT_FRAG_BIT != 0;
         if is_fragment {
-            let Some(&ctrl) = body.first() else {
-                return Ok(());
-            };
-            // An ACK or a retransmitted last fragment can belong to the current
-            // operation. A new request cannot displace a queued/in-flight one.
-            if active
-                && ctrl >> fragment::KIND_SHIFT != fragment::KIND_ACK
-                && !(ctrl >> fragment::KIND_SHIFT == fragment::KIND_LAST
-                    && xid == tool.xid
-                    && tool.request_source == RequestSource::Fragmented
-                    && tool.port.last_rx_receipt() == Some((tool.mac.get() | xid, ctrl)))
-            {
-                return Ok(());
-            }
-            let reply_route =
-                ExplicitRoute::new(proxy_server_id(self.server), tool.mac.get() | xid);
-            let rx = tool.port.receive_fragment(frame.data(), reply_route)?;
-            let refreshes = rx.refreshes_watchdog();
-            let completed_len = match rx {
-                FragmentRx::Completed(message) => Some(message.len()),
-                _ => None,
-            };
-            if let Some(msg_len) = completed_len
-                && !active
-            {
-                tool.len = u16::try_from(msg_len).unwrap_or(u16::MAX);
-                tool.xid = xid;
-                tool.request_source = RequestSource::Fragmented;
-            }
-            if refreshes {
-                tool.touch(self.clock);
-            }
-            if completed_len == Some(0) && !active {
-                tool.error(self.server, general_status::NOT_ENOUGH_DATA);
-            }
+            self.receive_tool_fragment(slot, xid, frame, body)?;
         } else {
+            let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
+                return Ok(());
+            };
+            let active =
+                self.forward.as_ref().is_some_and(|f| f.slot == Some(slot)) || tool.len != 0;
             let Some(&first_service) = body.first() else {
                 return Ok(());
             };
@@ -447,6 +485,9 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             tool.request_source = RequestSource::Unfragmented;
             tool.touch(self.clock);
         }
+        let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
+            return Ok(());
+        };
         if tool.len > 0 {
             let len = usize::from(tool.len);
             let decoded = tool
@@ -514,7 +555,6 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                     continue;
                 };
                 if service & service::REPLY_BIT != 0 {
-                    tool.error(self.server, general_status::SERVICE_NOT_SUPPORTED);
                     continue;
                 }
                 let down = self.down.engine_mut();

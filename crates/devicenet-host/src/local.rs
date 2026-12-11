@@ -7,7 +7,7 @@ use core::fmt;
 use devicenet_core::objects::{dispatch_class_object, read_only, write_value};
 use devicenet_core::protocol::{
     IdentityStatus, additional_status, attr, can_id, class_id,
-    fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_NO_XID_MASK, EXPLICIT_XID_BIT},
+    fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_NO_XID_MASK, EXPLICIT_XID_BIT, KIND_ACK, KIND_SHIFT},
     identity_status, service,
 };
 use devicenet_core::{
@@ -258,7 +258,17 @@ impl LocalServer {
         service: u8,
     ) -> Result<bool, ReceiveBusy> {
         let fragmented = header & EXPLICIT_FRAG_BIT != 0;
-        if !fragmented && service & service::REPLY_BIT != 0 {
+        // CT31.5 CCommonObjTest::UnusedServices (RVA 0x099ec0 / 0x3af390): explicit requests
+        // with service > 0x7F must be dropped silently (and unfragmented/frag0 REPLY_BIT frames
+        // stay unconsumed for scanner originator routes sharing Group 3 IDs).
+        if (!fragmented && service & service::REPLY_BIT != 0)
+            || (fragmented
+                && service == 0
+                && frame
+                    .data()
+                    .get(2)
+                    .is_some_and(|s| s & service::REPLY_BIT != 0))
+        {
             return Ok(false);
         }
         let Some(connected) = self.connection.connected_route(self.mac, frame, header) else {
@@ -269,13 +279,26 @@ impl LocalServer {
         }
         let had_pending = self.fragments.pending().is_some();
         let ready = if fragmented {
+            let is_ack = service >> KIND_SHIFT == KIND_ACK;
             let rx = self
                 .fragments
                 .receive_fragment(frame.data(), connected.route)?;
-            if rx.refreshes_watchdog() {
+            let refreshes = rx.refreshes_watchdog();
+            let completed = rx.completed().is_some();
+            if !is_ack
+                && self
+                    .fragments
+                    .input_data()
+                    .first()
+                    .is_some_and(|s| s & service::REPLY_BIT != 0)
+            {
+                self.fragments.reset();
+                return Ok(true);
+            }
+            if refreshes {
                 self.connection.touch(self.now);
             }
-            rx.completed().is_some()
+            completed
         } else {
             self.fragments.accept_unfragmented()?;
             self.connection.touch(self.now);
@@ -776,5 +799,41 @@ mod tests {
         );
         node.tx_result(TxOutcome::Sent);
         assert!(node.pending_tx().is_none());
+    }
+
+    #[test]
+    fn connected_service_above_0x7f_drops_silently_unfragmented_and_fragmented() {
+        // CT31.5 CCommonObjTest::UnusedServices (RVA 0x099ec0 / 0x3af390): explicit service
+        // requests > 0x7F must be dropped silently across unfragmented and fragmented inputs.
+        let mut node = online();
+        for svc in [0x80u8, 0x8e, 0xff] {
+            assert_eq!(
+                node.try_receive(&frame(0x685, &[3, svc, 1, 1, 1])),
+                Ok(false)
+            );
+            assert!(node.pending_tx().is_none());
+            assert_eq!(
+                node.try_receive(&frame(0x685, &[0x83, 0x00, svc, 1, 1, 1])),
+                Ok(false)
+            );
+            assert!(node.pending_tx().is_none());
+        }
+
+        // 2-byte empty fragment 0 ACKs, then fragment 1 carrying service 0x80 drops with 0 TX.
+        assert_eq!(
+            request(&mut node, 0x685, &[0x83, 0x00]),
+            frame(0x703, &[0x85, 0xc0, 0])
+        );
+        assert_eq!(
+            node.try_receive(&frame(0x685, &[0x83, 0x81, 0x80, 1, 1])),
+            Ok(true)
+        );
+        assert!(node.pending_tx().is_none());
+
+        // Subsequent valid request still succeeds on the same connection.
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 1, 1, 1]),
+            frame(0x703, &[5, 0x8e, 0x34, 0x12])
+        );
     }
 }
