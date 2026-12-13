@@ -35,6 +35,8 @@ impl Error for IoFragmentError {}
 
 /// Outcome of feeding one unacknowledged I/O fragment frame into [`IoReassembly`]
 /// (`DeviceNet` Vol. 3 Ed. 1.16 §2-9.2).
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IoFragmentRx<'a> {
     /// Final or single fragment completed reassembly; carries the full I/O image.
@@ -85,7 +87,6 @@ impl IoReassembly {
 
     /// Feeds one I/O fragment frame into `buffer`, distinguishing valid multi-frame progress
     /// from malformed, out-of-sequence, or overflowing fragments (`DeviceNet` Vol. 3 §2-9.2).
-    #[must_use]
     pub fn receive_checked<'a>(
         &mut self,
         frame: &CanFrame,
@@ -95,6 +96,10 @@ impl IoReassembly {
             self.reset();
             return IoFragmentRx::Error;
         };
+        if header != fragment::IO_SINGLE_HEADER && payload.is_empty() {
+            self.reset();
+            return IoFragmentRx::Error;
+        }
         let kind = header >> fragment::KIND_SHIFT;
         let count = header & fragment::COUNT_MASK;
         if kind == fragment::KIND_FIRST {

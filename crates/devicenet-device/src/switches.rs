@@ -179,6 +179,12 @@ impl HardwareSwitches {
         self.mac.mismatch =
             self.mac.live_value <= can_id::MAX_MAC_ID && self.mac.live_value != active_mac.get();
     }
+
+    pub(crate) fn refresh_mismatches(&mut self, active_mac: MacId, active_baud: BaudRate) {
+        self.refresh_mac_mismatch(active_mac);
+        self.baud.mismatch = self.baud.live_value <= MAX_BAUD_RATE_RAW
+            && self.baud.live_value != active_baud.as_u8();
+    }
 }
 
 pub(crate) fn load_nv_byte<S: NonvolatileStore>(store: &mut S, key: ObjectPath) -> Option<u8> {

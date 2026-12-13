@@ -256,6 +256,13 @@ impl AllocationChoice {
         self.0
     }
 
+    /// Returns the allocation choice byte for `Release_Group_2_Identifier_Set` (`0x4C`),
+    /// stripping reserved bit `6` (`ACK_SUPPRESS = 0x40`, Vol. 3 Table 3-5.5).
+    #[must_use]
+    pub const fn release_bits(self) -> u8 {
+        self.0 & !Self::ACK_SUPPRESS.0
+    }
+
     /// Returns `true` when no allocation choice bits are set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
@@ -439,8 +446,8 @@ pub mod connection {
     pub const INIT_COMM_GROUP2: u8 = 0x21;
     /// Initial communication characteristics (`0x05/*/6`): Group 3 explicit messaging (`0x33`).
     pub const INIT_COMM_GROUP3: u8 = 0x33;
-    /// Initial communication characteristics (`0x05/*/6`): Group 2 predefined explicit (`0x22`).
-    pub const INIT_COMM_EXPLICIT_PREDEF: u8 = 0x22;
+    /// Initial communication characteristics (`0x05/1/6`): Group 2 predefined explicit (`0x21`, Vol. 3 Table 3-8.7).
+    pub const INIT_COMM_EXPLICIT_PREDEF: u8 = 0x21;
     /// Initial communication characteristics (`0x05/*/6`): Group 1 produce only, no consume (`0x0F`).
     pub const INIT_COMM_GROUP1_PRODUCE_ONLY: u8 = 0x0F;
     /// Initial communication characteristics (`0x05/*/6`): no produce, Group 2 consume only (`0xF1`).
@@ -490,4 +497,29 @@ pub mod connection {
     pub const IO_TRIGGER_CYCLIC: u8 = 0x20;
     /// Produced-connection flag suppressing COS/Cyclic acknowledgments (`0x40`).
     pub const IO_UNACKNOWLEDGED: u8 = 0x40;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_predef_initial_comm_and_release_bits_match_vol3() {
+        // Vol. 3 Ed. 1.16 Table 3-8.7: Group 2 predefined explicit uses 0x21.
+        assert_eq!(connection::INIT_COMM_EXPLICIT_PREDEF, 0x21);
+
+        // Vol. 3 Ed. 1.16 Table 3-5.5: RELEASE_MASTER_SLAVE (0x4C) must clear reserved bit 6 (0x40).
+        let cos_suppressed =
+            AllocationChoice::EXPLICIT | AllocationChoice::COS | AllocationChoice::ACK_SUPPRESS;
+        assert_eq!(cos_suppressed.bits(), 0x51);
+        assert_eq!(cos_suppressed.release_bits(), 0x11);
+
+        let cyclic_suppressed =
+            AllocationChoice::EXPLICIT | AllocationChoice::CYCLIC | AllocationChoice::ACK_SUPPRESS;
+        assert_eq!(cyclic_suppressed.bits(), 0x61);
+        assert_eq!(cyclic_suppressed.release_bits(), 0x21);
+
+        let all = AllocationChoice::VALID_MASK;
+        assert_eq!(all.release_bits(), 0x3F);
+    }
 }

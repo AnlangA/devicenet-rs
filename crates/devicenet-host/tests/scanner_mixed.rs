@@ -471,10 +471,10 @@ fn scanner_group2_proxy_non_zero_clock_survives_next_tick_with_real_device_and_t
 
     bus.tool = Some(UcmmClient::<64>::open_group3(mac(TOOL), mac(GROUP2), 0).unwrap());
     bus.pump();
-    let mut buf = [0u8; 64];
+    let mut reply = [0u8; 64];
     assert!(
         matches!(
-            bus.tool.as_mut().unwrap().take_result(&mut buf),
+            bus.tool.as_mut().unwrap().take_result(&mut reply),
             Ok(Some(UcmmOutcome::Opened { instance: 1, .. }))
         ),
         "tool open must succeed immediately after peer goes online at t=54001"
@@ -489,14 +489,14 @@ fn scanner_group2_proxy_non_zero_clock_survives_next_tick_with_real_device_and_t
         .unwrap();
     bus.pump();
     assert_eq!(
-        bus.tool.as_mut().unwrap().take_result(&mut buf),
+        bus.tool.as_mut().unwrap().take_result(&mut reply),
         Ok(Some(UcmmOutcome::Explicit {
             service: 0x8e,
             len: 2,
             instance: 1,
         }))
     );
-    assert_eq!(&buf[..2], &[GROUP2, 0x43]);
+    assert_eq!(&reply[..2], &[GROUP2, 0x43]);
 }
 
 fn pump_three_mcast(

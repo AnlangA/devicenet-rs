@@ -475,16 +475,70 @@ fn duplicate_final_is_reacknowledged_independently_per_port() {
         ))
         .unwrap();
         expect_tx(&mut node, route.response, &[0x81, 0xc1, 0]);
+        // Duplicate final while unfragmented reply is still queued returns ReceiveBusy.
+        assert_eq!(
+            node.on_frame(&frame(
+                route.request,
+                &[route.header | 0x80, 0x81, 3, 4, 5, 6],
+            )),
+            Err(devicenet_device::ReceiveBusy)
+        );
         expect_tx(&mut node, route.response, &[1, 0x90]);
-        // Duplicate final re-ACK on that port
+        // Vol. 3 §2-10.2: once the unfragmented Explicit Response leaves CAN, a late stray
+        // final fragment is ignored cleanly without re-ACKing or re-dispatching.
         node.on_frame(&frame(
             route.request,
             &[route.header | 0x80, 0x81, 3, 4, 5, 6],
         ))
         .unwrap();
-        expect_tx(&mut node, route.response, &[0x81, 0xc1, 0]);
+        assert!(node.pending_tx().is_none());
     }
     assert_eq!(node.dictionary().writes, 2);
+
+    // While a fragmented reply is awaiting peer ACK 0, duplicate final request fragment re-ACKs
+    // independently per port without clobbering the other port.
+    for route in [DYNAMIC, PREDEFINED] {
+        exchange(
+            &mut node,
+            route,
+            &[route.header | 0x80, 0, 0x0e, 0x64, 1],
+            &[0x81, 0xc0, 0],
+        );
+        if route.instance == PREDEFINED.instance {
+            exchange(
+                &mut node,
+                DYNAMIC,
+                &[DYNAMIC.header | 0x80, 0, 0x10, 0x64, 1, 3, 1, 2],
+                &[0x81, 0xc0, 0],
+            );
+            node.on_frame(&frame(
+                DYNAMIC.request,
+                &[DYNAMIC.header | 0x80, 0x81, 3, 4, 5, 6],
+            ))
+            .unwrap();
+            expect_tx(&mut node, DYNAMIC.response, &[0x81, 0xc1, 0]);
+            expect_tx(&mut node, DYNAMIC.response, &[1, 0x90]);
+        }
+        node.on_frame(&frame(route.request, &[route.header | 0x80, 0x81, 2]))
+            .unwrap();
+        expect_tx(&mut node, route.response, &[0x81, 0xc1, 0]);
+        expect_tx(
+            &mut node,
+            route.response,
+            &[0x81, 0x00, 0x8e, 1, 2, 3, 4, 5],
+        );
+        // Duplicate final re-ACK while fragmented response awaits peer ACK 0.
+        node.on_frame(&frame(route.request, &[route.header | 0x80, 0x81, 2]))
+            .unwrap();
+        expect_tx(&mut node, route.response, &[0x81, 0xc1, 0]);
+        // Complete fragmented response.
+        node.on_frame(&frame(route.request, &[route.header | 0x80, 0xc0, 0]))
+            .unwrap();
+        expect_tx(&mut node, route.response, &[0x81, 0x81, 6, 7, 8, 9, 10]);
+        node.on_frame(&frame(route.request, &[route.header | 0x80, 0xc1, 0]))
+            .unwrap();
+        assert!(node.pending_tx().is_none());
+    }
 }
 
 #[test]

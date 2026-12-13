@@ -67,6 +67,20 @@ pub trait NonvolatileStore {
     }
 }
 
+impl<S: NonvolatileStore + ?Sized> NonvolatileStore for &mut S {
+    fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+        (**self).load(key, out)
+    }
+
+    fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+        (**self).save(key, data)
+    }
+
+    fn clear_all(&mut self) -> Result<(), CipError> {
+        (**self).clear_all()
+    }
+}
+
 /// The default device has no nonvolatile storage provider.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NoStorage {}

@@ -788,6 +788,7 @@ enum GeneralStatus {
 /// assert_eq!(detailed.codes(), (0x20, 0x02));
 /// assert_eq!(detailed.additional(), Some(0x02));
 /// ```
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ExplicitError {
     general: GeneralStatus,
@@ -946,6 +947,18 @@ pub trait ObjectDictionary {
     /// Notifies the application once after an I/O connection becomes established.
     fn io_connection_opened(&mut self, _pair: IoAssemblyPair) {}
 
+    /// Notifies the application once after an I/O connection becomes established,
+    /// returning an error if non-volatile state persistence fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] (such as [`CipError::StoreOperationFailure`]) if
+    /// persisting connection-open state fails.
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.io_connection_opened(pair);
+        Ok(())
+    }
+
     /// Notifies the application once when an established I/O connection closes or times out.
     fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {}
 
@@ -968,6 +981,17 @@ pub trait ObjectDictionary {
     /// [`ResetKind::PowerCycle`] retains non-volatile parameters;
     /// [`ResetKind::RestoreDefaults`] restores factory defaults before resetting.
     fn reset_application(&mut self, _kind: ResetKind) {}
+
+    /// Resets application state according to `kind`, returning any persistence failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CipError`] (such as [`CipError::StoreOperationFailure`]) if
+    /// resetting or persisting non-volatile defaults fails.
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.reset_application(kind);
+        Ok(())
+    }
 
     /// Invokes `visit` for every CIP class ID implemented by this dictionary.
     ///

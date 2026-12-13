@@ -36,6 +36,7 @@ impl Default for PeerConfig {
 }
 
 /// Discovery and connection lifecycle state of a peer managed by [`super::Scanner`].
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum PeerStatus {

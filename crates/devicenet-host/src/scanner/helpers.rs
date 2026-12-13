@@ -41,7 +41,7 @@ pub(super) fn open_originator(
         },
         None => UcmmGroupSpec::Group2,
     };
-    UcmmSession::open(local, remote, spec)
+    UcmmSession::open_no_retry(local, remote, spec)
 }
 
 pub(super) fn find_free_source(

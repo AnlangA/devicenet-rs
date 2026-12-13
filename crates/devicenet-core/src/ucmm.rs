@@ -225,6 +225,15 @@ impl fmt::Binary for UcmmBodyFormats {
     }
 }
 
+/// Whether any child I/O connections associated with a [`UcmmResponder`] are established.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ChildConnections {
+    /// No associated child I/O connections are currently established.
+    None,
+    /// At least one associated child I/O connection is currently established.
+    Established,
+}
+
 /// Matched return route and negotiated body format for an incoming dynamic UCMM frame.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ConnectedRoute {
@@ -337,6 +346,7 @@ struct Connection {
     client_id: GroupSourceId,
     server_id: GroupSourceId,
     format: MessageBodyFormat,
+    state: ConnectionState,
     epr: u16,
     timeout_action: WatchdogTimeoutAction,
     deadline: Option<u64>,
@@ -350,6 +360,7 @@ impl Connection {
     }
 
     fn touch(&mut self, now: u64) {
+        self.state = ConnectionState::Established;
         self.deadline = (self.epr != 0)
             .then(|| now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(self.epr)));
     }
@@ -405,6 +416,12 @@ impl UcmmResponder {
         self.active.is_some()
     }
 
+    /// Returns the CIP [`ConnectionState`] of the active dynamic connection, if open.
+    #[must_use]
+    pub fn state(&self) -> Option<ConnectionState> {
+        self.active.as_ref().map(|link| link.state)
+    }
+
     /// Returns the currently configured set of supported short explicit body formats.
     #[must_use]
     pub const fn body_formats(&self) -> UcmmBodyFormats {
@@ -452,10 +469,38 @@ impl UcmmResponder {
 
     /// Expires the active dynamic connection if its watchdog deadline has elapsed.
     pub fn on_time(&mut self, now: u64) {
-        if let Some(deadline) = self.next_deadline()
+        self.on_time_with_children(now, ChildConnections::None);
+    }
+
+    /// Advances the UCMM watchdog timer, transitioning `DeferredDelete` connections to
+    /// [`ConnectionState::DeferredDelete`] when `children` is [`ChildConnections::Established`]
+    /// (CIP Vol. 1 Table 3-4.25).
+    pub fn on_time_with_children(&mut self, now: u64, children: ChildConnections) {
+        if let Some(link) = self.active.as_mut()
+            && let Some(deadline) = link.deadline
             && deadline <= now
         {
-            self.close(deadline);
+            if link.timeout_action == WatchdogTimeoutAction::DeferredDelete
+                && children == ChildConnections::Established
+            {
+                link.state = ConnectionState::DeferredDelete;
+                link.deadline = None;
+            } else {
+                self.close(deadline);
+            }
+        }
+        self.reconcile_children(now, children);
+    }
+
+    /// Closes a dynamic connection in [`ConnectionState::DeferredDelete`] once no
+    /// established child I/O connections remain (CIP Vol. 1 Table 3-4.25).
+    pub fn reconcile_children(&mut self, now: u64, children: ChildConnections) {
+        if let Some(link) = self.active.as_ref()
+            && link.state == ConnectionState::DeferredDelete
+            && (children == ChildConnections::None
+                || link.timeout_action != WatchdogTimeoutAction::DeferredDelete)
+        {
+            self.close(now);
         }
     }
 
@@ -463,6 +508,28 @@ impl UcmmResponder {
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         self.active.as_ref().and_then(|link| link.deadline)
+    }
+
+    /// Processes a UCMM Open (`0x4B`) or Close (`0x4C`) management request addressed
+    /// to `local`, rejecting requests whose source `peer` equals `local` (Vol. 3 §2-7.2.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidParameter`] when `peer == local`, or any
+    /// [`ExplicitError`] returned by [`Self::management`].
+    pub fn management_for(
+        &mut self,
+        local: MacId,
+        peer: MacId,
+        service: u8,
+        args: &[u8],
+        out: &mut [u8],
+        now: u64,
+    ) -> Result<usize, ExplicitError> {
+        if peer == local {
+            return Err(CipError::InvalidParameter.into());
+        }
+        self.management(peer, service, args, out, now)
     }
 
     /// Processes a UCMM Open (`0x4B`) or Close (`0x4C`) management request payload.
@@ -580,6 +647,7 @@ impl UcmmResponder {
             client_id,
             server_id,
             format,
+            state: ConnectionState::Established,
             epr: DEFAULT_EPR_MS,
             timeout_action: WatchdogTimeoutAction::AutoDelete,
             deadline: Some(
@@ -684,7 +752,7 @@ impl UcmmResponder {
             service::GET_ATTRIBUTE_SINGLE => {
                 let (produced_id, consumed_id) = link.port_ids(local);
                 let view = ExplicitConnectionView {
-                    state: ConnectionState::Established,
+                    state: link.state,
                     produced_id,
                     consumed_id,
                     initial_comm_char: match link.group {
@@ -708,6 +776,11 @@ impl UcmmResponder {
                     }
                     ExplicitConnectionWrite::WatchdogTimeoutAction(action) => {
                         link.timeout_action = action;
+                        if link.state == ConnectionState::DeferredDelete
+                            && action != WatchdogTimeoutAction::DeferredDelete
+                        {
+                            self.close(now);
+                        }
                     }
                 }
                 Ok(written)

@@ -473,9 +473,7 @@ impl IoChannelConfig {
             mode => {
                 (self.output_size as usize) <= capacity
                     && (mode.produces() || self.output_size == 0)
-                    && (self.interval_ms != 0
-                        || !mode.produces()
-                        || matches!(mode, IoMode::ChangeOfState { .. }))
+                    && (self.interval_ms != 0 || matches!(mode, IoMode::ChangeOfState { .. }))
                     && (self.interval_ms == 0 || self.inhibit_ms <= self.interval_ms)
             }
         }
@@ -529,6 +527,7 @@ impl IoChannelConfig {
 }
 
 /// Cause of an I/O channel timeout fault.
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IoFault {
@@ -539,6 +538,7 @@ pub enum IoFault {
 }
 
 /// Lifecycle state of an attached I/O channel.
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IoStatus {

@@ -384,7 +384,7 @@ impl TxCompletion {
 ///
 /// Useful for implementing [`Node`] in drivers and protocol state machines without
 /// duplicating generation-bumping logic.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TxSlot {
     frame: Option<CanFrame>,
     token: TxToken,
@@ -609,13 +609,24 @@ impl CanFrame {
 
     /// Internal infallible constructor from an already-filled 8-byte buffer and `len <= 8`.
     #[must_use]
-    pub(crate) const fn from_buf(id: CanId, bytes: [u8; MAX_DLC], len: u8) -> Self {
+    pub(crate) const fn from_buf(id: CanId, mut bytes: [u8; MAX_DLC], len: u8) -> Self {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "MAX_DLC (8) always fits in u8"
         )]
         let max = MAX_DLC as u8;
         let len = if len <= max { len } else { max };
+        let mut i = len as usize;
+        while i < MAX_DLC {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "i starts at len <= MAX_DLC and loop bounds i < MAX_DLC"
+            )]
+            {
+                bytes[i] = 0;
+            }
+            i += 1;
+        }
         Self { id, len, bytes }
     }
 
@@ -688,15 +699,18 @@ pub trait Node {
     fn on_time(&mut self, now_ms: u64);
 
     /// Returns the next monotonic millisecond deadline at which [`Self::on_time`] should run.
+    #[must_use]
     fn next_deadline(&self) -> Option<u64>;
 
     /// Returns the active transmission token and pending CAN frame, if any.
+    #[must_use]
     fn pending_tx(&self) -> Option<PendingTx<'_>>;
 
     /// Completes a pending transmission only if `token` matches the current generation.
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion;
 
     /// Convenience accessor returning only the next CAN frame queued for transmission.
+    #[must_use]
     fn pending_frame(&self) -> Option<&CanFrame> {
         self.pending_tx().map(|tx| tx.frame)
     }
@@ -780,6 +794,15 @@ mod tests {
             CanFrame::from_raw(0, &[0; 9]),
             Err(FrameError::DataTooLong { len: 9 })
         );
+
+        let dirty = CanFrame::from_buf(
+            CanId::new(0x413).unwrap(),
+            [0x11, 0x22, 0x33, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
+            3,
+        );
+        let clean = CanFrame::new(CanId::new(0x413).unwrap(), &[0x11, 0x22, 0x33]).unwrap();
+        assert_eq!(dirty, clean);
+        assert_eq!(dirty.data(), &[0x11, 0x22, 0x33]);
     }
 
     #[test]

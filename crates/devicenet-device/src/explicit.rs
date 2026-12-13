@@ -11,7 +11,6 @@ use crate::predefined::PredefinedSet;
 #[cfg(feature = "ucmm")]
 use crate::transport::CoreTransport;
 use crate::transport::ExplicitPortState;
-#[cfg(feature = "diagnostics")]
 use devicenet_core::FragmentRx;
 use devicenet_core::protocol::{
     additional_status, alloc_status, can_id, class_id, fragment, service,
@@ -72,6 +71,41 @@ impl ExplicitPort {
 }
 
 impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
+    #[cfg(feature = "multiple-service-packet")]
+    #[cfg_attr(
+        not(feature = "ucmm"),
+        expect(
+            clippy::unused_self,
+            reason = "reads self.transport when ucmm feature is enabled"
+        )
+    )]
+    pub(crate) fn explicit_port_for_origin(&self, origin: ExplicitOrigin) -> ExplicitPort {
+        match origin {
+            ExplicitOrigin::Predefined => ExplicitPort::Predefined,
+            #[cfg(feature = "ucmm")]
+            ExplicitOrigin::Ucmm => {
+                let format = if let CoreTransport::Ucmm(u) = &self.transport {
+                    u.ucmm.body_format().unwrap_or_default()
+                } else {
+                    MessageBodyFormat::default()
+                };
+                ExplicitPort::Dynamic(format)
+            }
+        }
+    }
+
+    #[cfg(feature = "ucmm")]
+    pub(crate) fn reconcile_ucmm_children(&mut self) {
+        if let CoreTransport::Ucmm(u) = &mut self.transport {
+            let was_open = u.ucmm.is_open();
+            u.ucmm
+                .reconcile_children(self.now, u.predefined.child_connections());
+            if was_open && !u.ucmm.is_open() {
+                u.predefined.dynamic_parent_closed();
+            }
+        }
+    }
+
     fn touch_explicit_port(&mut self, port: ExplicitPort) {
         let now = self.now;
         match port {
@@ -149,6 +183,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             let before = self.io_bindings();
             let result = self.allocation_service(port, svc, arguments, output);
             self.bindings_changed(before);
+            #[cfg(feature = "ucmm")]
+            self.reconcile_ucmm_children();
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             self.synchronize_io();
             return result;
@@ -179,7 +215,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.dispatch_request(exp_cap, request, output, origin)
     }
 
-    fn allocation_service(
+    pub(crate) fn allocation_service(
         &mut self,
         port: ExplicitPort,
         svc: u8,
@@ -327,6 +363,17 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let reply_header = (header & fragment::EXPLICIT_XID_BIT) | peer.get();
         let reply_id = can_id::ucmm_response_id(self.core.mac);
 
+        if peer == self.core.mac {
+            self.core.queue_unconnected_reply(
+                reply_id,
+                reply_header,
+                svc,
+                [0; can_id::MAX_DLC],
+                Err(CipError::InvalidParameter.into()),
+            );
+            return Ok(());
+        }
+
         if svc == service::UCMM_CLOSE
             && let [low, high] = *args
         {
@@ -367,11 +414,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             Err(CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS))
         } else {
             let before = self.core.io_bindings();
+            let local_mac = self.core.mac;
             let CoreTransport::Ucmm(u) = &mut self.core.transport else {
                 return Ok(());
             };
             let was_open = u.ucmm.is_open();
-            let res = u.ucmm.management(
+            let res = u.ucmm.management_for(
+                local_mac,
                 peer,
                 svc,
                 args,
@@ -436,11 +485,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         if !is_ack && self.pending_frame().is_some() {
             return Err(ReceiveBusy);
         }
-        let (complete, activity, drop_gt_7f, frag_error) = {
+        let (complete, activity, drop_gt_7f, ack_rejected, frag_error) = {
             let port = self.port_mut(port_kind).ok_or(ReceiveBusy)?;
             let rx = port.engine.receive_fragment(bytes, route)?;
             let complete = rx.completed().is_some();
             let refreshes = rx.refreshes_watchdog();
+            let ack_rejected = matches!(rx, FragmentRx::AckRejected(_));
             #[cfg(feature = "diagnostics")]
             let frag_error = matches!(
                 rx,
@@ -458,7 +508,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 port.engine.reset();
                 port.pending_dispatch = None;
             }
-            (complete, !drop_gt_7f && refreshes, drop_gt_7f, frag_error)
+            (
+                complete,
+                !drop_gt_7f && refreshes,
+                drop_gt_7f,
+                ack_rejected,
+                frag_error,
+            )
         };
         #[cfg(feature = "diagnostics")]
         if frag_error {
@@ -466,6 +522,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
         #[cfg(not(feature = "diagnostics"))]
         let _ = frag_error;
+        if ack_rejected && let Some(origin) = port_kind.origin() {
+            self.core.pending_reply_actions.clear_for(origin);
+        }
         if drop_gt_7f {
             #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_invalid_service();
@@ -496,7 +555,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         port.engine.accept_unfragmented()?;
         port.pending_dispatch = None;
         if let Some(origin) = port_kind.origin() {
-            crate::lifecycle::clear_pending_action_for(&mut core.pending_reply_action, origin);
+            core.pending_reply_actions.clear_for(origin);
         }
         core.touch_explicit_port(port_kind);
         let resp_buf = port.engine.response_buffer();
@@ -577,7 +636,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         };
         let (input, resp_buf) = port.engine.buffers();
         if let Some(origin) = port_kind.origin() {
-            crate::lifecycle::clear_pending_action_for(&mut core.pending_reply_action, origin);
+            core.pending_reply_actions.clear_for(origin);
         }
         let len = match input.split_first() {
             Some((&svc, args)) if svc & service::REPLY_BIT == 0 => {

@@ -603,6 +603,15 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         false
     }
 
+    #[cfg(feature = "ucmm")]
+    pub(crate) const fn child_connections(&self) -> devicenet_core::ChildConnections {
+        if self.has_established_io() {
+            devicenet_core::ChildConnections::Established
+        } else {
+            devicenet_core::ChildConnections::None
+        }
+    }
+
     const fn has_any_io_present(&self) -> bool {
         if self.instance2.endpoint.is_present() {
             return true;

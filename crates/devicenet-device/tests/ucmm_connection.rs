@@ -475,3 +475,176 @@ fn group_three_fragmented_response_uses_the_negotiated_ports_and_peer_header() {
         .unwrap();
     assert!(device.pending_tx().is_none());
 }
+
+#[test]
+fn ucmm_management_rejects_self_peer_mac_without_mutating_connections() {
+    // Vol. 3 Ed. 1.16 §2-7.2.1: peer == local must be rejected cleanly.
+    let mut device = online();
+    let self_open = OPEN_PORT | 5; // peer MAC 5 == server MAC 5
+    exchange(
+        &mut device,
+        self_open,
+        &[5, 0x4b, 0, 0x30],
+        frame(REPLY_PORT, &[5, 0x94, 0x20, 0xff]),
+    );
+    let mut out = [0u8; 4];
+    assert_eq!(
+        device.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+
+    // Open legitimately from peer MAC 0, then verify peer == local cannot UCMM_CLOSE instance 6.
+    exchange(
+        &mut device,
+        OPEN_PORT,
+        &[5, 0x4b, 0, 0x30],
+        frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+    );
+    exchange(
+        &mut device,
+        self_open,
+        &[5, 0x4c, 6, 0],
+        frame(REPLY_PORT, &[5, 0x94, 0x20, 0xff]),
+    );
+    assert_eq!(
+        device.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Ok(1)
+    );
+    assert_eq!(out[0], 3); // Established
+}
+
+#[cfg(feature = "poll")]
+fn make_ucmm_poll_device() -> Device<impl ObjectDictionary, NoStorage, 64, 16> {
+    use devicenet_core::{AssemblyEndpoint, IoMapping};
+
+    struct PollApp;
+    impl ObjectDictionary for PollApp {
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            if req.path.class == 4 && req.path.instance == 8 && req.path.attribute == Some(3) {
+                *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = 0x77;
+                return Ok(1);
+            }
+            Err(CipError::PathDestinationUnknown.into())
+        }
+    }
+
+    let mut dev = Device::<PollApp, NoStorage, 64, 16>::new(
+        DeviceConfig::ucmm(
+            MacId::new(5).expect("valid MAC ID"),
+            Identity {
+                vendor_id: 0x1234,
+                product_code: 8,
+                device_type: 1,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 41,
+            },
+        ),
+        PollApp,
+    );
+    dev.configure_poll(IoMapping::new(AssemblyEndpoint::new(8, 1), None))
+        .expect("poll mapping accepted");
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+    assert_eq!(
+        dev.state(),
+        NetworkState::Online,
+        "device must reach Online after DupMAC waits"
+    );
+    dev
+}
+
+#[cfg(feature = "poll")]
+#[test]
+fn ucmm_deferred_delete_waits_for_established_child_io_and_closes_when_child_ends() {
+    let mut dev = make_ucmm_poll_device();
+
+    // Open UCMM (instance 6), allocate Poll (instance 2) as child, set UCMM WTA = DeferredDelete (3),
+    // UCMM EPR = 100 (400 ms), and Poll EPR = 500 (2000 ms).
+    dev.on_frame(&frame(OPEN_PORT, &[5, 0x4b, 0, 0x30]))
+        .unwrap();
+    assert_eq!(
+        dev.pending_frame(),
+        Some(&frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]))
+    );
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x4b, 3, 1, 2, 1])).unwrap();
+    assert_eq!(dev.pending_frame(), Some(&frame(0x605, &[0, 0xcb, 0])));
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x10, 5, 6, 12, 3]))
+        .unwrap();
+    assert_eq!(dev.pending_frame(), Some(&frame(0x605, &[0, 0x90])));
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x10, 5, 6, 9, 100, 0]))
+        .unwrap();
+    assert_eq!(dev.pending_frame(), Some(&frame(0x605, &[0, 0x90, 100, 0])));
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x10, 5, 2, 9, 0xf4, 0x01]))
+        .unwrap();
+    assert_eq!(
+        dev.pending_frame(),
+        Some(&frame(0x605, &[0, 0x90, 0xf4, 0x01]))
+    );
+    dev.tx_result(TxOutcome::Sent);
+
+    // Advance past UCMM watchdog (400 ms) while Poll is Established -> UCMM enters DeferredDelete (5)!
+    dev.on_time(2_500);
+    let mut out = [0u8; 4];
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Ok(1)
+    );
+    assert_eq!(out[0], 5, "UCMM must enter DeferredDelete (5)");
+
+    // Deleting child Poll (0x05/2) must close DeferredDelete UCMM immediately.
+    assert_eq!(
+        dev.dispatch(
+            Request::service(devicenet_core::protocol::service::DELETE, 5, 2, &[]),
+            &mut out
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+}
+
+#[cfg(feature = "poll")]
+#[test]
+fn ucmm_deferred_delete_closes_when_child_io_watchdog_expires() {
+    let mut dev = make_ucmm_poll_device();
+
+    dev.on_frame(&frame(OPEN_PORT, &[5, 0x4b, 0, 0x30]))
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x4b, 3, 1, 2, 1])).unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x10, 5, 6, 12, 3]))
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x10, 5, 6, 9, 100, 0]))
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&frame(0x600, &[5, 0x10, 5, 2, 9, 200, 0]))
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+
+    // UCMM expires at 2_000 + 400 = 2_400 while Poll (10_000 ms initial pre-consumption) stays Established.
+    dev.on_time(2_500);
+    let mut out = [0u8; 4];
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Ok(1)
+    );
+    assert_eq!(out[0], 5);
+
+    // Poll expires at 12_000 ms (TimedOut) -> child_connections becomes None -> UCMM closes!
+    dev.on_time(12_000);
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+}

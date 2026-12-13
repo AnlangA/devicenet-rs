@@ -39,10 +39,16 @@ pub(crate) struct Production {
     pub ack_suppressed: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Eq)]
 struct Image<const IO_CAP: usize> {
     bytes: [u8; IO_CAP],
     len: u8,
+}
+
+impl<const IO_CAP: usize> PartialEq for Image<IO_CAP> {
+    fn eq(&self, other: &Self) -> bool {
+        self.data() == other.data()
+    }
 }
 
 impl<const IO_CAP: usize> Image<IO_CAP> {
@@ -56,31 +62,34 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
         self.len = 0;
     }
 
-    fn sample(mapping: IoMapping, application: &mut impl ObjectDictionary) -> Self {
-        let mut image = Self::EMPTY;
+    fn copy_from(&mut self, other: &Self) {
+        let len = usize::from(other.len);
+        if let (Some(dst), Some(src)) = (self.bytes.get_mut(..len), other.bytes.get(..len)) {
+            dst.copy_from_slice(src);
+        }
+        self.len = other.len;
+    }
+
+    fn sample_in_place(&mut self, mapping: IoMapping, application: &mut impl ObjectDictionary) {
+        self.len = 0;
         let Some(produced) = mapping.produced else {
-            return image;
+            return;
         };
         let request = Request::get_attribute(
             class_id::ASSEMBLY,
             produced.instance(),
             attr::assembly::DATA,
         );
-        let Some(buffer) = image.bytes.get_mut(..usize::from(produced.size())) else {
-            return Self::EMPTY;
+        let Some(buffer) = self.bytes.get_mut(..usize::from(produced.size())) else {
+            return;
         };
         if let Ok(len) = application.dispatch(request, buffer)
             && len <= buffer.len()
             && let Ok(len_u8) = u8::try_from(len)
         {
-            image.len = len_u8;
-            if let Some(tail) = image.bytes.get_mut(len..) {
-                tail.fill(0);
-            }
-            return image;
+            self.len = len_u8;
         }
         // An empty image on a nonempty connection signifies no valid data (§3-13.4).
-        Self::EMPTY
     }
 
     fn data(&self) -> &[u8] {
@@ -254,7 +263,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let ack_expired = self.ack_at.is_some_and(|at| now >= at);
         let cos_sample_due =
             cos && (self.sampling.dirty || self.sampling.next_at.is_some_and(|at| now >= at));
-        if initial || cos_sample_due || (!cos && heartbeat) {
+        if initial || cos_sample_due || heartbeat {
             self.sample_input(config, now, application);
         }
         if ack_expired {
@@ -267,7 +276,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             // A transmission-trigger expiry while inhibited or awaiting acknowledgment
             // repeats the frozen production (Vol. 1 Ed. 3.37 §§3-4.6.1, 5A-31.6.3).
             if initial || new_allowed {
-                self.sent = self.sampling.sampled;
+                self.sent.copy_from(&self.sampling.sampled);
                 self.sampling.changed = false;
             }
             self.last_production = now;
@@ -310,9 +319,13 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         now: u64,
         application: &mut impl ObjectDictionary,
     ) {
-        let next = Image::sample(config.mapping, application);
-        self.sampling.changed |= next != self.sampling.sampled;
-        self.sampling.sampled = next;
+        self.sampling
+            .sampled
+            .sample_in_place(config.mapping, application);
+        if !self.sampling.changed {
+            // When `!self.sampling.changed`, `self.sent` still holds the previous sampled image.
+            self.sampling.changed = self.sampling.sampled != self.sent;
+        }
         self.sampling.dirty = false;
         let cos = config.kind == PredefinedConnection::ChangeOfState;
         self.sampling.next_at = if cos && self.sampling.period_ms > 0 {
@@ -405,7 +418,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             match self.ack_rx.receive_checked(frame, buffer) {
                 IoFragmentRx::Complete(payload) => payload,
                 IoFragmentRx::Progress => return AckConsumeOutcome::FragmentProgress,
-                IoFragmentRx::Error => return AckConsumeOutcome::FragmentError,
+                _ => return AckConsumeOutcome::FragmentError,
             }
         } else if frame.data().len() <= size {
             frame.data()
@@ -708,6 +721,34 @@ mod tests {
         producer.mark_dirty();
         producer.update(Some(cfg), local(), 50, &mut data);
         assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[5, 0])));
+    }
+
+    #[cfg(feature = "cos")]
+    #[test]
+    fn cos_sample_period_zero_resamples_live_input_on_epr_heartbeat() {
+        let mut producer = CosCyclic::<16>::new();
+        producer.set_sample_period_ms(0, 0);
+        let mut data = Source::new();
+        let mut cfg = config(PredefinedConnection::ChangeOfState, 2);
+        cfg.epr = 100;
+        cfg.ack_suppressed = true;
+
+        producer.update(Some(cfg), local(), 0, &mut data);
+        assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0, 0])));
+        producer.tx_result(TxOutcome::Sent, 0);
+        assert_eq!(producer.next_deadline(), Some(100));
+
+        // Update input WITHOUT mark_dirty(); before EPR heartbeat nothing is sampled.
+        data.bytes[0] = 0x42;
+        data.bytes[1] = 0x99;
+        producer.update(Some(cfg), local(), 99, &mut data);
+        assert!(producer.pending_tx().is_none());
+        assert_eq!(data.reads, 1);
+
+        // At EPR heartbeat (100 ms), COS with period_ms == 0 must resample live input!
+        producer.update(Some(cfg), local(), 100, &mut data);
+        assert_eq!(data.reads, 2);
+        assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0x42, 0x99])));
     }
 
     #[cfg(feature = "cyclic")]

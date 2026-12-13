@@ -394,7 +394,7 @@ impl<const N: usize> ExplicitExchange<N> {
                     }
                 }
             }
-            FragmentRx::Ignored => {}
+            FragmentRx::Ignored | _ => {}
         }
         if !had_pending && self.engine.pending().is_some() {
             self.tx_token = self.tx_token.next();

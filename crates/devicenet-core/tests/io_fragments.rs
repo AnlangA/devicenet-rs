@@ -81,3 +81,38 @@ fn the_six_bit_fragment_count_wraps_without_restarting_the_message() {
     }
     assert_eq!(count, 66);
 }
+
+#[test]
+fn single_fragment_accepts_zero_to_seven_bytes_while_empty_multi_fragments_fail() {
+    // Vol. 3 Ed. 1.16 Table 2-9.1 Note 1, Fig. 2-9.6 & DeviceNet_PCTS §2.0.2 Steps 36–37.
+    let mut rx = IoReassembly::default();
+    let mut image = [0u8; 16];
+    for len in 0..=7usize {
+        let mut raw = [0x3F; 8];
+        for (i, slot) in raw[1..=len].iter_mut().enumerate() {
+            *slot = u8::try_from(i + 1).expect("len <= 7");
+        }
+        let pkt = frame(&raw[..=len]);
+        assert_eq!(
+            rx.receive_checked(&pkt, &mut image),
+            devicenet_core::IoFragmentRx::Complete(&raw[1..=len])
+        );
+    }
+
+    // Empty payloads on multi-fragment headers (FIRST/MIDDLE/LAST) must fail and reset.
+    for empty_hdr in [0x00u8, 0x41, 0x81] {
+        assert_eq!(
+            rx.receive_checked(&frame(&[0x00, 1, 2, 3, 4, 5, 6, 7]), &mut image),
+            devicenet_core::IoFragmentRx::Progress
+        );
+        assert_eq!(
+            rx.receive_checked(&frame(&[empty_hdr]), &mut image),
+            devicenet_core::IoFragmentRx::Error
+        );
+        // Prior partial sequence was discarded, so a lone LAST frame must also fail.
+        assert_eq!(
+            rx.receive_checked(&frame(&[0x81, 8, 9]), &mut image),
+            devicenet_core::IoFragmentRx::Error
+        );
+    }
+}

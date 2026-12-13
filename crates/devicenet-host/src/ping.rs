@@ -52,6 +52,7 @@ impl fmt::Display for ScanError {
 impl Error for ScanError {}
 
 /// Probe state of one entry in [`HostPing`].
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ScanState {

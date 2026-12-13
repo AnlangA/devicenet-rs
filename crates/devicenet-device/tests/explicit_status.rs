@@ -119,9 +119,13 @@ fn class_status_survives_connected_and_fragmented_dispatch() {
     receive(&mut fragmented, 0x414, &last);
     assert_eq!(calls.get(), 1);
     sent(&mut fragmented, &[0xc1, 0xc1, 0]);
+    assert_eq!(
+        fragmented.on_frame(&CanFrame::from_raw(0x414, &last).expect("valid CAN frame")),
+        Err(devicenet_device::ReceiveBusy)
+    );
     sent(&mut fragmented, &[0x41, 0x94, 0xd2, 0x47]);
+    // Vol. 3 §2-10.2: once the unfragmented Explicit Response leaves CAN, reception is retired.
     receive(&mut fragmented, 0x414, &last);
-    sent(&mut fragmented, &[0xc1, 0xc1, 0]);
     assert_eq!(calls.get(), 2);
     assert!(fragmented.pending_tx().is_none());
 }

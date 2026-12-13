@@ -2,6 +2,7 @@
 
 use super::channel::{Channel, ChannelFlags, Image};
 use super::config::{AckSizes, IoChannelConfig, IoError, IoKind, IoMode, IoStatus, StrobeOutput};
+use crate::ZeroSlot;
 use core::fmt;
 use devicenet_core::protocol::{
     IdentityExtStatus,
@@ -52,7 +53,7 @@ impl<const B: usize> Transmission<B> {
 /// independently reserves optional COS/Cyclic ACK path storage (default `0`).
 pub struct IoScanner<const C: usize, const IO_CAP: usize = 16, const ACK_CAP: usize = 0> {
     local: MacId,
-    channels: [Option<Channel<IO_CAP, ACK_CAP>>; C],
+    channels: [ZeroSlot<Channel<IO_CAP, ACK_CAP>>; C],
     now: u64,
     cursor: usize,
     tx: Option<Transmission<IO_CAP>>,
@@ -77,15 +78,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> fmt::Debug
 }
 
 impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_CAP, ACK_CAP> {
-    pub(crate) const fn set_empty_address(&mut self, local: MacId) {
-        self.local = local;
-    }
+    const EMPTY_CHANNELS: [ZeroSlot<Channel<IO_CAP, ACK_CAP>>; C] = [const { ZeroSlot::Empty }; C];
 
-    /// Creates an empty predefined I/O scheduler bound to `local`.
-    ///
-    /// Enforces `IO_CAP <= u16::MAX` and `ACK_CAP <= u16::MAX` at compile time.
-    #[must_use]
-    pub const fn new(local: MacId) -> Self {
+    pub(crate) const EMPTY: Self = {
         const {
             assert!(
                 IO_CAP <= u16::MAX as usize,
@@ -97,8 +92,8 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             );
         }
         Self {
-            local,
-            channels: [const { None }; C],
+            local: super::channel::ZERO_MAC,
+            channels: Self::EMPTY_CHANNELS,
             now: 0,
             cursor: 0,
             tx: None,
@@ -106,6 +101,21 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             strobe_bits: 0,
             strobe_idle: true,
         }
+    };
+
+    pub(crate) const fn set_empty_address(&mut self, local: MacId) {
+        self.local = local;
+    }
+
+    /// Creates an empty predefined I/O scheduler bound to `local`.
+    ///
+    /// Enforces `IO_CAP <= u16::MAX` and `ACK_CAP <= u16::MAX` at compile time.
+    #[inline]
+    #[must_use]
+    pub const fn new(local: MacId) -> Self {
+        let mut io = Self::EMPTY;
+        io.local = local;
+        io
     }
 
     /// Returns the local controller MAC ID.
@@ -117,13 +127,20 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// Returns the number of currently attached I/O channels.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.channels.iter().flatten().count()
+        self.channels
+            .iter()
+            .filter_map(ZeroSlot::as_ref)
+            .filter(|c| !c.flags.get(ChannelFlags::STAGED))
+            .count()
     }
 
     /// Returns `true` when no I/O channels are attached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.channels.iter().all(Option::is_none)
+        self.channels
+            .iter()
+            .filter_map(ZeroSlot::as_ref)
+            .all(|c| c.flags.get(ChannelFlags::STAGED))
     }
 
     /// Attaches an established predefined I/O channel to the scheduler.
@@ -147,7 +164,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         };
         let mut shared_peer_idx = None;
         for (idx, channel) in self.channels.iter().enumerate() {
-            let Some(channel) = channel.as_ref() else {
+            let Some(channel) = channel
+                .as_ref()
+                .filter(|c| !c.flags.get(ChannelFlags::STAGED))
+            else {
                 continue;
             };
             let existing = channel.config;
@@ -167,7 +187,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let free_idx = self
             .channels
             .iter()
-            .position(Option::is_none)
+            .position(ZeroSlot::is_empty)
             .ok_or(IoError::Full)?;
         if let Some(slot) = self.channels.get_mut(free_idx) {
             Channel::insert_in_place(slot, cfg, self.now);
@@ -175,24 +195,127 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if let Some(peer_idx) = shared_peer_idx
             && peer_idx != free_idx
         {
-            let (first, second) = if peer_idx < free_idx {
-                let (left, right) = self.channels.split_at_mut(free_idx);
-                (
-                    left.get(peer_idx).and_then(Option::as_ref),
-                    right.first_mut().and_then(Option::as_mut),
-                )
-            } else {
-                let (left, right) = self.channels.split_at_mut(peer_idx);
-                (
-                    right.first().and_then(Option::as_ref),
-                    left.get_mut(free_idx).and_then(Option::as_mut),
-                )
-            };
-            if let (Some(src), Some(dst)) = (first, second) {
-                dst.output.copy_from(&src.output);
-            }
+            self.copy_shared_output(peer_idx, free_idx);
         }
         Ok(())
+    }
+
+    fn copy_shared_output(&mut self, src_idx: usize, dst_idx: usize) {
+        let (first, second) = if src_idx < dst_idx {
+            let (left, right) = self.channels.split_at_mut(dst_idx);
+            (
+                left.get(src_idx).and_then(ZeroSlot::as_ref),
+                right.first_mut().and_then(ZeroSlot::as_mut),
+            )
+        } else {
+            let (left, right) = self.channels.split_at_mut(src_idx);
+            (
+                right.first().and_then(ZeroSlot::as_ref),
+                left.get_mut(dst_idx).and_then(ZeroSlot::as_mut),
+            )
+        };
+        if let (Some(src), Some(dst)) = (first, second) {
+            dst.output.copy_from(&src.output);
+        }
+    }
+
+    pub(crate) fn stage_channel(&mut self, cfg: IoChannelConfig) -> Result<(), IoError> {
+        let free_idx = self
+            .channels
+            .iter()
+            .position(ZeroSlot::is_empty)
+            .ok_or(IoError::Full)?;
+        if let Some(slot) = self.channels.get_mut(free_idx) {
+            Channel::insert_staged(slot, cfg);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure_staged_ack_sizes(
+        &mut self,
+        remote: MacId,
+        kind: IoKind,
+        sizes: AckSizes,
+    ) -> Result<(), IoError> {
+        let i = self.index(remote, kind)?;
+        if usize::from(sizes.produced) > ACK_CAP.min(IO_CAP)
+            || usize::from(sizes.consumed) > ACK_CAP
+        {
+            return Err(IoError::InvalidSize);
+        }
+        let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
+            return Err(IoError::Unknown);
+        };
+        if !ch.config.mode.is_acknowledged() {
+            return Err(IoError::InvalidConfig);
+        }
+        ch.ack_output_size = sizes.produced;
+        ch.ack_input_size = sizes.consumed;
+        ch.ack_output.clear();
+        Ok(())
+    }
+
+    pub(crate) fn is_staged(&self, remote: MacId, kind: IoKind) -> bool {
+        self.index(remote, kind)
+            .ok()
+            .and_then(|idx| self.channels.get(idx)?.as_ref())
+            .is_some_and(|c| c.flags.get(ChannelFlags::STAGED))
+    }
+
+    pub(crate) fn activate_staged(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
+        let idx = self.index(remote, kind)?;
+        let Some(ch) = self.channels.get(idx).and_then(ZeroSlot::as_ref) else {
+            return Err(IoError::Unknown);
+        };
+        let cfg = ch.config;
+        let already_dirty = ch.flags.get(ChannelFlags::DIRTY);
+        let shared_peer_idx = if cfg.mode.is_shared() && !already_dirty {
+            self.channels.iter().enumerate().find_map(|(i, slot)| {
+                let other = slot.as_ref()?;
+                (i != idx
+                    && !other.flags.get(ChannelFlags::STAGED)
+                    && other.config.mode == cfg.mode)
+                    .then_some(i)
+            })
+        } else {
+            None
+        };
+        if let Some(peer_idx) = shared_peer_idx {
+            self.copy_shared_output(peer_idx, idx);
+        }
+        if let Some(ch) = self.channels.get_mut(idx).and_then(ZeroSlot::as_mut) {
+            ch.reset_for_resume(self.now);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unstage(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
+        let index = self.index(remote, kind)?;
+        let is_staged = self
+            .channels
+            .get(index)
+            .and_then(ZeroSlot::as_ref)
+            .is_some_and(|c| c.flags.get(ChannelFlags::STAGED));
+        if !is_staged {
+            return self.detach(remote, kind);
+        }
+        if kind == IoKind::BitStrobe {
+            self.strobe_bits &= !(1u64 << remote.get());
+        }
+        if let Some(slot) = self.channels.get_mut(index) {
+            slot.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn suspend_all_to_staged(&mut self) {
+        self.tx = None;
+        self.tx_token = self.tx_token.next();
+        self.strobe_bits = 0;
+        self.strobe_idle = true;
+        for ch in self.channels.iter_mut().filter_map(ZeroSlot::as_mut) {
+            ch.reset_to_staged();
+        }
     }
 
     fn index(&self, remote: MacId, kind: IoKind) -> Result<usize, IoError> {
@@ -205,6 +328,19 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             .ok_or(IoError::Unknown)
     }
 
+    fn attached_index(&self, remote: MacId, kind: IoKind) -> Result<usize, IoError> {
+        self.channels
+            .iter()
+            .position(|s| {
+                s.as_ref().is_some_and(|c| {
+                    !c.flags.get(ChannelFlags::STAGED)
+                        && c.config.remote == remote
+                        && c.config.mode.kind() == kind
+                })
+            })
+            .ok_or(IoError::Unknown)
+    }
+
     /// Detaches an established channel and releases its slot.
     ///
     /// # Errors
@@ -213,13 +349,14 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// [`IoError::Busy`] if a transmission targeting this channel is in flight,
     /// or [`IoError::Conflict`] if other multicast members still depend on this anchor.
     pub fn detach(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
-        let index = self.index(remote, kind)?;
+        let index = self.attached_index(remote, kind)?;
         if self.transmitting_to(index) {
             return Err(IoError::Busy);
         }
         if kind == IoKind::MulticastPoll
-            && self.channels.iter().flatten().any(|c| {
-                c.config.remote != remote
+            && self.channels.iter().filter_map(ZeroSlot::as_ref).any(|c| {
+                !c.flags.get(ChannelFlags::STAGED)
+                    && c.config.remote != remote
                     && c.config.mode == IoMode::MulticastPoll { group: remote }
             })
         {
@@ -229,7 +366,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             self.strobe_bits &= !(1u64 << remote.get());
         }
         if let Some(slot) = self.channels.get_mut(index) {
-            *slot = None;
+            slot.clear();
         }
         Ok(())
     }
@@ -244,11 +381,11 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// transmission targeting it is in flight, or [`IoError::Conflict`] if the
     /// channel is already active.
     pub fn resume_established(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
-        let i = self.index(remote, kind)?;
+        let i = self.attached_index(remote, kind)?;
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
-        let Some(channel) = self.channels.get_mut(i).and_then(Option::as_mut) else {
+        let Some(channel) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(IoError::Unknown);
         };
         if channel.state == IoStatus::Active {
@@ -266,8 +403,8 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         for ch in self
             .channels
             .iter_mut()
-            .flatten()
-            .filter(|c| c.config.remote == remote)
+            .filter_map(ZeroSlot::as_mut)
+            .filter(|c| !c.flags.get(ChannelFlags::STAGED) && c.config.remote == remote)
         {
             ch.state = IoStatus::Suspended;
         }
@@ -277,10 +414,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let Some(tx) = &self.tx else {
             return false;
         };
-        let Some(ch) = self.channels.get(index).and_then(Option::as_ref) else {
+        let Some(ch) = self.channels.get(index).and_then(ZeroSlot::as_ref) else {
             return false;
         };
-        let Some(active) = self.channels.get(tx.slot).and_then(Option::as_ref) else {
+        let Some(active) = self.channels.get(tx.slot).and_then(ZeroSlot::as_ref) else {
             return false;
         };
         active.config.mode == ch.config.mode && tx.members & (1u64 << ch.config.remote.get()) != 0
@@ -306,7 +443,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         let Some(cfg) = self
             .channels
             .get(i)
-            .and_then(Option::as_ref)
+            .and_then(ZeroSlot::as_ref)
             .map(|c| c.config)
         else {
             return Err(IoError::Unknown);
@@ -317,9 +454,14 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if data.len() > usize::from(cfg.output_size) {
             return Err(IoError::InvalidSize);
         }
-        for ch in self.channels.iter_mut().flatten().filter(|ch| {
-            ch.config.mode == cfg.mode && (cfg.mode.is_shared() || ch.config.remote == remote)
-        }) {
+        for ch in self
+            .channels
+            .iter_mut()
+            .filter_map(ZeroSlot::as_mut)
+            .filter(|ch| {
+                ch.config.mode == cfg.mode && (cfg.mode.is_shared() || ch.config.remote == remote)
+            })
+        {
             if ch.output.as_slice() != data {
                 ch.output.store(data);
                 ch.flags.set(ChannelFlags::DIRTY);
@@ -354,7 +496,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// Returns the latest received input payload for `(remote, kind)`, if any.
     #[must_use]
     pub fn input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
-        let idx = self.index(remote, kind).ok()?;
+        let idx = self.attached_index(remote, kind).ok()?;
         self.channels.get(idx)?.as_ref()?.input.latest()
     }
 
@@ -374,7 +516,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         kind: IoKind,
         sizes: AckSizes,
     ) -> Result<(), IoError> {
-        let i = self.index(remote, kind)?;
+        let i = self.attached_index(remote, kind)?;
         if usize::from(sizes.produced) > ACK_CAP.min(IO_CAP)
             || usize::from(sizes.consumed) > ACK_CAP
         {
@@ -383,7 +525,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
-        let Some(ch) = self.channels.get_mut(i).and_then(Option::as_mut) else {
+        let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(IoError::Unknown);
         };
         if !ch.config.mode.is_acknowledged() {
@@ -412,7 +554,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// configured produced ACK size.
     pub fn write_ack(&mut self, remote: MacId, kind: IoKind, data: &[u8]) -> Result<(), IoError> {
         let i = self.index(remote, kind)?;
-        let Some(ch) = self.channels.get_mut(i).and_then(Option::as_mut) else {
+        let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(IoError::Unknown);
         };
         if !ch.config.mode.is_acknowledged() {
@@ -428,29 +570,39 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// Returns the latest received ACK payload for `(remote, kind)`, if any.
     #[must_use]
     pub fn ack_input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
-        let idx = self.index(remote, kind).ok()?;
+        let idx = self.attached_index(remote, kind).ok()?;
         self.channels.get(idx)?.as_ref()?.ack_input.latest()
     }
 
     /// Returns the current lifecycle status for `(remote, kind)`, if attached.
     #[must_use]
     pub fn status(&self, remote: MacId, kind: IoKind) -> Option<IoStatus> {
-        let idx = self.index(remote, kind).ok()?;
+        let idx = self.attached_index(remote, kind).ok()?;
         Some(self.channels.get(idx)?.as_ref()?.state)
     }
 
     /// Identity Object extended status, CIP Vol. 1 Ed. 3.37 Table 5A-2.6.
-    pub(crate) fn extended_status(&self) -> IdentityExtStatus {
+    pub(crate) const fn extended_status(&self) -> IdentityExtStatus {
         let mut established = false;
         let mut active_data = false;
-        for ch in self.channels.iter().flatten() {
-            if ch.state != IoStatus::Active {
-                return IdentityExtStatus::IoFault;
+        let mut i = 0;
+        while i < C {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "i is bounded by 0..C in const fn where slice::get is not const"
+            )]
+            if let Some(ch) = self.channels[i].as_ref()
+                && !ch.flags.get(ChannelFlags::STAGED)
+            {
+                if !matches!(ch.state, IoStatus::Active) {
+                    return IdentityExtStatus::IoFault;
+                }
+                established = true;
+                active_data |= !ch.last_output.is_empty()
+                    || (matches!(ch.config.mode, IoMode::BitStrobe) && !self.strobe_idle)
+                    || !ch.input.latest_is_empty();
             }
-            established = true;
-            active_data |= !ch.last_output.as_slice().is_empty()
-                || (ch.config.mode == IoMode::BitStrobe && !self.strobe_idle)
-                || ch.input.latest().is_some_and(|value| !value.is_empty());
+            i += 1;
         }
         if active_data {
             IdentityExtStatus::IoRun
@@ -466,27 +618,35 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         self.tx = None;
         self.tx_token = self.tx_token.next();
         for slot in &mut self.channels {
-            *slot = None;
+            slot.clear();
         }
         self.strobe_bits = 0;
         self.strobe_idle = true;
     }
 
     fn work_at(&self, ch: &Channel<IO_CAP, ACK_CAP>) -> Option<u64> {
+        if ch.flags.get(ChannelFlags::STAGED) {
+            return None;
+        }
         let t = ch.work_at(self.now)?;
         if ch.config.mode.is_shared()
-            && self.channels.iter().flatten().any(|other| {
-                other.config.mode == ch.config.mode
-                    && other.state == IoStatus::Active
-                    && other.flags.get(ChannelFlags::HAS_REPLY_BY)
-            })
+            && self
+                .channels
+                .iter()
+                .filter_map(ZeroSlot::as_ref)
+                .any(|other| {
+                    !other.flags.get(ChannelFlags::STAGED)
+                        && other.config.mode == ch.config.mode
+                        && other.state == IoStatus::Active
+                        && other.flags.get(ChannelFlags::HAS_REPLY_BY)
+                })
         {
             return None;
         }
         Some(t)
     }
 
-    fn schedule(&mut self) {
+    pub(crate) fn schedule(&mut self) {
         if self.tx.is_some() || C == 0 {
             return;
         }
@@ -495,7 +655,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             if self
                 .channels
                 .get(i)
-                .and_then(Option::as_ref)
+                .and_then(ZeroSlot::as_ref)
                 .is_some_and(|ch| self.work_at(ch).is_some_and(|t| t <= self.now))
             {
                 self.start(i);
@@ -506,7 +666,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     }
 
     fn start(&mut self, i: usize) {
-        let Some(ch) = self.channels.get_mut(i).and_then(Option::as_mut) else {
+        let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return;
         };
         let cfg = ch.config;
@@ -544,8 +704,12 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             for other in self
                 .channels
                 .iter_mut()
-                .flatten()
-                .filter(|c| c.config.mode == cfg.mode && c.state == IoStatus::Active)
+                .filter_map(ZeroSlot::as_mut)
+                .filter(|c| {
+                    !c.flags.get(ChannelFlags::STAGED)
+                        && c.config.mode == cfg.mode
+                        && c.state == IoStatus::Active
+                })
             {
                 members |= 1u64 << other.config.remote.get();
                 other.flags.clear(ChannelFlags::DIRTY);
@@ -597,10 +761,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
 {
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
         for (index, slot) in self.channels.iter_mut().enumerate() {
-            let Some(ch) = slot else {
+            let Some(ch) = slot.as_mut() else {
                 continue;
             };
-            if ch.state != IoStatus::Active {
+            if ch.flags.get(ChannelFlags::STAGED) || ch.state != IoStatus::Active {
                 continue;
             }
             let cfg = ch.config;
@@ -654,7 +818,12 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
 
     fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
-        for ch in self.channels.iter_mut().flatten() {
+        for ch in self
+            .channels
+            .iter_mut()
+            .filter_map(ZeroSlot::as_mut)
+            .filter(|c| !c.flags.get(ChannelFlags::STAGED))
+        {
             ch.expire(self.now);
         }
         self.schedule();
@@ -663,8 +832,8 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
     fn next_deadline(&self) -> Option<u64> {
         self.channels
             .iter()
-            .flatten()
-            .filter(|c| c.state == IoStatus::Active)
+            .filter_map(ZeroSlot::as_ref)
+            .filter(|c| !c.flags.get(ChannelFlags::STAGED) && c.state == IoStatus::Active)
             .flat_map(|c| {
                 [
                     c.reply_by(),
@@ -703,7 +872,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
         let Some(mode) = self
             .channels
             .get(tx.slot)
-            .and_then(Option::as_ref)
+            .and_then(ZeroSlot::as_ref)
             .map(|ch| ch.config.mode)
         else {
             self.tx = None;
@@ -712,8 +881,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             return TxCompletion::Applied;
         };
         let members = tx.members;
-        let active = self.channels.iter().flatten().any(|ch| {
-            ch.config.mode == mode
+        let active = self.channels.iter().filter_map(ZeroSlot::as_ref).any(|ch| {
+            !ch.flags.get(ChannelFlags::STAGED)
+                && ch.config.mode == mode
                 && ch.state == IoStatus::Active
                 && members & (1u64 << ch.config.remote.get()) != 0
         });
@@ -726,11 +896,17 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             return TxCompletion::Applied;
         }
         if let TxKind::Command { late_ack, .. } = tx.kind {
-            for ch in self.channels.iter_mut().flatten().filter(|ch| {
-                ch.config.mode == mode
-                    && ch.state == IoStatus::Active
-                    && members & (1u64 << ch.config.remote.get()) != 0
-            }) {
+            for ch in self
+                .channels
+                .iter_mut()
+                .filter_map(ZeroSlot::as_mut)
+                .filter(|ch| {
+                    !ch.flags.get(ChannelFlags::STAGED)
+                        && ch.config.mode == mode
+                        && ch.state == IoStatus::Active
+                        && members & (1u64 << ch.config.remote.get()) != 0
+                })
+            {
                 ch.last_output.copy_from(&tx.image);
                 ch.inhibit_until = self.now.saturating_add(u64::from(ch.config.inhibit_ms));
                 if ch.config.interval_ms != 0 {
@@ -814,7 +990,7 @@ mod tests {
         );
         assert!(unack.is_valid::<16>(mac(1)));
 
-        let input_only = IoChannelConfig::cyclic(
+        let input_only_cos = IoChannelConfig::change_of_state(
             mac(3),
             AckPolicy::Acknowledged { retries: 0 },
             TriggerDirection::InputOnly,
@@ -822,7 +998,27 @@ mod tests {
             0,
             0,
         );
-        assert!(input_only.is_valid::<16>(mac(1)));
+        assert!(input_only_cos.is_valid::<16>(mac(1)));
+
+        // Cyclic InputOnly with interval_ms == 0 must be rejected; interval_ms > 0 is valid.
+        let input_only_cyclic_zero = IoChannelConfig::cyclic(
+            mac(3),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::InputOnly,
+            4,
+            0,
+            0,
+        );
+        assert!(!input_only_cyclic_zero.is_valid::<16>(mac(1)));
+        let input_only_cyclic_nonzero = IoChannelConfig::cyclic(
+            mac(3),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::InputOnly,
+            4,
+            0,
+            100,
+        );
+        assert!(input_only_cyclic_nonzero.is_valid::<16>(mac(1)));
 
         // Bidirectional acknowledged COS still requires non-zero reply_timeout_ms.
         let ack_bidir = IoChannelConfig::change_of_state(

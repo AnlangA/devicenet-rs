@@ -11,15 +11,13 @@ use crate::io::{
     AckSizes, IoChannelConfig, IoError, IoKind, IoMode, IoScanner, IoStatus, StrobeOutput,
 };
 use crate::local::LocalServer;
-use crate::{ClientError, ExplicitExchange, LinkState};
+use crate::{ClientError, LinkState, ZeroSlot};
 use core::fmt;
 use devicenet_core::protocol::IdentityStatus;
 use devicenet_core::{
     CanFrame, DuplicateFrame, Identity, MacId, NetworkAccess, NetworkState, Node, PendingTx,
     ReceiveBusy, Request, TxCompletion, TxOutcome, TxToken,
 };
-
-const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Producer {
@@ -31,14 +29,12 @@ enum Producer {
     Proxy(usize),
 }
 
-const fn producer_at(index: usize) -> Producer {
+const fn explicit_producer_at(index: usize) -> Producer {
     if index == 0 {
-        Producer::Io
-    } else if index == 1 {
         Producer::Local
     } else {
-        let n = (index - 2) / 3;
-        match (index - 2) % 3 {
+        let n = (index - 1) / 3;
+        match (index - 1) % 3 {
             0 => Producer::Control(n),
             1 => Producer::Application(n),
             _ => Producer::Proxy(n),
@@ -73,11 +69,12 @@ pub struct Scanner<
     reset_requested: bool,
     network: Option<NetworkAccess>,
     local_server: LocalServer,
-    peers: [Option<Peer<EXP_CAP, T>>; N],
+    peers: [ZeroSlot<Peer<EXP_CAP, T>>; N],
     channels: [Option<ConfiguredChannel>; C],
     io: IoScanner<C, IO_CAP, ACK_CAP>,
     reusable_at: [u64; DYNAMIC_SOURCE_ID_COUNT as usize],
     cursor: usize,
+    io_turn: bool,
     wire: Option<ActiveWire>,
     wire_token: TxToken,
 }
@@ -115,12 +112,11 @@ impl<
     const ACK_CAP: usize,
 > Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>
 {
-    const EMPTY: Self = Self::new(ZERO_MAC);
-
     /// Creates an offline scanner bound to `local`.
     ///
     /// Enforces `7 <= EXP_CAP <= u16::MAX`, `IO_CAP <= u16::MAX`, and
     /// `ACK_CAP <= u16::MAX` at compile time.
+    #[inline]
     #[must_use]
     pub const fn new(local: MacId) -> Self {
         const {
@@ -144,24 +140,54 @@ impl<
             reset_requested: false,
             network: None,
             local_server: LocalServer::new(local),
-            peers: [const { None }; N],
-            channels: [None; C],
+            peers: Self::EMPTY_PEERS,
+            channels: Self::EMPTY_CHANNELS,
             io: IoScanner::new(local),
             reusable_at: [0; DYNAMIC_SOURCE_ID_COUNT as usize],
             cursor: 0,
+            io_turn: true,
             wire: None,
             wire_token: TxToken::from_raw(0),
         }
     }
 
+    const EMPTY_PEERS: [ZeroSlot<Peer<EXP_CAP, T>>; N] = [const { ZeroSlot::Empty }; N];
+    const EMPTY_CHANNELS: [Option<ConfiguredChannel>; C] = [None; C];
+
     /// Initializes directly into caller-owned [`core::mem::MaybeUninit`] storage.
-    ///
-    /// Copies from a `.rodata` template to avoid large stack temporaries on bare-metal targets.
+    #[inline(never)]
     #[must_use]
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>, local: MacId) -> &mut Self {
-        let scanner = slot.write(const { Self::EMPTY });
-        scanner.local = local;
-        scanner.local_server.set_address(local);
+        const {
+            assert!(
+                EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
+                "Scanner explicit capacity EXP_CAP must be in 7..=65535"
+            );
+            assert!(
+                IO_CAP <= u16::MAX as usize,
+                "Scanner I/O capacity IO_CAP must be <= 65535"
+            );
+            assert!(
+                ACK_CAP <= u16::MAX as usize,
+                "Scanner ACK capacity ACK_CAP must be <= 65535"
+            );
+        }
+        let scanner = slot.write(Self {
+            local,
+            now: 0,
+            link: LinkState::Offline,
+            reset_requested: false,
+            network: None,
+            local_server: LocalServer::new(local),
+            peers: Self::EMPTY_PEERS,
+            channels: Self::EMPTY_CHANNELS,
+            io: IoScanner::EMPTY,
+            reusable_at: [0; DYNAMIC_SOURCE_ID_COUNT as usize],
+            cursor: 0,
+            io_turn: true,
+            wire: None,
+            wire_token: TxToken::from_raw(0),
+        });
         scanner.io.set_empty_address(local);
         scanner
     }
@@ -175,19 +201,19 @@ impl<
     /// Returns the number of currently registered remote peers.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.peers.iter().flatten().count()
+        self.peers.iter().filter_map(ZeroSlot::as_ref).count()
     }
 
     /// Returns `true` when no remote peers are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.peers.iter().all(Option::is_none)
+        self.peers.iter().all(ZeroSlot::is_empty)
     }
 
     /// Iterates over all registered peers and their current lifecycle statuses.
     #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn peers(&self) -> impl Iterator<Item = (MacId, PeerStatus)> + '_ {
-        self.peers.iter().flatten().map(|p| {
+        self.peers.iter().filter_map(ZeroSlot::as_ref).map(|p| {
             let status = if p.flags.get(PeerFlags::WANT_REMOVE) {
                 PeerStatus::Removing
             } else {
@@ -207,7 +233,7 @@ impl<
         if self.link == LinkState::Online
             || self.network.is_some()
             || self.wire.is_some()
-            || self.peers.iter().any(Option::is_some)
+            || self.peers.iter().any(ZeroSlot::is_live)
             || self.channels.iter().any(Option::is_some)
         {
             return Err(ScannerError::Busy);
@@ -230,7 +256,7 @@ impl<
     fn used_source_mask(&self) -> u16 {
         self.peers
             .iter()
-            .flatten()
+            .filter_map(ZeroSlot::as_ref)
             .filter_map(|p| p.source)
             .fold(0u16, |mask, id| mask | (1u16 << id))
     }
@@ -240,7 +266,7 @@ impl<
             Producer::Control(i) | Producer::Application(i) | Producer::Proxy(i) => self
                 .peers
                 .get(i)
-                .and_then(Option::as_ref)
+                .and_then(ZeroSlot::as_ref)
                 .map_or(0, |p| p.epoch),
             Producer::Network | Producer::Local | Producer::Io => 0,
         }
@@ -263,7 +289,7 @@ impl<
         let slot = self
             .peers
             .iter_mut()
-            .find(|p| p.is_none())
+            .find(|p| p.is_empty())
             .ok_or(ScannerError::Full)?;
         Peer::insert(slot, remote, config);
         self.progress();
@@ -281,7 +307,7 @@ impl<
     /// or [`ScannerError::Full`] if all `C` channel slots are occupied.
     pub fn configure_io(&mut self, cfg: IoChannelConfig) -> Result<(), ScannerError> {
         let i = self.index(cfg.remote)?;
-        let Some(peer) = self.peers.get(i).and_then(Option::as_ref) else {
+        let Some(peer) = self.peers.get(i).and_then(ZeroSlot::as_ref) else {
             return Err(ScannerError::Unknown);
         };
         if !matches!(
@@ -290,7 +316,9 @@ impl<
         ) {
             return Err(ScannerError::Busy);
         }
-        validate_and_insert_channel(&mut self.channels, self.local, IO_CAP, cfg)
+        validate_and_insert_channel(&mut self.channels, self.local, IO_CAP, cfg)?;
+        self.io.stage_channel(cfg)?;
+        Ok(())
     }
 
     /// Returns the current lifecycle status for `remote`, if registered.
@@ -348,6 +376,7 @@ impl<
         let mut network = NetworkAccess::new(self.local, Some((vendor, serial)));
         network.on_time(self.now);
         self.network = Some(network);
+        self.sync_local_status();
         self.select_wire();
     }
 
@@ -406,10 +435,10 @@ impl<
         if state == LinkState::Offline {
             self.wire_token = self.wire_token.next();
             self.wire = None;
-            self.io.link_lost();
+            self.io.suspend_all_to_staged();
             self.local_server.reset();
             for i in 0..N {
-                if self.peers.get(i).is_some_and(Option::is_some) {
+                if self.peers.get(i).is_some_and(ZeroSlot::is_live) {
                     self.recover(i, ClientError::LinkLost);
                 }
             }
@@ -431,7 +460,7 @@ impl<
         if has_multicast_dependents(&self.channels, remote) {
             return Err(ScannerError::Io(IoError::Conflict));
         }
-        let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) else {
+        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(ScannerError::Unknown);
         };
         p.flags.set(PeerFlags::WANT_REMOVE);
@@ -453,6 +482,7 @@ impl<
         data: &[u8],
     ) -> Result<(), ScannerError> {
         self.io.write_output(remote, kind, data)?;
+        self.sync_local_status();
         Ok(())
     }
 
@@ -467,12 +497,14 @@ impl<
         state: StrobeOutput,
     ) -> Result<(), ScannerError> {
         self.io.write_bit_strobe(remote, state)?;
+        self.sync_local_status();
         Ok(())
     }
 
     /// Places the shared Bit-Strobe command group into zero-length idle mode (Vol. 3 §3-10.2).
     pub const fn set_bit_strobe_idle(&mut self) {
         self.io.set_bit_strobe_idle();
+        self.sync_local_status();
     }
 
     /// Returns the latest received input payload for `(remote, kind)`, if available.
@@ -512,7 +544,9 @@ impl<
                 io_cap: IO_CAP,
                 ack_cap: ACK_CAP,
             },
-        )
+        )?;
+        self.io.configure_staged_ack_sizes(remote, kind, sizes)?;
+        Ok(())
     }
 
     /// Stages the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
@@ -553,7 +587,7 @@ impl<
     /// [`ScannerError::Protocol`] if encoding or reserving the route fails.
     pub fn explicit(&mut self, remote: MacId, request: Request<'_>) -> Result<(), ScannerError> {
         let i = self.index(remote)?;
-        let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) else {
+        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(ScannerError::Unknown);
         };
         if !p.is_online() || p.flags.get(PeerFlags::WANT_REMOVE) {
@@ -576,10 +610,7 @@ impl<
     pub fn peek_response_len(&self, remote: MacId) -> Option<usize> {
         let i = self.index(remote).ok()?;
         let p = self.peers.get(i)?.as_ref()?;
-        p.channel
-            .as_ref()
-            .and_then(PeerChannel::exchange)
-            .and_then(ExplicitExchange::peek_len)
+        p.peek_response_len()
     }
 
     /// Copies the completed explicit response payload for `remote` into `out`.
@@ -595,7 +626,7 @@ impl<
         out: &mut [u8],
     ) -> Result<Option<usize>, ScannerError> {
         let i = self.index(remote)?;
-        let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) else {
+        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(ScannerError::Unknown);
         };
         p.take_response(out)
@@ -610,7 +641,7 @@ impl<
     }
 
     fn recover(&mut self, i: usize, error: ClientError) {
-        let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) else {
+        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return;
         };
         let mac = p.mac;
@@ -641,13 +672,19 @@ impl<
                 if !self.is_multicast_anchor_ready(cfg) {
                     return Ok(());
                 }
-                self.io
-                    .attach_established(cfg)
-                    .map_err(|_err| ClientError::InvalidRequest)?;
-                if !entry.ack_sizes.is_empty() {
+                if self.io.is_staged(cfg.remote, cfg.mode.kind()) {
                     self.io
-                        .configure_ack_sizes(cfg.remote, cfg.mode.kind(), entry.ack_sizes)
+                        .activate_staged(cfg.remote, cfg.mode.kind())
                         .map_err(|_err| ClientError::InvalidRequest)?;
+                } else {
+                    self.io
+                        .attach_established(cfg)
+                        .map_err(|_err| ClientError::InvalidRequest)?;
+                    if !entry.ack_sizes.is_empty() {
+                        self.io
+                            .configure_ack_sizes(cfg.remote, cfg.mode.kind(), entry.ack_sizes)
+                            .map_err(|_err| ClientError::InvalidRequest)?;
+                    }
                 }
             }
         }
@@ -695,6 +732,7 @@ impl<
                 }
             }
         }
+        self.io.schedule();
         Ok(())
     }
 
@@ -707,7 +745,7 @@ impl<
         let mac = self
             .peers
             .get(i)
-            .and_then(Option::as_ref)
+            .and_then(ZeroSlot::as_ref)
             .ok_or(ClientError::NotConnected)?
             .mac;
         let choice = allocation_choice(&self.channels, mac);
@@ -718,7 +756,7 @@ impl<
             && let Some(id) = self
                 .peers
                 .get(i)
-                .and_then(Option::as_ref)
+                .and_then(ZeroSlot::as_ref)
                 .and_then(|p| p.source)
         {
             let next = if id < DYNAMIC_GROUP3_SOURCE_COUNT {
@@ -734,7 +772,7 @@ impl<
             let p = self
                 .peers
                 .get_mut(i)
-                .and_then(Option::as_mut)
+                .and_then(ZeroSlot::as_mut)
                 .ok_or(ClientError::NotConnected)?;
             p.switch_open_group(self.local, next, self.now)?;
             return Ok(ControlStep::Continue);
@@ -742,7 +780,7 @@ impl<
         let p = self
             .peers
             .get_mut(i)
-            .and_then(Option::as_mut)
+            .and_then(ZeroSlot::as_mut)
             .ok_or(ClientError::NotConnected)?;
         p.handle_control_result(self.local, self.now, op, choice, result)
     }
@@ -761,7 +799,7 @@ impl<
     }
 
     fn service_peer(&mut self, i: usize) -> Result<(), ClientError> {
-        let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) else {
+        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Ok(());
         };
         if let Some(result) = p
@@ -771,7 +809,7 @@ impl<
         {
             let op = p.control;
             if self.handle_peer_control(i, op, result)? == ControlStep::Closed {
-                if let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) {
+                if let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) {
                     let mac = p.mac;
                     let retired = p.finish_close(self.now);
                     self.io.suspend_remote(mac);
@@ -780,7 +818,7 @@ impl<
                 return Ok(());
             }
         }
-        let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) else {
+        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Ok(());
         };
         p.poll_app_completion(self.now)?;
@@ -801,7 +839,7 @@ impl<
             PeerStatus::Offline | PeerStatus::Recovering if self.now >= due => {
                 let source =
                     find_free_source(0, self.now, &self.reusable_at, self.used_source_mask());
-                if let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) {
+                if let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) {
                     p.begin_discovery(self.local, source, self.now)?;
                 }
             }
@@ -816,14 +854,14 @@ impl<
                 if let Some((conn_inst, attribute, value)) =
                     next_config_step(mac, instance, heartbeat_ms, step, &self.channels)
                 {
-                    if let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut) {
+                    if let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) {
                         p.send_config_attr(conn_inst, attribute, value)?;
                     }
                 } else {
                     self.attach_peer_io(mac)?;
                     self.peers
                         .get_mut(i)
-                        .and_then(Option::as_mut)
+                        .and_then(ZeroSlot::as_mut)
                         .ok_or(ClientError::NotConnected)?
                         .finish_configuration(self.local, self.now)?;
                 }
@@ -833,7 +871,7 @@ impl<
                     return Err(ClientError::Timeout);
                 }
                 if self.now >= due
-                    && let Some(p) = self.peers.get_mut(i).and_then(Option::as_mut)
+                    && let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut)
                 {
                     p.send_heartbeat()?;
                 }
@@ -844,11 +882,13 @@ impl<
     }
 
     fn reclaim_peer(&mut self, i: usize) -> bool {
-        let Some(p) = self.peers.get(i).and_then(Option::as_ref) else {
+        let Some(p) = self.peers.get(i).and_then(ZeroSlot::as_ref) else {
             return true;
         };
         if !(p.flags.get(PeerFlags::WANT_REMOVE)
-            && (self.link == LinkState::Offline || p.channel.is_none()))
+            && (self.link == LinkState::Offline
+                || p.channel.is_none()
+                || matches!(p.channel, Some(PeerChannel::Completed(_)))))
         {
             return false;
         }
@@ -857,7 +897,7 @@ impl<
         for slot in &mut self.channels {
             if let Some(entry) = slot.filter(|e| e.config.remote == remote) {
                 if matches!(
-                    self.io.detach(remote, entry.config.mode.kind()),
+                    self.io.unstage(remote, entry.config.mode.kind()),
                     Err(IoError::Busy | IoError::Conflict)
                 ) {
                     busy = true;
@@ -870,10 +910,17 @@ impl<
             false
         } else {
             if let Some(slot) = self.peers.get_mut(i) {
-                *slot = None;
+                slot.clear();
             }
             true
         }
+    }
+
+    const fn sync_local_status(&mut self) {
+        // The controller originates these I/O connections. They describe its
+        // extended status without claiming a third party owns the controller.
+        self.local_server
+            .set_status(IdentityStatus::EMPTY.with_extended(self.io.extended_status()));
     }
 
     fn progress(&mut self) {
@@ -888,6 +935,7 @@ impl<
             }
             self.reclaim_peer(i);
         }
+        self.sync_local_status();
         self.select_wire();
     }
 
@@ -896,17 +944,16 @@ impl<
             Producer::Network => Some(self.network.as_ref()?),
             Producer::Local => Some(&self.local_server),
             Producer::Io => Some(&self.io),
-            Producer::Control(i) => Some(
-                self.peers
-                    .get(i)?
-                    .as_ref()?
-                    .channel
-                    .as_ref()?
-                    .control_node(),
-            ),
+            Producer::Control(i) => self
+                .peers
+                .get(i)?
+                .as_ref()?
+                .channel
+                .as_ref()?
+                .control_node(),
             Producer::Application(i) => match self.peers.get(i)?.as_ref()?.channel.as_ref()? {
                 PeerChannel::Ucmm { exchange, .. } => Some(exchange),
-                PeerChannel::Group2 { .. } => None,
+                PeerChannel::Group2 { .. } | PeerChannel::Completed(_) => None,
             },
             Producer::Proxy(i) => self
                 .peers
@@ -924,17 +971,16 @@ impl<
             Producer::Network => Some(self.network.as_mut()?),
             Producer::Local => Some(&mut self.local_server),
             Producer::Io => Some(&mut self.io),
-            Producer::Control(i) => Some(
-                self.peers
-                    .get_mut(i)?
-                    .as_mut()?
-                    .channel
-                    .as_mut()?
-                    .control_node_mut(),
-            ),
+            Producer::Control(i) => self
+                .peers
+                .get_mut(i)?
+                .as_mut()?
+                .channel
+                .as_mut()?
+                .control_node_mut(),
             Producer::Application(i) => match self.peers.get_mut(i)?.as_mut()?.channel.as_mut()? {
                 PeerChannel::Ucmm { exchange, .. } => Some(exchange),
-                PeerChannel::Group2 { .. } => None,
+                PeerChannel::Group2 { .. } | PeerChannel::Completed(_) => None,
             },
             Producer::Proxy(i) => self
                 .peers
@@ -947,43 +993,55 @@ impl<
         }
     }
 
+    fn stage_wire(&mut self, source: Producer, sub_token: TxToken, frame: CanFrame) {
+        let peer_epoch = self.peer_epoch(source);
+        self.wire_token = self.wire_token.next();
+        self.wire = Some(ActiveWire {
+            source,
+            peer_epoch,
+            sub_token,
+            frame,
+        });
+    }
+
     fn select_wire(&mut self) {
         if self.wire.is_some() {
             return;
         }
         if let Some(pending) = self.network.as_ref().and_then(Node::pending_tx) {
-            self.wire_token = self.wire_token.next();
-            self.wire = Some(ActiveWire {
-                source: Producer::Network,
-                peer_epoch: 0,
-                sub_token: pending.token,
-                frame: *pending.frame,
-            });
+            let (tok, frame) = (pending.token, *pending.frame);
+            self.stage_wire(Producer::Network, tok, frame);
             return;
         }
         if self.link != LinkState::Online {
             return;
         }
-        // Round-robin across independent producers. Keep the chosen frame pinned
-        // until the CAN adapter returns its mailbox, even across timer/receive events.
-        let producers = 2 + 3 * N;
-        for offset in 0..producers {
-            let index = (self.cursor + offset) % producers;
-            let source = producer_at(index);
+        // Give `Producer::Io` fair 1:1 alternating turn-taking against the `1 + 3 * N`
+        // explicit/proxy round-robin ring so peer explicit traffic cannot starve I/O.
+        if self.io_turn
+            && let Some(pending) = self.io.pending_tx()
+        {
+            let (tok, frame) = (pending.token, *pending.frame);
+            self.stage_wire(Producer::Io, tok, frame);
+            self.io_turn = false;
+            return;
+        }
+        let explicit_producers = 1 + 3 * N;
+        for offset in 0..explicit_producers {
+            let index = (self.cursor + offset) % explicit_producers;
+            let source = explicit_producer_at(index);
             if let Some(pending) = self.node(source).and_then(Node::pending_tx) {
-                let peer_epoch = self.peer_epoch(source);
-                let sub_token = pending.token;
-                let frame = *pending.frame;
-                self.wire_token = self.wire_token.next();
-                self.wire = Some(ActiveWire {
-                    source,
-                    peer_epoch,
-                    sub_token,
-                    frame,
-                });
-                self.cursor = (index + 1) % producers;
-                break;
+                let (tok, frame) = (pending.token, *pending.frame);
+                self.stage_wire(source, tok, frame);
+                self.cursor = (index + 1) % explicit_producers;
+                self.io_turn = true;
+                return;
             }
+        }
+        if let Some(pending) = self.io.pending_tx() {
+            let (tok, frame) = (pending.token, *pending.frame);
+            self.stage_wire(Producer::Io, tok, frame);
+            self.io_turn = false;
         }
     }
 }
@@ -1020,16 +1078,13 @@ impl<
         if self.link != LinkState::Online {
             return Ok(());
         }
-        // The controller originates these I/O connections. They describe its
-        // extended status without claiming a third party owns the controller.
-        self.local_server
-            .set_status(IdentityStatus::EMPTY.with_extended(self.io.extended_status()));
+        self.sync_local_status();
         if self.local_server.try_receive(frame)? {
             self.progress();
             return Ok(());
         }
         self.io.on_frame(frame)?;
-        for p in self.peers.iter_mut().flatten() {
+        for p in self.peers.iter_mut().filter_map(ZeroSlot::as_mut) {
             p.on_frame(self.local, frame)?;
         }
         self.progress();
@@ -1053,7 +1108,7 @@ impl<
         }
         self.io.on_time(self.now);
         self.local_server.on_time(self.now);
-        for p in self.peers.iter_mut().flatten() {
+        for p in self.peers.iter_mut().filter_map(ZeroSlot::as_mut) {
             p.on_time(self.now);
         }
         self.progress();
@@ -1070,7 +1125,11 @@ impl<
             .into_iter()
             .chain(net)
             .chain(self.local_server.next_deadline());
-        let peers = self.peers.iter().flatten().filter_map(Peer::next_deadline);
+        let peers = self
+            .peers
+            .iter()
+            .filter_map(ZeroSlot::as_ref)
+            .filter_map(Peer::next_deadline);
         base.chain(peers).min()
     }
 
@@ -1151,12 +1210,23 @@ mod tests {
         // Must stay comfortably below DN_SCANNER_STORAGE_BYTES (10,240 bytes)
         // and within <= 8.5 KiB on 64-bit.
         assert!(
+            sz <= 10_232,
+            "Scanner={sz} exceeds FFI DN_SCANNER_STORAGE_BYTES payload (10232)"
+        );
+        assert!(
             sz <= 8_704,
             "Scanner={sz} (Peer={peer_sz}, Proxy={proxy_sz}, Io={io_sz}, Local={local_sz}, Group2Client={g2_sz}, UcmmClient={ucmm_sz})"
         );
     }
 
     fn bring_up_mixed_peers(scanner: &mut Scanner<2, 0, 32, 0, 1, 0>) -> u16 {
+        bring_up_mixed_peers_with_epr(scanner, [0xe8, 0x03])
+    }
+
+    fn bring_up_mixed_peers_with_epr(
+        scanner: &mut Scanner<2, 0, 32, 0, 1, 0>,
+        epr_le: [u8; 2],
+    ) -> u16 {
         let mut ucmm_opened = false;
         let mut group2_allocated = false;
         let mut ucmm_req_id = 0u16;
@@ -1191,7 +1261,7 @@ mod tests {
                         .on_frame(
                             &CanFrame::from_raw(
                                 0x703,
-                                &[frame.data()[0] & 0x40 | 1, 0x90, 0xe8, 3],
+                                &[frame.data()[0] & 0x40 | 1, 0x90, epr_le[0], epr_le[1]],
                             )
                             .unwrap(),
                         )
@@ -1206,7 +1276,11 @@ mod tests {
                 } else if frame.id().raw() == 0x414 && frame.data()[1] == 0x10 {
                     scanner
                         .on_frame(
-                            &CanFrame::from_raw(0x413, &[frame.data()[0], 0x90, 0xe8, 3]).unwrap(),
+                            &CanFrame::from_raw(
+                                0x413,
+                                &[frame.data()[0], 0x90, epr_le[0], epr_le[1]],
+                            )
+                            .unwrap(),
                         )
                         .unwrap();
                 }
@@ -1681,5 +1755,390 @@ mod tests {
             scanner.io_status(mac(3), IoKind::MulticastPoll),
             Some(IoStatus::Active)
         );
+    }
+
+    #[test]
+    fn scanner_explicit_timeout_and_completed_response_survive_recovery() {
+        // Case 1: explicit request times out -> enter_recovery must preserve ClientError::Timeout.
+        let mut scanner = Scanner::<2, 0, 32, 0, 1, 0>::new(mac(1));
+        let cfg = PeerConfig {
+            retry_ms: 5_000,
+            heartbeat_ms: 5_000,
+        };
+        scanner.add(mac(2), cfg).unwrap();
+        scanner.add(mac(3), cfg).unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+        let ucmm_req_id = bring_up_mixed_peers_with_epr(&mut scanner, [0x88, 0x13]);
+
+        scanner
+            .explicit(mac(2), Request::get_attribute(1, 1, 1))
+            .unwrap();
+        let req = send(&mut scanner);
+        assert_eq!(req.id().raw(), 0x414);
+        scanner.on_time(scanner.now + 1_000);
+        assert_eq!(scanner.status(mac(2)), Some(PeerStatus::Recovering));
+        // Drain MAC 2's recovery Release frame (0x416) before issuing Case 2 on MAC 3.
+        let release_frame = send(&mut scanner);
+        assert_eq!(release_frame.id().raw(), 0x416);
+        let mut out = [0u8; 16];
+        assert_eq!(
+            scanner.take_response(mac(2), &mut out),
+            Err(ScannerError::Protocol(ClientError::Timeout))
+        );
+        assert_eq!(scanner.take_response(mac(2), &mut out), Ok(None));
+
+        // Case 2: explicit response completes on UCMM peer, then link drops before take_response.
+        scanner
+            .explicit(mac(3), Request::get_attribute(1, 1, 1))
+            .unwrap();
+        let ucmm_req = send(&mut scanner);
+        assert_eq!(ucmm_req.id().raw(), ucmm_req_id);
+        scanner
+            .on_frame(
+                &CanFrame::from_raw(0x703, &[ucmm_req.data()[0] & 0x40 | 1, 0x8e, 0xab, 0xcd])
+                    .unwrap(),
+            )
+            .unwrap();
+        // Trigger offline recovery BEFORE consuming the response.
+        scanner.set_link_state(LinkState::Offline).unwrap();
+        assert_eq!(scanner.peek_response_len(mac(3)), Some(2));
+        let mut tiny = [0u8; 1];
+        assert_eq!(
+            scanner.take_response(mac(3), &mut tiny),
+            Err(ScannerError::BufferTooSmall { required: 2 })
+        );
+        assert_eq!(scanner.take_response(mac(3), &mut out), Ok(Some(2)));
+        assert_eq!(&out[..2], &[0xab, 0xcd]);
+        assert_eq!(scanner.take_response(mac(3), &mut out), Ok(None));
+    }
+
+    #[test]
+    fn scanner_group2_completed_response_survives_recovery() {
+        let mut scanner = Scanner::<1, 0, 32, 0, 1, 0>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+        let mut g2_alloc = false;
+        for _ in 0..32 {
+            if scanner.status(mac(2)) == Some(PeerStatus::OnlineGroup2) {
+                break;
+            }
+            if let Some(p) = scanner.pending_tx() {
+                let f = *p.frame;
+                let tok = p.token;
+                assert_eq!(
+                    scanner.complete_tx(tok, TxOutcome::Sent),
+                    TxCompletion::Applied
+                );
+                if f.id().raw() == 0x416 && f.data()[1] == 0x4b && !g2_alloc {
+                    g2_alloc = true;
+                    scanner
+                        .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+                        .unwrap();
+                } else if f.id().raw() == 0x414 && f.data()[1] == 0x10 {
+                    scanner
+                        .on_frame(
+                            &CanFrame::from_raw(0x413, &[f.data()[0], 0x90, 0x88, 0x13]).unwrap(),
+                        )
+                        .unwrap();
+                }
+            } else if let Some(dl) = scanner.next_deadline() {
+                scanner.on_time(dl);
+            }
+        }
+        assert_eq!(scanner.status(mac(2)), Some(PeerStatus::OnlineGroup2));
+        scanner
+            .explicit(mac(2), Request::get_attribute(1, 1, 1))
+            .unwrap();
+        let g2_req = send(&mut scanner);
+        assert_eq!(g2_req.id().raw(), 0x414);
+        scanner
+            .on_frame(&CanFrame::from_raw(0x413, &[g2_req.data()[0], 0x8e, 0x12, 0x34]).unwrap())
+            .unwrap();
+        // Force peer recovery while Group 2 explicit response is still unconsumed.
+        scanner.recover(0, ClientError::Timeout);
+        assert_eq!(scanner.status(mac(2)), Some(PeerStatus::Recovering));
+        scanner.set_link_state(LinkState::Offline).unwrap();
+        assert_eq!(scanner.peek_response_len(mac(2)), Some(2));
+        let mut out = [0u8; 16];
+        assert_eq!(scanner.take_response(mac(2), &mut out), Ok(Some(2)));
+        assert_eq!(&out[..2], &[0x12, 0x34]);
+    }
+
+    #[test]
+    fn early_write_output_and_write_ack_staging_before_attach_peer_io() {
+        let mut scanner = Scanner::<1, 2, 32, 8, 1, 4>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        let poll = IoChannelConfig::poll(mac(2), 2, 2, 50, 50);
+        let cos = IoChannelConfig::change_of_state(
+            mac(2),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::InputOnly,
+            2,
+            0,
+            100,
+        );
+        scanner.configure_io(poll).unwrap();
+        scanner.configure_io(cos).unwrap();
+        scanner
+            .configure_ack_sizes(
+                mac(2),
+                IoKind::ChangeOfState,
+                AckSizes {
+                    produced: 2,
+                    consumed: 0,
+                },
+            )
+            .unwrap();
+
+        // Still not attached yet -> io_status is None, but staged writes succeed and validate sizes.
+        assert_eq!(scanner.io_status(mac(2), IoKind::Poll), None);
+        assert_eq!(
+            scanner.write_output(mac(2), IoKind::Poll, &[1, 2, 3]),
+            Err(ScannerError::Io(IoError::InvalidSize))
+        );
+        assert_eq!(
+            scanner.write_ack(mac(2), IoKind::ChangeOfState, &[1, 2, 3]),
+            Err(ScannerError::Io(IoError::InvalidSize))
+        );
+        scanner
+            .write_output(mac(2), IoKind::Poll, &[0x12, 0x34])
+            .unwrap();
+        scanner
+            .write_ack(mac(2), IoKind::ChangeOfState, &[0xbe, 0xef])
+            .unwrap();
+
+        // Offline -> Online cycle before attachment must preserve staged payloads.
+        scanner.set_link_state(LinkState::Online).unwrap();
+        scanner.set_link_state(LinkState::Offline).unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+        // Peer entered Recovering (retry_ms = 1_000) on Offline; advance to retry deadline.
+        scanner.on_time(1_000);
+
+        // Bring Group 2 peer online and verify staged Poll output & COS ACK are emitted.
+        let _ = send(&mut scanner);
+        scanner.on_time(2_000);
+        let _ = send(&mut scanner);
+        scanner.on_time(3_000);
+        let alloc = send(&mut scanner);
+        assert_eq!(alloc.id().raw(), 0x416);
+        scanner
+            .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+            .unwrap();
+        // Config steps: instance 1 EPR, Poll EPR, COS EPR (3 steps).
+        for _ in 0..3 {
+            let set = send(&mut scanner);
+            scanner
+                .on_frame(&CanFrame::from_raw(0x413, &[set.data()[0], 0x90, 50, 0]).unwrap())
+                .unwrap();
+        }
+        assert_eq!(scanner.status(mac(2)), Some(PeerStatus::OnlineGroup2));
+        let poll_cmd = send(&mut scanner);
+        assert_eq!(poll_cmd.id().raw(), 0x415);
+        assert_eq!(poll_cmd.data(), &[0x12, 0x34]);
+
+        scanner
+            .on_frame(&CanFrame::from_raw(0x342, &[0x55, 0x66]).unwrap())
+            .unwrap();
+        let cos_ack = send(&mut scanner);
+        assert_eq!(cos_ack.id().raw(), 0x412);
+        assert_eq!(cos_ack.data(), &[0xbe, 0xef]);
+    }
+
+    fn bring_up_three_peers_for_io_test(scanner: &mut Scanner<3, 1, 32, 8, 1, 0>) {
+        let mut g2_alloc = false;
+        let mut ucmm_req = [0u16; 5];
+        for _ in 0..48 {
+            if scanner.status(mac(2)) == Some(PeerStatus::OnlineGroup2)
+                && scanner.status(mac(3)) == Some(PeerStatus::OnlineUcmm)
+                && scanner.status(mac(4)) == Some(PeerStatus::OnlineUcmm)
+            {
+                break;
+            }
+            if let Some(p) = scanner.pending_tx() {
+                let f = *p.frame;
+                let tok = p.token;
+                assert_eq!(
+                    scanner.complete_tx(tok, TxOutcome::Sent),
+                    TxCompletion::Applied
+                );
+                if f.id().raw() == 0x781 {
+                    let target = f.data()[0] & 0x3f;
+                    if target == 3 || target == 4 {
+                        let src = u16::from(f.data()[3] & 0x0f);
+                        ucmm_req[usize::from(target)] = 0x600 | (src << 6) | 1;
+                        scanner
+                            .on_frame(
+                                &CanFrame::from_raw(
+                                    0x740 | u16::from(target),
+                                    &[1, 0xcb, 0, 4, 6, 0],
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap();
+                    }
+                } else if f.id().raw() == 0x416 && !g2_alloc {
+                    g2_alloc = true;
+                    scanner
+                        .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+                        .unwrap();
+                } else if f.id().raw() == 0x414 && f.data()[1] == 0x10 {
+                    scanner
+                        .on_frame(&CanFrame::from_raw(0x413, &[f.data()[0], 0x90, 10, 0]).unwrap())
+                        .unwrap();
+                } else {
+                    for m in [3usize, 4usize] {
+                        if f.id().raw() == ucmm_req[m] {
+                            let rsp_id = 0x700 | u16::try_from(m).unwrap();
+                            let hdr = (f.data()[0] & 0x40) | 1;
+                            let reply_svc = f.data()[1] | 0x80;
+                            let payload = if f.data()[1] == 0x0e {
+                                &[hdr, reply_svc, 1, 0][..]
+                            } else {
+                                &[hdr, reply_svc, 0xe8, 3][..]
+                            };
+                            scanner
+                                .on_frame(&CanFrame::from_raw(rsp_id, payload).unwrap())
+                                .unwrap();
+                        }
+                    }
+                }
+            } else if let Some(dl) = scanner.next_deadline() {
+                scanner.on_time(dl);
+            }
+        }
+        assert_eq!(scanner.status(mac(2)), Some(PeerStatus::OnlineGroup2));
+        assert_eq!(scanner.status(mac(3)), Some(PeerStatus::OnlineUcmm));
+        assert_eq!(scanner.status(mac(4)), Some(PeerStatus::OnlineUcmm));
+    }
+
+    #[test]
+    fn producer_io_fair_scheduling_prevents_starvation_by_peer_explicit_traffic() {
+        let mut scanner = Scanner::<3, 1, 32, 8, 1, 0>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        scanner.add(mac(3), PeerConfig::default()).unwrap();
+        scanner.add(mac(4), PeerConfig::default()).unwrap();
+        scanner
+            .configure_io(IoChannelConfig::poll(mac(2), 2, 2, 10, 50))
+            .unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+        bring_up_three_peers_for_io_test(&mut scanner);
+
+        // Drain the initial Poll frame so we start from a known alternating baseline.
+        let init_poll = send(&mut scanner);
+        assert_eq!(init_poll.id().raw(), 0x415);
+        scanner
+            .on_frame(&CanFrame::from_raw(0x3c2, &[1, 2]).unwrap())
+            .unwrap();
+
+        // Simultaneously trigger Poll (Io) AND two peer explicit requests (MAC 3, MAC 4).
+        scanner.on_time(scanner.now + 10);
+        scanner
+            .explicit(mac(3), Request::get_attribute(1, 1, 1))
+            .unwrap();
+        scanner
+            .explicit(mac(4), Request::get_attribute(1, 1, 1))
+            .unwrap();
+
+        // Explicit ran after initial Poll so `io_turn` is true; Io MUST go first, then explicit, then Io!
+        let f0 = send(&mut scanner);
+        assert_eq!(
+            f0.id().raw(),
+            0x415,
+            "Io must not be queued behind all peer explicit slots"
+        );
+        scanner
+            .on_frame(&CanFrame::from_raw(0x3c2, &[1, 2]).unwrap())
+            .unwrap();
+        scanner.on_time(scanner.now + 10);
+
+        let f1 = send(&mut scanner);
+        assert_ne!(
+            f1.id().raw(),
+            0x415,
+            "Explicit must get a fair turn after Io"
+        );
+
+        let f2 = send(&mut scanner);
+        assert_eq!(
+            f2.id().raw(),
+            0x415,
+            "Io must alternate 1:1 with peer explicit traffic"
+        );
+    }
+
+    #[test]
+    fn local_server_extended_status_updates_on_on_time_and_transition_without_on_frame() {
+        let mut scanner = Scanner::<1, 1, 32, 8, 1, 0>::new(mac(1));
+        scanner
+            .configure_local(
+                Identity {
+                    vendor_id: 1,
+                    device_type: 12,
+                    product_code: 2,
+                    major_revision: 1,
+                    minor_revision: 0,
+                    serial_number: 3,
+                },
+                "Scanner",
+            )
+            .unwrap();
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        scanner
+            .configure_io(IoChannelConfig::poll(mac(2), 2, 2, 50, 20))
+            .unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+
+        // Bring MAC 2 online (Group 2).
+        let _ = send(&mut scanner);
+        scanner.on_time(1_000);
+        let _ = send(&mut scanner);
+        scanner.on_time(2_000);
+        let _ = send(&mut scanner);
+        scanner
+            .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+            .unwrap();
+        for _ in 0..2 {
+            let set = send(&mut scanner);
+            scanner
+                .on_frame(&CanFrame::from_raw(0x413, &[set.data()[0], 0x90, 50, 0]).unwrap())
+                .unwrap();
+        }
+        assert_eq!(scanner.status(mac(2)), Some(PeerStatus::OnlineGroup2));
+
+        // Send Poll command so channel enters waiting-for-reply, then expire it via on_time ONLY.
+        let poll_cmd = send(&mut scanner);
+        assert_eq!(poll_cmd.id().raw(), 0x415);
+        scanner.on_time(2_020);
+        assert_eq!(
+            scanner.io_status(mac(2), IoKind::Poll),
+            Some(IoStatus::Suspended)
+        );
+        // local_server.status() must reflect IoFault immediately on on_time without an incoming frame.
+        assert_eq!(
+            scanner.local_server.status(),
+            IdentityStatus::EMPTY
+                .with_extended(devicenet_core::protocol::IdentityExtStatus::IoFault)
+        );
+        // Going offline updates local_server.status() to NoIo immediately as well.
+        scanner.set_link_state(LinkState::Offline).unwrap();
+        assert_eq!(
+            scanner.local_server.status(),
+            IdentityStatus::EMPTY.with_extended(devicenet_core::protocol::IdentityExtStatus::NoIo)
+        );
+    }
+
+    #[test]
+    fn configure_io_rejects_cyclic_input_only_with_zero_interval() {
+        let mut scanner = Scanner::<1, 1, 32, 8, 1, 0>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        let invalid = IoChannelConfig::cyclic(
+            mac(2),
+            AckPolicy::Unacknowledged,
+            TriggerDirection::InputOnly,
+            2,
+            0,
+            0,
+        );
+        assert_eq!(scanner.configure_io(invalid), Err(ScannerError::Invalid));
     }
 }

@@ -57,7 +57,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         req: Request<'_>,
         out: &mut [u8],
         now: u64,
-        dict: &D,
+        dict: &mut D,
     ) -> Result<usize, ExplicitError> {
         if req.path.instance == connection::INSTANCE_EXPLICIT {
             return Ok(self.dispatch_explicit_instance(mac, exp_cap, req, out, now)?);
@@ -287,7 +287,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         data: &[u8],
         out: &mut [u8],
         now: u64,
-        dict: &D,
+        dict: &mut D,
     ) -> Result<usize, ExplicitError> {
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         let inst4_suppressed =
@@ -333,6 +333,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     validate_assemblies_for_start(dict, mapping.instances())?;
                 }
                 let n = emit(out, data)?;
+                if endpoint.connection.state == ConnectionState::Configuring {
+                    dict.try_io_connection_opened(mapping.instances())?;
+                }
                 let arm_mode = if endpoint.connection.state == ConnectionState::Configuring {
                     endpoint.connection.state = ConnectionState::Established;
                     WatchdogArm::Initial

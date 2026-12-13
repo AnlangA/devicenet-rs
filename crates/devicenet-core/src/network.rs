@@ -41,6 +41,7 @@ impl fmt::Display for NetworkState {
 }
 
 /// Outcome of inspecting an incoming CAN frame on the Duplicate MAC ID check port.
+#[must_use]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DuplicateFrame {
     /// Frame matched this node's Duplicate MAC ID CAN identifier and was processed.
@@ -119,13 +120,34 @@ impl NetworkAccess {
         }
     }
 
+    /// Constructs an offline attachment awaiting identity at `boot_ms` milliseconds.
+    #[must_use]
+    pub const fn awaiting_identity_at(mac: MacId, boot_ms: u64) -> Self {
+        Self {
+            mac,
+            identity: None,
+            access: Access::AwaitingIdentity,
+            now: boot_ms,
+            tx: TxSlot::new(),
+        }
+    }
+
     /// Creates a network attachment with optional `(vendor_id, serial_number)` identity.
     ///
     /// When `identity` is `Some`, the first Duplicate MAC ID check frame is queued
     /// immediately and the 1 000 ms wait timer begins upon CAN transmission completion.
     #[must_use]
     pub fn new(mac: MacId, identity: Option<(u16, u32)>) -> Self {
-        let mut network = Self::awaiting_identity(mac);
+        Self::new_at(mac, identity, 0)
+    }
+
+    /// Creates a network attachment anchored at monotonic time `boot_ms` milliseconds.
+    ///
+    /// Preserves the full 1 000 ms Duplicate MAC ID wait even when `boot_ms >= 1_000`
+    /// and [`Self::complete_tx`] is invoked before the first [`Self::on_time`] tick.
+    #[must_use]
+    pub fn new_at(mac: MacId, identity: Option<(u16, u32)>, boot_ms: u64) -> Self {
+        let mut network = Self::awaiting_identity_at(mac, boot_ms);
         if let Some((vendor, serial)) = identity {
             network.set_identity(vendor, serial);
         }
@@ -171,6 +193,12 @@ impl NetworkAccess {
         } else {
             self.access = Access::AwaitingIdentity;
         }
+    }
+
+    /// Restarts the duplicate-MAC state machine at monotonic time `now_ms` milliseconds.
+    pub fn reset_at(&mut self, now_ms: u64) {
+        self.now = self.now.max(now_ms);
+        self.reset();
     }
 
     /// Enters [`NetworkState::CommunicationFault`] using the default Hold-in-Reset bus-off action (Vol. 3 §2-3.1, §5-4).
@@ -227,6 +255,17 @@ impl NetworkAccess {
         completion
     }
 
+    /// Reports a token-checked CAN transmission result at monotonic time `now_ms` milliseconds.
+    pub fn complete_tx_at(
+        &mut self,
+        token: TxToken,
+        outcome: TxOutcome,
+        now_ms: u64,
+    ) -> TxCompletion {
+        self.now = self.now.max(now_ms);
+        self.complete_tx(token, outcome)
+    }
+
     /// Reports the CAN transmission result for the currently pending duplicate-MAC frame.
     pub fn tx_result(&mut self, outcome: TxOutcome) {
         if let Some(pending) = self.tx.pending() {
@@ -236,6 +275,12 @@ impl NetworkAccess {
                 "token from pending_tx must be accepted by complete_tx"
             );
         }
+    }
+
+    /// Reports the CAN transmission result for the pending duplicate-MAC frame at `now_ms` milliseconds.
+    pub fn tx_result_at(&mut self, outcome: TxOutcome, now_ms: u64) {
+        self.now = self.now.max(now_ms);
+        self.tx_result(outcome);
     }
 
     /// Processes a received CAN frame for duplicate-MAC check traffic.
@@ -299,8 +344,9 @@ impl NetworkAccess {
 
 impl Node for NetworkAccess {
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
-        let _ = self.receive_duplicate(frame)?;
-        Ok(())
+        match self.receive_duplicate(frame)? {
+            DuplicateFrame::Matched | DuplicateFrame::Ignored => Ok(()),
+        }
     }
 
     fn on_time(&mut self, now_ms: u64) {
@@ -500,5 +546,45 @@ mod tests {
             ),
             "communication fault"
         );
+    }
+
+    #[test]
+    fn nonzero_boot_ms_enforces_full_one_second_waits_even_before_on_time() {
+        // Boot at t = 5_000 ms (>= 1_000 ms) and report Sent before any on_time() call.
+        let mut node =
+            NetworkAccess::new_at(MacId::new(10).unwrap(), Some((5, 0x0102_0304)), 5_000);
+        let t1 = node.pending_tx().unwrap().token;
+        assert_eq!(node.complete_tx(t1, TxOutcome::Sent), TxCompletion::Applied);
+        assert_eq!(node.next_deadline(), Some(6_000));
+
+        node.on_time(5_000);
+        assert_eq!(node.state(), NetworkState::Checking);
+        assert!(node.pending_tx().is_none());
+
+        node.on_time(5_999);
+        assert_eq!(node.state(), NetworkState::Checking);
+        assert!(node.pending_tx().is_none());
+
+        node.on_time(6_000);
+        assert_eq!(node.state(), NetworkState::Checking);
+        assert!(node.pending_tx().is_some());
+
+        // Second DupMAC frame sent at 6_050 ms via tx_result_at before on_time(6_050).
+        node.tx_result_at(TxOutcome::Sent, 6_050);
+        assert_eq!(node.next_deadline(), Some(7_050));
+        node.on_time(7_049);
+        assert_eq!(node.state(), NetworkState::Checking);
+        node.on_time(7_050);
+        assert_eq!(node.state(), NetworkState::Online);
+
+        // reset_at anchors the new DupMAC check at now_ms as well.
+        node.reset_at(20_000);
+        assert_eq!(node.state(), NetworkState::Checking);
+        let t2 = node.pending_tx().unwrap().token;
+        assert_eq!(
+            node.complete_tx_at(t2, TxOutcome::Sent, 20_000),
+            TxCompletion::Applied
+        );
+        assert_eq!(node.next_deadline(), Some(21_000));
     }
 }

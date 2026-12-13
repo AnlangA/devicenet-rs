@@ -92,16 +92,19 @@ impl MessageBodyFormat {
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::InvalidParameter`] for reply service codes or missing
-    /// attributes on Get/Set Single, [`CipError::PathSegmentError`] if a class,
-    /// instance, or attribute exceeds this format's field width, or
-    /// [`CipError::ReplyDataTooLarge`] if `out` is too small.
+    /// Returns [`CipError::InvalidParameter`] for reply service codes, missing
+    /// attributes on Get/Set Single, or unexpected attributes on other services,
+    /// [`CipError::PathSegmentError`] if a class, instance, or attribute exceeds
+    /// this format's field width, or [`CipError::ReplyDataTooLarge`] if `out`
+    /// is too small.
     pub fn encode_request(self, req: Request<'_>, out: &mut [u8]) -> Result<usize, CipError> {
+        let is_single_attr = matches!(
+            req.service,
+            service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
+        );
         if req.service & service::REPLY_BIT != 0
-            || (matches!(
-                req.service,
-                service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
-            ) && req.path.attribute.is_none())
+            || (is_single_attr && req.path.attribute.is_none())
+            || (!is_single_attr && req.path.attribute.is_some())
         {
             return Err(CipError::InvalidParameter);
         }
@@ -189,11 +192,15 @@ impl MessageBodyFormat {
     /// # Errors
     ///
     /// Returns [`CipError::NotEnoughData`] if `body` is truncated before the service,
-    /// class/instance path, or required attribute byte.
+    /// class/instance path, or required attribute byte, or
+    /// [`CipError::InvalidParameter`] if the service byte has reply bit `0x80` set.
     pub const fn decode_request(self, body: &[u8]) -> Result<Request<'_>, CipError> {
         let &[svc, ref after_service @ ..] = body else {
             return Err(CipError::NotEnoughData);
         };
+        if svc & service::REPLY_BIT != 0 {
+            return Err(CipError::InvalidParameter);
+        }
         let Some((class, instance, args)) = self.decode_path(after_service) else {
             return Err(CipError::NotEnoughData);
         };
@@ -494,6 +501,27 @@ mod tests {
             MessageBodyFormat::EightEight.encode_request(wide_class, &mut [0; 8]),
             Err(CipError::PathSegmentError)
         );
+    }
+
+    #[test]
+    fn decode_request_rejects_reply_services_and_encode_rejects_unexpected_attributes() {
+        let unexpected_attr = Request::new(0x05, ObjectPath::attribute(1, 1, 1), &[]);
+        assert_eq!(
+            MessageBodyFormat::EightEight.encode_request(unexpected_attr, &mut [0; 8]),
+            Err(CipError::InvalidParameter)
+        );
+        for reply in [
+            &[0x8eu8][..],
+            &[0x8e, 0x01, 0x01, 0x01],
+            &[0x90, 0x01, 0x01, 0x01, 0x00],
+            &[0x94, 0x08, 0xff],
+            &[0xff, 0x01, 0x01],
+        ] {
+            assert_eq!(
+                MessageBodyFormat::EightEight.decode_request(reply),
+                Err(CipError::InvalidParameter)
+            );
+        }
     }
 
     #[test]

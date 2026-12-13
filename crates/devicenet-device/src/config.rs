@@ -387,6 +387,8 @@ pub struct DeviceConfig {
     pub ucmm_body_formats: UcmmBodyFormats,
     /// COS sampling interval in milliseconds (default `1`; `0` = sample on notify/heartbeat only).
     pub cos_sample_period_ms: u64,
+    /// Monotonic boot timestamp in milliseconds (`0` by default).
+    pub boot_time_ms: u64,
 }
 
 impl DeviceConfig {
@@ -401,6 +403,7 @@ impl DeviceConfig {
             switches: None,
             ucmm_body_formats: UcmmBodyFormats::EIGHT_EIGHT,
             cos_sample_period_ms: 1,
+            boot_time_ms: 0,
         }
     }
 
@@ -450,6 +453,17 @@ impl DeviceConfig {
     #[must_use]
     pub const fn with_cos_sample_period_ms(mut self, period_ms: u64) -> Self {
         self.cos_sample_period_ms = period_ms;
+        self
+    }
+
+    /// Sets the monotonic boot timestamp in milliseconds (`0` by default).
+    ///
+    /// Ensures the initial Duplicate MAC ID wait lasts a full 1 000 ms per check
+    /// even when `boot_time_ms >= 1_000` and [`crate::Device::complete_tx`] runs
+    /// before the first [`crate::Device::on_time`] tick.
+    #[must_use]
+    pub const fn with_boot_time_ms(mut self, boot_time_ms: u64) -> Self {
+        self.boot_time_ms = boot_time_ms;
         self
     }
 }

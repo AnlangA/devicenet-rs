@@ -86,6 +86,15 @@ pub const GROUP3_MAX_MSG_ID: u8 = 4;
 /// Maximum Group 3 port message ID including UCMM management (`6`; `7` is Group 4).
 pub const GROUP3_MAX_PORT_ID: u8 = 6;
 
+/// Group 4 CAN ID base (`0x7C0..=0x7EF`, Vol. 3 Fig. 2-2.5).
+pub const GROUP4_BASE: u16 = 0x7C0;
+/// Inclusive end of Group 4 CAN ID range (`0x7EF`, message IDs `0x00..=0x2F`).
+pub const GROUP4_END: u16 = 0x7EF;
+/// Maximum Group 4 message ID (`0x2F`; `0x2C..=0x2F` are Offline Connection Set).
+pub const GROUP4_MAX_MSG_ID: u8 = 0x2F;
+/// Base of DeviceNet-invalid 11-bit CAN identifiers (`0x7F0..=0x7FF`, Vol. 3 Fig. 2-2.5).
+pub const INVALID_CAN_ID_BASE: u16 = 0x7F0;
+
 /// Duplicate MAC ID check frame length in bytes (Vol. 3 §2-3).
 pub const DUP_MAC_FRAME_LEN: usize = 7;
 /// Duplicate MAC ID response flag in byte 0.
@@ -365,6 +374,38 @@ pub const fn parse_ucmm_response(id: CanId) -> Option<MacId> {
     MacId::new(raw.to_le_bytes()[0] & MAC_MASK)
 }
 
+/// Builds an 11-bit Group 4 [`CanId`] (`0x7C0..=0x7EF`), or `None` if `msg_id > 0x2F`.
+#[must_use]
+pub const fn group4_id(msg_id: u8) -> Option<CanId> {
+    if msg_id > GROUP4_MAX_MSG_ID {
+        return None;
+    }
+    Some(CanId::from_masked(GROUP4_BASE | (msg_id as u16)))
+}
+
+/// Parses an 11-bit Group 4 [`CanId`] (`0x7C0..=0x7EF`) into its 6-bit message ID (`0x00..=0x2F`).
+#[must_use]
+pub const fn parse_group4(id: CanId) -> Option<u8> {
+    let raw = id.raw();
+    if raw < GROUP4_BASE || raw > GROUP4_END {
+        return None;
+    }
+    Some((raw - GROUP4_BASE).to_le_bytes()[0])
+}
+
+/// Returns `true` when `id` falls in the `DeviceNet` Group 4 range (`0x7C0..=0x7EF`).
+#[must_use]
+pub const fn is_group4(id: CanId) -> bool {
+    let raw = id.raw();
+    raw >= GROUP4_BASE && raw <= GROUP4_END
+}
+
+/// Returns `true` when `id` falls in the `DeviceNet`-invalid 11-bit range (`0x7F0..=0x7FF`).
+#[must_use]
+pub const fn is_invalid_devicenet_id(id: CanId) -> bool {
+    id.raw() >= INVALID_CAN_ID_BASE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,11 +438,24 @@ mod tests {
                     assert_eq!(g1, None);
                     assert_eq!(g2, None);
                 }
-                0x7C0..=0x7FF => {
-                    // Group 4 (offline/faulted response).
+                0x7C0..=0x7EF => {
+                    // Group 4 (0x7C0..=0x7EF, including Offline Connection Set 0x7EC..=0x7EF).
                     assert_eq!(g1, None);
                     assert_eq!(g2, None);
                     assert_eq!(g3, None);
+                    assert!(is_group4(id));
+                    assert!(!is_invalid_devicenet_id(id));
+                    let msg_id = parse_group4(id).expect("group 4 ID");
+                    assert_eq!(group4_id(msg_id), Some(id));
+                }
+                0x7F0..=0x7FF => {
+                    // DeviceNet-invalid CAN identifiers (Vol. 3 Fig. 2-2.5).
+                    assert_eq!(g1, None);
+                    assert_eq!(g2, None);
+                    assert_eq!(g3, None);
+                    assert!(!is_group4(id));
+                    assert!(is_invalid_devicenet_id(id));
+                    assert_eq!(parse_group4(id), None);
                 }
                 _ => unreachable!("loop range is bounded by MAX_CAN_ID"),
             }

@@ -157,6 +157,9 @@ fn reassembles_fragments_and_keeps_both_hops_acknowledged() {
     rx(&mut n, 0x483, &[0xc3, 0xc0, 0]);
     tx(&mut n, 0x484, &[0xc3, 0x81, 12, 13, 14]);
     rx(&mut n, 0x483, &[0xc3, 0xc1, 0]);
+    // Replayed final request while awaiting response re-ACKs without re-forwarding downstream.
+    rx(&mut n, 0x605, &[0xd0, 0x81, 12, 13, 14]);
+    tx(&mut n, 0x710, &[0xc5, 0xc1, 0]);
     // A long response is also terminated and re-fragmented on the other link.
     rx(&mut n, 0x483, &[0xc3, 0, 0x90, 1, 2, 3, 4, 5]);
     tx(&mut n, 0x484, &[0xc3, 0xc0, 0]);
@@ -174,12 +177,17 @@ fn reassembles_fragments_and_keeps_both_hops_acknowledged() {
         n.pending_tx().is_none(),
         "no frames should remain pending after final ACK"
     );
-    // Replayed final request is ACKed without sending the Set again.
+    // Once the fragmented response is acknowledged (Vol. 3 §2-10.2), the completed
+    // request reception is retired so a late replayed last fragment is ignored
+    // without re-ACKing or re-forwarding downstream.
     rx(&mut n, 0x605, &[0xd0, 0x81, 12, 13, 14]);
-    tx(&mut n, 0x710, &[0xc5, 0xc1, 0]);
     assert!(
         n.pending_tx().is_none(),
-        "replayed last fragment must not re-forward request downstream"
+        "retired last fragment must not re-ACK or re-forward request downstream"
+    );
+    assert!(
+        !n.is_downstream_busy(),
+        "retired last fragment must not occupy downstream port"
     );
 }
 

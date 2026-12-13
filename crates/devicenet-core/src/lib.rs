@@ -97,9 +97,11 @@ pub use message_group::{
     ExplicitGroup, InvalidExplicitGroup, InvalidMessageBodyFormat, MessageBodyFormat,
 };
 pub use network::{DuplicateFrame, NetworkAccess, NetworkState};
+#[doc(inline)]
 pub use objects::Identity;
 pub use ucmm::{
-    ConnectedRoute, InvalidUcmmBodyFormats, UCMM_INSTANCE, UcmmBodyFormats, UcmmResponder,
+    ChildConnections, ConnectedRoute, InvalidUcmmBodyFormats, UCMM_INSTANCE, UcmmBodyFormats,
+    UcmmResponder,
 };
 
 #[cfg(test)]

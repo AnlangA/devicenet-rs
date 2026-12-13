@@ -83,7 +83,7 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
             match rx.receive_checked(frame, buf) {
                 IoFragmentRx::Complete(assembled) => assembled,
                 IoFragmentRx::Progress => return PollRxOutcome::FragmentProgress,
-                IoFragmentRx::Error => return PollRxOutcome::FragmentError,
+                _ => return PollRxOutcome::FragmentError,
             }
         } else if frame.data().len() <= limit {
             frame.data()

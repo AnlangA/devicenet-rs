@@ -51,6 +51,13 @@ const fn build_object_list() -> [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] {
 
 const LOCAL_OBJECT_LIST: [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] = build_object_list();
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LocalTxSource {
+    Management,
+    Retired,
+    Fragments,
+}
+
 /// Local UCMM explicit server handling requests addressed to the controller itself.
 pub struct LocalServer {
     mac: MacId,
@@ -64,6 +71,7 @@ pub struct LocalServer {
     fragments: ExplicitFragmentEngine<LOCAL_EXPLICIT_CAP>,
     management: Option<CanFrame>,
     retired: Option<CanFrame>,
+    head_tx: Option<LocalTxSource>,
     tx_token: TxToken,
     now: u64,
 }
@@ -83,6 +91,7 @@ impl fmt::Debug for LocalServer {
 
 impl LocalServer {
     /// Creates an unconfigured local explicit server bound to `mac`.
+    #[inline]
     #[must_use]
     pub const fn new(mac: MacId) -> Self {
         Self {
@@ -93,10 +102,11 @@ impl LocalServer {
             reset_requested: false,
             name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
             name_len: 0,
-            connection: UcmmResponder::for_scanner(),
+            connection: const { UcmmResponder::for_scanner() },
             fragments: ExplicitFragmentEngine::new(),
             management: None,
             retired: None,
+            head_tx: None,
             tx_token: TxToken::from_raw(0),
             now: 0,
         }
@@ -133,6 +143,11 @@ impl LocalServer {
     /// Sets the controller's CIP Identity Status word derived from network and application state.
     pub const fn set_status(&mut self, status: IdentityStatus) {
         self.status = status;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn status(&self) -> IdentityStatus {
+        self.status
     }
 
     /// Take the latched Identity Reset trigger after the reply has left the CAN controller.
@@ -176,6 +191,7 @@ impl LocalServer {
         self.fragments.reset();
         self.management = None;
         self.retired = None;
+        self.head_tx = None;
         self.tx_token = self.tx_token.next();
         self.reset_requested = false;
         self.reset_after_reply = false;
@@ -247,7 +263,7 @@ impl LocalServer {
             CanFrame::new(can_id::ucmm_response_id(self.mac), slice)
                 .expect("UCMM management reply always fits 8 classic CAN bytes"),
         );
-        self.tx_token = self.tx_token.next();
+        self.sync_head_tx();
         Ok(true)
     }
 
@@ -277,7 +293,6 @@ impl LocalServer {
         if self.management.is_some() || self.retired.is_some() {
             return Err(ReceiveBusy);
         }
-        let had_pending = self.fragments.pending().is_some();
         let ready = if fragmented {
             let is_ack = service >> KIND_SHIFT == KIND_ACK;
             let rx = self
@@ -293,6 +308,7 @@ impl LocalServer {
                     .is_some_and(|s| s & service::REPLY_BIT != 0)
             {
                 self.fragments.reset();
+                self.sync_head_tx();
                 return Ok(true);
             }
             if refreshes {
@@ -311,9 +327,7 @@ impl LocalServer {
                 self.dispatch_connected(connected, frame.data().get(1..));
             }
         }
-        if !had_pending && self.fragments.pending().is_some() {
-            self.tx_token = self.tx_token.next();
-        }
+        self.sync_head_tx();
         Ok(true)
     }
 
@@ -373,11 +387,39 @@ impl LocalServer {
         self.fragments.finish_response(len, connected.route);
     }
 
+    fn pending_frame_for(&self, src: LocalTxSource) -> Option<&CanFrame> {
+        match src {
+            LocalTxSource::Management => self.management.as_ref(),
+            LocalTxSource::Retired => self.retired.as_ref(),
+            LocalTxSource::Fragments => self.fragments.pending(),
+        }
+    }
+
     fn pending_frame_inner(&self) -> Option<&CanFrame> {
         self.management
             .as_ref()
             .or(self.retired.as_ref())
             .or_else(|| self.fragments.pending())
+    }
+
+    fn sync_head_tx(&mut self) {
+        if let Some(src) = self.head_tx
+            && self.pending_frame_for(src).is_some()
+        {
+            return;
+        }
+        self.head_tx = if self.management.is_some() {
+            Some(LocalTxSource::Management)
+        } else if self.retired.is_some() {
+            Some(LocalTxSource::Retired)
+        } else if self.fragments.pending().is_some() {
+            Some(LocalTxSource::Fragments)
+        } else {
+            None
+        };
+        if self.head_tx.is_some() {
+            self.tx_token = self.tx_token.next();
+        }
     }
 }
 
@@ -505,7 +547,6 @@ impl Node for LocalServer {
     fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
         let was_open = self.connection.is_open();
-        let had_pending = self.pending_frame_inner().is_some();
         self.connection.on_time(self.now);
         if was_open && !self.connection.is_open() {
             // A CAN mailbox already advertised to the outer scanner remains
@@ -515,12 +556,13 @@ impl Node for LocalServer {
                 self.reset_after_reply = false;
             }
             self.fragments.reset();
+            if self.head_tx == Some(LocalTxSource::Fragments) {
+                self.head_tx = self.retired.as_ref().map(|_| LocalTxSource::Retired);
+            }
         } else {
             self.fragments.on_time(self.now);
         }
-        if !had_pending && self.pending_frame_inner().is_some() {
-            self.tx_token = self.tx_token.next();
-        }
+        self.sync_head_tx();
     }
 
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
@@ -528,14 +570,18 @@ impl Node for LocalServer {
     }
 
     fn pending_tx(&self) -> Option<PendingTx<'_>> {
-        self.pending_frame_inner().map(|frame| PendingTx {
+        let frame = self.pending_frame_for(self.head_tx?)?;
+        Some(PendingTx {
             token: self.tx_token,
             frame,
         })
     }
 
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
-        let Some(current) = self.pending_frame_inner().copied() else {
+        let Some(src) = self.head_tx else {
+            return TxCompletion::Stale;
+        };
+        let Some(current) = self.pending_frame_for(src).copied() else {
             return TxCompletion::Stale;
         };
         if token != self.tx_token {
@@ -549,10 +595,16 @@ impl Node for LocalServer {
             self.reset_requested = true;
             return TxCompletion::Applied;
         }
-        if self.management.take().is_none() && self.retired.take().is_none() {
-            self.fragments.tx_result(TxOutcome::Sent, self.now);
+        match src {
+            LocalTxSource::Management => self.management = None,
+            LocalTxSource::Retired => self.retired = None,
+            LocalTxSource::Fragments => {
+                self.fragments.tx_result(TxOutcome::Sent, self.now);
+            }
         }
+        self.head_tx = None;
         self.tx_token = self.tx_token.next();
+        self.sync_head_tx();
         TxCompletion::Applied
     }
 
@@ -835,5 +887,24 @@ mod tests {
             request(&mut node, 0x685, &[3, 0x0e, 1, 1, 1]),
             frame(0x703, &[5, 0x8e, 0x34, 0x12])
         );
+    }
+
+    #[test]
+    fn tx_head_pinning_preserves_token_across_watchdog_retirement_and_invalidates_after_send() {
+        let mut node = online();
+        // Start a fragmented reply whose fragment 0 is handed out.
+        assert!(
+            node.try_receive(&frame(0x685, &[3, 0x0e, 1, 1, 7]))
+                .unwrap()
+        );
+        let p0 = node.pending_tx().unwrap();
+        let t0 = p0.token;
+        // Watchdog expires while t0 is in flight; frame moves to `retired` with same token.
+        node.on_time(10_000);
+        let p_ret = node.pending_tx().unwrap();
+        assert_eq!(p_ret.token, t0);
+        assert_eq!(node.complete_tx(t0, TxOutcome::Sent), TxCompletion::Applied);
+        assert_eq!(node.complete_tx(t0, TxOutcome::Sent), TxCompletion::Stale);
+        assert!(node.pending_tx().is_none());
     }
 }

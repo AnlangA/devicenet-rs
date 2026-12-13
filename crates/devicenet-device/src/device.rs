@@ -36,25 +36,83 @@ pub(crate) enum ExplicitOrigin {
     Ucmm,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PendingReplyAction {
-    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    Reset {
-        origin: ExplicitOrigin,
-        kind: devicenet_core::ResetKind,
-    },
-    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-    ChangeMac {
-        origin: ExplicitOrigin,
-        new_mac: MacId,
-    },
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PortReplyAction {
+    pub(crate) reset: Option<devicenet_core::ResetKind>,
+    pub(crate) pending_mac: Option<MacId>,
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-impl PendingReplyAction {
-    pub(crate) const fn origin(self) -> ExplicitOrigin {
-        match self {
-            Self::Reset { origin, .. } | Self::ChangeMac { origin, .. } => origin,
+impl PortReplyAction {
+    pub(crate) fn merge_reset(&mut self, kind: devicenet_core::ResetKind) {
+        self.reset = Some(match (self.reset, kind) {
+            (Some(devicenet_core::ResetKind::RestoreDefaults), _)
+            | (_, devicenet_core::ResetKind::RestoreDefaults) => {
+                devicenet_core::ResetKind::RestoreDefaults
+            }
+            _ => devicenet_core::ResetKind::PowerCycle,
+        });
+    }
+
+    pub(crate) fn merge_mac(&mut self, mac: MacId) {
+        self.pending_mac = Some(mac);
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.reset.is_none() && self.pending_mac.is_none()
+    }
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PendingReplyActions {
+    pub(crate) predefined: Option<PortReplyAction>,
+    #[cfg(feature = "ucmm")]
+    pub(crate) ucmm: Option<PortReplyAction>,
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+impl PendingReplyActions {
+    const fn slot_mut(&mut self, origin: ExplicitOrigin) -> &mut Option<PortReplyAction> {
+        match origin {
+            ExplicitOrigin::Predefined => &mut self.predefined,
+            #[cfg(feature = "ucmm")]
+            ExplicitOrigin::Ucmm => &mut self.ucmm,
+        }
+    }
+
+    pub(crate) const fn get(self, origin: ExplicitOrigin) -> Option<PortReplyAction> {
+        match origin {
+            ExplicitOrigin::Predefined => self.predefined,
+            #[cfg(feature = "ucmm")]
+            ExplicitOrigin::Ucmm => self.ucmm,
+        }
+    }
+
+    pub(crate) fn clear_for(&mut self, origin: ExplicitOrigin) {
+        *self.slot_mut(origin) = None;
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.predefined = None;
+        #[cfg(feature = "ucmm")]
+        {
+            self.ucmm = None;
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, origin: ExplicitOrigin, staged: PortReplyAction) {
+        if staged.is_empty() {
+            return;
+        }
+        let slot = self.slot_mut(origin);
+        let entry = slot.get_or_insert_with(PortReplyAction::default);
+        if let Some(kind) = staged.reset {
+            entry.merge_reset(kind);
+        }
+        if let Some(mac) = staged.pending_mac {
+            entry.merge_mac(mac);
         }
     }
 }
@@ -83,7 +141,10 @@ pub(crate) struct DeviceCore<D, S, const IO_CAP: usize> {
     pub(crate) restart_on_bus_off: bool,
     pub(crate) boi_accessed: bool,
     pub(crate) bus_off_counter: u8,
-    pub(crate) pending_reply_action: Option<PendingReplyAction>,
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    pub(crate) pending_reply_actions: PendingReplyActions,
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    pub(crate) ports_need_reset: bool,
     pub(crate) tx_token: TxToken,
     pub(crate) head_tx: Option<TxSource>,
     pub(crate) network: Network,
@@ -141,6 +202,11 @@ impl<D, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
     pub(crate) fn connection_instance_count(&self) -> u16 {
         self.transport.connection_instance_stats().1
     }
+
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    pub(crate) fn take_ports_need_reset(&mut self) -> bool {
+        core::mem::take(&mut self.ports_need_reset)
+    }
 }
 
 /// Synchronous, zero-heap `DeviceNet` server with compile-time buffer capacities.
@@ -190,40 +256,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
             assert_exp_cap::<EXP_CAP>();
             assert_io_cap::<IO_CAP>();
         }
-        let mut device = Self::base_local(config, dictionary);
-        device.finish_init(config);
-        device
-    }
-
-    /// Initializes a [`Device`] inside caller-owned [`MaybeUninit`] storage.
-    ///
-    /// Because this crate enforces `#![forbid(unsafe_code)]`, Rust cannot perform unsafe
-    /// field-by-field raw-pointer writes (`core::ptr::write`). To minimize stack pressure on
-    /// constrained targets such as Cortex-M, this constructor first writes a zero-payload
-    /// [`DeviceMode::Local`] transport into `slot` and then populates the selected transport
-    /// mode directly from `const` templates inside `slot`; avoiding a full `Device` temporary
-    /// on the stack still relies on LLVM copy elision in optimized builds.
-    ///
-    /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
-    #[inline]
-    #[must_use]
-    pub fn init_in_place(
-        slot: &mut MaybeUninit<Self>,
-        config: DeviceConfig,
-        dictionary: D,
-    ) -> &mut Self {
-        const {
-            assert_exp_cap::<EXP_CAP>();
-            assert_io_cap::<IO_CAP>();
-        }
-        let device = slot.write(Self::base_local(config, dictionary));
-        device.finish_init(config);
-        device
-    }
-
-    #[inline]
-    fn base_local(config: DeviceConfig, dictionary: D) -> Self {
-        Self {
+        let mut device = Self {
             core: DeviceCore {
                 mac: config.mac,
                 default_mac: config.mac,
@@ -237,21 +270,79 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
                 restart_on_bus_off: false,
                 boi_accessed: false,
                 bus_off_counter: 0,
-                pending_reply_action: None,
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                pending_reply_actions: PendingReplyActions::default(),
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                ports_need_reset: false,
                 tx_token: TxToken::from_raw(1),
                 head_tx: None,
-                network: Network::awaiting_identity(config.mac),
+                network: Network::awaiting_identity_at(config.mac, config.boot_time_ms),
                 reply: None,
-                now: 0,
+                now: config.boot_time_ms,
                 #[cfg(feature = "diagnostics")]
                 diagnostics: DeviceDiagnostics::ZERO,
             },
             #[cfg(any(feature = "group2-only", feature = "ucmm"))]
             ports: ExplicitPorts::Local,
-        }
+        };
+        device.finish_init(&config);
+        device
     }
 
-    fn finish_init(&mut self, config: DeviceConfig) {
+    /// Initializes a [`Device`] inside caller-owned [`MaybeUninit`] storage.
+    ///
+    /// Because this crate enforces `#![forbid(unsafe_code)]`, Rust cannot perform unsafe
+    /// field-by-field raw-pointer writes (`core::ptr::write`). To minimize stack pressure on
+    /// constrained targets such as Cortex-M, this constructor writes a zero-payload
+    /// [`DeviceMode::Local`] transport directly into `slot` and then populates the selected
+    /// transport mode in place inside `slot`.
+    ///
+    /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
+    #[inline]
+    #[must_use]
+    pub fn init_in_place(
+        slot: &mut MaybeUninit<Self>,
+        config: DeviceConfig,
+        dictionary: D,
+    ) -> &mut Self {
+        const {
+            assert_exp_cap::<EXP_CAP>();
+            assert_io_cap::<IO_CAP>();
+        }
+        let device = slot.write(Self {
+            core: DeviceCore {
+                mac: config.mac,
+                default_mac: config.mac,
+                baud_rate: config.baud_rate,
+                configured_baud_rate: config.baud_rate,
+                switches: HardwareSwitches::hardware_locked(config.mac, config.baud_rate),
+                identity: config.identity,
+                transport: CoreTransport::Local,
+                dictionary,
+                store: None,
+                restart_on_bus_off: false,
+                boi_accessed: false,
+                bus_off_counter: 0,
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                pending_reply_actions: PendingReplyActions::default(),
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                ports_need_reset: false,
+                tx_token: TxToken::from_raw(1),
+                head_tx: None,
+                network: Network::awaiting_identity_at(config.mac, config.boot_time_ms),
+                reply: None,
+                now: config.boot_time_ms,
+                #[cfg(feature = "diagnostics")]
+                diagnostics: DeviceDiagnostics::ZERO,
+            },
+            #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+            ports: ExplicitPorts::Local,
+        });
+        device.finish_init(&config);
+        device
+    }
+
+    fn finish_init(&mut self, config: &DeviceConfig) {
         self.core.transport.init_mode(config.mode);
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         self.ports.init_mode(config.mode);
@@ -259,7 +350,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
             let (hw_mac, hw_baud) = self.core.switches.apply_config(sw);
             if let Some(hw_mac) = hw_mac {
                 self.core.mac = hw_mac;
-                self.core.network = Network::awaiting_identity(hw_mac);
+                self.core.network = Network::awaiting_identity_at(hw_mac, config.boot_time_ms);
             }
             if let Some(hw_baud) = hw_baud {
                 self.core.baud_rate = hw_baud;
@@ -271,7 +362,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
             any(feature = "cos", feature = "cyclic")
         ))]
         if let Some(predefined) = self.core.transport.predefined_mut() {
-            predefined.set_cos_sample_period_ms(config.cos_sample_period_ms, 0);
+            predefined.set_cos_sample_period_ms(config.cos_sample_period_ms, config.boot_time_ms);
         }
         #[cfg(feature = "ucmm")]
         self.core
@@ -614,6 +705,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             self.core.baud_rate = new_baud;
             self.core.configured_baud_rate = new_baud;
         }
+        self.core
+            .switches
+            .refresh_mismatches(self.core.mac, self.core.baud_rate);
         self.core.restart_on_bus_off = restart;
         self.core.store = Some(store);
         self.refresh_tx_head();
@@ -840,56 +934,76 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     where
         D: IoAssemblyMap,
     {
-        if pair.is_empty() {
-            return self.configure_ack(IoMapping::EMPTY);
+        #[cfg(not(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        )))]
+        {
+            let _ = pair;
+            Err(CipError::ServiceNotSupported)
         }
-        #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "cos"))]
-        let cos_configured = self
-            .core
-            .transport
-            .predefined()
-            .is_some_and(PredefinedSet::has_cos_config);
-        #[cfg(not(all(any(feature = "group2-only", feature = "ucmm"), feature = "cos")))]
-        let cos_configured = false;
-        #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "cyclic"))]
-        let cyclic_configured = self
-            .core
-            .transport
-            .predefined()
-            .is_some_and(PredefinedSet::has_cyclic_config);
-        #[cfg(not(all(any(feature = "group2-only", feature = "ucmm"), feature = "cyclic")))]
-        let cyclic_configured = false;
-
-        let map = if cos_configured {
-            self.core
-                .dictionary
-                .predefined_mapping(PredefinedConnection::ChangeOfState, pair)?
-        } else if cyclic_configured {
-            self.core
-                .dictionary
-                .predefined_mapping(PredefinedConnection::Cyclic, pair)?
-        } else if cfg!(feature = "cos") {
-            match self
-                .core
-                .dictionary
-                .predefined_mapping(PredefinedConnection::ChangeOfState, pair)
-            {
-                Ok(map) => map,
-                Err(CipError::ServiceNotSupported) if cfg!(feature = "cyclic") => self
-                    .core
-                    .dictionary
-                    .predefined_mapping(PredefinedConnection::Cyclic, pair)?,
-                Err(err) => return Err(err),
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        {
+            let Some(predefined) = self.core.transport.predefined() else {
+                return Err(CipError::ServiceNotSupported);
+            };
+            if pair.is_empty() {
+                return self.configure_ack(IoMapping::EMPTY);
             }
-        } else {
-            self.core
-                .dictionary
-                .predefined_mapping(PredefinedConnection::Cyclic, pair)?
-        };
-        if map.instances() != pair {
-            return Err(CipError::InvalidParameter);
+            #[cfg(feature = "cos")]
+            let cos_configured = predefined.has_cos_config();
+            #[cfg(not(feature = "cos"))]
+            let cos_configured = false;
+            #[cfg(feature = "cyclic")]
+            let cyclic_configured = predefined.has_cyclic_config();
+            #[cfg(not(feature = "cyclic"))]
+            let cyclic_configured = false;
+
+            let map = if cos_configured {
+                self.core
+                    .dictionary
+                    .predefined_mapping(PredefinedConnection::ChangeOfState, pair)?
+            } else if cyclic_configured {
+                self.core
+                    .dictionary
+                    .predefined_mapping(PredefinedConnection::Cyclic, pair)?
+            } else {
+                #[cfg(all(feature = "cos", feature = "cyclic"))]
+                {
+                    match self
+                        .core
+                        .dictionary
+                        .predefined_mapping(PredefinedConnection::ChangeOfState, pair)
+                    {
+                        Ok(map) => map,
+                        Err(cos_err) => self
+                            .core
+                            .dictionary
+                            .predefined_mapping(PredefinedConnection::Cyclic, pair)
+                            .map_err(|_cyclic_err| cos_err)?,
+                    }
+                }
+                #[cfg(all(feature = "cos", not(feature = "cyclic")))]
+                {
+                    self.core
+                        .dictionary
+                        .predefined_mapping(PredefinedConnection::ChangeOfState, pair)?
+                }
+                #[cfg(all(not(feature = "cos"), feature = "cyclic"))]
+                {
+                    self.core
+                        .dictionary
+                        .predefined_mapping(PredefinedConnection::Cyclic, pair)?
+                }
+            };
+            if map.instances() != pair {
+                return Err(CipError::InvalidParameter);
+            }
+            self.configure_ack(map)
         }
-        self.configure_ack(map)
     }
 
     /// Handles a local request without synthesizing CAN ownership or watchdog activity.
@@ -971,11 +1085,22 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.reconcile_closed_ports();
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         {
-            self.ports.on_time(
+            let aborted = self.ports.on_time(
                 self.core.now,
                 #[cfg(feature = "diagnostics")]
                 &mut self.core.diagnostics,
             );
+            if aborted.predefined {
+                self.core
+                    .pending_reply_actions
+                    .clear_for(ExplicitOrigin::Predefined);
+            }
+            #[cfg(feature = "ucmm")]
+            if aborted.ucmm {
+                self.core
+                    .pending_reply_actions
+                    .clear_for(ExplicitOrigin::Ucmm);
+            }
             self.core.bindings_changed(before);
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             self.synchronize_io();
@@ -1056,7 +1181,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 );
             }
             TxSource::Network => {
-                self.core.network.tx_result(outcome);
+                self.core.network.tx_result_at(outcome, self.core.now);
             }
             TxSource::Producer => {
                 #[cfg(all(

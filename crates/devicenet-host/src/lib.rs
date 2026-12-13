@@ -141,6 +141,42 @@ const _: () = {
     assert_send_sync::<scanner::ScannerError>();
 };
 
+/// Slot whose empty discriminant is `0`, letting fixed arrays initialize via `memset(0)`
+/// directly into caller-owned `MaybeUninit` storage without stack temporaries or `.rodata`.
+#[repr(u8)]
+pub(crate) enum ZeroSlot<T> {
+    Empty = 0,
+    Live(T),
+}
+
+impl<T> ZeroSlot<T> {
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(crate) const fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+
+    pub(crate) const fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::Empty => None,
+            Self::Live(value) => Some(value),
+        }
+    }
+
+    pub(crate) const fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Empty => None,
+            Self::Live(value) => Some(value),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

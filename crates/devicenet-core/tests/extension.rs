@@ -269,3 +269,273 @@ fn unified_dispatch_preserves_detailed_explicit_errors_through_composition() {
     let err = composed.dispatch(req, &mut [0; 4]).unwrap_err();
     assert_eq!(err.codes(), (0x0c, 0x11));
 }
+
+struct BaseIo {
+    fail_nv: bool,
+    opened: Option<devicenet_core::IoAssemblyPair>,
+    reset_calls: usize,
+}
+
+impl ObjectDictionary for BaseIo {
+    fn supports_io_path_config(&self) -> bool {
+        true
+    }
+    fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        direction: devicenet_core::IoDirection,
+    ) -> Result<usize, CipError> {
+        match (instance, direction) {
+            (6, devicenet_core::IoDirection::Produced) => Ok(4),
+            (8, devicenet_core::IoDirection::Consumed) => Ok(1),
+            _ => Err(CipError::InvalidAttributeValue),
+        }
+    }
+    fn try_io_connection_opened(
+        &mut self,
+        pair: devicenet_core::IoAssemblyPair,
+    ) -> Result<(), CipError> {
+        if self.fail_nv {
+            return Err(CipError::StoreOperationFailure);
+        }
+        self.opened = Some(pair);
+        Ok(())
+    }
+    fn try_reset_application(&mut self, _kind: devicenet_core::ResetKind) -> Result<(), CipError> {
+        self.reset_calls += 1;
+        if self.fail_nv {
+            Err(CipError::StoreOperationFailure)
+        } else {
+            Ok(())
+        }
+    }
+    fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
+        Err(CipError::PathDestinationUnknown.into())
+    }
+}
+
+impl RoutedDictionary for BaseIo {
+    fn declares(&self, path: ObjectPath, service: u8) -> bool {
+        path.class == 0x04
+            && path.attribute == Some(3)
+            && ((path.instance == 6 && service == GET) || (path.instance == 8 && service == SET))
+    }
+}
+
+impl devicenet_core::IoAssemblyMap for BaseIo {
+    fn poll_mapping(
+        &self,
+        pair: devicenet_core::IoAssemblyPair,
+    ) -> Result<devicenet_core::IoMapping, CipError> {
+        let produced = pair
+            .produced
+            .map(|id| {
+                let sz =
+                    self.resolve_io_assembly_size(id, devicenet_core::IoDirection::Produced)?;
+                let sz_u16 = u16::try_from(sz).map_err(|_err| CipError::InvalidAttributeValue)?;
+                devicenet_core::AssemblyEndpoint::new(id, sz_u16)
+                    .ok_or(CipError::InvalidAttributeValue)
+            })
+            .transpose()?;
+        let consumed = pair
+            .consumed
+            .map(|id| {
+                let sz =
+                    self.resolve_io_assembly_size(id, devicenet_core::IoDirection::Consumed)?;
+                let sz_u16 = u16::try_from(sz).map_err(|_err| CipError::InvalidAttributeValue)?;
+                devicenet_core::AssemblyEndpoint::new(id, sz_u16)
+                    .ok_or(CipError::InvalidAttributeValue)
+            })
+            .transpose()?;
+        Ok(devicenet_core::IoMapping::new(produced, consumed))
+    }
+}
+
+struct ExtIo {
+    opened: Option<devicenet_core::IoAssemblyPair>,
+    fail_nv: bool,
+    reset_calls: usize,
+}
+
+impl ObjectDictionary for ExtIo {
+    fn supports_io_path_config(&self) -> bool {
+        true
+    }
+    fn resolve_io_assembly_size(
+        &self,
+        instance: u16,
+        direction: devicenet_core::IoDirection,
+    ) -> Result<usize, CipError> {
+        match (instance, direction) {
+            (100, devicenet_core::IoDirection::Produced) => Ok(12),
+            (101, devicenet_core::IoDirection::Consumed) => Ok(6),
+            _ => Err(CipError::InvalidAttributeValue),
+        }
+    }
+    fn validate_io_assemblies(&self, pair: devicenet_core::IoAssemblyPair) -> Result<(), CipError> {
+        if (pair.produced == Some(100) && pair.consumed == Some(101))
+            || (pair.produced == Some(100) && pair.consumed.is_none())
+            || (pair.consumed == Some(101) && pair.produced.is_none())
+        {
+            return Ok(());
+        }
+        Err(CipError::InvalidAttributeValue)
+    }
+    fn try_io_connection_opened(
+        &mut self,
+        pair: devicenet_core::IoAssemblyPair,
+    ) -> Result<(), CipError> {
+        if self.fail_nv {
+            return Err(CipError::StoreOperationFailure);
+        }
+        self.opened = Some(pair);
+        Ok(())
+    }
+    fn try_reset_application(&mut self, _kind: devicenet_core::ResetKind) -> Result<(), CipError> {
+        self.reset_calls += 1;
+        if self.fail_nv {
+            Err(CipError::StoreOperationFailure)
+        } else {
+            Ok(())
+        }
+    }
+    fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
+        Err(CipError::PathDestinationUnknown.into())
+    }
+}
+
+impl RoutedDictionary for ExtIo {
+    fn declares(&self, path: ObjectPath, service: u8) -> bool {
+        path.class == 0x04
+            && path.attribute == Some(3)
+            && ((path.instance == 100 && service == GET)
+                || (path.instance == 101 && service == SET))
+    }
+}
+
+#[test]
+fn extended_dictionary_resolves_io_assembly_map_for_base_extension_and_mixed_pairs() {
+    use devicenet_core::{
+        AssemblyEndpoint, IoAssemblyMap, IoAssemblyPair, IoMapping, PredefinedConnection, ResetKind,
+    };
+
+    // Notice ExtIo intentionally does NOT implement IoAssemblyMap, matching SensorExtension!
+    let composed = ExtendedDictionary::new(
+        BaseIo {
+            fail_nv: false,
+            opened: None,
+            reset_calls: 0,
+        },
+        ExtIo {
+            opened: None,
+            fail_nv: false,
+            reset_calls: 0,
+        },
+    );
+
+    // Base-only pair
+    assert_eq!(
+        composed.poll_mapping(IoAssemblyPair::new(Some(6), Some(8))),
+        Ok(IoMapping::new(
+            AssemblyEndpoint::new(6, 4),
+            AssemblyEndpoint::new(8, 1)
+        ))
+    );
+    // Extension-only pair
+    assert_eq!(
+        composed.poll_mapping(IoAssemblyPair::new(Some(100), Some(101))),
+        Ok(IoMapping::new(
+            AssemblyEndpoint::new(100, 12),
+            AssemblyEndpoint::new(101, 6)
+        ))
+    );
+    // Mixed base + extension pair
+    assert_eq!(
+        composed.poll_mapping(IoAssemblyPair::new(Some(6), Some(101))),
+        Ok(IoMapping::new(
+            AssemblyEndpoint::new(6, 4),
+            AssemblyEndpoint::new(101, 6)
+        ))
+    );
+    // BitStrobe enforces <= 8 produced and <= 1 consumed across extension/mixed pairs
+    assert_eq!(
+        composed.predefined_mapping(
+            PredefinedConnection::BitStrobe,
+            IoAssemblyPair::new(Some(100), Some(8))
+        ),
+        Err(CipError::InvalidParameter)
+    );
+    assert_eq!(
+        composed.predefined_mapping(
+            PredefinedConnection::Explicit,
+            IoAssemblyPair::new(Some(100), None)
+        ),
+        Err(CipError::InvalidParameter)
+    );
+
+    // Non-IoAssemblyMap extension without io_path_config continues compiling and delegating base.
+    let non_io_ext = ExtendedDictionary::new(
+        BaseIo {
+            fail_nv: false,
+            opened: None,
+            reset_calls: 0,
+        },
+        Extra { calls: 0 },
+    );
+    assert_eq!(
+        non_io_ext.poll_mapping(IoAssemblyPair::new(Some(6), Some(8))),
+        Ok(IoMapping::new(
+            AssemblyEndpoint::new(6, 4),
+            AssemblyEndpoint::new(8, 1)
+        ))
+    );
+
+    // try_io_connection_opened / try_reset_application forwarding and NV error propagation.
+    let mut wrapped = DeclaredDictionary::new(composed, |_, _| false);
+    assert_eq!(
+        wrapped.try_io_connection_opened(IoAssemblyPair::new(Some(6), Some(101))),
+        Ok(())
+    );
+    assert_eq!(
+        wrapped.inner().base.opened,
+        Some(IoAssemblyPair::new(Some(6), None))
+    );
+    assert_eq!(
+        wrapped.inner().extension.opened,
+        Some(IoAssemblyPair::new(None, Some(101)))
+    );
+
+    wrapped.inner_mut().extension.fail_nv = true;
+    assert_eq!(
+        wrapped.try_io_connection_opened(IoAssemblyPair::new(Some(6), Some(101))),
+        Err(CipError::StoreOperationFailure)
+    );
+    assert_eq!(
+        wrapped.try_reset_application(ResetKind::RestoreDefaults),
+        Err(CipError::StoreOperationFailure)
+    );
+}
+
+#[test]
+fn extended_dictionary_try_reset_application_resets_extension_even_when_base_errors() {
+    use devicenet_core::ResetKind;
+
+    let mut composed = ExtendedDictionary::new(
+        BaseIo {
+            fail_nv: true,
+            opened: None,
+            reset_calls: 0,
+        },
+        ExtIo {
+            opened: None,
+            fail_nv: false,
+            reset_calls: 0,
+        },
+    );
+    assert_eq!(
+        composed.try_reset_application(ResetKind::RestoreDefaults),
+        Err(CipError::StoreOperationFailure)
+    );
+    assert_eq!(composed.base.reset_calls, 1);
+    assert_eq!(composed.extension.reset_calls, 1);
+}

@@ -10,33 +10,110 @@ use devicenet_core::{CanFrame, MacId, Node, ReceiveBusy, Request};
 
 const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
 
+pub(super) enum Group2Side<const T: usize, const EXP_CAP: usize> {
+    None,
+    Preserved(ExplicitExchange<EXP_CAP>),
+    Proxy(Group2Proxy<T, EXP_CAP>),
+}
+
+impl<const T: usize, const EXP_CAP: usize> Group2Side<T, EXP_CAP> {
+    const EMPTY_PROXY: Self = Self::Proxy(Group2Proxy::EMPTY);
+
+    fn insert_proxy(
+        &mut self,
+        local: MacId,
+        server: MacId,
+        format: devicenet_core::MessageBodyFormat,
+        now: u64,
+    ) -> Result<(), ClientError> {
+        if local == server {
+            return Err(ClientError::InvalidAddress);
+        }
+        let preserved = match self {
+            Self::Preserved(ex) => Some(core::mem::take(ex)),
+            Self::None | Self::Proxy(_) => None,
+        };
+        *self = const { Self::EMPTY_PROXY };
+        if let Self::Proxy(proxy) = self {
+            proxy.configure_at(local, server, format, now)?;
+            if let Some(ex) = preserved {
+                *proxy.local_exchange_mut() = ex;
+            }
+        }
+        Ok(())
+    }
+
+    const fn proxy(&self) -> Option<&Group2Proxy<T, EXP_CAP>> {
+        match self {
+            Self::Proxy(proxy) if !proxy.is_retired() => Some(proxy),
+            Self::None | Self::Preserved(_) | Self::Proxy(_) => None,
+        }
+    }
+
+    const fn proxy_mut(&mut self) -> Option<&mut Group2Proxy<T, EXP_CAP>> {
+        match self {
+            Self::Proxy(proxy) if !proxy.is_retired() => Some(proxy),
+            Self::None | Self::Preserved(_) | Self::Proxy(_) => None,
+        }
+    }
+
+    const fn exchange(&self) -> Option<&ExplicitExchange<EXP_CAP>> {
+        match self {
+            Self::Preserved(exchange) => Some(exchange),
+            Self::Proxy(proxy) => Some(proxy.local_exchange()),
+            Self::None => None,
+        }
+    }
+
+    const fn exchange_mut(&mut self) -> Option<&mut ExplicitExchange<EXP_CAP>> {
+        match self {
+            Self::Preserved(exchange) => Some(exchange),
+            Self::Proxy(proxy) => Some(proxy.local_exchange_mut()),
+            Self::None => None,
+        }
+    }
+}
+
 pub(super) enum PeerChannel<const EXP_CAP: usize, const T: usize> {
     Ucmm {
         link: UcmmSession,
         exchange: ExplicitExchange<EXP_CAP>,
+        preserved: Option<ExplicitExchange<EXP_CAP>>,
     },
     Group2 {
         link: Group2Session,
-        proxy: Option<Group2Proxy<T, EXP_CAP>>,
+        side: Group2Side<T, EXP_CAP>,
     },
+    Completed(ExplicitExchange<EXP_CAP>),
 }
 
 impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
     const EMPTY_UCMM: Self = Self::Ucmm {
         link: UcmmSession::PLACEHOLDER,
         exchange: ExplicitExchange::new(),
+        preserved: None,
     };
 
     const EMPTY_GROUP2: Self = Self::Group2 {
         link: Group2Session::PLACEHOLDER,
-        proxy: None,
+        side: Group2Side::None,
     };
 
     /// Initialize a UCMM channel directly into `slot` from `.rodata` to avoid large stack temporaries.
-    pub(super) fn insert_ucmm(slot: &mut Option<Self>, link: UcmmSession) {
+    pub(super) fn insert_ucmm(
+        slot: &mut Option<Self>,
+        link: UcmmSession,
+        preserved: Option<ExplicitExchange<EXP_CAP>>,
+    ) {
         *slot = const { Some(Self::EMPTY_UCMM) };
-        if let Some(Self::Ucmm { link: dst, .. }) = slot.as_mut() {
+        if let Some(Self::Ucmm {
+            link: dst,
+            preserved: dst_preserved,
+            ..
+        }) = slot.as_mut()
+        {
             *dst = link;
+            *dst_preserved = preserved;
         }
     }
 
@@ -46,26 +123,32 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
         local: MacId,
         remote: MacId,
         allocation: AllocationChoice,
+        preserved: Option<ExplicitExchange<EXP_CAP>>,
     ) -> Result<(), ClientError> {
         let link = Group2Session::allocate_set(local, remote, allocation)?;
         *slot = const { Some(Self::EMPTY_GROUP2) };
-        if let Some(Self::Group2 { link: dst, .. }) = slot.as_mut() {
+        if let Some(Self::Group2 { link: dst, side }) = slot.as_mut() {
             *dst = link;
+            if let Some(ex) = preserved {
+                *side = Group2Side::Preserved(ex);
+            }
         }
         Ok(())
     }
 
-    pub(super) fn control_node(&self) -> &dyn Node {
+    pub(super) fn control_node(&self) -> Option<&dyn Node> {
         match self {
-            Self::Ucmm { link, .. } => link,
-            Self::Group2 { link, .. } => link,
+            Self::Ucmm { link, .. } => Some(link),
+            Self::Group2 { link, .. } => Some(link),
+            Self::Completed(_) => None,
         }
     }
 
-    pub(super) fn control_node_mut(&mut self) -> &mut dyn Node {
+    pub(super) fn control_node_mut(&mut self) -> Option<&mut dyn Node> {
         match self {
-            Self::Ucmm { link, .. } => link,
-            Self::Group2 { link, .. } => link,
+            Self::Ucmm { link, .. } => Some(link),
+            Self::Group2 { link, .. } => Some(link),
+            Self::Completed(_) => None,
         }
     }
 
@@ -73,6 +156,7 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
         match self {
             Self::Ucmm { link, .. } => link.explicit(req),
             Self::Group2 { link, .. } => link.explicit(req),
+            Self::Completed(_) => Err(ClientError::NotConnected),
         }
     }
 
@@ -80,6 +164,7 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
         match self {
             Self::Ucmm { link, .. } => link.take_result().map(|r| r.map(|_| ())),
             Self::Group2 { link, .. } => link.take_result().map(|r| r.map(|_| ())),
+            Self::Completed(_) => None,
         }
     }
 
@@ -90,40 +175,45 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
                 Some(inst) => inst,
                 None => 0,
             },
+            Self::Completed(_) => 0,
         }
     }
 
     pub(super) const fn exchange(&self) -> Option<&ExplicitExchange<EXP_CAP>> {
         match self {
+            Self::Ucmm {
+                preserved: Some(ex),
+                ..
+            }
+            | Self::Completed(ex) => Some(ex),
             Self::Ucmm { exchange, .. } => Some(exchange),
-            Self::Group2 {
-                proxy: Some(proxy), ..
-            } => Some(proxy.local_exchange()),
-            Self::Group2 { proxy: None, .. } => None,
+            Self::Group2 { side, .. } => side.exchange(),
         }
     }
 
     pub(super) const fn exchange_mut(&mut self) -> Option<&mut ExplicitExchange<EXP_CAP>> {
         match self {
+            Self::Ucmm {
+                preserved: Some(ex),
+                ..
+            }
+            | Self::Completed(ex) => Some(ex),
             Self::Ucmm { exchange, .. } => Some(exchange),
-            Self::Group2 {
-                proxy: Some(proxy), ..
-            } => Some(proxy.local_exchange_mut()),
-            Self::Group2 { proxy: None, .. } => None,
+            Self::Group2 { side, .. } => side.exchange_mut(),
         }
     }
 
     pub(super) const fn proxy(&self) -> Option<&Group2Proxy<T, EXP_CAP>> {
         match self {
-            Self::Group2 { proxy, .. } => proxy.as_ref(),
-            Self::Ucmm { .. } => None,
+            Self::Group2 { side, .. } => side.proxy(),
+            Self::Ucmm { .. } | Self::Completed(_) => None,
         }
     }
 
     pub(super) const fn proxy_mut(&mut self) -> Option<&mut Group2Proxy<T, EXP_CAP>> {
         match self {
-            Self::Group2 { proxy, .. } => proxy.as_mut(),
-            Self::Ucmm { .. } => None,
+            Self::Group2 { side, .. } => side.proxy_mut(),
+            Self::Ucmm { .. } | Self::Completed(_) => None,
         }
     }
 }
@@ -222,17 +312,34 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
 
     /// Initialize in caller-owned storage. Keeping the template constant avoids
     /// constructing an `EXP_CAP`-byte exchange and `T` proxy workspaces on a runtime stack.
-    pub(super) fn insert(slot: &mut Option<Self>, mac: MacId, config: PeerConfig) {
-        *slot = const { Some(Self::EMPTY) };
+    pub(super) fn insert(slot: &mut crate::ZeroSlot<Self>, mac: MacId, config: PeerConfig) {
+        *slot = const { crate::ZeroSlot::Live(Self::EMPTY) };
         if let Some(peer) = slot.as_mut() {
             peer.mac = mac;
             peer.config = config;
         }
     }
 
+    fn take_preserved_exchange(&mut self) -> Option<ExplicitExchange<EXP_CAP>> {
+        let exchange = self.channel.as_mut().and_then(PeerChannel::exchange_mut)?;
+        if !exchange.has_result() {
+            return None;
+        }
+        if exchange.peek_len().is_some() {
+            return Some(core::mem::take(exchange));
+        }
+        if let Err(err) = exchange.take_response(&mut [])
+            && self.pending_error.is_none()
+        {
+            self.pending_error = Some(err);
+        }
+        None
+    }
+
     fn set_ucmm_channel(&mut self, mut link: UcmmSession, now: u64) {
+        let preserved = self.take_preserved_exchange();
         link.on_time(now);
-        PeerChannel::insert_ucmm(&mut self.channel, link);
+        PeerChannel::insert_ucmm(&mut self.channel, link, preserved);
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -242,9 +349,14 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         allocation: AllocationChoice,
         now: u64,
     ) -> Result<(), ClientError> {
-        PeerChannel::insert_group2(&mut self.channel, local, self.mac, allocation)?;
-        if let Some(ch) = self.channel.as_mut() {
-            ch.control_node_mut().on_time(now);
+        let preserved = self.take_preserved_exchange();
+        PeerChannel::insert_group2(&mut self.channel, local, self.mac, allocation, preserved)?;
+        if let Some(ch) = self
+            .channel
+            .as_mut()
+            .and_then(PeerChannel::control_node_mut)
+        {
+            ch.on_time(now);
         }
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -253,6 +365,18 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
     fn clear_channel(&mut self) {
         self.channel = None;
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn clear_channel_preserving_result(&mut self) {
+        if matches!(self.channel, Some(PeerChannel::Completed(_))) {
+            return;
+        }
+        if let Some(preserved) = self.take_preserved_exchange() {
+            self.channel = Some(PeerChannel::Completed(preserved));
+            self.epoch = self.epoch.wrapping_add(1);
+        } else {
+            self.clear_channel();
+        }
     }
 
     pub(super) const fn is_online(&self) -> bool {
@@ -277,6 +401,13 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             }
     }
 
+    pub(super) fn peek_response_len(&self) -> Option<usize> {
+        self.channel
+            .as_ref()
+            .and_then(PeerChannel::exchange)
+            .and_then(ExplicitExchange::peek_len)
+    }
+
     pub(super) fn start_app_explicit(
         &mut self,
         request: Request<'_>,
@@ -292,13 +423,17 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             return Err(ScannerError::Busy);
         }
         let result = match self.channel.as_mut() {
-            Some(PeerChannel::Group2 {
+            Some(PeerChannel::Group2 { link, side }) => match side.proxy_mut() {
+                Some(proxy) => link
+                    .reserve_route()
+                    .and_then(|r| proxy.start_local_explicit(r, request, now)),
+                None => Err(ClientError::NotConnected),
+            },
+            Some(PeerChannel::Ucmm {
                 link,
-                proxy: Some(proxy),
+                exchange,
+                preserved: None,
             }) => link
-                .reserve_route()
-                .and_then(|r| proxy.start_local_explicit(r, request, now)),
-            Some(PeerChannel::Ucmm { link, exchange }) => link
                 .reserve_route()
                 .and_then(|r| exchange.start(r, request)),
             _ => Err(ClientError::NotConnected),
@@ -318,12 +453,25 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         let Some(exchange) = self.channel.as_mut().and_then(PeerChannel::exchange_mut) else {
             return Ok(None);
         };
-        match exchange.take_response(out) {
+        let res = match exchange.take_response(out) {
             Err(ClientError::BufferTooSmall { required }) => {
-                Err(ScannerError::BufferTooSmall { required })
+                return Err(ScannerError::BufferTooSmall { required });
             }
             other => other.map_err(ScannerError::Protocol),
+        };
+        if matches!(res, Ok(Some(_))) {
+            match &mut self.channel {
+                Some(PeerChannel::Completed(_)) => self.clear_channel(),
+                Some(PeerChannel::Ucmm { preserved, .. }) => *preserved = None,
+                Some(PeerChannel::Group2 { side, .. })
+                    if matches!(side, Group2Side::Preserved(_)) =>
+                {
+                    *side = Group2Side::None;
+                }
+                _ => {}
+            }
         }
+        res
     }
 
     pub(super) fn begin_discovery(
@@ -363,11 +511,12 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         now: u64,
     ) -> Result<(), ClientError> {
         self.status = match self.channel.as_mut().ok_or(ClientError::NotConnected)? {
-            PeerChannel::Group2 { link, proxy } => {
-                Group2Proxy::insert(proxy, local, self.mac, link.format(), now)?;
+            PeerChannel::Group2 { link, side } => {
+                side.insert_proxy(local, self.mac, link.format(), now)?;
                 PeerStatus::OnlineGroup2
             }
             PeerChannel::Ucmm { .. } => PeerStatus::OnlineUcmm,
+            PeerChannel::Completed(_) => return Err(ClientError::NotConnected),
         };
         self.fault = None;
         self.heartbeat_due(now);
@@ -456,7 +605,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 link.close()?;
                 self.control = Control::Close;
             }
-            None => return Err(ClientError::NotConnected),
+            Some(PeerChannel::Completed(_)) | None => return Err(ClientError::NotConnected),
         }
         Ok(ControlStep::Continue)
     }
@@ -480,8 +629,9 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 PeerChannel::Ucmm { link, .. } => link.explicit(Request {
                     service: service::RELEASE_MASTER_SLAVE,
                     path: path(class_id::DEVICENET, 1, None),
-                    data: &[choice.bits()],
+                    data: &[choice.release_bits()],
                 })?,
+                PeerChannel::Completed(_) => return Err(ClientError::NotConnected),
             }
             self.control = Control::Reconcile;
             return Ok(ControlStep::Continue);
@@ -531,7 +681,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         };
         self.flags.clear(PeerFlags::USED_SOURCE);
         self.flags.clear(PeerFlags::APP_ACTIVE);
-        self.clear_channel();
+        self.clear_channel_preserving_result();
         self.owned = AllocationChoice::EMPTY;
         self.control = Control::Idle;
         if !self.flags.get(PeerFlags::WANT_REMOVE) {
@@ -559,6 +709,15 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 .and_then(PeerChannel::exchange)
                 .and_then(ExplicitExchange::transport_failure)
             {
+                if let Some(exchange) = self.channel.as_mut().and_then(PeerChannel::exchange_mut)
+                    && let Err(err) = exchange.take_response(&mut [])
+                    && self.pending_error.is_none()
+                {
+                    self.pending_error = Some(err);
+                }
+                if self.pending_error.is_none() {
+                    self.pending_error = Some(error);
+                }
                 return Err(error);
             }
             self.heartbeat_due(now);
@@ -582,8 +741,14 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             return Ok(false);
         }
         self.control = match channel {
-            PeerChannel::Group2 { link, proxy } => {
-                *proxy = None;
+            PeerChannel::Group2 { link, side } => {
+                if let Group2Side::Proxy(p) = side
+                    && p.local_exchange().has_result()
+                {
+                    p.retire_for_recovery();
+                } else if !matches!(side, Group2Side::Preserved(_)) {
+                    *side = Group2Side::None;
+                }
                 link.release()?;
                 Control::Release
             }
@@ -591,7 +756,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 link.explicit(Request {
                     service: service::RELEASE_MASTER_SLAVE,
                     path: path(class_id::DEVICENET, 1, None),
-                    data: &[self.owned.bits()],
+                    data: &[self.owned.release_bits()],
                 })?;
                 Control::Release
             }
@@ -599,6 +764,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 link.close()?;
                 Control::Close
             }
+            PeerChannel::Completed(_) => return Ok(false),
         };
         Ok(true)
     }
@@ -646,24 +812,51 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         now: u64,
         error: ClientError,
     ) -> Option<(u8, u64)> {
-        if self.flags.get(PeerFlags::APP_ACTIVE)
-            && !self
+        if self.flags.get(PeerFlags::APP_ACTIVE) {
+            let has_result = self
                 .channel
                 .as_ref()
                 .and_then(PeerChannel::exchange)
-                .is_some_and(ExplicitExchange::has_result)
-        {
-            self.pending_error = Some(error);
-            if let Some(exchange) = self.channel.as_mut().and_then(PeerChannel::exchange_mut) {
-                exchange.abort(error);
+                .is_some_and(ExplicitExchange::has_result);
+            if has_result {
+                if let Some(tx_err) = self
+                    .channel
+                    .as_ref()
+                    .and_then(PeerChannel::exchange)
+                    .and_then(ExplicitExchange::transport_failure)
+                {
+                    if let Some(exchange) =
+                        self.channel.as_mut().and_then(PeerChannel::exchange_mut)
+                        && let Err(err) = exchange.take_response(&mut [])
+                        && self.pending_error.is_none()
+                    {
+                        self.pending_error = Some(err);
+                    }
+                    if self.pending_error.is_none() {
+                        self.pending_error = Some(tx_err);
+                    }
+                }
+            } else {
+                if self.pending_error.is_none() {
+                    self.pending_error = Some(error);
+                }
+                if let Some(exchange) = self.channel.as_mut().and_then(PeerChannel::exchange_mut) {
+                    exchange.abort(error);
+                }
             }
         }
         let first_failure = self.status != PeerStatus::Recovering;
         if first_failure || self.fault.is_none() {
             self.fault = Some(error);
         }
-        if let Some(PeerChannel::Group2 { proxy, .. }) = &mut self.channel {
-            *proxy = None;
+        if let Some(PeerChannel::Group2 { side, .. }) = &mut self.channel {
+            if let Group2Side::Proxy(p) = side
+                && p.local_exchange().has_result()
+            {
+                p.retire_for_recovery();
+            } else if !matches!(side, Group2Side::Preserved(_)) {
+                *side = Group2Side::None;
+            }
         }
         self.flags.clear(PeerFlags::APP_ACTIVE);
         self.control = Control::Idle;
@@ -683,7 +876,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                             .explicit(Request {
                                 service: service::RELEASE_MASTER_SLAVE,
                                 path: path(class_id::DEVICENET, 1, None),
-                                data: &[self.owned.bits()],
+                                data: &[self.owned.release_bits()],
                             })
                             .is_ok()
                     {
@@ -712,7 +905,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             None
         };
         self.flags.clear(PeerFlags::USED_SOURCE);
-        self.clear_channel();
+        self.clear_channel_preserving_result();
         self.owned = AllocationChoice::EMPTY;
         retired
     }
@@ -723,34 +916,34 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             self.flags.set(PeerFlags::CONTESTED);
         }
         match &mut self.channel {
-            Some(PeerChannel::Ucmm { link, exchange }) => {
+            Some(PeerChannel::Ucmm { link, exchange, .. }) => {
                 exchange.on_frame(frame)?;
                 link.on_frame(frame)?;
             }
-            Some(PeerChannel::Group2 { link, proxy }) => {
-                if let Some(proxy) = proxy {
+            Some(PeerChannel::Group2 { link, side }) => {
+                if let Some(proxy) = side.proxy_mut() {
                     proxy.on_frame(frame)?;
                 }
                 link.on_frame(frame)?;
             }
-            None => {}
+            Some(PeerChannel::Completed(_)) | None => {}
         }
         Ok(())
     }
 
     pub(super) fn on_time(&mut self, now: u64) {
         match &mut self.channel {
-            Some(PeerChannel::Ucmm { link, exchange }) => {
+            Some(PeerChannel::Ucmm { link, exchange, .. }) => {
                 exchange.on_time(now);
                 link.on_time(now);
             }
-            Some(PeerChannel::Group2 { link, proxy }) => {
-                if let Some(proxy) = proxy {
+            Some(PeerChannel::Group2 { link, side }) => {
+                if let Some(proxy) = side.proxy_mut() {
                     proxy.on_time(now);
                 }
                 link.on_time(now);
             }
-            None => {}
+            Some(PeerChannel::Completed(_)) | None => {}
         }
     }
 
@@ -776,15 +969,15 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             _ => None,
         };
         let (ex_dl, proxy_dl, link_dl) = match &self.channel {
-            Some(PeerChannel::Ucmm { link, exchange }) => {
+            Some(PeerChannel::Ucmm { link, exchange, .. }) => {
                 (exchange.next_deadline(), None, link.next_deadline())
             }
-            Some(PeerChannel::Group2 { link, proxy }) => (
+            Some(PeerChannel::Group2 { link, side }) => (
                 None,
-                proxy.as_ref().and_then(Node::next_deadline),
+                side.proxy().and_then(Node::next_deadline),
                 link.next_deadline(),
             ),
-            None => (None, None, None),
+            Some(PeerChannel::Completed(_)) | None => (None, None, None),
         };
         due.into_iter()
             .chain(ex_dl)

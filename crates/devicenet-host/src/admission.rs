@@ -20,7 +20,8 @@ use devicenet_core::{
 ///
 /// Consumed by [`crate::Group2Client::allocate`] and [`crate::Group2Client::allocate_set`]
 /// to enforce prequalification at compile time.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[must_use]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Group2Prequalified {
     local: MacId,
     remote: MacId,
@@ -29,14 +30,18 @@ pub struct Group2Prequalified {
 impl Group2Prequalified {
     /// Returns the admitted local controller MAC ID.
     #[must_use]
-    pub const fn local(self) -> MacId {
+    pub const fn local(&self) -> MacId {
         self.local
     }
 
     /// Returns the prequalified remote Group 2 Only server MAC ID.
     #[must_use]
-    pub const fn remote(self) -> MacId {
+    pub const fn remote(&self) -> MacId {
         self.remote
+    }
+
+    pub(crate) const fn into_parts(self) -> (MacId, MacId) {
+        (self.local, self.remote)
     }
 
     /// Construct a prequalification proof when admission was verified externally.

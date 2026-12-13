@@ -101,7 +101,7 @@ impl Fixture {
             req,
             out,
             now,
-            &self.dict,
+            &mut self.dict,
         )
     }
 
@@ -178,7 +178,7 @@ fn allocation_and_release_are_atomic() {
 #[test]
 fn zero_epr_disables_watchdog_and_new_allocation_restores_defaults() {
     let mut set = PredefinedSet::<16>::new();
-    let dict = StaticDictionary::new();
+    let mut dict = StaticDictionary::new();
     let mac = MacId::new(LOCAL).unwrap();
     let mut reply = [0; 2];
     set.allocation_request(&[1, 1], 10, AllocationParent::Predefined)
@@ -189,7 +189,7 @@ fn zero_epr_disables_watchdog_and_new_allocation_restores_defaults() {
         let value = rate.to_le_bytes();
         let write = Request::set_attribute(5, 1, 9, &value);
         assert_eq!(
-            set.dispatch(mac, EXP_CAP, write, &mut reply, 500, &dict)
+            set.dispatch(mac, EXP_CAP, write, &mut reply, 500, &mut dict)
                 .unwrap(),
             2
         );
@@ -205,7 +205,7 @@ fn zero_epr_disables_watchdog_and_new_allocation_restores_defaults() {
     assert_eq!(set.next_deadline(), Some(10_701));
     let read = Request::get_attribute(5, 1, 9);
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, read, &mut reply, 701, &dict)
+        set.dispatch(mac, EXP_CAP, read, &mut reply, 701, &mut dict)
             .unwrap(),
         2
     );
@@ -217,40 +217,40 @@ fn zero_epr_disables_watchdog_and_new_allocation_restores_defaults() {
 fn rejected_writes_preserve_the_established_connection() {
     let mac = MacId::new(LOCAL).unwrap();
     let mut set = PredefinedSet::<16>::new();
-    let dict = StaticDictionary::new();
+    let mut dict = StaticDictionary::new();
     set.allocation_request(&[1, 7], 100, AllocationParent::Predefined)
         .unwrap();
     let mut write = Request::set_attribute(5, 1, 9, &[0, 0]);
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &dict),
+        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &mut dict),
         Err(CipError::ReplyDataTooLarge.into())
     );
     assert_eq!(set.next_deadline(), Some(10_100));
     write.data = &[3];
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &dict),
+        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &mut dict),
         Err(CipError::NotEnoughData.into())
     );
     write.path.attribute = Some(12);
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &dict),
+        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &mut dict),
         Ok(0)
     );
     write.data = &[2];
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &dict),
+        set.dispatch(mac, EXP_CAP, write, &mut [], 400, &mut dict),
         Err(CipError::InvalidAttributeValue.into())
     );
     let mut value = [0];
     let read = Request::get_attribute(5, 1, 12);
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, read, &mut value, 400, &dict),
+        set.dispatch(mac, EXP_CAP, read, &mut value, 400, &mut dict),
         Ok(1)
     );
     assert_eq!(value, [3]);
     set.on_time(10_100);
     assert_eq!(
-        set.dispatch(mac, EXP_CAP, read, &mut value, 10_100, &dict),
+        set.dispatch(mac, EXP_CAP, read, &mut value, 10_100, &mut dict),
         Err(CipError::ObjectDoesNotExist.into())
     );
 }
@@ -679,7 +679,7 @@ mod full_predefined_tests {
             for svc in [0x05u8, 0x0d] {
                 let req = Request::service(svc, 5, inst, &[]);
                 assert_eq!(
-                    f.set.dispatch(mac, 64, req, &mut [], 0, &f.dict),
+                    f.set.dispatch(mac, 64, req, &mut [], 0, &mut f.dict),
                     Err(CipError::ServiceNotSupported.into())
                 );
             }

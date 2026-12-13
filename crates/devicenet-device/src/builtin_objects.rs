@@ -4,7 +4,7 @@
 use crate::config::DeviceMode;
 use crate::device::DeviceCore;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use crate::device::{ExplicitOrigin, PendingReplyAction};
+use crate::device::{ExplicitOrigin, PortReplyAction};
 use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::PredefinedSet;
@@ -19,7 +19,7 @@ use devicenet_core::protocol::{
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::{AssemblyEndpoint, IoDirection, ObjectPath};
 use devicenet_core::{
-    BaudRate, CipError, ExplicitError, MacId, NetworkState, ObjectDictionary, Request,
+    BaudRate, CipError, ExplicitError, MacId, NetworkState, ObjectDictionary, Request, ResetKind,
 };
 
 const DEVICENET_CLASS_REVISION: u16 = 2;
@@ -39,6 +39,26 @@ enum DeviceNetAction {
     ChangeMac(MacId),
 }
 
+#[derive(Default)]
+pub(crate) struct MspStage {
+    pub(crate) mac: Option<(MacId, usize)>,
+    pub(crate) baud: Option<(BaudRate, usize)>,
+    pub(crate) boi: Option<(bool, usize)>,
+    pub(crate) boi_accessed: bool,
+    pub(crate) clear_bus_off_counter: bool,
+    pub(crate) reset: Option<ResetKind>,
+    pub(crate) sub_reply_offset: usize,
+}
+
+pub(crate) const fn merge_reset(slot: &mut Option<ResetKind>, kind: ResetKind) {
+    *slot = Some(match (*slot, kind) {
+        (Some(ResetKind::RestoreDefaults), _) | (_, ResetKind::RestoreDefaults) => {
+            ResetKind::RestoreDefaults
+        }
+        _ => ResetKind::PowerCycle,
+    });
+}
+
 impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
     pub(crate) fn dispatch_request(
         &mut self,
@@ -46,6 +66,17 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         request: Request<'_>,
         output: &mut [u8],
         origin: DispatchOrigin,
+    ) -> Result<usize, ExplicitError> {
+        self.dispatch_request_with_stage(exp_cap, request, output, origin, None)
+    }
+
+    pub(crate) fn dispatch_request_with_stage(
+        &mut self,
+        exp_cap: u16,
+        request: Request<'_>,
+        output: &mut [u8],
+        origin: DispatchOrigin,
+        stage: Option<&mut MspStage>,
     ) -> Result<usize, ExplicitError> {
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         if request.path.class == class_id::ASSEMBLY
@@ -56,21 +87,32 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::ObjectStateConflict.into());
         }
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        let before = self.io_bindings();
+        let track_io = !(cfg!(feature = "multiple-service-packet")
+            && stage.is_none()
+            && request.service == service::MULTIPLE_SERVICE_PACKET
+            && request.path.class == class_id::MESSAGE_ROUTER
+            && request.path.instance == 1);
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        let before = track_io.then(|| self.io_bindings());
         #[cfg(feature = "ucmm")]
-        let dynamic_was_open = self.ucmm_is_open();
+        let dynamic_was_open = track_io && self.ucmm_is_open();
 
-        let length = self.dispatch_class(exp_cap, request, output, origin)?;
+        let length = self.dispatch_class(exp_cap, request, output, origin, stage)?;
 
         #[cfg(feature = "ucmm")]
-        if dynamic_was_open
-            && !self.ucmm_is_open()
-            && let CoreTransport::Ucmm(u) = &mut self.transport
-        {
-            u.predefined.dynamic_parent_closed();
+        if track_io && let CoreTransport::Ucmm(u) = &mut self.transport {
+            if dynamic_was_open && !u.ucmm.is_open() {
+                u.predefined.dynamic_parent_closed();
+            } else {
+                u.ucmm
+                    .reconcile_children(self.now, u.predefined.child_connections());
+                if dynamic_was_open && !u.ucmm.is_open() {
+                    u.predefined.dynamic_parent_closed();
+                }
+            }
         }
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        {
+        if let Some(before) = before {
             self.bindings_changed(before);
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             if request.path.class == class_id::CONNECTION
@@ -94,6 +136,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         request: Request<'_>,
         output: &mut [u8],
         origin: DispatchOrigin,
+        stage: Option<&mut MspStage>,
     ) -> Result<usize, ExplicitError> {
         match request.path.class {
             class_id::IDENTITY..=class_id::DEVICENET | class_id::CONNECTION
@@ -110,9 +153,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             {
                 self.dictionary.dispatch(request, output)
             }
-            class_id::IDENTITY => self.dispatch_identity(request, output, origin),
+            class_id::IDENTITY => self.dispatch_identity(request, output, origin, stage),
             class_id::MESSAGE_ROUTER => self.router_object(exp_cap, request, output, origin),
-            class_id::DEVICENET => self.dispatch_devicenet(request, output, origin),
+            class_id::DEVICENET => self.dispatch_devicenet(request, output, origin, stage),
             class_id::CONNECTION => self.connection_object(exp_cap, request, output),
             #[cfg(all(
                 any(feature = "cos", feature = "cyclic"),
@@ -132,6 +175,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         request: Request<'_>,
         output: &mut [u8],
         origin: DispatchOrigin,
+        stage: Option<&mut MspStage>,
     ) -> Result<usize, ExplicitError> {
         let status = self.identity_status_word();
         let (len, reset_kind) = self.identity.dispatch_with_reset(
@@ -141,15 +185,22 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             self.dictionary.product_name(),
         )?;
         if let Some(kind) = reset_kind {
-            match origin {
-                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-                DispatchOrigin::Wire(port_origin) => {
-                    self.pending_reply_action = Some(PendingReplyAction::Reset {
-                        origin: port_origin,
-                        kind,
-                    });
+            if let Some(stage) = stage {
+                merge_reset(&mut stage.reset, kind);
+            } else {
+                match origin {
+                    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                    DispatchOrigin::Wire(port_origin) => {
+                        self.pending_reply_actions.merge_from(
+                            port_origin,
+                            PortReplyAction {
+                                reset: Some(kind),
+                                pending_mac: None,
+                            },
+                        );
+                    }
+                    DispatchOrigin::Local => self.reset_with_core(kind)?,
                 }
-                DispatchOrigin::Local => self.reset_with_core(kind)?,
             }
             return Ok(0);
         }
@@ -161,25 +212,28 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         request: Request<'_>,
         output: &mut [u8],
         origin: DispatchOrigin,
+        mut stage: Option<&mut MspStage>,
     ) -> Result<usize, ExplicitError> {
-        let (len, action) = self.device_object(request, output)?;
+        let (len, action) = self.device_object(request, output, stage.as_deref_mut())?;
         if let DeviceNetAction::ChangeMac(new_mac) = action {
-            match origin {
-                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-                DispatchOrigin::Wire(port_origin) => {
-                    // Never let a subsequent Set MAC_ID inside the same Multiple_Service_Packet
-                    // clobber an already-scheduled Identity Reset.
-                    if !matches!(
-                        self.pending_reply_action,
-                        Some(PendingReplyAction::Reset { .. })
-                    ) {
-                        self.pending_reply_action = Some(PendingReplyAction::ChangeMac {
-                            origin: port_origin,
-                            new_mac,
-                        });
-                    }
+            if let Some(stage) = stage {
+                if stage.reset.is_none() {
+                    stage.mac = Some((new_mac, stage.sub_reply_offset));
                 }
-                DispatchOrigin::Local => self.apply_mac_change_core(new_mac),
+            } else {
+                match origin {
+                    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                    DispatchOrigin::Wire(port_origin) => {
+                        self.pending_reply_actions.merge_from(
+                            port_origin,
+                            PortReplyAction {
+                                reset: None,
+                                pending_mac: Some(new_mac),
+                            },
+                        );
+                    }
+                    DispatchOrigin::Local => self.apply_mac_change_core(new_mac),
+                }
             }
         }
         Ok(len)
@@ -361,6 +415,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
     fn write_object_list(&self, output: &mut [u8]) -> Result<usize, CipError> {
         let mut classes = [0u16; MESSAGE_ROUTER_CLASS_LIST_CAP];
         let mut unique = 0usize;
+        let mut overflow = false;
         let mut push_unique = |cls: u16| {
             if classes.get(..unique).is_some_and(|s| s.contains(&cls)) {
                 return;
@@ -368,6 +423,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             if let Some(slot) = classes.get_mut(unique) {
                 *slot = cls;
                 unique += 1;
+            } else {
+                overflow = true;
             }
         };
         for cls in [
@@ -382,6 +439,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             push_unique(class_id::ACK_HANDLER);
         }
         self.dictionary.for_each_class_id(&mut push_unique);
+        if overflow {
+            return Err(CipError::ReplyDataTooLarge);
+        }
 
         let active = classes
             .get_mut(..unique)
@@ -412,6 +472,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
+        stage: Option<&mut MspStage>,
     ) -> Result<(usize, DeviceNetAction), CipError> {
         if request.path.instance > 1 {
             return Err(CipError::ObjectDoesNotExist);
@@ -429,22 +490,30 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::ServiceNotSupported);
         }
         if request.path == BUS_OFF_INTERRUPT {
-            return self.device_object_boi(request, output);
+            return self.device_object_boi(request, output, stage);
         }
         match request.path.attribute {
-            Some(attr::devicenet::MAC_ID) => self.device_object_mac(request, output),
-            Some(attr::devicenet::BAUD_RATE) => self.device_object_baud(request, output),
+            Some(attr::devicenet::MAC_ID) => {
+                self.device_object_mac(request, output, stage.as_deref())
+            }
+            Some(attr::devicenet::BAUD_RATE) => self.device_object_baud(request, output, stage),
             Some(attr::devicenet::BUS_OFF_COUNTER) => {
                 if request.service == service::SET_ATTRIBUTE_SINGLE {
                     let _ = decode_usint(request.data)?;
-                    self.bus_off_counter = 0;
+                    if let Some(s) = stage {
+                        s.clear_bus_off_counter = true;
+                    } else {
+                        self.bus_off_counter = 0;
+                    }
                     return Ok((0, DeviceNetAction::None));
                 }
                 read_only(request)?;
-                Ok((
-                    write_value(output, &[self.bus_off_counter])?,
-                    DeviceNetAction::None,
-                ))
+                let count = if stage.is_some_and(|s| s.clear_bus_off_counter) {
+                    0
+                } else {
+                    self.bus_off_counter
+                };
+                Ok((write_value(output, &[count])?, DeviceNetAction::None))
             }
             Some(attr::devicenet::ALLOCATION_INFO) => {
                 read_only(request)?;
@@ -489,8 +558,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
+        mut stage: Option<&mut MspStage>,
     ) -> Result<(usize, DeviceNetAction), CipError> {
-        self.boi_accessed = true;
+        if let Some(s) = stage.as_deref_mut() {
+            s.boi_accessed = true;
+        } else {
+            self.boi_accessed = true;
+        }
         if request.service == service::SET_ATTRIBUTE_SINGLE {
             let value = match request.data {
                 [] => return Err(CipError::NotEnoughData),
@@ -498,16 +572,23 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 [_] => return Err(CipError::InvalidAttributeValue),
                 _ => return Err(CipError::TooMuchData),
             };
-            let Some(store) = &mut self.store else {
+            if self.store.is_none() {
                 return Err(CipError::AttributeNotSettable);
-            };
-            store.save(BUS_OFF_INTERRUPT, &[value])?;
-            self.restart_on_bus_off = value == 1;
+            }
+            if let Some(s) = stage {
+                s.boi = Some((value == 1, s.sub_reply_offset));
+            } else if let Some(store) = &mut self.store {
+                store.save(BUS_OFF_INTERRUPT, &[value])?;
+                self.restart_on_bus_off = value == 1;
+            }
             return Ok((0, DeviceNetAction::None));
         }
         read_only(request)?;
+        let boi = stage
+            .and_then(|s| s.boi.map(|(b, _)| b))
+            .unwrap_or(self.restart_on_bus_off);
         Ok((
-            write_value(output, &[u8::from(self.restart_on_bus_off)])?,
+            write_value(output, &[u8::from(boi)])?,
             DeviceNetAction::None,
         ))
     }
@@ -516,6 +597,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
+        stage: Option<&MspStage>,
     ) -> Result<(usize, DeviceNetAction), CipError> {
         if request.service == service::SET_ATTRIBUTE_SINGLE {
             if !self.switches.mac.mode.is_software() {
@@ -523,7 +605,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             }
             let raw = decode_usint(request.data)?;
             let new_mac = MacId::new(raw).ok_or(CipError::InvalidAttributeValue)?;
-            if let Some(store) = &mut self.store {
+            if stage.is_none()
+                && let Some(store) = &mut self.store
+            {
                 store.save(DEVICENET_MAC, &[new_mac.get()])?;
             }
             return Ok((0, DeviceNetAction::ChangeMac(new_mac)));
@@ -539,6 +623,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
+        stage: Option<&mut MspStage>,
     ) -> Result<(usize, DeviceNetAction), CipError> {
         if request.service == service::SET_ATTRIBUTE_SINGLE {
             if !self.switches.baud.mode.is_software() {
@@ -546,17 +631,21 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             }
             let raw = decode_usint(request.data)?;
             let new_baud = BaudRate::from_u8(raw).ok_or(CipError::InvalidAttributeValue)?;
-            if let Some(store) = &mut self.store {
-                store.save(DEVICENET_BAUD, &[new_baud.as_u8()])?;
+            if let Some(s) = stage {
+                s.baud = Some((new_baud, s.sub_reply_offset));
+            } else {
+                if let Some(store) = &mut self.store {
+                    store.save(DEVICENET_BAUD, &[new_baud.as_u8()])?;
+                }
+                self.configured_baud_rate = new_baud;
             }
-            self.configured_baud_rate = new_baud;
             return Ok((0, DeviceNetAction::None));
         }
         read_only(request)?;
-        Ok((
-            write_value(output, &[self.configured_baud_rate.as_u8()])?,
-            DeviceNetAction::None,
-        ))
+        let baud = stage
+            .and_then(|s| s.baud.map(|(b, _)| b))
+            .unwrap_or(self.configured_baud_rate);
+        Ok((write_value(output, &[baud.as_u8()])?, DeviceNetAction::None))
     }
 
     fn connection_object(
@@ -639,7 +728,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         }
         let now = self.now;
         let mac = self.mac;
-        let dict = &self.dictionary;
+        let dict = &mut self.dictionary;
         self.transport
             .predefined_mut()
             .ok_or(CipError::ObjectDoesNotExist)?

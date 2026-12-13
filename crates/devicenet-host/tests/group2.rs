@@ -2,12 +2,12 @@
 
 use devicenet_core::{
     AssemblyEndpoint, CanFrame, CipError, ExplicitError, IoMapping, MacId, Node, ObjectDictionary,
-    ObjectPath, Request, TxCompletion, TxOutcome,
+    ObjectPath, PredefinedConnection, Request, TxCompletion, TxOutcome, protocol::AllocationChoice,
 };
 use devicenet_device::{Device, DeviceConfig, Identity, NetworkState};
 use devicenet_host::{
-    ClientError, Group2Admission, Group2Client, Group2Outcome, Group2State, MessageBodyFormat,
-    PollSizes,
+    ClientError, Group2Admission, Group2Client, Group2Outcome, Group2Prequalified, Group2State,
+    MessageBodyFormat, PollSizes,
 };
 
 #[derive(Default)]
@@ -521,4 +521,65 @@ fn allocation_retries_once_and_never_allows_poll_on_silence() {
     assert_eq!(host.take_result(&mut buf), Err(ClientError::Timeout));
     assert_eq!(host.state(), Group2State::Uncertain);
     assert_eq!(host.poll(&[42]), Err(ClientError::NotConnected));
+}
+
+#[test]
+fn release_master_slave_with_cos_and_cyclic_ack_suppress_succeeds_against_real_device() {
+    // Vol. 3 Ed. 1.16 §3-5.3.1 Table 3-5.5: reserved bit 6 (ACK_SUPPRESS) must be 0 in 0x4C.
+    for (conn_kind, choice) in [
+        (
+            PredefinedConnection::ChangeOfState,
+            AllocationChoice::EXPLICIT
+                .union(AllocationChoice::COS)
+                .union(AllocationChoice::ACK_SUPPRESS),
+        ),
+        (
+            PredefinedConnection::Cyclic,
+            AllocationChoice::EXPLICIT
+                .union(AllocationChoice::CYCLIC)
+                .union(AllocationChoice::ACK_SUPPRESS),
+        ),
+    ] {
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(2).unwrap();
+        let identity = Identity {
+            vendor_id: 0x1234,
+            device_type: 3,
+            product_code: 4,
+            major_revision: 1,
+            minor_revision: 0,
+            serial_number: 123,
+        };
+        let mut peer: Device<_> = Device::new(
+            DeviceConfig::group2_only(remote, identity),
+            ProcessImage::default(),
+        );
+        peer.configure_predefined(conn_kind, mapping(2, 2, 7, 1))
+            .expect("COS/Cyclic mapping valid");
+        for deadline in [1_000, 2_000] {
+            let _ = send_one(&mut peer);
+            peer.on_time(deadline);
+        }
+        assert_eq!(peer.state(), NetworkState::Online);
+
+        let proof = Group2Prequalified::assume(local, remote).unwrap();
+        let mut host = Group2Client::<64, 16>::allocate_set(proof, choice).unwrap();
+        let mut buf = [0u8; 64];
+        pump(&mut host, &mut peer);
+        assert!(matches!(
+            host.take_result(&mut buf),
+            Ok(Some(Group2Outcome::Allocated { .. }))
+        ));
+
+        host.release().unwrap();
+        let rel = host.pending_tx().unwrap().frame;
+        assert_eq!(rel.data()[1], 0x4c);
+        assert_eq!(rel.data()[4] & AllocationChoice::ACK_SUPPRESS.bits(), 0);
+        pump(&mut host, &mut peer);
+        assert_eq!(
+            host.take_result(&mut buf),
+            Ok(Some(Group2Outcome::Released))
+        );
+        assert_eq!(host.state(), Group2State::Closed);
+    }
 }

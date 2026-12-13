@@ -113,16 +113,19 @@ fn xorshift_decode_explicit_path_and_padded_epath_never_panic() {
                 req.data.len() <= slice.len(),
                 "decode_request payload cannot exceed input slice"
             );
-            if req.service & 0x80 == 0 {
-                let n = fmt
-                    .encode_request(req, &mut reencoded)
-                    .expect("decoded non-reply request must re-encode cleanly");
-                assert_eq!(
-                    &reencoded[..n],
-                    slice,
-                    "decoded short explicit request must round-trip identically"
-                );
-            }
+            assert_eq!(
+                req.service & 0x80,
+                0,
+                "decode_request must reject reply service codes"
+            );
+            let n = fmt
+                .encode_request(req, &mut reencoded)
+                .expect("decoded non-reply request must re-encode cleanly");
+            assert_eq!(
+                &reencoded[..n],
+                slice,
+                "decoded short explicit request must round-trip identically"
+            );
         }
     }
 }
@@ -259,14 +262,11 @@ fn xorshift_io_reassembly_and_fragmenter_never_panic() {
             };
         }
         let frame = CanFrame::new(id, &payload[..dlc]).expect("DLC <= 8 is always valid");
-        match rx.receive_checked(&frame, &mut storage[..cap]) {
-            IoFragmentRx::Complete(assembled) => {
-                assert!(
-                    assembled.len() <= cap,
-                    "completed I/O image must stay within caller buffer"
-                );
-            }
-            IoFragmentRx::Progress | IoFragmentRx::Error => {}
+        if let IoFragmentRx::Complete(assembled) = rx.receive_checked(&frame, &mut storage[..cap]) {
+            assert!(
+                assembled.len() <= cap,
+                "completed I/O image must stay within caller buffer"
+            );
         }
 
         // Periodically verify round-trip fragmentation/reassembly recovers cleanly after garbage.

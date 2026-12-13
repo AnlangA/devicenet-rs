@@ -1,6 +1,6 @@
 //! Dynamic explicit connection on the negotiated message group (`DeviceNet` Vol. 3 §2-7.2).
 
-use crate::session::{UcmmMgmtReply, UcmmSession, matches_tagged_token, tag_token};
+use crate::session::{UcmmMgmtReply, UcmmSession, matches_tagged_token, tag_token, token_tag};
 use crate::{ClientError, ExplicitExchange, MessageBodyFormat, UcmmGroupSpec, UcmmState};
 use core::fmt;
 use devicenet_core::protocol::{class_id, fragment::EXPLICIT_UNFRAG_MAX, service};
@@ -12,6 +12,7 @@ const TAG_SESSION: u8 = 0;
 const TAG_EXPLICIT: u8 = 1;
 
 /// Completed operation outcome returned by [`UcmmClient::take_result`].
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UcmmOutcome {
@@ -49,6 +50,12 @@ const fn assert_exp_cap<const EXP_CAP: usize>() {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TxSource {
+    Explicit,
+    Session,
+}
+
 /// Dynamic UCMM explicit-connection client on an admitted `DeviceNet` link (Vol. 3 §2-7.2).
 ///
 /// Reserve a local Group 3 source message ID (`0..=4`) per session, serialize UCMM
@@ -58,6 +65,7 @@ const fn assert_exp_cap<const EXP_CAP: usize>() {
 pub struct UcmmClient<const EXP_CAP: usize = 64> {
     session: UcmmSession,
     explicit: ExplicitExchange<EXP_CAP>,
+    head_tx: Option<TxSource>,
 }
 
 impl<const EXP_CAP: usize> fmt::Debug for UcmmClient<EXP_CAP> {
@@ -91,17 +99,20 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
     ///
     /// Returns [`ClientError::InvalidAddress`] when `local == remote`, or
     /// [`ClientError::InvalidRequest`] if the group's `source_id` is out of range.
+    #[inline]
     pub fn open(local: MacId, remote: MacId, group: UcmmGroupSpec) -> Result<Self, ClientError> {
         assert_exp_cap::<EXP_CAP>();
         let session = UcmmSession::open(local, remote, group)?;
-        Ok(Self {
+        let mut client = Self {
             session,
             explicit: ExplicitExchange::new(),
-        })
+            head_tx: None,
+        };
+        client.sync_head_tx();
+        Ok(client)
     }
 
     /// Returns the current lifecycle state of this UCMM connection.
-    #[must_use]
     pub const fn state(&self) -> UcmmState {
         self.session.state()
     }
@@ -211,6 +222,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         let route = self.session.reserve_route()?;
         self.explicit.start(route, request)?;
         self.explicit.on_time(self.session.now_ms());
+        self.sync_head_tx();
         Ok(())
     }
 
@@ -222,7 +234,9 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
     /// or [`ClientError::NotConnected`] if the session has no closable instance.
     pub fn close(&mut self) -> Result<(), ClientError> {
         self.idle()?;
-        self.session.close()
+        let res = self.session.close();
+        self.sync_head_tx();
+        res
     }
 
     /// Call after the driver withdraws pending transmissions on a lost link.
@@ -232,6 +246,7 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         } else {
             self.explicit.reset();
         }
+        self.head_tx = None;
         self.session.link_lost();
     }
 
@@ -240,6 +255,25 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
             self.session.set_uncertain();
         }
     }
+
+    fn sync_head_tx(&mut self) {
+        if let Some(src) = self.head_tx {
+            let still_pending = match src {
+                TxSource::Explicit => self.explicit.pending_tx().is_some(),
+                TxSource::Session => self.session.pending_tx().is_some(),
+            };
+            if still_pending {
+                return;
+            }
+        }
+        self.head_tx = if self.explicit.pending_tx().is_some() {
+            Some(TxSource::Explicit)
+        } else if self.session.pending_tx().is_some() {
+            Some(TxSource::Session)
+        } else {
+            None
+        };
+    }
 }
 
 impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
@@ -247,6 +281,7 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
         self.session.on_frame(frame)?;
         self.explicit.on_frame(frame)?;
         self.sync_explicit_state();
+        self.sync_head_tx();
         Ok(())
     }
 
@@ -254,6 +289,7 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
         self.session.on_time(now_ms);
         self.explicit.on_time(self.session.now_ms());
         self.sync_explicit_state();
+        self.sync_head_tx();
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -265,34 +301,51 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
     }
 
     fn pending_tx(&self) -> Option<PendingTx<'_>> {
-        if let Some(tx) = self.explicit.pending_tx() {
-            return Some(PendingTx {
+        match self.head_tx? {
+            TxSource::Explicit => self.explicit.pending_tx().map(|tx| PendingTx {
                 token: tag_token(TAG_EXPLICIT, tx.token),
                 frame: tx.frame,
-            });
+            }),
+            TxSource::Session => self.session.pending_tx().map(|tx| PendingTx {
+                token: tag_token(TAG_SESSION, tx.token),
+                frame: tx.frame,
+            }),
         }
-        self.session.pending_tx().map(|tx| PendingTx {
-            token: tag_token(TAG_SESSION, tx.token),
-            frame: tx.frame,
-        })
     }
 
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
-        if let Some(pending) = self.explicit.pending_tx() {
-            if !matches_tagged_token(token, TAG_EXPLICIT, pending.token) {
-                return TxCompletion::Stale;
+        let completion = match token_tag(token) {
+            TAG_EXPLICIT => {
+                let Some(pending) = self.explicit.pending_tx() else {
+                    return TxCompletion::Stale;
+                };
+                if !matches_tagged_token(token, TAG_EXPLICIT, pending.token) {
+                    return TxCompletion::Stale;
+                }
+                let completion = self.explicit.complete_tx(pending.token, outcome);
+                self.sync_explicit_state();
+                if outcome == TxOutcome::Sent && self.head_tx == Some(TxSource::Explicit) {
+                    self.head_tx = None;
+                }
+                completion
             }
-            let completion = self.explicit.complete_tx(pending.token, outcome);
-            self.sync_explicit_state();
-            return completion;
-        }
-        let Some(pending) = self.session.pending_tx() else {
-            return TxCompletion::Stale;
+            TAG_SESSION => {
+                let Some(pending) = self.session.pending_tx() else {
+                    return TxCompletion::Stale;
+                };
+                if !matches_tagged_token(token, TAG_SESSION, pending.token) {
+                    return TxCompletion::Stale;
+                }
+                let completion = self.session.complete_tx(pending.token, outcome);
+                if outcome == TxOutcome::Sent && self.head_tx == Some(TxSource::Session) {
+                    self.head_tx = None;
+                }
+                completion
+            }
+            _ => return TxCompletion::Stale,
         };
-        if !matches_tagged_token(token, TAG_SESSION, pending.token) {
-            return TxCompletion::Stale;
-        }
-        self.session.complete_tx(pending.token, outcome)
+        self.sync_head_tx();
+        completion
     }
 }
 
@@ -395,5 +448,112 @@ mod tests {
             Ok(Some(UcmmOutcome::Closed { instance: 6 }))
         );
         assert_eq!(client.state(), UcmmState::Closed);
+    }
+
+    #[test]
+    fn ucmm_open_retries_once_on_timeout_and_tx_retry_without_leaking_state() {
+        // Vol. 3 Ed. 1.16 §2-7: transient UCMM_OPEN TX failure or first response timeout retries once.
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(5).unwrap();
+        let mut client = UcmmClient::<32>::open_group3(local, remote, 2).unwrap();
+        let p0 = client.pending_tx().unwrap();
+        let t0 = p0.token;
+        assert_eq!(p0.frame.id().raw(), 0x781);
+        assert_eq!(
+            client.complete_tx(t0, TxOutcome::Retry),
+            TxCompletion::Applied
+        );
+        client.on_time(5_000);
+        assert!(client.next_deadline().is_none());
+        assert_eq!(
+            client.complete_tx(t0, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        assert_eq!(client.next_deadline(), Some(6_000));
+
+        // First response window expires -> deterministic single retry.
+        client.on_time(6_000);
+        assert_eq!(client.state(), UcmmState::Opening);
+        assert!(!client.has_result());
+        let p1 = client.pending_tx().unwrap();
+        let t1 = p1.token;
+        assert_ne!(t1, t0);
+        assert_eq!(p1.frame.id().raw(), 0x781);
+        assert_eq!(
+            client.complete_tx(t1, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        assert_eq!(client.next_deadline(), Some(7_000));
+
+        // Second window expires -> terminal Timeout without pending TX or leaked instance.
+        client.on_time(7_000);
+        let mut buf = [0u8; 32];
+        assert_eq!(client.take_result(&mut buf), Err(ClientError::Timeout));
+        assert_eq!(client.state(), UcmmState::Uncertain);
+        assert!(client.pending_tx().is_none());
+        assert!(client.instance().is_none());
+
+        // Late Open reply arriving during retry TX completes cleanly when retry is cancelled.
+        let mut client2 = UcmmClient::<32>::open_group3(local, remote, 2).unwrap();
+        let _ = send(&mut client2);
+        client2.on_time(1_000);
+        client2
+            .on_frame(&CanFrame::from_raw(0x745, &[1, 0xcb, 0, 4, 6, 0]).unwrap())
+            .unwrap();
+        assert!(!client2.has_result());
+        let retry_tok = client2.pending_tx().unwrap().token;
+        assert_eq!(
+            client2.complete_tx(retry_tok, TxOutcome::Retry),
+            TxCompletion::Applied
+        );
+        assert_eq!(
+            client2.take_result(&mut buf),
+            Ok(Some(UcmmOutcome::Opened {
+                format: MessageBodyFormat::EightEight,
+                instance: 6,
+                raw: [0, 4, 6, 0],
+            }))
+        );
+        assert_eq!(client2.state(), UcmmState::Open);
+    }
+
+    #[test]
+    fn tx_mailbox_pins_session_across_concurrent_duplicate_explicit_ack() {
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(5).unwrap();
+        let mut client = UcmmClient::<32>::open_group3(local, remote, 2).unwrap();
+        let _ = send(&mut client);
+        client
+            .on_frame(&CanFrame::from_raw(0x745, &[1, 0xcb, 0, 4, 6, 0]).unwrap())
+            .unwrap();
+        let mut buf = [0u8; 32];
+        client.take_result(&mut buf).unwrap();
+
+        client.explicit(Request::get_attribute(1, 1, 7)).unwrap();
+        let _ = send(&mut client);
+        client
+            .on_frame(
+                &CanFrame::from_raw(0x705, &[0x81 | 0x40, 0x00, 0x8e, 1, 2, 3, 4, 5]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(send(&mut client).data(), &[0x85 | 0x40, 0xc0, 0]);
+        let dup_last = CanFrame::from_raw(0x705, &[0x81 | 0x40, 0x81, 6, 7]).unwrap();
+        client.on_frame(&dup_last).unwrap();
+        assert_eq!(send(&mut client).data(), &[0x85 | 0x40, 0xc1, 0]);
+        client.take_result(&mut buf).unwrap();
+
+        client.close().unwrap();
+        let close_pending = client.pending_tx().unwrap();
+        let close_tok = close_pending.token;
+        assert_eq!(close_pending.frame.id().raw(), 0x781);
+
+        client.on_frame(&dup_last).unwrap();
+        assert_eq!(client.pending_tx().unwrap().token, close_tok);
+        assert_eq!(
+            client.complete_tx(close_tok, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        let ack_pending = client.pending_tx().unwrap();
+        assert_eq!(ack_pending.frame.data(), &[0x85 | 0x40, 0xc1, 0]);
     }
 }

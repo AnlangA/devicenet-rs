@@ -191,3 +191,103 @@ fn ucmm_body_formats_newtype_enforces_non_empty_valid_bitset() {
         Some(MessageBodyFormat::SixteenSixteen)
     );
 }
+
+#[test]
+fn deferred_delete_honors_child_io_lifetime_and_rejects_self_peer() {
+    use devicenet_core::ChildConnections;
+    use devicenet_core::protocol::ConnectionState;
+
+    let mut server = UcmmResponder::new();
+    let local = MacId::new(7).unwrap();
+    let peer = MacId::new(1).unwrap();
+    let mut reply = [0u8; 4];
+
+    // Vol. 3 §2-7.2.1: peer == local must be rejected on management_for.
+    assert_eq!(
+        server.management_for(local, local, 0x4b, &[0, 0x30], &mut reply, 0),
+        Err(ExplicitError::from(CipError::InvalidParameter))
+    );
+    assert!(!server.is_open());
+
+    server
+        .management_for(local, peer, 0x4b, &[0, 0x30], &mut reply, 0)
+        .unwrap();
+    assert_eq!(server.state(), Some(ConnectionState::Established));
+
+    // Closing self-peer via management_for is also rejected while connection stays open.
+    let [inst_lo, inst_hi] = UCMM_INSTANCE.to_le_bytes();
+    assert_eq!(
+        server.management_for(local, local, 0x4c, &[inst_lo, inst_hi], &mut reply, 1),
+        Err(ExplicitError::from(CipError::InvalidParameter))
+    );
+    assert!(server.is_open());
+
+    // Set Watchdog_Timeout_Action = DeferredDelete (3) and EPR = 100 (400ms watchdog).
+    assert_eq!(
+        server.object(
+            local,
+            64,
+            Request::set_attribute(5, UCMM_INSTANCE, 12, &[3]),
+            &mut reply,
+            10
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        server.object(
+            local,
+            64,
+            Request::set_attribute(5, UCMM_INSTANCE, 9, &100u16.to_le_bytes()),
+            &mut reply,
+            10
+        ),
+        Ok(2)
+    );
+    assert_eq!(server.next_deadline(), Some(410));
+
+    // Expire at 410ms with established child I/O -> transitions to DeferredDelete (5).
+    server.on_time_with_children(410, ChildConnections::Established);
+    assert!(server.is_open());
+    assert_eq!(server.state(), Some(ConnectionState::DeferredDelete));
+    assert_eq!(server.next_deadline(), None);
+    assert_eq!(
+        server.object(
+            local,
+            64,
+            Request::get_attribute(5, UCMM_INSTANCE, 1),
+            &mut reply,
+            420
+        ),
+        Ok(1)
+    );
+    assert_eq!(reply[0], ConnectionState::DeferredDelete.as_u8());
+
+    // Valid Explicit traffic (touch) reopens DeferredDelete -> Established and restarts watchdog.
+    server.touch(430);
+    assert_eq!(server.state(), Some(ConnectionState::Established));
+    assert_eq!(server.next_deadline(), Some(830));
+
+    // Expire again with children, then close last child -> UCMM closes immediately.
+    server.on_time_with_children(830, ChildConnections::Established);
+    assert_eq!(server.state(), Some(ConnectionState::DeferredDelete));
+    server.reconcile_children(900, ChildConnections::None);
+    assert!(!server.is_open());
+    assert_eq!(server.state(), None);
+
+    // Without established children, DeferredDelete closes immediately on expiry.
+    server
+        .management_for(local, peer, 0x4b, &[0, 0x30], &mut reply, 2_000)
+        .unwrap();
+    assert_eq!(
+        server.object(
+            local,
+            64,
+            Request::set_attribute(5, UCMM_INSTANCE, 12, &[3]),
+            &mut reply,
+            2_000
+        ),
+        Ok(0)
+    );
+    server.on_time_with_children(12_000, ChildConnections::None);
+    assert!(!server.is_open());
+}

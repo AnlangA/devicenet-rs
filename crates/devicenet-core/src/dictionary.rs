@@ -1,9 +1,9 @@
 //! Composable CIP [`ObjectDictionary`] adapters and inline [`StaticDictionary`].
 
-use crate::protocol::{IdentityStatus, attr, class_id, service};
+use crate::protocol::{IdentityStatus, attr, can_id, class_id, service};
 use crate::{
-    CipClass, CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
-    ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
+    AssemblyEndpoint, CipClass, CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair,
+    IoDirection, IoMapping, ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
 };
 use core::error::Error;
 use core::fmt;
@@ -85,6 +85,9 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> ObjectDictionary
     fn reset_application(&mut self, kind: ResetKind) {
         self.dictionary.reset_application(kind);
     }
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.dictionary.try_reset_application(kind)
+    }
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
         self.dictionary.for_each_class_id(visit);
     }
@@ -94,6 +97,9 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> ObjectDictionary
     }
     fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
         self.dictionary.io_connection_opened(pair);
+    }
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.dictionary.try_io_connection_opened(pair)
     }
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
         self.dictionary.io_connection_closed(pair);
@@ -263,6 +269,12 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         self.extension.reset_application(kind);
     }
 
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        let base_res = self.base.try_reset_application(kind);
+        let ext_res = self.extension.try_reset_application(kind);
+        base_res.and(ext_res)
+    }
+
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
         self.base.for_each_class_id(visit);
         self.extension.for_each_class_id(visit);
@@ -287,6 +299,17 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         if !ext.is_empty() {
             self.extension.io_connection_opened(ext);
         }
+    }
+
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        let (base, ext) = self.io_owners(pair);
+        if !base.is_empty() {
+            self.base.try_io_connection_opened(base)?;
+        }
+        if !ext.is_empty() {
+            self.extension.try_io_connection_opened(ext)?;
+        }
+        Ok(())
     }
 
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
@@ -321,11 +344,70 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
 {
 }
 
+fn resolve_extension_mapping<E: RoutedDictionary>(
+    extension: &E,
+    ext_pair: IoAssemblyPair,
+) -> Result<IoMapping, CipError> {
+    extension.validate_io_assemblies(ext_pair)?;
+    let produced = match ext_pair.produced {
+        Some(id) => {
+            let size = extension.resolve_io_assembly_size(id, IoDirection::Produced)?;
+            let Ok(size) = u16::try_from(size) else {
+                return Err(CipError::InvalidAttributeValue);
+            };
+            Some(AssemblyEndpoint::new(id, size).ok_or(CipError::InvalidAttributeValue)?)
+        }
+        None => None,
+    };
+    let consumed = match ext_pair.consumed {
+        Some(id) => {
+            let size = extension.resolve_io_assembly_size(id, IoDirection::Consumed)?;
+            let Ok(size) = u16::try_from(size) else {
+                return Err(CipError::InvalidAttributeValue);
+            };
+            Some(AssemblyEndpoint::new(id, size).ok_or(CipError::InvalidAttributeValue)?)
+        }
+        None => None,
+    };
+    Ok(IoMapping::new(produced, consumed))
+}
+
+fn validate_predefined_constraints(
+    kind: PredefinedConnection,
+    mapping: IoMapping,
+) -> Result<(), CipError> {
+    match kind {
+        PredefinedConnection::Explicit if !mapping.is_empty() => Err(CipError::InvalidParameter),
+        PredefinedConnection::BitStrobe
+            if mapping
+                .produced
+                .is_some_and(|ep| usize::from(ep.size()) > can_id::MAX_DLC)
+                || mapping.consumed.is_some_and(|ep| ep.size() > 1) =>
+        {
+            Err(CipError::InvalidParameter)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl<B: IoAssemblyMap + RoutedDictionary, E: RoutedDictionary> IoAssemblyMap
     for ExtendedDictionary<B, E>
 {
     fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        self.base.poll_mapping(pair)
+        let (base_pair, ext_pair) = self.io_owners(pair);
+        if ext_pair.is_empty() {
+            return self.base.poll_mapping(pair);
+        }
+        let base_map = if base_pair.is_empty() {
+            IoMapping::EMPTY
+        } else {
+            self.base.poll_mapping(base_pair)?
+        };
+        let ext_map = resolve_extension_mapping(&self.extension, ext_pair)?;
+        Ok(IoMapping::new(
+            base_map.produced.or(ext_map.produced),
+            base_map.consumed.or(ext_map.consumed),
+        ))
     }
 
     fn predefined_mapping(
@@ -333,7 +415,25 @@ impl<B: IoAssemblyMap + RoutedDictionary, E: RoutedDictionary> IoAssemblyMap
         kind: PredefinedConnection,
         pair: IoAssemblyPair,
     ) -> Result<IoMapping, CipError> {
-        self.base.predefined_mapping(kind, pair)
+        let (base_pair, ext_pair) = self.io_owners(pair);
+        if ext_pair.is_empty() {
+            return self.base.predefined_mapping(kind, pair);
+        }
+        if kind == PredefinedConnection::Explicit {
+            return Err(CipError::InvalidParameter);
+        }
+        let base_map = if base_pair.is_empty() {
+            IoMapping::EMPTY
+        } else {
+            self.base.predefined_mapping(kind, base_pair)?
+        };
+        let ext_map = resolve_extension_mapping(&self.extension, ext_pair)?;
+        let combined = IoMapping::new(
+            base_map.produced.or(ext_map.produced),
+            base_map.consumed.or(ext_map.consumed),
+        );
+        validate_predefined_constraints(kind, combined)?;
+        Ok(combined)
     }
 }
 

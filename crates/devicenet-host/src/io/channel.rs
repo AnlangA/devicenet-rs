@@ -4,7 +4,7 @@ use super::config::{IoChannelConfig, IoFault, IoMode, IoStatus};
 use devicenet_core::protocol::can_id;
 use devicenet_core::{CanFrame, IoReassembly, MacId};
 
-const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
+pub(super) const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
 
 /// Fixed-capacity I/O payload image; intentionally non-`Copy` to prevent large stack copies.
 pub(super) struct Image<const B: usize> {
@@ -35,6 +35,10 @@ impl<const B: usize> Image<B> {
 
     pub(super) const fn clear(&mut self) {
         self.len = 0;
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -83,6 +87,10 @@ impl<const B: usize> Receiver<B> {
     pub(super) fn latest(&self) -> Option<&[u8]> {
         self.received.then_some(self.image.as_slice())
     }
+
+    pub(super) const fn latest_is_empty(&self) -> bool {
+        !self.received || self.image.is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +103,7 @@ impl ChannelFlags {
     pub(super) const DIRTY: u8 = 1 << 3;
     pub(super) const RETRY_PENDING: u8 = 1 << 4;
     pub(super) const ACK_DUE: u8 = 1 << 5;
+    pub(super) const STAGED: u8 = 1 << 6;
 
     pub(super) const INITIAL: Self = Self(Self::HAS_DUE | Self::DIRTY);
 
@@ -149,13 +158,26 @@ impl<const B: usize, const A: usize> Channel<B, A> {
     };
 
     /// Initialize directly into caller-owned storage without constructing a large stack temporary.
-    pub(super) fn insert_in_place(slot: &mut Option<Self>, config: IoChannelConfig, now: u64) {
-        *slot = const { Some(Self::EMPTY) };
+    pub(super) fn insert_in_place(
+        slot: &mut crate::ZeroSlot<Self>,
+        config: IoChannelConfig,
+        now: u64,
+    ) {
+        *slot = const { crate::ZeroSlot::Live(Self::EMPTY) };
         if let Some(ch) = slot.as_mut() {
             ch.config = config;
             ch.due = now;
             ch.inhibit_until = now;
             ch.watch_input(now);
+        }
+    }
+
+    /// Initialize a pre-configured staged slot before the remote connection is attached.
+    pub(super) fn insert_staged(slot: &mut crate::ZeroSlot<Self>, config: IoChannelConfig) {
+        *slot = const { crate::ZeroSlot::Live(Self::EMPTY) };
+        if let Some(ch) = slot.as_mut() {
+            ch.config = config;
+            ch.flags = ChannelFlags(ChannelFlags::STAGED);
         }
     }
 
@@ -172,6 +194,20 @@ impl<const B: usize, const A: usize> Channel<B, A> {
         self.retries = 0;
         self.flags = ChannelFlags::INITIAL;
         self.watch_input(now);
+    }
+
+    /// Return an attached channel back to staged state while preserving staged outputs and ACKs.
+    pub(super) fn reset_to_staged(&mut self) {
+        self.last_output.clear();
+        self.input.reset();
+        self.ack_input.reset();
+        self.due = 0;
+        self.inhibit_until = 0;
+        self.reply_by = 0;
+        self.input_by = 0;
+        self.state = IoStatus::Active;
+        self.retries = 0;
+        self.flags = ChannelFlags(ChannelFlags::STAGED);
     }
 
     pub(super) const fn due(&self) -> Option<u64> {

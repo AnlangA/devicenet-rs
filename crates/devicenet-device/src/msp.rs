@@ -1,10 +1,12 @@
 //! CIP `Multiple_Service_Packet` (`0x0A`) implementation for Message Router (`0x02/1`)
 //! (CIP Vol. 1 Ed. 3.37 §5A-3, Appendix A-4.10; `DeviceNet` Vol. 3 Ed. 1.16 §10-3).
 
-use crate::builtin_objects::DispatchOrigin;
+use crate::builtin_objects::{DispatchOrigin, MspStage};
 use crate::device::DeviceCore;
-use crate::persistence::NonvolatileStore;
-use devicenet_core::protocol::service;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use crate::device::PortReplyAction;
+use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
+use devicenet_core::protocol::{class_id, service};
 use devicenet_core::{CipError, ExplicitError, ObjectDictionary, ObjectPath, Request};
 
 const MSP_MIN_EMBEDDED_REPLY_BYTES: usize = 4;
@@ -23,14 +25,82 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         output: &mut [u8],
         origin: DispatchOrigin,
     ) -> Result<usize, ExplicitError> {
-        let prior_action = self.pending_reply_action;
-        let result = self.multiple_service_packet_inner(exp_cap, request, output, origin);
-        if let Err(err) = result
-            && err.cip_error() != Some(CipError::EmbeddedServiceError)
-        {
-            self.pending_reply_action = prior_action;
+        let mut stage = MspStage::default();
+        let (cursor, mut any_failed) =
+            self.multiple_service_packet_inner(exp_cap, request, output, origin, &mut stage)?;
+
+        // Commit staged side effects ONLY after the entire MSP response fits in `output`.
+        if stage.boi_accessed {
+            self.boi_accessed = true;
         }
-        result
+        if stage.clear_bus_off_counter {
+            self.bus_off_counter = 0;
+        }
+
+        let mut committed_mac = None;
+        if let Some((new_mac, hdr_off)) = stage.mac {
+            if let Some(store) = &mut self.store {
+                match store.save(DEVICENET_MAC, &[new_mac.get()]) {
+                    Ok(()) => committed_mac = Some(new_mac),
+                    Err(err) => {
+                        patch_embedded_error(output, hdr_off, err);
+                        any_failed = true;
+                    }
+                }
+            } else {
+                committed_mac = Some(new_mac);
+            }
+        }
+        if let Some((new_baud, hdr_off)) = stage.baud {
+            if let Some(store) = &mut self.store {
+                match store.save(DEVICENET_BAUD, &[new_baud.as_u8()]) {
+                    Ok(()) => self.configured_baud_rate = new_baud,
+                    Err(err) => {
+                        patch_embedded_error(output, hdr_off, err);
+                        any_failed = true;
+                    }
+                }
+            } else {
+                self.configured_baud_rate = new_baud;
+            }
+        }
+        if let Some((new_boi, hdr_off)) = stage.boi
+            && let Some(store) = &mut self.store
+        {
+            match store.save(BUS_OFF_INTERRUPT, &[u8::from(new_boi)]) {
+                Ok(()) => self.restart_on_bus_off = new_boi,
+                Err(err) => {
+                    patch_embedded_error(output, hdr_off, err);
+                    any_failed = true;
+                }
+            }
+        }
+
+        match origin {
+            #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+            DispatchOrigin::Wire(port_origin) => {
+                self.pending_reply_actions.merge_from(
+                    port_origin,
+                    PortReplyAction {
+                        reset: stage.reset,
+                        pending_mac: committed_mac,
+                    },
+                );
+            }
+            DispatchOrigin::Local => {
+                if let Some(kind) = stage.reset {
+                    self.reset_with_core_and_mac(kind, committed_mac)?;
+                } else if let Some(new_mac) = committed_mac {
+                    self.apply_mac_change_core(new_mac);
+                }
+            }
+        }
+
+        if any_failed {
+            Err(CipError::EmbeddedServiceError.into())
+        } else {
+            Ok(cursor)
+        }
     }
 
     fn multiple_service_packet_inner(
@@ -39,7 +109,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         request: Request<'_>,
         output: &mut [u8],
         origin: DispatchOrigin,
-    ) -> Result<usize, ExplicitError> {
+        stage: &mut MspStage,
+    ) -> Result<(usize, bool), ExplicitError> {
         let data = request.data;
         let (count, header_len) = validate_msp_request(data)?;
 
@@ -91,10 +162,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 return Err(CipError::InvalidParameter.into());
             };
             let reply_svc = sub_svc | service::REPLY_BIT;
+            stage.sub_reply_offset = cursor;
             let sub_out = output
                 .get_mut(data_start..reply_limit)
                 .ok_or(CipError::ReplyDataTooLarge)?;
-            match self.dispatch_embedded_subrequest(exp_cap, sub_svc, sub_slice, sub_out, origin) {
+            match self
+                .dispatch_embedded_subrequest(exp_cap, sub_svc, sub_slice, sub_out, origin, stage)
+            {
                 Ok(data_len) => {
                     let reply_end = data_start
                         .checked_add(data_len)
@@ -118,11 +192,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             }
         }
 
-        if any_failed {
-            Err(CipError::EmbeddedServiceError.into())
-        } else {
-            Ok(cursor)
-        }
+        Ok((cursor, any_failed))
     }
 
     fn dispatch_embedded_subrequest(
@@ -132,6 +202,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         sub_slice: &[u8],
         sub_output: &mut [u8],
         origin: DispatchOrigin,
+        stage: &mut MspStage,
     ) -> Result<usize, ExplicitError> {
         // Reject reply-bit services (> 0x7F) and nested Multiple_Service_Packet (0x0A)
         // to keep stack usage strictly O(1).
@@ -149,12 +220,44 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::NotEnoughData.into());
         };
         let path = ObjectPath::decode_padded_epath(path_bytes)?;
+        if path.class == class_id::DEVICENET
+            && path.instance == 1
+            && matches!(
+                sub_svc,
+                service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
+            )
+        {
+            if path.attribute.is_some() {
+                return Err(CipError::PathSegmentError.into());
+            }
+            match origin {
+                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+                DispatchOrigin::Wire(port_origin) => {
+                    let port = self.explicit_port_for_origin(port_origin);
+                    let before = self.io_bindings();
+                    let result = self.allocation_service(port, sub_svc, sub_data, sub_output);
+                    self.bindings_changed(before);
+                    #[cfg(feature = "ucmm")]
+                    self.reconcile_ucmm_children();
+                    #[cfg(any(feature = "cos", feature = "cyclic"))]
+                    self.synchronize_io();
+                    return result;
+                }
+                DispatchOrigin::Local => return Err(CipError::ServiceNotSupported.into()),
+            }
+        }
         let sub_request = Request {
             service: sub_svc,
             path,
             data: sub_data,
         };
-        self.dispatch_request(exp_cap, sub_request, sub_output, origin)
+        self.dispatch_request_with_stage(exp_cap, sub_request, sub_output, origin, Some(stage))
+    }
+}
+
+fn patch_embedded_error(output: &mut [u8], hdr_off: usize, err: CipError) {
+    if let Some(status_byte) = output.get_mut(hdr_off + 2) {
+        *status_byte = err.as_u8();
     }
 }
 

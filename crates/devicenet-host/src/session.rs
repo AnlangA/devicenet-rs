@@ -27,12 +27,18 @@ pub(crate) const fn tag_token(tag: u8, token: TxToken) -> TxToken {
     TxToken::from_raw(((tag as u32) << 30) | (token.raw() & TOKEN_MASK))
 }
 
+pub(crate) const fn token_tag(token: TxToken) -> u8 {
+    // Shift by 30 bits leaves only 2 bits (`0..=3`), fitting losslessly in `u8`.
+    (token.raw() >> 30) as u8
+}
+
 pub(crate) const fn matches_tagged_token(supplied: TxToken, tag: u8, expected: TxToken) -> bool {
     (supplied.raw() >> 30) == (tag as u32)
         && (supplied.raw() & TOKEN_MASK) == (expected.raw() & TOKEN_MASK)
 }
 
 /// Lifecycle state of a [`crate::Group2Client`] session.
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Group2State {
@@ -49,6 +55,7 @@ pub enum Group2State {
 }
 
 /// Lifecycle state of a [`crate::UcmmClient`] dynamic explicit connection.
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum UcmmState {
@@ -155,6 +162,7 @@ impl Group2Session {
         result: None,
     };
 
+    #[inline]
     pub(crate) const fn attach(
         local: MacId,
         remote: MacId,
@@ -177,9 +185,9 @@ impl Group2Session {
         })
     }
 
+    #[inline]
     pub(crate) fn allocate_default(proof: crate::Group2Prequalified) -> Self {
-        let local = proof.local();
-        let remote = proof.remote();
+        let (local, remote) = proof.into_parts();
         let allocation = AllocationChoice::EXPLICIT.union(AllocationChoice::POLL);
         let frame = CanFrame::from_array(
             Group2Message::UnconnectedRequest.can_id(remote),
@@ -207,6 +215,7 @@ impl Group2Session {
         }
     }
 
+    #[inline]
     pub(crate) fn allocate_set(
         local: MacId,
         remote: MacId,
@@ -324,7 +333,8 @@ impl Group2Session {
                 service::RELEASE_MASTER_SLAVE,
                 DEVICENET_CLASS_U8,
                 1,
-                self.allocation.bits(),
+                // Vol. 3 Ed. 1.16 Table 3-5.5: reserved bit 6 (ACK_SUPPRESS) shall be zero on 0x4C.
+                self.allocation.release_bits(),
             ],
         );
         self.next_xid ^= EXPLICIT_XID_BIT;
@@ -515,6 +525,7 @@ pub(crate) struct UcmmSession {
     format: MessageBodyFormat,
     response_id: Option<CanId>,
     next_xid: u8,
+    open_retry: RetryPolicy,
     now_ms: u64,
     tx_token: TxToken,
     tx: Option<Transaction<UcmmOp>>,
@@ -532,16 +543,37 @@ impl UcmmSession {
         format: MessageBodyFormat::SixteenSixteen,
         response_id: None,
         next_xid: 0,
+        open_retry: RetryPolicy::Never,
         now_ms: 0,
         tx_token: TxToken::from_raw(0),
         tx: None,
         result: None,
     };
 
+    #[inline]
     pub(crate) fn open(
         local: MacId,
         remote: MacId,
         spec: UcmmGroupSpec,
+    ) -> Result<Self, ClientError> {
+        Self::open_with_retry(local, remote, spec, RetryPolicy::Once)
+    }
+
+    #[inline]
+    pub(crate) fn open_no_retry(
+        local: MacId,
+        remote: MacId,
+        spec: UcmmGroupSpec,
+    ) -> Result<Self, ClientError> {
+        Self::open_with_retry(local, remote, spec, RetryPolicy::Never)
+    }
+
+    #[inline]
+    fn open_with_retry(
+        local: MacId,
+        remote: MacId,
+        spec: UcmmGroupSpec,
+        open_retry: RetryPolicy,
     ) -> Result<Self, ClientError> {
         if local == remote {
             return Err(ClientError::InvalidAddress);
@@ -558,6 +590,7 @@ impl UcmmSession {
             format: MessageBodyFormat::SixteenSixteen,
             response_id: None,
             next_xid: EXPLICIT_XID_BIT,
+            open_retry,
             now_ms: 0,
             tx_token: token,
             tx: Some(Transaction::new(
@@ -803,9 +836,15 @@ impl Node for UcmmSession {
 
     fn on_time(&mut self, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
-        if let Some(tx) = &mut self.tx
-            && tx.timed_out(self.now_ms, RetryPolicy::Never, &mut self.tx_token)
-        {
+        let Some(tx) = &mut self.tx else {
+            return;
+        };
+        let policy = if tx.operation == UcmmOp::Open {
+            self.open_retry
+        } else {
+            RetryPolicy::Never
+        };
+        if tx.timed_out(self.now_ms, policy, &mut self.tx_token) {
             self.tx = None;
             self.state = UcmmState::Uncertain;
             self.result = Some(Err(ClientError::Timeout));

@@ -10,14 +10,9 @@ use crate::DeviceMode;
 use crate::diagnostics::DeviceDiagnostics;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::PredefinedSet;
-#[cfg(all(
-    any(feature = "group2-only", feature = "ucmm"),
-    feature = "diagnostics"
-))]
-use devicenet_core::FragmentTimerEvent;
 use devicenet_core::protocol::AllocationChoice;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute};
+use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute, FragmentTimerEvent};
 #[cfg(feature = "ucmm")]
 use devicenet_core::{UcmmBodyFormats, UcmmResponder};
 
@@ -46,10 +41,18 @@ impl<const EXP_CAP: usize> ExplicitPortState<EXP_CAP> {
 
     pub(crate) fn on_connection_closed(&mut self) {
         self.pending_dispatch = None;
-        if !self.engine.transmitting() && self.engine.pending().is_none() {
+        if self.engine.pending().is_none() {
             self.engine.reset();
         }
     }
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AbortedPorts {
+    pub(crate) predefined: bool,
+    #[cfg(feature = "ucmm")]
+    pub(crate) ucmm: bool,
 }
 
 /// Explicit fragment engine slots owned directly by [`crate::Device`], disjoint from
@@ -79,13 +82,13 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
 
     #[inline]
     pub(crate) fn init_mode(&mut self, mode: DeviceMode) {
-        *self = match mode {
-            DeviceMode::Local => Self::LOCAL_TEMPLATE,
+        match mode {
+            DeviceMode::Local => *self = Self::LOCAL_TEMPLATE,
             #[cfg(feature = "group2-only")]
-            DeviceMode::Group2Only => Self::GROUP2_TEMPLATE,
+            DeviceMode::Group2Only => *self = Self::GROUP2_TEMPLATE,
             #[cfg(feature = "ucmm")]
-            DeviceMode::Ucmm => Self::UCMM_TEMPLATE,
-        };
+            DeviceMode::Ucmm => *self = Self::UCMM_TEMPLATE,
+        }
     }
 
     pub(crate) const fn predefined(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
@@ -145,38 +148,35 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
         &mut self,
         now: u64,
         #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
-    ) {
-        #[cfg(feature = "diagnostics")]
-        let mut record = |event: FragmentTimerEvent| match event {
-            FragmentTimerEvent::None => {}
-            FragmentTimerEvent::Retried => diag.inc_explicit_frag_retries(),
-            FragmentTimerEvent::Aborted => diag.inc_explicit_frag_errors(),
-        };
+    ) -> AbortedPorts {
+        let mut aborted = AbortedPorts::default();
         match self {
             Self::Local => {
                 let _ = now;
             }
             #[cfg(feature = "group2-only")]
             Self::Group2(port) => {
-                #[cfg(feature = "diagnostics")]
-                record(port.engine.on_time_checked(now));
-                #[cfg(not(feature = "diagnostics"))]
-                port.engine.on_time(now);
+                aborted.predefined = handle_timer_event(
+                    port.engine.on_time_checked(now),
+                    #[cfg(feature = "diagnostics")]
+                    diag,
+                );
             }
             #[cfg(feature = "ucmm")]
             Self::Ucmm { predefined, ucmm } => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    record(predefined.engine.on_time_checked(now));
-                    record(ucmm.engine.on_time_checked(now));
-                }
-                #[cfg(not(feature = "diagnostics"))]
-                {
-                    predefined.engine.on_time(now);
-                    ucmm.engine.on_time(now);
-                }
+                aborted.predefined = handle_timer_event(
+                    predefined.engine.on_time_checked(now),
+                    #[cfg(feature = "diagnostics")]
+                    diag,
+                );
+                aborted.ucmm = handle_timer_event(
+                    ucmm.engine.on_time_checked(now),
+                    #[cfg(feature = "diagnostics")]
+                    diag,
+                );
             }
         }
+        aborted
     }
 
     pub(crate) fn next_deadline(&self) -> Option<u64> {
@@ -192,6 +192,26 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
                 .chain(ucmm.engine.next_deadline())
                 .min(),
         }
+    }
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+fn handle_timer_event(
+    event: FragmentTimerEvent,
+    #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
+) -> bool {
+    match event {
+        FragmentTimerEvent::Retried => {
+            #[cfg(feature = "diagnostics")]
+            diag.inc_explicit_frag_retries();
+            false
+        }
+        FragmentTimerEvent::Aborted => {
+            #[cfg(feature = "diagnostics")]
+            diag.inc_explicit_frag_errors();
+            true
+        }
+        _ => false,
     }
 }
 
@@ -243,19 +263,21 @@ impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
 
     #[inline]
     pub(crate) fn init_mode(&mut self, mode: DeviceMode) {
-        *self = match mode {
-            DeviceMode::Local => Self::LOCAL_TEMPLATE,
+        match mode {
+            DeviceMode::Local => *self = Self::LOCAL_TEMPLATE,
             #[cfg(feature = "group2-only")]
-            DeviceMode::Group2Only => Self::GROUP2_TEMPLATE,
+            DeviceMode::Group2Only => *self = Self::GROUP2_TEMPLATE,
             #[cfg(feature = "ucmm")]
-            DeviceMode::Ucmm => Self::UCMM_TEMPLATE,
-        };
+            DeviceMode::Ucmm => *self = Self::UCMM_TEMPLATE,
+        }
     }
 
     #[cfg(feature = "ucmm")]
     pub(crate) fn init_ucmm_formats(&mut self, formats: UcmmBodyFormats) {
-        if let Self::Ucmm(u) = self {
-            u.ucmm = UcmmResponder::with_body_formats(formats);
+        if let Self::Ucmm(u) = self
+            && u.ucmm.set_body_formats(formats).is_err()
+        {
+            debug_assert!(false, "fresh UCMM responder must accept body formats");
         }
     }
 
@@ -415,12 +437,13 @@ impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
             Self::Group2(predefined) => predefined.on_time(now),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => {
+                u.predefined.on_time(now);
                 let was_open = u.ucmm.is_open();
-                u.ucmm.on_time(now);
+                u.ucmm
+                    .on_time_with_children(now, u.predefined.child_connections());
                 if was_open && !u.ucmm.is_open() {
                     u.predefined.dynamic_parent_closed();
                 }
-                u.predefined.on_time(now);
             }
         }
     }

@@ -864,3 +864,338 @@ fn msp_over_wire_executes_mac_change_and_preserves_reset_priority() {
         "Set MAC_ID following Identity Reset in the same MSP must not clobber pending Reset"
     );
 }
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[derive(Default)]
+struct TrackStore {
+    mac: Option<u8>,
+    baud: Option<u8>,
+    boi: Option<u8>,
+    clears: u32,
+    saves: u32,
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+impl devicenet_device::NonvolatileStore for TrackStore {
+    fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+        let val = match (key.class, key.instance, key.attribute) {
+            (3, 1, Some(1)) => self.mac,
+            (3, 1, Some(2)) => self.baud,
+            (3, 1, Some(3)) => self.boi,
+            _ => None,
+        };
+        if let Some(v) = val {
+            let slot = out.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
+            *slot = v;
+            Ok(Some(1))
+        } else {
+            Ok(None)
+        }
+    }
+    fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
+        self.saves += 1;
+        let first = *data.first().ok_or(CipError::NotEnoughData)?;
+        match (key.class, key.instance, key.attribute) {
+            (3, 1, Some(1)) => self.mac = Some(first),
+            (3, 1, Some(2)) => self.baud = Some(first),
+            (3, 1, Some(3)) => self.boi = Some(first),
+            _ => return Err(CipError::AttributeNotSupported),
+        }
+        Ok(())
+    }
+    fn clear_all(&mut self) -> Result<(), CipError> {
+        self.mac = None;
+        self.baud = None;
+        self.boi = None;
+        self.clears += 1;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+fn send_wire_msp_for_mac<D: ObjectDictionary, S: devicenet_device::NonvolatileStore>(
+    dev: &mut Device<D, S, 64, 16>,
+    mac: u8,
+    subs: &[&[u8]],
+) {
+    use devicenet_core::{CanFrame, TxOutcome};
+
+    let (body, len) = build_msp(subs);
+    let mut wire_req = [0u8; 64];
+    let head = wire_req.get_mut(..3).expect("wire_req header fits");
+    head.copy_from_slice(&[service::MULTIPLE_SERVICE_PACKET, 0x02, 0x01]);
+    wire_req
+        .get_mut(3..3 + len)
+        .expect("wire_req fits")
+        .copy_from_slice(body.get(..len).expect("body fits"));
+    let req_slice = wire_req.get(..3 + len).expect("req_slice fits");
+    let req_id = 0x400 | (u16::from(mac) << 3) | 4;
+
+    let mut offset = 0usize;
+    let mut frag_idx = 0u8;
+    while offset < req_slice.len() {
+        let end = (offset + 6).min(req_slice.len());
+        let kind = if offset == 0 {
+            0x00
+        } else if end == req_slice.len() {
+            0x80
+        } else {
+            0x40
+        };
+        let mut frame_buf = [0u8; 8];
+        let chunk = req_slice.get(offset..end).expect("chunk in range");
+        let hdr = frame_buf.get_mut(..2).expect("frame header");
+        hdr.copy_from_slice(&[0x81, kind | frag_idx]);
+        frame_buf
+            .get_mut(2..2 + chunk.len())
+            .expect("frame body")
+            .copy_from_slice(chunk);
+        let raw = frame_buf.get(..2 + chunk.len()).expect("frame len");
+        dev.on_frame(&CanFrame::from_raw(req_id, raw).expect("valid CAN frame"))
+            .expect("MSP fragment accepted");
+        dev.tx_result(TxOutcome::Sent);
+        offset = end;
+        frag_idx += 1;
+    }
+
+    loop {
+        let frame = *dev.pending_frame().expect("MSP reply fragment");
+        let data = frame.data();
+        let d0 = *data.first().expect("frame byte 0");
+        let ctrl = *data.get(1).expect("frame byte 1");
+        let is_last = (d0 & 0x80) == 0 || (ctrl >> 6) == 2;
+        dev.tx_result(TxOutcome::Sent);
+        if is_last {
+            break;
+        }
+        dev.on_frame(
+            &CanFrame::from_raw(req_id, &[0x81, 0xC0 | (ctrl & 0x3F), 0]).expect("valid ack frame"),
+        )
+        .expect("MSP ack accepted");
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn msp_set_mac_with_reset0_no_storage_and_reset_precedence() {
+    use devicenet_core::{CanFrame, NetworkState, TxOutcome};
+    use devicenet_device::SwitchConfig;
+
+    // 1. [Set MAC_ID(12), Reset(0)] with NoStorage must preserve and apply MAC 12 across reset.
+    let mut dev_no_store = make_allocated_g2_device();
+    let sub_set_mac_12 = [0x10, 0x03, 0x20, 0x03, 0x24, 0x01, 0x30, 0x01, 12];
+    let sub_reset_0 = [0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x00];
+    let sub_reset_1 = [0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x01];
+    send_wire_msp_for_mac(&mut dev_no_store, 2, &[&sub_set_mac_12, &sub_reset_0]);
+    assert_eq!(dev_no_store.state(), NetworkState::Checking);
+    assert_eq!(dev_no_store.mac().get(), 12);
+
+    // 2. [Reset(1), Reset(0)] inside wire MSP must NOT downgrade RestoreDefaults to PowerCycle.
+    let mut dev_store: Device<StaticDictionary, TrackStore, 64, 16> = Device::new(
+        DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity())
+            .with_switches(SwitchConfig::software(99, 9)),
+        StaticDictionary::new(),
+    );
+    dev_store
+        .bind_storage(TrackStore {
+            mac: Some(5),
+            baud: Some(2),
+            boi: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    dev_store.tx_result(TxOutcome::Sent);
+    dev_store.on_time(1_000);
+    dev_store.tx_result(TxOutcome::Sent);
+    dev_store.on_time(2_000);
+    assert_eq!(dev_store.mac().get(), 5);
+    dev_store
+        .on_frame(&CanFrame::from_raw(0x400 | (5 << 3) | 6, &[1, 0x4B, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    dev_store.tx_result(TxOutcome::Sent);
+
+    send_wire_msp_for_mac(&mut dev_store, 5, &[&sub_reset_1, &sub_reset_0]);
+    assert_eq!(dev_store.storage().unwrap().clears, 1);
+    assert!(!dev_store.restart_on_bus_off());
+    assert_eq!(dev_store.mac().get(), 2);
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn msp_restore_defaults_overrides_set_mac_in_either_order_and_rolls_back_on_overflow() {
+    use devicenet_core::{BaudRate, CanFrame, TxOutcome};
+    use devicenet_device::SwitchConfig;
+
+    let sub_set_mac_12 = [0x10, 0x03, 0x20, 0x03, 0x24, 0x01, 0x30, 0x01, 12];
+    let sub_reset_1 = [0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x01];
+
+    // [Set MAC_ID(12), Reset(1)] and [Reset(1), Set MAC_ID(12)] both restore default MAC 2.
+    for pair in [
+        [&sub_set_mac_12[..], &sub_reset_1[..]],
+        [&sub_reset_1[..], &sub_set_mac_12[..]],
+    ] {
+        let mut dev = make_allocated_g2_device();
+        assert_eq!(
+            dev.dispatch(Request::set_attribute(3, 1, 1, &[9]), &mut []),
+            Ok(0)
+        );
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(3_000);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(4_000);
+        dev.on_frame(&CanFrame::from_raw(0x400 | (9 << 3) | 6, &[1, 0x4B, 3, 1, 1, 1]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+
+        send_wire_msp_for_mac(&mut dev, 9, &pair);
+        assert_eq!(
+            dev.mac().get(),
+            2,
+            "RestoreDefaults must restore default MAC 2 regardless of Set MAC_ID order"
+        );
+    }
+
+    // Atomic rollback on ReplyDataTooLarge: Set MAC_ID + Set BAUD + Set BOI followed by
+    // overflowing Identity Product_Name GET must leave NV and RAM untouched.
+    let mut dev_atomic: Device<StaticDictionary, TrackStore, 64, 16> = Device::new(
+        DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity())
+            .with_switches(SwitchConfig::software(99, 9)),
+        StaticDictionary::new(),
+    );
+    dev_atomic
+        .bind_storage(TrackStore {
+            mac: Some(5),
+            baud: Some(0),
+            boi: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    let saves_before = dev_atomic.storage().unwrap().saves;
+    let sub_set_baud = [0x10, 0x03, 0x20, 0x03, 0x24, 0x01, 0x30, 0x02, 2];
+    let sub_set_boi = [0x10, 0x03, 0x20, 0x03, 0x24, 0x01, 0x30, 0x03, 1];
+    let sub_prod_name = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x07];
+    let (ovf_pkt, ovf_len) =
+        build_msp(&[&sub_set_mac_12, &sub_set_baud, &sub_set_boi, &sub_prod_name]);
+    let mut small_out = [0u8; 28];
+    assert_eq!(
+        dev_atomic.dispatch(msp_req(&ovf_pkt[..ovf_len]), &mut small_out),
+        Err(CipError::ReplyDataTooLarge.into())
+    );
+    let st = dev_atomic.storage().unwrap();
+    assert_eq!(st.saves, saves_before);
+    assert_eq!(st.mac, Some(5));
+    assert_eq!(st.baud, Some(0));
+    assert_eq!(st.boi, Some(0));
+    assert_eq!(dev_atomic.mac().get(), 5);
+    assert_eq!(dev_atomic.pending_baud_rate(), BaudRate::Baud125k);
+    assert!(!dev_atomic.restart_on_bus_off());
+    assert!(!dev_atomic.boi_accessed());
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "multiple-service-packet"
+))]
+#[test]
+fn msp_routes_predefined_allocate_and_release_services_0x4b_and_0x4c() {
+    use devicenet_core::{AssemblyEndpoint, CanFrame, IoAssemblyPair, IoMapping, TxOutcome};
+
+    struct IoTrackApp {
+        opened: usize,
+        closed: usize,
+    }
+    impl ObjectDictionary for IoTrackApp {
+        fn io_connection_opened(&mut self, _pair: IoAssemblyPair) {
+            self.opened += 1;
+        }
+        fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {
+            self.closed += 1;
+        }
+        fn dispatch(&mut self, _req: Request<'_>, _out: &mut [u8]) -> Result<usize, ExplicitError> {
+            Err(CipError::PathDestinationUnknown.into())
+        }
+    }
+
+    let mut dev = Device::<IoTrackApp, NoStorage, 64, 16>::new(
+        DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity()),
+        IoTrackApp {
+            opened: 0,
+            closed: 0,
+        },
+    );
+    dev.configure_poll(IoMapping::new(
+        AssemblyEndpoint::new(8, 2),
+        AssemblyEndpoint::new(9, 2),
+    ))
+    .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+
+    // Local MSP with 0x4B must return embedded 0x08 ServiceNotSupported.
+    let sub_alloc_poll = [0x4B, 0x02, 0x20, 0x03, 0x24, 0x01, 0x02, 0x01];
+    let (local_pkt, local_len) = build_msp(&[&sub_alloc_poll]);
+    let mut local_out = [0u8; 32];
+    assert_eq!(
+        dev.dispatch(msp_req(&local_pkt[..local_len]), &mut local_out),
+        Err(CipError::EmbeddedServiceError.into())
+    );
+    assert_eq!(&local_out[4..8], &[0xCB, 0, 0x08, 0]);
+
+    // Allocate Group 2 Explicit first, then send wire MSP [0x4B(Poll), Set(0x05/2/9 EPR=100)].
+    dev.on_frame(&CanFrame::from_raw(0x416, &[1, 0x4B, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+
+    let sub_set_epr = [0x10, 0x03, 0x20, 0x05, 0x24, 0x02, 0x30, 0x09, 100, 0];
+    send_wire_msp_subs(&mut dev, &[&sub_alloc_poll, &sub_set_epr]);
+
+    let mut rsp = [0u8; 64];
+    let mut rsp_len = 0usize;
+    loop {
+        let f = *dev.pending_frame().unwrap();
+        let d = f.data();
+        let is_last = (d[1] >> 6) == 2;
+        let ctrl = d[1];
+        rsp[rsp_len..rsp_len + d.len() - 2].copy_from_slice(&d[2..]);
+        rsp_len += d.len() - 2;
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_frame(&CanFrame::from_raw(0x414, &[0x81, 0xC0 | (ctrl & 0x3F), 0]).unwrap())
+            .unwrap();
+        if is_last {
+            break;
+        }
+    }
+    assert_eq!(rsp[0], 0x8A);
+    assert_eq!(
+        &rsp[1..rsp_len],
+        &[
+            2, 0, 6, 0, 11, 0, 0xCB, 0, 0, 0, 0x00, 0x90, 0, 0, 0, 100, 0
+        ]
+    );
+    assert_eq!(dev.dictionary().opened, 1);
+    assert!(dev.indicator_status().has_established_conn);
+
+    // Release Poll via 0x4C inside wire MSP!
+    let sub_release_poll = [0x4C, 0x02, 0x20, 0x03, 0x24, 0x01, 0x02];
+    send_wire_msp_subs(&mut dev, &[&sub_release_poll]);
+    loop {
+        let f = *dev.pending_frame().unwrap();
+        let d = f.data();
+        let is_last = (d[1] >> 6) == 2;
+        let ctrl = d[1];
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_frame(&CanFrame::from_raw(0x414, &[0x81, 0xC0 | (ctrl & 0x3F), 0]).unwrap())
+            .unwrap();
+        if is_last {
+            break;
+        }
+    }
+    assert_eq!(dev.dictionary().closed, 1);
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 2, 1), &mut local_out),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+}

@@ -5,15 +5,15 @@ use crate::persistence::{DEVICENET_BAUD, DEVICENET_MAC};
 use core::mem::MaybeUninit;
 #[cfg(all(feature = "group2-only", feature = "poll"))]
 use devicenet_core::objects::write_value;
-#[cfg(feature = "group2-only")]
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::protocol::service;
 #[cfg(all(feature = "group2-only", feature = "poll"))]
 use devicenet_core::protocol::{IdentityStatus, attr, class_id, connection};
 use devicenet_core::{ExplicitError, ObjectPath, StaticDictionary};
 
-#[cfg(feature = "group2-only")]
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 const GET: u8 = service::GET_ATTRIBUTE_SINGLE;
-#[cfg(feature = "group2-only")]
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 const SET: u8 = service::SET_ATTRIBUTE_SINGLE;
 
 fn test_identity() -> Identity {
@@ -735,7 +735,7 @@ struct CountingStore {
 }
 
 #[cfg(feature = "group2-only")]
-impl NonvolatileStore for &mut CountingStore {
+impl NonvolatileStore for CountingStore {
     fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
         let v = match key {
             DEVICENET_MAC => self.mac,
@@ -1664,4 +1664,508 @@ fn pending_reply_action_is_scoped_to_originating_port_and_cleared_on_port_close(
     assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x85]);
     dev.tx_result(TxOutcome::Sent);
     assert_eq!(dev.state(), NetworkState::Checking);
+}
+
+#[test]
+fn device_size_fits_within_4096_bytes_with_ffi_capacities() {
+    assert!(
+        core::mem::size_of::<Device<StaticDictionary, NoStorage, 64, 255>>() <= 4096,
+        "Device<_, _, 64, 255> must stay within 4096 B FFI storage budget"
+    );
+}
+
+#[test]
+fn write_object_list_returns_reply_data_too_large_above_64_classes() {
+    struct ManyClasses(u16);
+    impl ObjectDictionary for ManyClasses {
+        fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+            for i in 0..self.0 {
+                visit(0x100 + i);
+            }
+            // Visiting duplicates of already-recorded classes must not trigger overflow.
+            visit(0x01);
+            visit(0x100);
+        }
+        fn dispatch(&mut self, _req: Request<'_>, _out: &mut [u8]) -> Result<usize, ExplicitError> {
+            Err(CipError::ObjectDoesNotExist.into())
+        }
+    }
+
+    // 4 built-in classes (Local mode) + 60 vendor classes == 64 -> succeeds.
+    let mut ok_dev: Device<_> = Device::new(test_config(DeviceMode::Local), ManyClasses(60));
+    let mut out = [0u8; 2 + 64 * 2];
+    assert_eq!(ok_dev.dispatch(get_req(2, 1, 1), &mut out), Ok(2 + 64 * 2));
+
+    // 4 built-in classes + 61 vendor classes == 65 -> ReplyDataTooLarge instead of silent truncation.
+    let mut overflow_dev: Device<_> = Device::new(test_config(DeviceMode::Local), ManyClasses(61));
+    assert_eq!(
+        overflow_dev.dispatch(get_req(2, 1, 1), &mut out),
+        Err(CipError::ReplyDataTooLarge.into())
+    );
+}
+
+#[test]
+fn select_ack_checks_availability_before_dictionary_lookup() {
+    use core::cell::Cell;
+
+    struct CountingMap<'a>(&'a Cell<usize>);
+    impl ObjectDictionary for CountingMap<'_> {
+        fn dispatch(&mut self, _req: Request<'_>, _out: &mut [u8]) -> Result<usize, ExplicitError> {
+            Err(CipError::ObjectDoesNotExist.into())
+        }
+    }
+    impl IoAssemblyMap for CountingMap<'_> {
+        fn poll_mapping(&self, _pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
+            Err(CipError::ObjectDoesNotExist)
+        }
+        fn predefined_mapping(
+            &self,
+            _kind: PredefinedConnection,
+            _pair: IoAssemblyPair,
+        ) -> Result<IoMapping, CipError> {
+            self.0.set(self.0.get() + 1);
+            Err(CipError::ObjectDoesNotExist)
+        }
+    }
+
+    let calls = Cell::new(0);
+    let mut local_dev: Device<_> = Device::new(test_config(DeviceMode::Local), CountingMap(&calls));
+    assert_eq!(
+        local_dev.select_ack(IoAssemblyPair::new(Some(10), Some(11))),
+        Err(CipError::ServiceNotSupported)
+    );
+    assert_eq!(
+        local_dev.select_ack(IoAssemblyPair::EMPTY),
+        Err(CipError::ServiceNotSupported)
+    );
+    assert_eq!(calls.get(), 0);
+
+    #[cfg(all(feature = "group2-only", not(any(feature = "cos", feature = "cyclic"))))]
+    {
+        let mut poll_only: Device<_> =
+            Device::new(test_config(DeviceMode::Group2Only), CountingMap(&calls));
+        assert_eq!(
+            poll_only.select_ack(IoAssemblyPair::new(Some(10), Some(11))),
+            Err(CipError::ServiceNotSupported)
+        );
+        assert_eq!(calls.get(), 0);
+    }
+}
+
+#[test]
+fn bind_storage_recomputes_switch_mismatch_flags() {
+    struct SwitchNvStore {
+        mac: Option<u8>,
+        baud: Option<u8>,
+    }
+    impl NonvolatileStore for SwitchNvStore {
+        fn load(&mut self, key: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+            let val = match (key.class, key.instance, key.attribute) {
+                (3, 1, Some(1)) => self.mac,
+                (3, 1, Some(2)) => self.baud,
+                _ => None,
+            };
+            Ok(val.map(|v| {
+                out[0] = v;
+                1
+            }))
+        }
+        fn save(&mut self, _key: ObjectPath, _data: &[u8]) -> Result<(), CipError> {
+            Ok(())
+        }
+    }
+
+    // Case 1: update_hardware_switches sets mismatch against default (63, 125k),
+    // then bind_storage loads NV (10, 250k) matching the live switches -> mismatches clear.
+    let cfg = DeviceConfig::new(MacId::new(63).unwrap(), test_identity())
+        .with_switches(SwitchConfig::software(99, 3));
+    let mut dev: Device<_, SwitchNvStore> = Device::new(cfg, StaticDictionary::new());
+    dev.update_hardware_switches(10, 1);
+    assert_eq!(
+        dev.indicator_status().switch_mismatches,
+        SwitchMismatches::MAC | SwitchMismatches::BAUD
+    );
+    dev.bind_storage(SwitchNvStore {
+        mac: Some(10),
+        baud: Some(1),
+    })
+    .unwrap();
+    assert_eq!(
+        dev.indicator_status().switch_mismatches,
+        SwitchMismatches::NONE
+    );
+
+    // Case 2: live switches match default (63, 125k) initially, then bind_storage loads
+    // NV (10, 250k) -> mismatches become active immediately.
+    let mut dev2: Device<_, SwitchNvStore> = Device::new(cfg, StaticDictionary::new());
+    dev2.update_hardware_switches(63, 0);
+    assert_eq!(
+        dev2.indicator_status().switch_mismatches,
+        SwitchMismatches::NONE
+    );
+    dev2.bind_storage(SwitchNvStore {
+        mac: Some(10),
+        baud: Some(1),
+    })
+    .unwrap();
+    assert_eq!(
+        dev2.indicator_status().switch_mismatches,
+        SwitchMismatches::MAC | SwitchMismatches::BAUD
+    );
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[test]
+fn boot_time_ms_and_reset_with_at_preserve_full_dupmac_wait() {
+    #[cfg(feature = "group2-only")]
+    let mode = DeviceMode::Group2Only;
+    #[cfg(all(not(feature = "group2-only"), feature = "ucmm"))]
+    let mode = DeviceMode::Ucmm;
+
+    let mut dev: Device<_> = Device::new(
+        test_config(mode).with_boot_time_ms(5_000),
+        StaticDictionary::new(),
+    );
+    // Complete TX before any on_time() call: deadline must be 5_000 + 1_000 = 6_000.
+    let tx1 = dev.pending_tx().unwrap();
+    assert_eq!(
+        dev.complete_tx(tx1.token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    assert_eq!(dev.next_deadline(), Some(6_000));
+    dev.on_time(5_999);
+    assert_eq!(dev.state(), NetworkState::Checking);
+    dev.on_time(6_000);
+    let tx2 = dev.pending_tx().unwrap();
+    assert_eq!(
+        dev.complete_tx(tx2.token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    assert_eq!(dev.next_deadline(), Some(7_000));
+    dev.on_time(7_000);
+    assert_eq!(dev.state(), NetworkState::Online);
+
+    // reset_with_at anchors at 20_000 ms so complete_tx before on_time waits until 21_000 ms.
+    dev.reset_with_at(ResetKind::PowerCycle, 20_000).unwrap();
+    let tx3 = dev.pending_tx().unwrap();
+    assert_eq!(
+        dev.complete_tx(tx3.token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    assert_eq!(dev.next_deadline(), Some(21_000));
+    dev.on_time(20_999);
+    assert_eq!(dev.state(), NetworkState::Checking);
+    dev.on_time(21_000);
+    let tx4 = dev.pending_tx().unwrap();
+    assert_eq!(
+        dev.complete_tx(tx4.token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    dev.on_time(22_000);
+    assert_eq!(dev.state(), NetworkState::Online);
+}
+
+#[cfg(feature = "group2-only")]
+#[test]
+fn local_dispatch_reset_and_set_mac_and_nv_error_reset_unconditionally_reset_ports() {
+    struct LargeApp;
+    impl ObjectDictionary for LargeApp {
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            if req.service == GET && req.path == ObjectPath::attribute(0x64, 1, 1) {
+                out[..10].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+                return Ok(10);
+            }
+            Err(CipError::ObjectDoesNotExist.into())
+        }
+    }
+    struct FailSyncAfterClearStore {
+        fail_save: bool,
+    }
+    impl NonvolatileStore for FailSyncAfterClearStore {
+        fn load(&mut self, _key: ObjectPath, _out: &mut [u8]) -> Result<Option<usize>, CipError> {
+            Ok(None)
+        }
+        fn save(&mut self, key: ObjectPath, _data: &[u8]) -> Result<(), CipError> {
+            if self.fail_save && key == DEVICENET_MAC {
+                return Err(CipError::StoreOperationFailure);
+            }
+            Ok(())
+        }
+        fn clear_all(&mut self) -> Result<(), CipError> {
+            Ok(())
+        }
+    }
+
+    // 1. Local Reset while port has pending().is_some().
+    let mut dev = Device::<LargeApp, NoStorage, 64, 16>::new(
+        test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::software(99, 3)),
+        LargeApp,
+    );
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+    dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+
+    // Queue an unfragmented explicit reply on Predefined port (pending().is_some()).
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x0e, 1, 1, 1]).unwrap())
+        .unwrap();
+    let old_tok = dev.pending_tx().unwrap().token;
+    assert_eq!(
+        dev.dispatch(Request::service(service::RESET, 1, 1, &[0]), &mut []),
+        Ok(0)
+    );
+    assert_eq!(dev.state(), NetworkState::Checking);
+    assert_eq!(
+        dev.complete_tx(old_tok, TxOutcome::Sent),
+        TxCompletion::Stale
+    );
+    assert_eq!(dev.pending_frame().unwrap().id().raw(), 0x42f);
+    assert!(dev.ports.predefined().unwrap().engine.pending().is_none());
+
+    // 2. Local Set MAC_ID while port has transmitting() == true && pending().is_none().
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(3_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(4_000);
+    dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x0e, 0x64, 1, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent); // Sent frag 0 -> now transmitting() == true && pending().is_none()!
+    assert!(dev.ports.predefined().unwrap().engine.transmitting());
+    assert!(dev.ports.predefined().unwrap().engine.pending().is_none());
+
+    assert_eq!(
+        dev.dispatch(Request::set_attribute(3, 1, 1, &[12]), &mut []),
+        Ok(0)
+    );
+    assert_eq!(dev.mac().get(), 12);
+    assert_eq!(dev.state(), NetworkState::Checking);
+    assert!(!dev.ports.predefined().unwrap().engine.transmitting());
+
+    // 3. reset_with(RestoreDefaults) NV sync error after clear_all() still resets ports!
+    let hw_cfg = test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::hardware(
+        MacId::new(7).unwrap(),
+        BaudRate::Baud250k,
+    ));
+    let mut dev3 =
+        Device::<_, FailSyncAfterClearStore, 64, 16>::new(hw_cfg, StaticDictionary::new());
+    dev3.bind_storage(FailSyncAfterClearStore { fail_save: false })
+        .unwrap();
+    dev3.tx_result(TxOutcome::Sent);
+    dev3.on_time(1_000);
+    dev3.tx_result(TxOutcome::Sent);
+    dev3.on_time(2_000);
+    dev3.on_frame(&CanFrame::from_raw(0x43e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    dev3.tx_result(TxOutcome::Sent);
+    dev3.on_frame(&CanFrame::from_raw(0x43c, &[1, 0x0e, 1, 1, 1]).unwrap())
+        .unwrap();
+    let stale_tok = dev3.pending_tx().unwrap().token;
+    dev3.storage_mut().unwrap().fail_save = true;
+    assert_eq!(
+        dev3.reset_with(ResetKind::RestoreDefaults),
+        Err(CipError::StoreOperationFailure)
+    );
+    assert_eq!(
+        dev3.complete_tx(stale_tok, TxOutcome::Sent),
+        TxCompletion::Stale
+    );
+    assert!(dev3.ports.predefined().unwrap().engine.pending().is_none());
+    assert_eq!(dev3.pending_frame().unwrap().id().raw(), 0x43f);
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn pending_reply_action_cleared_on_ack_rejected_and_fragment_abort() {
+    let setup = || {
+        let mut dev = Device::<StaticDictionary, NoStorage, 64, 16>::new(
+            test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::software(99, 3)),
+            StaticDictionary::new(),
+        );
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(1_000);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(2_000);
+        dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+            .unwrap();
+        dev.tx_result(TxOutcome::Sent);
+        // Send fragmented MSP: [Get Identity Vendor, Identity Reset(0)] -> fragmented 0x8A reply.
+        let msp_wire: &[u8] = &[
+            0x0A, 0x02, 0x01, 0x02, 0x00, 0x06, 0x00, 0x0E, 0x00, 0x0E, 0x03, 0x20, 0x01, 0x24,
+            0x01, 0x30, 0x01, 0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x00,
+        ];
+        let mut off = 0usize;
+        let mut idx = 0u8;
+        while off < msp_wire.len() {
+            let end = (off + 6).min(msp_wire.len());
+            let kind = if off == 0 {
+                0x00
+            } else if end == msp_wire.len() {
+                0x80
+            } else {
+                0x40
+            };
+            let mut buf = [0u8; 8];
+            buf[0] = 0x81;
+            buf[1] = kind | idx;
+            let chunk = &msp_wire[off..end];
+            buf[2..2 + chunk.len()].copy_from_slice(chunk);
+            dev.on_frame(&CanFrame::from_raw(0x42c, &buf[..2 + chunk.len()]).unwrap())
+                .unwrap();
+            dev.tx_result(TxOutcome::Sent);
+            off = end;
+            idx += 1;
+        }
+        assert_eq!(dev.pending_frame().unwrap().data()[1], 0x00);
+        dev.tx_result(TxOutcome::Sent);
+        assert!(dev.core.pending_reply_actions.predefined.is_some());
+        dev
+    };
+
+    // 1. AckRejected clears pending_reply_actions for that port.
+    let mut dev1 = setup();
+    dev1.on_frame(&CanFrame::from_raw(0x42c, &[0x81, 0xc0, 0x01]).unwrap())
+        .unwrap();
+    assert!(dev1.core.pending_reply_actions.predefined.is_none());
+    assert_eq!(dev1.state(), NetworkState::Online);
+
+    // 2. FragmentTimerEvent::Aborted clears pending_reply_actions for that port.
+    let mut dev2 = setup();
+    dev2.on_time(3_000); // First timeout -> retry queued
+    assert_eq!(dev2.pending_frame().unwrap().data()[1], 0x00);
+    dev2.tx_result(TxOutcome::Sent);
+    dev2.on_time(4_000); // Second timeout -> Aborted!
+    assert!(dev2.core.pending_reply_actions.predefined.is_none());
+    assert_eq!(dev2.state(), NetworkState::Online);
+}
+
+#[cfg(all(feature = "group2-only", feature = "poll"))]
+#[test]
+fn dictionary_try_io_open_and_try_reset_propagate_store_operation_failure() {
+    struct FailingApp {
+        fail_open: bool,
+        fail_reset: bool,
+    }
+    impl ObjectDictionary for FailingApp {
+        fn try_io_connection_opened(&mut self, _pair: IoAssemblyPair) -> Result<(), CipError> {
+            if self.fail_open {
+                Err(CipError::StoreOperationFailure)
+            } else {
+                Ok(())
+            }
+        }
+        fn try_reset_application(&mut self, _kind: ResetKind) -> Result<(), CipError> {
+            if self.fail_reset {
+                Err(CipError::StoreOperationFailure)
+            } else {
+                Ok(())
+            }
+        }
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            if req.service == GET && req.path == ObjectPath::attribute(4, 1, 3) {
+                out[0] = 0x55;
+                return Ok(1);
+            }
+            Err(CipError::PathDestinationUnknown.into())
+        }
+    }
+
+    let mut dev = Device::<FailingApp, NoStorage, 64, 16>::new(
+        test_config(DeviceMode::Group2Only),
+        FailingApp {
+            fail_open: true,
+            fail_reset: true,
+        },
+    );
+    dev.configure_poll(IoMapping::new(AssemblyEndpoint::new(1, 1), None))
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+
+    dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+
+    // SET EPR fails with StoreOperationFailure (0x19) and rolls back Poll state to Configuring (2).
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
+        .unwrap();
+    assert_eq!(
+        dev.pending_frame().unwrap().data(),
+        &[1, 0x94, CipError::StoreOperationFailure.as_u8(), 0xff]
+    );
+    dev.tx_result(TxOutcome::Sent);
+    let mut out = [0u8; 4];
+    assert_eq!(dev.dispatch(get_req(5, 2, 1), &mut out), Ok(1));
+    assert_eq!(out[0], 1); // Configuring (not Established!)
+    assert_eq!(dev.dispatch(get_req(5, 2, 9), &mut out), Ok(2));
+    assert_eq!(&out[..2], &0u16.to_le_bytes());
+
+    // Local reset_with propagates StoreOperationFailure while resetting connections/network.
+    assert_eq!(
+        dev.reset_with(ResetKind::PowerCycle),
+        Err(CipError::StoreOperationFailure)
+    );
+    assert_eq!(dev.state(), NetworkState::Checking);
+}
+
+#[cfg(feature = "ucmm")]
+#[test]
+fn ucmm_device_ignores_group2_unconnected_port_msg6_and_supports_explicit_get_set() {
+    // DeviceNet PCTS §3.0 Step 5.4: UCMM-capable device ignores Group 2 Only unconnected Msg 6.
+    struct RegApp(u8);
+    impl ObjectDictionary for RegApp {
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            match (
+                req.service,
+                req.path.class,
+                req.path.instance,
+                req.path.attribute,
+            ) {
+                (GET, 0x64, 1, Some(1)) => {
+                    out[0] = self.0;
+                    Ok(1)
+                }
+                (SET, 0x64, 1, Some(1)) if req.data.len() == 1 => {
+                    self.0 = req.data[0];
+                    Ok(0)
+                }
+                _ => Err(CipError::PathDestinationUnknown.into()),
+            }
+        }
+    }
+
+    let mut dev =
+        Device::<RegApp, NoStorage, 64, 16>::new(test_config(DeviceMode::Ucmm), RegApp(0x42));
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+    assert_eq!(dev.state(), NetworkState::Online);
+
+    if dev.mode() == DeviceMode::Ucmm {
+        // Group 2 Msg 6 (0x400 | (5 << 3) | 6 = 0x42E) must yield No_Response in UCMM mode.
+        dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+            .unwrap();
+        assert!(dev.pending_tx().is_none());
+    }
+
+    // Open UCMM dynamic connection and verify GET / SET works cleanly.
+    dev.on_frame(&CanFrame::from_raw(0x781, &[5, 0x4b, 0, 0x30]).unwrap())
+        .unwrap();
+    assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0xcb, 0, 0, 6, 0]);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x601, &[5, SET, 0x64, 1, 1, 0x99]).unwrap())
+        .unwrap();
+    assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x90]);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x601, &[5, GET, 0x64, 1, 1]).unwrap())
+        .unwrap();
+    assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 0x99]);
 }

@@ -53,6 +53,8 @@ impl ExplicitRoute {
 }
 
 /// Outcome of processing one fragmented explicit frame or fragment ACK (Vol. 3 Ed. 1.16 §2-9.3).
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FragmentRx<'a> {
     /// Final fragment arrived and completed reassembly; carries the full explicit message body.
@@ -92,6 +94,8 @@ impl<'a> FragmentRx<'a> {
 
 /// Outcome of advancing [`ExplicitFragmentEngine`]'s acknowledgment retry timer
 /// (`DeviceNet` Vol. 3 Ed. 1.16 §2-9.3).
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum FragmentTimerEvent {
     /// No acknowledgment timeout elapsed.
@@ -295,6 +299,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         if let Some(tx) = self.transmission.as_mut() {
             if usize::from(tx.len) <= fragment::EXPLICIT_UNFRAG_MAX {
                 self.transmission = None;
+                self.reception = None;
             } else {
                 tx.deadline = Some(now.saturating_add(self.ack_timeout_ms));
             }
@@ -303,12 +308,11 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Advances the fragment acknowledgment retry timer to `now` milliseconds.
     pub fn on_time(&mut self, now: u64) {
-        let _ = self.advance_timer(now);
+        let _event = self.advance_timer(now);
     }
 
     /// Advances the fragment acknowledgment retry timer to `now` milliseconds and reports
     /// whether a retransmission was queued or the transfer aborted after exhausting retries.
-    #[must_use]
     pub fn on_time_checked(&mut self, now: u64) -> FragmentTimerEvent {
         self.advance_timer(now)
     }
@@ -322,6 +326,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         }
         if tx.retried {
             self.transmission = None;
+            self.reception = None;
             FragmentTimerEvent::Aborted
         } else {
             tx.deadline = None; // Start the next interval when the retry actually leaves CAN.
@@ -542,6 +547,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             return Ok(FragmentRx::Ignored);
         }
         let end = tx.offset.saturating_add(CHUNK_U16);
+        self.reception = None;
         if status != fragment::ACK_OK {
             self.transmission = None;
             return Ok(FragmentRx::AckRejected(status));
@@ -632,12 +638,14 @@ mod tests {
         assert_eq!(engine.receive_fragment(&last, ROUTE), Err(ReceiveBusy));
         assert_eq!(engine.pending().unwrap().data(), &[1, 0x90]);
         engine.tx_result(TxOutcome::Sent, 102);
+        // Once the unfragmented Explicit Response leaves CAN (Vol. 3 §2-10.2), the
+        // completed request reception is retired so late stray finals or a subsequent
+        // request that dropped fragment 0x00 are ignored rather than falsely ACKed.
+        assert_eq!(engine.last_rx_receipt(), None);
         assert_eq!(
             engine.receive_fragment(&last, ROUTE),
-            Ok(FragmentRx::Progress)
+            Ok(FragmentRx::Ignored)
         );
-        assert_eq!(engine.pending().unwrap().data(), &[0x81, 0xc1, 0]);
-        engine.tx_result(TxOutcome::Sent, 103);
         assert!(engine.pending().is_none());
     }
 
@@ -800,6 +808,100 @@ mod tests {
         assert_eq!(
             frag.pending().unwrap().data(),
             &[0x81, 0xc1, fragment::ACK_OK]
+        );
+    }
+
+    #[test]
+    fn dropped_first_fragment_after_unfragmented_or_fragmented_reply_is_ignored() {
+        let mut engine = ExplicitFragmentEngine::<32>::new();
+        // Request 1: two fragments (<6-byte valid non-final fragment preserved per Vol. 3 Table 2-9.6).
+        let first = [0x81, 0x00, 0x0e, 0x01, 0x01];
+        let last = [0x81, 0x81, 0x01];
+        assert_eq!(
+            engine.receive_fragment(&first, ROUTE),
+            Ok(FragmentRx::Progress)
+        );
+        engine.tx_result(TxOutcome::Sent, 10);
+        let req = engine.receive_fragment(&last, ROUTE).unwrap();
+        assert_eq!(req.completed(), Some(&[0x0e, 0x01, 0x01, 0x01][..]));
+
+        // Unfragmented response completes on CAN -> clears self.reception.
+        engine.send_response(ROUTE, |input, output| {
+            output[0] = input[0] | 0x80;
+            output[1] = 0x34;
+            output[2] = 0x12;
+            3
+        });
+        engine.tx_result(TxOutcome::Sent, 11); // ACK for last request fragment
+        engine.tx_result(TxOutcome::Sent, 12); // unfragmented response
+        assert_eq!(engine.last_rx_receipt(), None);
+
+        // Request 2 drops fragment 0x00 and only fragment 0x81 arrives -> must be Ignored!
+        let dropped_00_then_81 = engine.receive_fragment(&[0x81, 0x81, 0x99], ROUTE).unwrap();
+        assert_eq!(dropped_00_then_81, FragmentRx::Ignored);
+        assert!(!dropped_00_then_81.refreshes_watchdog());
+        assert!(engine.pending().is_none());
+
+        // Request 3 completes and sends a fragmented response (8 bytes -> 2 fragments).
+        assert_eq!(
+            engine.receive_fragment(&first, ROUTE),
+            Ok(FragmentRx::Progress)
+        );
+        engine.tx_result(TxOutcome::Sent, 20);
+        assert!(
+            engine
+                .receive_fragment(&last, ROUTE)
+                .unwrap()
+                .completed()
+                .is_some()
+        );
+        engine.send_response(ROUTE, |_input, output| {
+            output[..8].copy_from_slice(&[0x8e, 1, 2, 3, 4, 5, 6, 7]);
+            8
+        });
+        engine.tx_result(TxOutcome::Sent, 21); // ACK for request last fragment
+        engine.tx_result(TxOutcome::Sent, 22); // response fragment 0
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0xc0, fragment::ACK_OK], ROUTE),
+            Ok(FragmentRx::AckAccepted)
+        );
+        // Valid peer ACK_OK immediately clears stale request reception.
+        assert_eq!(engine.last_rx_receipt(), None);
+        engine.tx_result(TxOutcome::Sent, 23); // response fragment 1
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0xc1, fragment::ACK_OK], ROUTE),
+            Ok(FragmentRx::AckAccepted)
+        );
+        let stray_81 = engine.receive_fragment(&[0x81, 0x81, 0x55], ROUTE).unwrap();
+        assert_eq!(stray_81, FragmentRx::Ignored);
+        assert!(engine.pending().is_none());
+    }
+
+    #[test]
+    fn aborted_fragmented_reply_clears_prior_reception() {
+        let mut engine = ExplicitFragmentEngine::<16>::with_ack_timeout(100);
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0x00, 0x10, 4, 2, 3, 1, 2], ROUTE),
+            Ok(FragmentRx::Progress)
+        );
+        engine.tx_result(TxOutcome::Sent, 1);
+        assert!(
+            engine
+                .receive_fragment(&[0x81, 0x81, 3, 4], ROUTE)
+                .unwrap()
+                .completed()
+                .is_some()
+        );
+        engine.finish_response(8, ROUTE);
+        engine.tx_result(TxOutcome::Sent, 2); // ACK
+        engine.tx_result(TxOutcome::Sent, 3); // response frag 0
+        assert_eq!(engine.on_time_checked(103), FragmentTimerEvent::Retried);
+        engine.tx_result(TxOutcome::Sent, 104); // retry frag 0
+        assert_eq!(engine.on_time_checked(204), FragmentTimerEvent::Aborted);
+        assert_eq!(engine.last_rx_receipt(), None);
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0x81, 9, 9], ROUTE),
+            Ok(FragmentRx::Ignored)
         );
     }
 }

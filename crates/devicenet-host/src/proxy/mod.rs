@@ -18,6 +18,11 @@ use devicenet_core::{
 /// Downstream forwarded explicit response timeout (ms).
 const FORWARD_TIMEOUT_MS: u64 = 3_000;
 const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
+const FLAG_LOCAL_ACTIVE: u8 = 1 << 0;
+const FLAG_UNCERTAIN: u8 = 1 << 1;
+const FLAG_RETIRED: u8 = 1 << 2;
+const FLAG_YIELD_MGMT: u8 = 1 << 3;
+const FLAG_YIELD_SERVER: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sender {
@@ -49,8 +54,8 @@ pub struct Group2Proxy<const TOOLS: usize, const BYTES: usize = 64> {
     forward: Option<Forward>,
     last_xid: Option<u8>,
     clock: u64,
-    local_active: bool,
-    uncertain: bool,
+    flags: u8,
+    tool_tx_cursor: u8,
     sending: Option<Sender>,
     tx_token: TxToken,
     cursor: usize,
@@ -64,8 +69,8 @@ impl<const T: usize, const B: usize> fmt::Debug for Group2Proxy<T, B> {
             .field("server", &self.server)
             .field("format", &self.format)
             .field("clock", &self.clock)
-            .field("local_active", &self.local_active)
-            .field("uncertain", &self.uncertain)
+            .field("local_active", &self.is_local_active())
+            .field("uncertain", &self.is_downstream_uncertain())
             .field("sending", &self.sending)
             .field("active_tools", &active_tools)
             .finish_non_exhaustive()
@@ -73,7 +78,7 @@ impl<const T: usize, const B: usize> fmt::Debug for Group2Proxy<T, B> {
 }
 
 impl<const T: usize, const B: usize> Group2Proxy<T, B> {
-    const EMPTY: Self = {
+    pub(crate) const EMPTY: Self = {
         assert!(
             B >= fragment::EXPLICIT_UNFRAG_MAX && B <= u16::MAX as usize,
             "Group2Proxy buffer capacity BYTES must be in 7..=65535"
@@ -89,8 +94,8 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             forward: None,
             last_xid: None,
             clock: 0,
-            local_active: false,
-            uncertain: false,
+            flags: 0,
+            tool_tx_cursor: 0,
             sending: None,
             tx_token: TxToken::from_raw(0),
             cursor: 0,
@@ -121,8 +126,23 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn insert(
         slot: &mut Option<Self>,
+        local: MacId,
+        server: MacId,
+        format: MessageBodyFormat,
+        now: u64,
+    ) -> Result<(), ClientError> {
+        *slot = const { Some(Self::EMPTY) };
+        if let Some(proxy) = slot.as_mut() {
+            proxy.configure_at(local, server, format, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure_at(
+        &mut self,
         local: MacId,
         server: MacId,
         format: MessageBodyFormat,
@@ -131,17 +151,32 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         if local == server {
             return Err(ClientError::InvalidAddress);
         }
-        // The immutable template can be copied directly into the scanner slot
-        // even when B or the configured number of tool connections is large.
-        *slot = const { Some(Self::EMPTY) };
-        if let Some(proxy) = slot.as_mut() {
-            proxy.local = local;
-            proxy.server = server;
-            proxy.format = format;
-            proxy.clock = now;
-            proxy.down.on_time(now);
-        }
+        self.local = local;
+        self.server = server;
+        self.format = format;
+        self.clock = now;
+        self.down.on_time(now);
         Ok(())
+    }
+
+    const fn is_local_active(&self) -> bool {
+        self.flags & FLAG_LOCAL_ACTIVE != 0
+    }
+
+    pub(crate) const fn is_retired(&self) -> bool {
+        self.flags & FLAG_RETIRED != 0
+    }
+
+    pub(crate) fn retire_for_recovery(&mut self) {
+        self.flags = FLAG_RETIRED;
+        self.management = None;
+        self.forward = None;
+        self.sending = None;
+        self.tx_token = self.tx_token.next();
+        for tool in &mut self.tools {
+            *tool = None;
+        }
+        self.down.engine_mut().reset();
     }
 
     /// Returns `true` while a forwarded tool transaction occupies the downstream Group 2 port.
@@ -156,7 +191,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     /// proxy so stale replies cannot be delivered to a different configuration tool.
     #[must_use]
     pub const fn is_downstream_uncertain(&self) -> bool {
-        self.uncertain
+        self.flags & FLAG_UNCERTAIN != 0
     }
 
     /// Reserve the downstream Group 2 explicit port for a local controller transaction.
@@ -170,21 +205,21 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         if self.is_downstream_busy() || self.down.is_busy() {
             return Err(ClientError::Busy);
         }
-        if self.uncertain {
+        if self.is_downstream_uncertain() {
             return Err(ClientError::NotConnected);
         }
         if !self.down.has_result() {
             self.down.reset();
             self.last_xid = None;
         }
-        self.local_active = true;
+        self.flags |= FLAG_LOCAL_ACTIVE;
         self.schedule();
         Ok(())
     }
 
     /// Releases the downstream Group 2 explicit port back to proxied configuration tools.
     pub fn end_local_transaction(&mut self) {
-        self.local_active = false;
+        self.flags &= !FLAG_LOCAL_ACTIVE;
         self.schedule();
     }
 
@@ -518,82 +553,122 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     }
 
     fn schedule(&mut self) {
+        if self.is_retired() {
+            self.sending = None;
+            return;
+        }
         if let Some(sender) = self.sending
             && self.pending_frame_for(sender).is_none()
         {
             self.sending = None;
             self.tx_token = self.tx_token.next();
         }
-        if !self.local_active
-            && !self.down.has_result()
-            && self.forward.is_none()
-            && self.down.engine().pending().is_none()
-            && T > 0
+        self.schedule_forward();
+        self.schedule_tx();
+    }
+
+    fn schedule_forward(&mut self) {
+        if self.is_local_active()
+            || self.down.has_result()
+            || self.forward.is_some()
+            || self.down.engine().pending().is_some()
+            || T == 0
         {
-            let down_id = Group2Message::ExplicitRequest.can_id(self.server);
-            let local_mac = self.local.get();
-            for distance in 0..T {
-                let slot = (self.cursor + distance) % T;
-                let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
-                    continue;
-                };
-                if tool.retiring || tool.len == 0 {
-                    continue;
-                }
-                let len = usize::from(core::mem::take(&mut tool.len));
-                if self.uncertain {
-                    tool.error(self.server, general_status::RESOURCE_UNAVAILABLE);
-                    continue;
-                }
-                let xid = tool.xid;
-                let Some(request) = tool.request_slice(len) else {
-                    tool.error(self.server, general_status::NOT_ENOUGH_DATA);
-                    continue;
-                };
-                let Some(&service) = request.first() else {
-                    tool.error(self.server, general_status::NOT_ENOUGH_DATA);
-                    continue;
-                };
-                if service & service::REPLY_BIT != 0 {
-                    continue;
-                }
-                let down = self.down.engine_mut();
-                down.reset();
-                let Some(dst) = down.response_buffer().get_mut(..len) else {
-                    tool.error(self.server, general_status::TOO_MUCH_DATA);
-                    continue;
-                };
-                dst.copy_from_slice(request);
-                // The forwarding rule rewrites MAC IDs and CAN identifiers,
-                // preserving the transaction bit on both links (§3-15.3).
-                let down_route = ExplicitRoute::new(down_id, local_mac | xid);
-                down.finish_response(len, down_route);
-                self.forward = Some(Forward {
-                    deadline: 0,
-                    slot: Some(slot),
-                    service,
-                    has_deadline: false,
-                });
-                self.last_xid = Some(xid);
-                self.cursor = (slot + 1) % T;
-                break;
-            }
+            return;
         }
-        // Keep a handed-out CAN mailbox stable until its completion callback.
-        if self.sending.is_none() {
-            self.sending = if self.management.is_some() {
-                Some(Sender::Management)
-            } else if self.down.pending_frame().is_some() {
-                Some(Sender::Server)
-            } else {
-                self.tools
-                    .iter()
-                    .position(|s| s.as_ref().is_some_and(|t| t.port.pending().is_some()))
-                    .map(Sender::Tool)
+        let down_id = Group2Message::ExplicitRequest.can_id(self.server);
+        let local_mac = self.local.get();
+        let uncertain = self.is_downstream_uncertain();
+        for distance in 0..T {
+            let slot = (self.cursor + distance) % T;
+            let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
+                continue;
             };
-            if self.sending.is_some() {
-                self.tx_token = self.tx_token.next();
+            if tool.retiring || tool.len == 0 {
+                continue;
             }
+            let len = usize::from(core::mem::take(&mut tool.len));
+            if uncertain {
+                tool.error(self.server, general_status::RESOURCE_UNAVAILABLE);
+                continue;
+            }
+            let xid = tool.xid;
+            let Some(request) = tool.request_slice(len) else {
+                tool.error(self.server, general_status::NOT_ENOUGH_DATA);
+                continue;
+            };
+            let Some(&service) = request.first() else {
+                tool.error(self.server, general_status::NOT_ENOUGH_DATA);
+                continue;
+            };
+            if service & service::REPLY_BIT != 0 {
+                continue;
+            }
+            let down = self.down.engine_mut();
+            down.reset();
+            let Some(dst) = down.response_buffer().get_mut(..len) else {
+                tool.error(self.server, general_status::TOO_MUCH_DATA);
+                continue;
+            };
+            dst.copy_from_slice(request);
+            // The forwarding rule rewrites MAC IDs and CAN identifiers,
+            // preserving the transaction bit on both links (§3-15.3).
+            let down_route = ExplicitRoute::new(down_id, local_mac | xid);
+            down.finish_response(len, down_route);
+            self.forward = Some(Forward {
+                deadline: 0,
+                slot: Some(slot),
+                service,
+                has_deadline: false,
+            });
+            self.last_xid = Some(xid);
+            self.cursor = (slot + 1) % T;
+            break;
+        }
+    }
+
+    fn schedule_tx(&mut self) {
+        // Keep a handed-out CAN mailbox stable until its completion callback while
+        // bounding Management/Server priority and rotating fairly across Tools.
+        if self.sending.is_some() {
+            return;
+        }
+        let has_mgmt = self.management.is_some();
+        let has_server = self.down.pending_frame().is_some();
+        let next_tool = if T == 0 {
+            None
+        } else {
+            let start = usize::from(self.tool_tx_cursor) % T;
+            (0..T).map(|offset| (start + offset) % T).find(|&slot| {
+                self.tools
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|t| t.port.pending().is_some())
+            })
+        };
+        self.sending = if has_mgmt
+            && (self.flags & FLAG_YIELD_MGMT == 0 || (!has_server && next_tool.is_none()))
+        {
+            if has_server || next_tool.is_some() {
+                self.flags |= FLAG_YIELD_MGMT;
+            }
+            Some(Sender::Management)
+        } else if has_server && (self.flags & FLAG_YIELD_SERVER == 0 || next_tool.is_none()) {
+            if next_tool.is_some() {
+                self.flags |= FLAG_YIELD_SERVER;
+            } else {
+                self.flags &= !FLAG_YIELD_MGMT;
+            }
+            Some(Sender::Server)
+        } else if let Some(slot) = next_tool {
+            self.tool_tx_cursor = u8::try_from((slot + 1) % T).unwrap_or(0);
+            self.flags &= !(FLAG_YIELD_MGMT | FLAG_YIELD_SERVER);
+            Some(Sender::Tool(slot))
+        } else {
+            None
+        };
+        if self.sending.is_some() {
+            self.tx_token = self.tx_token.next();
         }
     }
 
@@ -658,7 +733,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                 }
                 return Ok(());
             }
-            FragmentRx::Ignored => return Ok(()),
+            FragmentRx::Ignored | _ => return Ok(()),
         };
         let Some(service) = service else {
             return Ok(());
@@ -685,7 +760,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     }
 
     fn server_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
-        if self.local_active || self.down.has_result() {
+        if self.is_local_active() || self.down.has_result() {
             return self.down.on_frame(frame);
         }
         let Some((&header, body)) = frame.data().split_first() else {
@@ -739,6 +814,9 @@ fn reply_matches_service(payload: &[u8], service: u8) -> bool {
 
 impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
     fn on_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        if self.is_retired() {
+            return Ok(());
+        }
         let id = frame.id();
         if let Some(source) = can_id::parse_ucmm_request(id) {
             self.management(source, frame.data())?;
@@ -755,8 +833,11 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
     }
 
     fn on_time(&mut self, now: u64) {
+        if self.is_retired() {
+            return;
+        }
         self.clock = self.clock.max(now);
-        if self.local_active {
+        if self.is_local_active() {
             self.down.on_time(self.clock);
         } else {
             let ack_due = self
@@ -773,7 +854,7 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                 if let Some(t) = f.slot.and_then(|s| self.tools.get_mut(s)?.as_mut()) {
                     t.error(self.server, general_status::CONNECTION_FAILURE);
                 }
-                self.uncertain = true;
+                self.flags |= FLAG_UNCERTAIN;
             }
         }
         for slot in 0..T {
@@ -797,7 +878,7 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
             if let Some(t) = f.slot.and_then(|s| self.tools.get_mut(s)?.as_mut()) {
                 t.error(self.server, general_status::CONNECTION_FAILURE);
             }
-            self.uncertain = true;
+            self.flags |= FLAG_UNCERTAIN;
             // An already submitted downstream frame must keep its generation
             // until the driver's completion; all subsequent requests fail.
             if self.sending != Some(Sender::Server) {
@@ -808,7 +889,10 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        let mut earliest = if self.local_active {
+        if self.is_retired() {
+            return None;
+        }
+        let mut earliest = if self.is_local_active() {
             self.down.next_deadline()
         } else {
             self.down.engine().next_deadline()
@@ -831,6 +915,9 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
     }
 
     fn pending_tx(&self) -> Option<PendingTx<'_>> {
+        if self.is_retired() {
+            return None;
+        }
         let sender = self.sending?;
         let frame = self.pending_frame_for(sender)?;
         Some(PendingTx {
@@ -840,6 +927,9 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
     }
 
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
+        if self.is_retired() {
+            return TxCompletion::Stale;
+        }
         let Some(sender) = self.sending else {
             return TxCompletion::Stale;
         };
@@ -847,7 +937,7 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
             return TxCompletion::Stale;
         }
         if outcome != TxOutcome::Sent {
-            if sender == Sender::Server && self.local_active {
+            if sender == Sender::Server && self.is_local_active() {
                 self.down.tx_result(outcome);
             }
             return TxCompletion::Applied;
@@ -858,13 +948,13 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                 self.management = None;
             }
             Sender::Server => {
-                if self.local_active {
+                if self.is_local_active() {
                     self.down.tx_result(TxOutcome::Sent);
                 } else {
                     self.down
                         .engine_mut()
                         .tx_result(TxOutcome::Sent, self.clock);
-                    if self.uncertain {
+                    if self.is_downstream_uncertain() {
                         self.down.engine_mut().reset();
                     }
                     if self.down.engine().pending().is_none()
@@ -1128,6 +1218,75 @@ mod tests {
         assert!(
             proxy.pending_tx().is_none(),
             "stale fragment receipt must be cleared after unfragmented reply"
+        );
+    }
+
+    #[test]
+    fn proxy_fairness_prevents_management_server_and_tool_starvation() {
+        let local = MacId::new(1).unwrap();
+        let server = MacId::new(2).unwrap();
+        let mut proxy =
+            Group2Proxy::<2, 32>::new(local, server, MessageBodyFormat::EightEight).unwrap();
+
+        // Open two tools: Tool 0 (MAC 10) and Tool 1 (MAC 11).
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78a, &[2, 0x4b, 0, 0x30]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data()[1], 0xcb);
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78b, &[2, 0x4b, 0, 0x31]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data()[1], 0xcb);
+
+        // Queue fragmented requests on both tools simultaneously: both queue ACKs while Server forwards Tool 0.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60a, &[0x82, 0x00, 0x10, 4, 7, 3, 1, 2]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data(), &[10 | 0x80, 0xc0, 0]);
+        proxy
+            .on_frame(&CanFrame::from_raw(0x64b, &[0x82, 0x00, 0x10, 4, 8, 3, 1, 2]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data(), &[11 | 0x80, 0xc0, 0]);
+
+        // Tool 0 completes its request (queues Tool 0 ACK + Server forward), and Tool 1 completes too.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60a, &[0x82, 0x81, 3, 4, 5, 6]).unwrap())
+            .unwrap();
+        proxy
+            .on_frame(&CanFrame::from_raw(0x64b, &[0x82, 0x81, 3, 4, 5, 6]).unwrap())
+            .unwrap();
+
+        // Seed Management (node 12) and keep refilling it whenever Management drains.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78c, &[2, 0x4b, 0, 0x30]).unwrap())
+            .unwrap();
+        let mut saw_server = false;
+        let mut saw_tool0 = false;
+        let mut saw_tool1 = false;
+        for _ in 0..8 {
+            if proxy.pending_tx().is_none() {
+                break;
+            }
+            let f = send(&mut proxy);
+            if f.id().raw() == 0x742 {
+                // Immediately re-queue another management reply to simulate sustained management load.
+                proxy
+                    .on_frame(&CanFrame::from_raw(0x78c, &[2, 0x4b, 0, 0x30]).unwrap())
+                    .unwrap();
+            } else if f.id().raw() == 0x414 {
+                saw_server = true;
+            } else if f.id().raw() == 0x702 && (f.data()[0] & 0x3f) == 10 {
+                saw_tool0 = true;
+            } else if f.id().raw() == 0x702 && (f.data()[0] & 0x3f) == 11 {
+                saw_tool1 = true;
+            }
+            if saw_server && saw_tool0 && saw_tool1 {
+                break;
+            }
+        }
+        assert!(
+            saw_server && saw_tool0 && saw_tool1,
+            "neither Management nor Server nor Tool0 may starve Tool1: server={saw_server}, t0={saw_tool0}, t1={saw_tool1}"
         );
     }
 }

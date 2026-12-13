@@ -2,7 +2,7 @@
 //! including built-in explicit and Poll I/O fragmentation (Vol. 3 §2-9.2, §2-9.3).
 
 use crate::admission::Group2Prequalified;
-use crate::session::{Group2MgmtReply, Group2Session, matches_tagged_token, tag_token};
+use crate::session::{Group2MgmtReply, Group2Session, matches_tagged_token, tag_token, token_tag};
 use crate::transaction::{RetryPolicy, Transaction};
 use crate::{ClientError, ExplicitExchange, Group2State, MessageBodyFormat};
 use core::fmt;
@@ -50,6 +50,7 @@ pub struct PollSizes {
 }
 
 /// Completed operation outcome returned by [`Group2Client::take_result`].
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Group2Outcome {
@@ -84,6 +85,13 @@ enum PendingExplicit {
     QueryPollOutSize,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TxSource {
+    Explicit,
+    Session,
+    Poll,
+}
+
 const fn assert_caps<const EXP_CAP: usize, const IO_CAP: usize>() {
     const {
         assert!(
@@ -107,6 +115,7 @@ pub struct Group2Client<const EXP_CAP: usize = 64, const IO_CAP: usize = 255> {
     session: Group2Session,
     explicit: ExplicitExchange<EXP_CAP>,
     pending_explicit: Option<PendingExplicit>,
+    head_tx: Option<TxSource>,
     poll_input_size: Option<u16>,
     poll_output_size: Option<u16>,
     poll_tx_token: TxToken,
@@ -134,12 +143,14 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug for Group2Client<EXP_
 }
 
 impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
+    #[inline]
     fn from_session(session: Group2Session) -> Self {
         assert_caps::<EXP_CAP, IO_CAP>();
-        Self {
+        let mut client = Self {
             session,
             explicit: ExplicitExchange::new(),
             pending_explicit: None,
+            head_tx: None,
             poll_input_size: None,
             poll_output_size: None,
             poll_tx_token: TxToken::from_raw(0),
@@ -150,7 +161,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
             poll_rx_buf: [0; IO_CAP],
             poll_rx: IoReassembly::new(),
             poll_result: None,
-        }
+        };
+        client.sync_head_tx();
+        client
     }
 
     /// Adopt an already established and owned explicit + Poll connection set.
@@ -161,6 +174,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// # Errors
     ///
     /// Returns [`ClientError::InvalidAddress`] when `local == remote`.
+    #[inline]
     pub fn attach(
         local: MacId,
         remote: MacId,
@@ -171,9 +185,39 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     }
 
     /// Starts an explicit + Poll allocation using a [`Group2Prequalified`] admission proof.
+    #[inline]
     #[must_use]
     pub fn allocate(proof: Group2Prequalified) -> Self {
         Self::from_session(Group2Session::allocate_default(proof))
+    }
+
+    /// Allocates in caller-owned [`core::mem::MaybeUninit`] storage using a [`Group2Prequalified`] proof.
+    #[inline(never)]
+    #[must_use]
+    pub fn allocate_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        proof: Group2Prequalified,
+    ) -> &mut Self {
+        assert_caps::<EXP_CAP, IO_CAP>();
+        let client = slot.write(Self {
+            session: Group2Session::PLACEHOLDER,
+            explicit: ExplicitExchange::new(),
+            pending_explicit: None,
+            head_tx: None,
+            poll_input_size: None,
+            poll_output_size: None,
+            poll_tx_token: TxToken::from_raw(0),
+            poll_tx: None,
+            poll_tx_buf: [0; IO_CAP],
+            poll_tx_len: 0,
+            poll_tx_frag: None,
+            poll_rx_buf: [0; IO_CAP],
+            poll_rx: IoReassembly::new(),
+            poll_result: None,
+        });
+        client.session = Group2Session::allocate_default(proof);
+        client.sync_head_tx();
+        client
     }
 
     /// Request a custom predefined connection set using a [`Group2Prequalified`] proof.
@@ -181,11 +225,13 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// # Errors
     ///
     /// Returns [`ClientError::InvalidRequest`] if `allocation` lacks [`AllocationChoice::EXPLICIT`].
+    #[inline]
     pub fn allocate_set(
         proof: Group2Prequalified,
         allocation: AllocationChoice,
     ) -> Result<Self, ClientError> {
-        let session = Group2Session::allocate_set(proof.local(), proof.remote(), allocation)?;
+        let (local, remote) = proof.into_parts();
+        let session = Group2Session::allocate_set(local, remote, allocation)?;
         Ok(Self::from_session(session))
     }
 
@@ -196,13 +242,13 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// # Errors
     ///
     /// Returns [`ClientError::InvalidAddress`] when `local == remote`.
+    #[inline]
     pub fn allocate_prequalified(local: MacId, remote: MacId) -> Result<Self, ClientError> {
         let proof = Group2Prequalified::assume(local, remote)?;
         Ok(Self::allocate(proof))
     }
 
     /// Returns the current lifecycle state of this Group 2 session.
-    #[must_use]
     pub const fn state(&self) -> Group2State {
         self.session.state()
     }
@@ -335,6 +381,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         self.explicit.start(route, request)?;
         self.pending_explicit = Some(kind);
         self.explicit.on_time(self.session.now_ms());
+        self.sync_head_tx();
         Ok(())
     }
 
@@ -391,6 +438,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
             let frame = CanFrame::new(cmd_id, output).map_err(|_err| ClientError::TooLarge)?;
             self.poll_tx_token = self.poll_tx_token.next();
             self.poll_tx = Some(Transaction::new((), frame, self.poll_tx_token));
+            self.sync_head_tx();
             return Ok(());
         }
         self.poll_tx_len = u16::try_from(output.len()).map_err(|_err| ClientError::TooLarge)?;
@@ -407,6 +455,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         self.poll_tx_frag = Some(frag);
         self.poll_tx_token = self.poll_tx_token.next();
         self.poll_tx = Some(Transaction::new((), first, self.poll_tx_token));
+        self.sync_head_tx();
         Ok(())
     }
 
@@ -418,7 +467,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
     /// or [`ClientError::NotConnected`] if the session is already closed.
     pub fn release(&mut self) -> Result<(), ClientError> {
         self.idle()?;
-        self.session.release()
+        let res = self.session.release();
+        self.sync_head_tx();
+        res
     }
 
     /// Notify loss of link admission after the driver withdraws its TX mailbox.
@@ -429,6 +480,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
             self.explicit.reset();
         }
         self.pending_explicit = None;
+        self.head_tx = None;
         self.poll_tx_frag = None;
         self.poll_rx.reset();
         self.poll_tx_token = self.poll_tx_token.next();
@@ -479,6 +531,40 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
         self.poll_rx.reset();
         self.poll_result = Some(u16::try_from(len).map_err(|_err| ClientError::TooLarge));
     }
+
+    fn has_pending_for(&self, src: TxSource) -> bool {
+        match src {
+            TxSource::Explicit => self.explicit.pending_tx().is_some(),
+            TxSource::Session => self.session.pending_tx().is_some(),
+            TxSource::Poll => self
+                .poll_tx
+                .as_ref()
+                .and_then(Transaction::pending_tx)
+                .is_some(),
+        }
+    }
+
+    fn sync_head_tx(&mut self) {
+        if let Some(src) = self.head_tx
+            && self.has_pending_for(src)
+        {
+            return;
+        }
+        self.head_tx = if self.explicit.pending_tx().is_some() {
+            Some(TxSource::Explicit)
+        } else if self.session.pending_tx().is_some() {
+            Some(TxSource::Session)
+        } else if self
+            .poll_tx
+            .as_ref()
+            .and_then(Transaction::pending_tx)
+            .is_some()
+        {
+            Some(TxSource::Poll)
+        } else {
+            None
+        };
+    }
 }
 
 fn classify_explicit(request: Request<'_>) -> Result<PendingExplicit, ClientError> {
@@ -527,21 +613,31 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
                     }
                 } else {
                     self.poll_tx = None;
+                    self.poll_rx.reset();
                     self.poll_result = Some(Err(ClientError::TooLarge));
                 }
             } else {
                 let data = frame.data();
-                if let Some(dst) = self.poll_rx_buf.get_mut(..data.len()) {
+                if self
+                    .poll_input_size
+                    .is_some_and(|s| data.len() > usize::from(s))
+                {
+                    self.poll_tx = None;
+                    self.poll_rx.reset();
+                    self.poll_result = Some(Err(ClientError::TooLarge));
+                } else if let Some(dst) = self.poll_rx_buf.get_mut(..data.len()) {
                     dst.copy_from_slice(data);
                     self.finish_poll(data.len());
                 } else {
                     self.poll_tx = None;
+                    self.poll_rx.reset();
                     self.poll_result = Some(Err(ClientError::TooLarge));
                 }
             }
         }
         self.explicit.on_frame(frame)?;
         self.sync_explicit_completion();
+        self.sync_head_tx();
         Ok(())
     }
 
@@ -560,6 +656,7 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
         }
         self.explicit.on_time(now);
         self.sync_explicit_completion();
+        self.sync_head_tx();
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -572,67 +669,101 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
     }
 
     fn pending_tx(&self) -> Option<PendingTx<'_>> {
-        if let Some(tx) = self.explicit.pending_tx() {
-            return Some(PendingTx {
+        match self.head_tx? {
+            TxSource::Explicit => self.explicit.pending_tx().map(|tx| PendingTx {
                 token: tag_token(TAG_EXPLICIT, tx.token),
                 frame: tx.frame,
-            });
-        }
-        if let Some(tx) = self.session.pending_tx() {
-            return Some(PendingTx {
+            }),
+            TxSource::Session => self.session.pending_tx().map(|tx| PendingTx {
                 token: tag_token(TAG_SESSION, tx.token),
                 frame: tx.frame,
-            });
+            }),
+            TxSource::Poll => self.poll_tx.as_ref()?.pending_tx().map(|tx| PendingTx {
+                token: tag_token(TAG_POLL, tx.token),
+                frame: tx.frame,
+            }),
         }
-        self.poll_tx.as_ref()?.pending_tx().map(|tx| PendingTx {
-            token: tag_token(TAG_POLL, tx.token),
-            frame: tx.frame,
-        })
     }
 
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
-        if let Some(pending) = self.explicit.pending_tx() {
-            if !matches_tagged_token(token, TAG_EXPLICIT, pending.token) {
-                return TxCompletion::Stale;
+        let completion = match token_tag(token) {
+            TAG_EXPLICIT => {
+                let Some(pending) = self.explicit.pending_tx() else {
+                    return TxCompletion::Stale;
+                };
+                if !matches_tagged_token(token, TAG_EXPLICIT, pending.token) {
+                    return TxCompletion::Stale;
+                }
+                let completion = self.explicit.complete_tx(pending.token, outcome);
+                self.sync_explicit_completion();
+                if outcome == TxOutcome::Sent && self.head_tx == Some(TxSource::Explicit) {
+                    self.head_tx = None;
+                }
+                completion
             }
-            let completion = self.explicit.complete_tx(pending.token, outcome);
-            self.sync_explicit_completion();
-            return completion;
-        }
-        if let Some(pending) = self.session.pending_tx() {
-            if !matches_tagged_token(token, TAG_SESSION, pending.token) {
-                return TxCompletion::Stale;
+            TAG_SESSION => {
+                let Some(pending) = self.session.pending_tx() else {
+                    return TxCompletion::Stale;
+                };
+                if !matches_tagged_token(token, TAG_SESSION, pending.token) {
+                    return TxCompletion::Stale;
+                }
+                let completion = self.session.complete_tx(pending.token, outcome);
+                if outcome == TxOutcome::Sent && self.head_tx == Some(TxSource::Session) {
+                    self.head_tx = None;
+                }
+                completion
             }
-            return self.session.complete_tx(pending.token, outcome);
-        }
-        let Some(tx) = &mut self.poll_tx else {
-            return TxCompletion::Stale;
+            TAG_POLL => {
+                let Some(tx) = &mut self.poll_tx else {
+                    return TxCompletion::Stale;
+                };
+                let Some(pending) = tx.pending_tx() else {
+                    return TxCompletion::Stale;
+                };
+                if !matches_tagged_token(token, TAG_POLL, pending.token) {
+                    return TxCompletion::Stale;
+                }
+                if outcome != TxOutcome::Sent {
+                    return TxCompletion::Applied;
+                }
+                let completion = if let Some(frag) = &mut self.poll_tx_frag {
+                    let cmd_id = Group2Message::IoCommand.can_id(self.session.remote());
+                    if let Some(snapshot) = self.poll_tx_buf.get(..usize::from(self.poll_tx_len))
+                        && let Ok(Some(next)) = frag.next_frame(cmd_id, snapshot)
+                    {
+                        tx.replace_frame(next, &mut self.poll_tx_token);
+                        if self.head_tx == Some(TxSource::Poll) {
+                            self.head_tx = None;
+                        }
+                        self.sync_head_tx();
+                        return TxCompletion::Applied;
+                    }
+                    self.poll_tx_frag = None;
+                    let (completion, _) = tx.complete_tx(
+                        pending.token,
+                        self.session.now_ms(),
+                        TxOutcome::Sent,
+                        &mut self.poll_tx_token,
+                    );
+                    completion
+                } else {
+                    let (completion, _) = tx.complete_tx(
+                        pending.token,
+                        self.session.now_ms(),
+                        TxOutcome::Sent,
+                        &mut self.poll_tx_token,
+                    );
+                    completion
+                };
+                if self.head_tx == Some(TxSource::Poll) {
+                    self.head_tx = None;
+                }
+                completion
+            }
+            _ => return TxCompletion::Stale,
         };
-        let Some(pending) = tx.pending_tx() else {
-            return TxCompletion::Stale;
-        };
-        if !matches_tagged_token(token, TAG_POLL, pending.token) {
-            return TxCompletion::Stale;
-        }
-        if outcome != TxOutcome::Sent {
-            return TxCompletion::Applied;
-        }
-        if let Some(frag) = &mut self.poll_tx_frag {
-            let cmd_id = Group2Message::IoCommand.can_id(self.session.remote());
-            if let Some(snapshot) = self.poll_tx_buf.get(..usize::from(self.poll_tx_len))
-                && let Ok(Some(next)) = frag.next_frame(cmd_id, snapshot)
-            {
-                tx.replace_frame(next, &mut self.poll_tx_token);
-                return TxCompletion::Applied;
-            }
-            self.poll_tx_frag = None;
-        }
-        let (completion, _) = tx.complete_tx(
-            pending.token,
-            self.session.now_ms(),
-            TxOutcome::Sent,
-            &mut self.poll_tx_token,
-        );
+        self.sync_head_tx();
         completion
     }
 }
@@ -867,5 +998,129 @@ mod tests {
             }))
         );
         assert_eq!(client.state(), Group2State::ConfiguringPoll);
+    }
+
+    #[test]
+    fn tx_mailbox_pins_poll_and_session_across_concurrent_duplicate_explicit_ack() {
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(2).unwrap();
+        let mut client = Group2Client::<32, 16>::allocate_prequalified(local, remote).unwrap();
+        let _ = send(&mut client);
+        client
+            .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+            .unwrap();
+        let mut out = [0u8; 32];
+        client.take_result(&mut out).unwrap();
+
+        // Execute a fragmented explicit response so ExplicitExchange retains duplicate-final receipt.
+        client.configure_poll(100).unwrap();
+        let epr = send(&mut client);
+        let hdr = epr.data()[0];
+        client
+            .on_frame(&CanFrame::from_raw(0x413, &[hdr | 0x80, 0x00, 0x90, 1, 2, 3, 4, 5]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut client).data(), &[hdr | 0x80, 0xc0, 0]);
+        let dup_last = CanFrame::from_raw(0x413, &[hdr | 0x80, 0x81, 6, 7]).unwrap();
+        client.on_frame(&dup_last).unwrap();
+        assert_eq!(send(&mut client).data(), &[hdr | 0x80, 0xc1, 0]);
+        client.take_result(&mut out).unwrap();
+        assert_eq!(client.state(), Group2State::Ready);
+
+        // Start Poll TX and capture its token before driver completes it.
+        client.poll(&[0xaa, 0xbb]).unwrap();
+        let poll_pending = client.pending_tx().unwrap();
+        let poll_tok = poll_pending.token;
+        assert_eq!(poll_pending.frame.id().raw(), 0x415);
+
+        // Duplicate final explicit fragment arrives while Poll is in the driver mailbox.
+        client.on_frame(&dup_last).unwrap();
+        // Head stays pinned to Poll until complete_tx retires it.
+        assert_eq!(client.pending_tx().unwrap().token, poll_tok);
+        assert_eq!(
+            client.complete_tx(poll_tok, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        // Queued explicit ACK is now handed out cleanly.
+        let ack_pending = client.pending_tx().unwrap();
+        assert_eq!(ack_pending.frame.data(), &[hdr | 0x80, 0xc1, 0]);
+        let ack_tok = ack_pending.token;
+        assert_eq!(
+            client.complete_tx(ack_tok, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+
+        // Complete Poll RX, then repeat race with Session Release.
+        client
+            .on_frame(&CanFrame::from_raw(0x3c2, &[0x11, 0x22]).unwrap())
+            .unwrap();
+        client.take_result(&mut out).unwrap();
+
+        client.release().unwrap();
+        let rel_pending = client.pending_tx().unwrap();
+        let rel_tok = rel_pending.token;
+        assert_eq!(rel_pending.frame.id().raw(), 0x416);
+        client.on_frame(&dup_last).unwrap();
+        assert_eq!(client.pending_tx().unwrap().token, rel_tok);
+        assert_eq!(
+            client.complete_tx(rel_tok, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        let second_ack = client.pending_tx().unwrap();
+        assert_eq!(second_ack.frame.data(), &[hdr | 0x80, 0xc1, 0]);
+        let second_ack_token = second_ack.token;
+        assert_eq!(
+            client.complete_tx(second_ack_token, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+    }
+
+    #[test]
+    fn oversized_unfragmented_poll_input_returns_too_large() {
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(2).unwrap();
+        let mut client =
+            Group2Client::<32, 16>::attach(local, remote, MessageBodyFormat::EightEight).unwrap();
+        client
+            .set_poll_sizes(PollSizes {
+                input: 4,
+                output: 4,
+            })
+            .unwrap();
+        client.poll(&[1, 2, 3, 4]).unwrap();
+        send(&mut client);
+        client
+            .on_frame(&CanFrame::from_raw(0x3c2, &[1, 2, 3, 4, 5]).unwrap())
+            .unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(client.take_result(&mut out), Err(ClientError::TooLarge));
+    }
+
+    #[test]
+    fn release_with_ack_suppress_strips_reserved_bit() {
+        let proof =
+            Group2Prequalified::assume(MacId::new(1).unwrap(), MacId::new(2).unwrap()).unwrap();
+        let mut client = Group2Client::<32, 16>::allocate_set(
+            proof,
+            AllocationChoice::EXPLICIT
+                .union(AllocationChoice::COS)
+                .union(AllocationChoice::ACK_SUPPRESS),
+        )
+        .unwrap();
+        let _ = send(&mut client);
+        client
+            .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+            .unwrap();
+        let mut out = [0u8; 16];
+        client.take_result(&mut out).unwrap();
+
+        client.release().unwrap();
+        let rel = send(&mut client);
+        assert_eq!(rel.id().raw(), 0x416);
+        assert_eq!(rel.data()[1], 0x4c);
+        assert_eq!(
+            rel.data()[4],
+            (AllocationChoice::EXPLICIT.union(AllocationChoice::COS)).bits()
+        );
+        assert_eq!(rel.data()[4] & AllocationChoice::ACK_SUPPRESS.bits(), 0);
     }
 }

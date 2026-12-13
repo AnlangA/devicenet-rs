@@ -1,14 +1,9 @@
 //! Device reset, bus-off recovery, MAC ID transition, and I/O binding lifecycle hooks.
 
 use crate::config::DeviceMode;
-#[cfg(all(
-    any(feature = "group2-only", feature = "ucmm"),
-    any(feature = "cos", feature = "cyclic")
-))]
-use crate::device::TxSource;
 use crate::device::{Device, DeviceCore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use crate::device::{ExplicitOrigin, PendingReplyAction};
+use crate::device::{ExplicitOrigin, TxSource};
 use crate::persistence::{DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::{Bindings, PredefinedSet};
@@ -47,13 +42,6 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 self.dictionary.io_connection_closed(pair);
             }
         }
-        for ((_, old), (_, new)) in before.entries().into_iter().zip(after.entries()) {
-            if old != new
-                && let Some(pair) = new
-            {
-                self.dictionary.io_connection_opened(pair);
-            }
-        }
     }
 
     #[cfg(all(
@@ -83,7 +71,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
     pub(crate) fn clear_core_connections(&mut self) {
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         let before = self.io_bindings();
-        self.pending_reply_action = None;
+        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+        {
+            self.pending_reply_actions.clear_all();
+            self.ports_need_reset = true;
+        }
         self.tx_token = self.tx_token.next();
         self.head_tx = None;
         self.transport.reset(self.now);
@@ -93,6 +85,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
     }
 
     pub(crate) fn reset_with_core(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.reset_with_core_and_mac(kind, None)
+    }
+
+    pub(crate) fn reset_with_core_and_mac(
+        &mut self,
+        kind: ResetKind,
+        pending_mac: Option<MacId>,
+    ) -> Result<(), CipError> {
         if kind == ResetKind::RestoreDefaults {
             if let Some(store) = &mut self.store {
                 store.clear_all()?;
@@ -100,30 +100,42 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             self.restart_on_bus_off = false;
             self.transport.restore_defaults();
         }
-        self.apply_core_reset_state(kind)
+        self.apply_core_reset_state_with_mac(kind, pending_mac)
     }
 
     pub(crate) fn apply_core_reset_state(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.apply_core_reset_state_with_mac(kind, None)
+    }
+
+    pub(crate) fn apply_core_reset_state_with_mac(
+        &mut self,
+        kind: ResetKind,
+        pending_mac: Option<MacId>,
+    ) -> Result<(), CipError> {
         self.clear_core_connections();
         self.bus_off_counter = 0;
         self.switches.latch_on_reset();
 
-        let (mac_changed, mac_sync_err) = self.reset_mac_address(kind);
+        let (mac_changed, mac_sync_err) = self.reset_mac_address(kind, pending_mac);
         let baud_sync_err = self.reset_baud_rate(kind);
 
-        self.dictionary.reset_application(kind);
+        let app_res = self.dictionary.try_reset_application(kind);
         if self.mode() != DeviceMode::Local {
             if mac_changed {
                 self.network.set_mac(self.mac);
-            } else {
-                self.network.reset();
             }
+            self.network.reset_at(self.now);
         }
+        app_res?;
         mac_sync_err?;
         baud_sync_err
     }
 
-    fn reset_mac_address(&mut self, kind: ResetKind) -> (bool, Result<(), CipError>) {
+    fn reset_mac_address(
+        &mut self,
+        kind: ResetKind,
+        pending_mac: Option<MacId>,
+    ) -> (bool, Result<(), CipError>) {
         match self.switches.mac.mode {
             ActiveMacMode::Hardware {
                 mac: hw_mac,
@@ -142,6 +154,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 if kind == ResetKind::RestoreDefaults {
                     let changed = self.default_mac != self.mac;
                     self.mac = self.default_mac;
+                    (changed, Ok(()))
+                } else if let Some(new_mac) = pending_mac {
+                    let changed = new_mac != self.mac;
+                    self.mac = new_mac;
                     (changed, Ok(()))
                 } else if let Some(store) = &mut self.store
                     && let Some(raw_mac) = load_nv_byte(store, DEVICENET_MAC)
@@ -191,6 +207,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.switches.refresh_mac_mismatch(new_mac);
         if self.mode() != DeviceMode::Local {
             self.network.set_mac(new_mac);
+            self.network.reset_at(self.now);
         }
     }
 }
@@ -210,7 +227,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.clear_connections();
         if self.mode() != DeviceMode::Local {
             if retry {
-                self.core.network.reset();
+                self.core.network.reset_at(self.core.now);
             } else {
                 self.core.network.bus_off();
             }
@@ -228,7 +245,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             // Infallible PowerCycle reset ignores best-effort HW-switch NV sync errors.
         }
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        self.ports.reset();
+        {
+            let _ = self.core.take_ports_need_reset();
+            self.ports.reset();
+        }
         self.refresh_tx_head();
     }
 
@@ -242,21 +262,39 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ///
     /// Propagates any [`CipError`] returned by [`NonvolatileStore::clear_all`] during a
     /// [`ResetKind::RestoreDefaults`] reset without mutating device state, or any error
-    /// returned when syncing hardware switches to nonvolatile storage.
+    /// returned when syncing hardware switches to nonvolatile storage or resetting the
+    /// application dictionary.
     pub fn reset_with(&mut self, kind: ResetKind) -> Result<(), CipError> {
         let res = self.core.reset_with_core(kind);
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        if res.is_ok() || kind == ResetKind::PowerCycle {
+        if self.core.take_ports_need_reset() || res.is_ok() || kind == ResetKind::PowerCycle {
             self.ports.reset();
         }
         self.refresh_tx_head();
         res
     }
 
+    /// Resets the device according to `kind` at monotonic time `now_ms` milliseconds.
+    ///
+    /// Updates the internal clock to `now_ms` (monotonically) before restarting Duplicate
+    /// MAC ID admission so the full 1 000 ms wait applies even if [`Self::complete_tx`]
+    /// is called before the next [`Self::on_time`] tick.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the same [`CipError`] conditions as [`Self::reset_with`].
+    pub fn reset_with_at(&mut self, kind: ResetKind, now_ms: u64) -> Result<(), CipError> {
+        self.core.now = self.core.now.max(now_ms);
+        self.reset_with(kind)
+    }
+
     pub(crate) fn clear_connections(&mut self) {
         self.core.clear_core_connections();
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        self.ports.reset();
+        {
+            let _ = self.core.take_ports_need_reset();
+            self.ports.reset();
+        }
     }
 
     #[cfg(all(
@@ -276,62 +314,105 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     )]
     pub(crate) fn reconcile_closed_ports(&mut self) {
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        match (&self.core.transport, &mut self.ports) {
-            #[cfg(feature = "group2-only")]
-            (CoreTransport::Group2(predefined), ExplicitPorts::Group2(port))
-                if !predefined.explicit_available() =>
-            {
-                port.on_connection_closed();
-                clear_pending_action_for(
-                    &mut self.core.pending_reply_action,
-                    ExplicitOrigin::Predefined,
-                );
-            }
-            #[cfg(feature = "ucmm")]
-            (
-                CoreTransport::Ucmm(u),
-                ExplicitPorts::Ucmm {
-                    predefined: predef_port,
-                    ucmm: ucmm_port,
-                },
-            ) => {
-                if !u.predefined.explicit_available() {
-                    predef_port.on_connection_closed();
-                    clear_pending_action_for(
-                        &mut self.core.pending_reply_action,
-                        ExplicitOrigin::Predefined,
-                    );
+        {
+            if self.core.take_ports_need_reset() || self.state() != NetworkState::Online {
+                self.ports.reset();
+                self.core.pending_reply_actions.clear_all();
+                let ucmm_head = {
+                    #[cfg(feature = "ucmm")]
+                    {
+                        self.core.head_tx == Some(TxSource::Ucmm)
+                    }
+                    #[cfg(not(feature = "ucmm"))]
+                    {
+                        false
+                    }
+                };
+                if self.core.reply.take().is_some()
+                    || matches!(
+                        self.core.head_tx,
+                        Some(TxSource::Reply | TxSource::Predefined)
+                    )
+                    || ucmm_head
+                {
+                    self.core.head_tx = None;
+                    self.core.tx_token = self.core.tx_token.next();
                 }
-                if !u.ucmm.is_open() {
-                    ucmm_port.on_connection_closed();
-                    clear_pending_action_for(
-                        &mut self.core.pending_reply_action,
-                        ExplicitOrigin::Ucmm,
-                    );
-                }
+                return;
             }
-            _ => {}
+            match (&self.core.transport, &mut self.ports) {
+                #[cfg(feature = "group2-only")]
+                (CoreTransport::Group2(predefined), ExplicitPorts::Group2(port))
+                    if !predefined.explicit_available() =>
+                {
+                    port.on_connection_closed();
+                    self.core
+                        .pending_reply_actions
+                        .clear_for(ExplicitOrigin::Predefined);
+                }
+                #[cfg(feature = "ucmm")]
+                (
+                    CoreTransport::Ucmm(u),
+                    ExplicitPorts::Ucmm {
+                        predefined: predef_port,
+                        ucmm: ucmm_port,
+                    },
+                ) => {
+                    if !u.predefined.explicit_available() {
+                        predef_port.on_connection_closed();
+                        self.core
+                            .pending_reply_actions
+                            .clear_for(ExplicitOrigin::Predefined);
+                    }
+                    if !u.ucmm.is_open() {
+                        ucmm_port.on_connection_closed();
+                        self.core
+                            .pending_reply_actions
+                            .clear_for(ExplicitOrigin::Ucmm);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
-    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    #[cfg(all(test, feature = "group2-only"))]
     pub(crate) fn execute_wire_reset(&mut self, kind: ResetKind) {
-        if self.reset_with(kind).is_err() {
+        self.execute_wire_reset_with_mac(kind, None);
+    }
+
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    pub(crate) fn execute_wire_reset_with_mac(
+        &mut self,
+        kind: ResetKind,
+        pending_mac: Option<MacId>,
+    ) {
+        if self
+            .core
+            .reset_with_core_and_mac(kind, pending_mac)
+            .is_err()
+        {
             if kind == ResetKind::RestoreDefaults {
                 self.core.restart_on_bus_off = false;
                 self.core.transport.restore_defaults();
             }
-            if self.core.apply_core_reset_state(kind).is_err() {
+            if self
+                .core
+                .apply_core_reset_state_with_mac(kind, pending_mac)
+                .is_err()
+            {
                 // Wire reset must always complete even when NV storage fails.
             }
-            self.ports.reset();
-            self.refresh_tx_head();
         }
+        let _ = self.core.take_ports_need_reset();
+        self.ports.reset();
+        self.refresh_tx_head();
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
     pub(crate) fn apply_mac_change(&mut self, new_mac: MacId) {
         self.core.apply_mac_change_core(new_mac);
+        let _ = self.core.take_ports_need_reset();
         self.ports.reset();
         self.refresh_tx_head();
     }
@@ -344,7 +425,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ) -> bool {
         const RESET_REPLY: u8 = service::RESET | service::REPLY_BIT;
         const SET_REPLY: u8 = service::SET_ATTRIBUTE_SINGLE | service::REPLY_BIT;
-        let Some(action) = self.core.pending_reply_action else {
+        let Some(action) = self.core.pending_reply_actions.get(origin) else {
             return false;
         };
         let data = frame.data();
@@ -352,29 +433,21 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let msp_final = is_msp_final_reply(data);
         #[cfg(not(feature = "multiple-service-packet"))]
         let msp_final = false;
-        match action {
-            PendingReplyAction::Reset {
-                origin: action_origin,
-                kind,
-            } if action_origin == origin
-                && (matches!(data, [header, RESET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
-                    || msp_final) =>
+        if let Some(kind) = action.reset {
+            if matches!(data, [header, RESET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
+                || msp_final
             {
-                self.execute_wire_reset(kind);
-                true
+                self.execute_wire_reset_with_mac(kind, action.pending_mac);
+                return true;
             }
-            PendingReplyAction::ChangeMac {
-                origin: action_origin,
-                new_mac,
-            } if action_origin == origin
-                && (matches!(data, [header, SET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
-                    || msp_final) =>
-            {
-                self.apply_mac_change(new_mac);
-                true
-            }
-            _ => false,
+        } else if let Some(new_mac) = action.pending_mac
+            && (matches!(data, [header, SET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
+                || msp_final)
+        {
+            self.apply_mac_change(new_mac);
+            return true;
         }
+        false
     }
 }
 
@@ -397,17 +470,5 @@ fn is_msp_final_reply(data: &[u8]) -> bool {
         }
         [header, ERROR_REPLY, EMBEDDED_ERR, _] if header & fragment::EXPLICIT_FRAG_BIT == 0 => true,
         _ => false,
-    }
-}
-
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
-pub(crate) fn clear_pending_action_for(
-    slot: &mut Option<PendingReplyAction>,
-    origin: ExplicitOrigin,
-) {
-    if let Some(action) = *slot
-        && action.origin() == origin
-    {
-        *slot = None;
     }
 }
