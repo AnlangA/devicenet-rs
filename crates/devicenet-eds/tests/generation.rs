@@ -784,8 +784,28 @@ fn validates_capacities_vendor_uniqueness_poll_pairs_and_io_masks() {
         })
     );
 
+    // Group2Only supports EXPLICIT-only mode (no I/O connections), whereas EMPTY and UCMM without I/O are invalid.
+    let explicit_only_g2o = valid.with_io_connections(AllocationChoice::EXPLICIT);
+    assert_eq!(explicit_only_g2o.validate(), Ok(()));
+    let explicit_only_eds = render_eds(&explicit_only_g2o).expect("Group2Only EXPLICIT-only EDS");
+    assert!(
+        !explicit_only_eds.contains("[IO_Info]"),
+        "EXPLICIT-only EDS must omit [IO_Info] rather than emit bogus Default=0x0010"
+    );
+    let explicit_only_stc = render_stc(&explicit_only_g2o).expect("Group2Only EXPLICIT-only STC");
+    assert!(
+        !explicit_only_stc.contains("[<43>]"),
+        "EXPLICIT-only STC must omit Ack Handler"
+    );
     assert_eq!(
         valid
+            .with_io_connections(AllocationChoice::EMPTY)
+            .validate(),
+        Err(Error::InvalidIoConnections(AllocationChoice::EMPTY))
+    );
+    assert_eq!(
+        valid
+            .with_transport(TransportMode::Ucmm)
             .with_io_connections(AllocationChoice::EXPLICIT)
             .validate(),
         Err(Error::InvalidIoConnections(AllocationChoice::EXPLICIT))
@@ -801,6 +821,16 @@ fn validates_capacities_vendor_uniqueness_poll_pairs_and_io_masks() {
     assert_eq!(
         valid.with_gas_calibration_slots(0).validate(),
         Err(Error::InvalidGasCalibrationSlots(0))
+    );
+    let no_gas = DeviceDescriptor::mfc(
+        mfc_identity(),
+        "GT-1000-D",
+        "Vendor",
+        DeviceCapabilities::mfc(),
+    );
+    assert_eq!(
+        no_gas.with_gas_calibration_slots(3).validate(),
+        Err(Error::InvalidGasCalibrationSlots(3))
     );
 }
 
@@ -997,5 +1027,454 @@ fn validates_vendor_classes_and_vendor_params() {
     assert_eq!(
         mr_services[2], "",
         "0x02 Multiple_Service_Packet must be blank when unsupported"
+    );
+}
+
+#[test]
+fn rejects_backslash_escapes_and_stc_closing_paren_in_product_name() {
+    let base = full_emfc_descriptor();
+
+    for (desc, field) in [
+        (
+            DeviceDescriptor::emfc(
+                emfc_identity(),
+                r"DP\6000",
+                "Vendor",
+                DeviceCapabilities::emfc(),
+            ),
+            "product_name",
+        ),
+        (
+            DeviceDescriptor::emfc(
+                emfc_identity(),
+                "DP-6000",
+                r"Ven\dor",
+                DeviceCapabilities::emfc(),
+            ),
+            "vendor_name",
+        ),
+        (base.with_catalog(r"CAT\01"), "catalog"),
+        (base.with_stc_name(r"stc\bad"), "stc_name"),
+        (
+            base.with_file_metadata(FileMetadata {
+                desc_text: r"desc\n",
+                ..FileMetadata::default()
+            }),
+            "file.desc_text",
+        ),
+        (
+            base.with_file_metadata(FileMetadata {
+                home_url: Some(r"https://example.com/a\b"),
+                ..FileMetadata::default()
+            }),
+            "file.home_url",
+        ),
+    ] {
+        assert_eq!(
+            desc.validate(),
+            Err(Error::ForbiddenCharacter { field, ch: '\\' }),
+            "backslash in {field} must be rejected"
+        );
+    }
+
+    let param_name_bs = [VendorParam {
+        name: r"Gain\1",
+        help: "",
+        path: (0x64, 1, 1),
+        cip_data_type: 0xC6,
+        byte_len: 1,
+        access: ParamAccess::ReadOnly,
+        default_decimal: "0",
+    }];
+    assert_eq!(
+        base.with_vendor_params(&param_name_bs).validate(),
+        Err(Error::ForbiddenCharacter {
+            field: "vendor_param.name",
+            ch: '\\',
+        })
+    );
+
+    let param_help_bs = [VendorParam {
+        name: "Gain",
+        help: r"Line\nBreak",
+        path: (0x64, 1, 1),
+        cip_data_type: 0xC6,
+        byte_len: 1,
+        access: ParamAccess::ReadOnly,
+        default_decimal: "0",
+    }];
+    assert_eq!(
+        base.with_vendor_params(&param_help_bs).validate(),
+        Err(Error::ForbiddenCharacter {
+            field: "vendor_param.help",
+            ch: '\\',
+        })
+    );
+
+    // ')' breaks STC `[<01>]` `IAL | ... | =(product_name)|` record syntax, while other fields allow ')'.
+    assert_eq!(
+        DeviceDescriptor::emfc(
+            emfc_identity(),
+            "DP-(6000)",
+            "Vendor",
+            DeviceCapabilities::emfc()
+        )
+        .validate(),
+        Err(Error::ForbiddenCharacter {
+            field: "product_name",
+            ch: ')',
+        })
+    );
+    let paren_in_other_fields = DeviceDescriptor::emfc(
+        emfc_identity(),
+        "DP-6000-D",
+        "Acme (USA)",
+        DeviceCapabilities::emfc(),
+    )
+    .with_catalog("CAT (Rev 2)")
+    .with_file_metadata(FileMetadata {
+        desc_text: "Controller (EMFC)",
+        ..FileMetadata::default()
+    });
+    assert_eq!(paren_in_other_fields.validate(), Ok(()));
+}
+
+#[test]
+fn validates_file_metadata_delimiters() {
+    let base = full_emfc_descriptor();
+
+    // EDS syntax delimiters and whitespace in unquoted date/time fields must be rejected.
+    for (bad, ch) in [
+        ("01-01-2026;foo", ';'),
+        ("01-01-2026,1", ','),
+        ("01-01-2026$c", '$'),
+        ("01-01-2026 ", ' '),
+        ("01-01-2026\"", '"'),
+    ] {
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                create_date: bad,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Err(Error::ForbiddenCharacter {
+                field: "file.create_date",
+                ch,
+            })
+        );
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                mod_date: bad,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Err(Error::ForbiddenCharacter {
+                field: "file.mod_date",
+                ch,
+            })
+        );
+    }
+    for (bad, ch) in [
+        ("00:00:00;foo", ';'),
+        ("00:00:00,1", ','),
+        ("00:00:00$c", '$'),
+        (" 00:00:00", ' '),
+        ("00:00:00\"", '"'),
+    ] {
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                create_time: bad,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Err(Error::ForbiddenCharacter {
+                field: "file.create_time",
+                ch,
+            })
+        );
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                mod_time: bad,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Err(Error::ForbiddenCharacter {
+                field: "file.mod_time",
+                ch,
+            })
+        );
+    }
+}
+
+#[test]
+fn validates_file_metadata_date_time_ranges() {
+    let base = full_emfc_descriptor();
+
+    // Invalid MM-DD-YYYY formats and calendar ranges.
+    for bad_date in [
+        "2026-01-01",
+        "1-01-2026",
+        "00-01-2026",
+        "13-01-2026",
+        "01-00-2026",
+        "04-31-2026",
+        "02-29-2025",
+        "02-29-2100",
+        "12-31-1993",
+        "01/01/2026",
+    ] {
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                create_date: bad_date,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Err(Error::InvalidFormat {
+                field: "file.create_date",
+                expected: "MM-DD-YYYY",
+            }),
+            "invalid date {bad_date:?} must be rejected"
+        );
+    }
+
+    // Invalid HH:MM:SS formats and time ranges.
+    for bad_time in [
+        "24:00:00", "12:60:00", "12:00:60", "1:00:00", "12-00-00", "aa:00:00",
+    ] {
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                mod_time: bad_time,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Err(Error::InvalidFormat {
+                field: "file.mod_time",
+                expected: "HH:MM:SS",
+            }),
+            "invalid time {bad_time:?} must be rejected"
+        );
+    }
+
+    // Valid leap-year and boundary dates/times.
+    for (date, time) in [
+        ("04-03-1994", "00:00:00"),
+        ("02-29-2024", "23:59:59"),
+        ("02-29-2000", "12:34:56"),
+    ] {
+        assert_eq!(
+            base.with_file_metadata(FileMetadata {
+                create_date: date,
+                create_time: time,
+                mod_date: date,
+                mod_time: time,
+                ..FileMetadata::default()
+            })
+            .validate(),
+            Ok(()),
+            "valid date {date} and time {time} must succeed"
+        );
+    }
+}
+
+#[test]
+fn validates_vendor_param_type_and_byte_len() {
+    let base = full_emfc_descriptor();
+
+    // Type vs byte_len mismatches.
+    for (cip_data_type, bad_len) in [
+        (0xC1, 2), // BOOL != 2
+        (0xC6, 2), // USINT != 2
+        (0xC7, 1), // UINT != 1
+        (0xC3, 4), // INT != 4
+        (0xCA, 2), // REAL != 2
+        (0xCB, 4), // LREAL != 4
+    ] {
+        let params = [VendorParam {
+            name: "BadLen",
+            help: "",
+            path: (0x64, 1, 1),
+            cip_data_type,
+            byte_len: bad_len,
+            access: ParamAccess::ReadOnly,
+            default_decimal: "0",
+        }];
+        assert_eq!(
+            base.with_vendor_params(&params).validate(),
+            Err(Error::InvalidVendorParam { name: "byte_len" }),
+            "mismatch type 0x{cip_data_type:02X} / len {bad_len} must be rejected"
+        );
+    }
+
+    // Unsupported/non-scalar CIP data type codes.
+    for bad_type in [0x00u8, 0xD0, 0xFF] {
+        let params = [VendorParam {
+            name: "BadType",
+            help: "",
+            path: (0x64, 1, 1),
+            cip_data_type: bad_type,
+            byte_len: 1,
+            access: ParamAccess::ReadOnly,
+            default_decimal: "0",
+        }];
+        assert_eq!(
+            base.with_vendor_params(&params).validate(),
+            Err(Error::InvalidVendorParam {
+                name: "cip_data_type",
+            })
+        );
+    }
+}
+
+fn scalar_param(
+    name: &'static str,
+    cip_data_type: u8,
+    byte_len: u8,
+    default_decimal: &'static str,
+) -> VendorParam<'static> {
+    VendorParam {
+        name,
+        help: "",
+        path: (0x64, 1, 1),
+        cip_data_type,
+        byte_len,
+        access: ParamAccess::ReadOnly,
+        default_decimal,
+    }
+}
+
+#[test]
+fn validates_vendor_param_default_decimal_syntax() {
+    let base = full_emfc_descriptor();
+
+    // Whitespace in default_decimal is a forbidden delimiter.
+    let space_default = [scalar_param("Space", 0xC6, 1, " 1")];
+    assert_eq!(
+        base.with_vendor_params(&space_default).validate(),
+        Err(Error::ForbiddenCharacter {
+            field: "vendor_param.default_decimal",
+            ch: ' ',
+        })
+    );
+
+    // Invalid default_decimal literals lacking ','/';'/'$'.
+    for (cip_data_type, byte_len, bad_default) in [
+        (0xC1, 1, "2"),
+        (0xC6, 1, "-1"),
+        (0xC6, 1, "256"),
+        (0xC6, 1, "1.0"),
+        (0xC6, 1, "abc"),
+        (0xC2, 1, "-129"),
+        (0xC2, 1, "128"),
+        (0xC3, 2, "1e2"),
+        (0xCE, 4, "86400000"),
+        (0xCA, 4, "NaN"),
+        (0xCA, 4, "inf"),
+        (0xCA, 4, ".5"),
+        (0xCA, 4, "5."),
+        (0xCA, 4, "1e"),
+        (0xCA, 4, "1.2.3"),
+        (0xCA, 4, "1e999"),
+        (0xCB, 8, "Infinity"),
+    ] {
+        let params = [scalar_param("BadLit", cip_data_type, byte_len, bad_default)];
+        assert_eq!(
+            base.with_vendor_params(&params).validate(),
+            Err(Error::InvalidVendorParam {
+                name: "default_decimal",
+            }),
+            "invalid literal {bad_default:?} for CIP type 0x{cip_data_type:02X} must be rejected"
+        );
+    }
+
+    // Valid literals across CIP scalar types.
+    let valid_params = [
+        scalar_param("BoolFlag", 0xC1, 1, "1"),
+        scalar_param("SignedByte", 0xC2, 1, "-128"),
+        scalar_param("SignedWord", 0xC3, 2, "+42"),
+        scalar_param("FloatSci", 0xCA, 4, "-2.5E-3"),
+        scalar_param("DoubleExp", 0xCB, 8, "1e5"),
+    ];
+    assert_eq!(base.with_vendor_params(&valid_params).validate(), Ok(()));
+}
+
+#[test]
+fn device_descriptor_getters_expose_configured_properties() {
+    let vendor_assemblies =
+        [VendorAssemblySpec::try_new(100, IoDirection::Produced, 8).expect("valid")];
+    let vendor_classes = [0x64u16];
+    let vendor_params = [VendorParam {
+        name: "Gain",
+        help: "Filter gain",
+        path: (0x64, 1, 1),
+        cip_data_type: 0xCA,
+        byte_len: 4,
+        access: ParamAccess::ReadWrite,
+        default_decimal: "1.0",
+    }];
+    let file = FileMetadata {
+        desc_text: "Custom EDS",
+        create_date: "04-03-1994",
+        create_time: "08:30:00",
+        mod_date: "02-29-2024",
+        mod_time: "17:45:59",
+        eds_major: 2,
+        eds_minor: 3,
+        home_url: Some("https://example.com/eds"),
+    };
+
+    let desc = full_emfc_descriptor()
+        .with_out_of_box_mac(MacId::new(10).expect("mac 10"))
+        .with_supported_baud_rates(SupportedBaudRates::BAUD_250K | SupportedBaudRates::BAUD_500K)
+        .with_mac_setting(SettingMechanism::SoftwareOnly)
+        .with_baud_setting(SettingMechanism::HardwareSwitchOnly)
+        .with_transport(TransportMode::Ucmm)
+        .with_io_connections(AllocationChoice::EXPLICIT | AllocationChoice::COS)
+        .with_default_poll(Some(14), Some(19))
+        .with_vendor_assemblies(&vendor_assemblies)
+        .with_vendor_classes(&vendor_classes)
+        .with_vendor_params(&vendor_params)
+        .with_reset_wait_ms(20_000)
+        .with_boi_access(BoiAccess::ReadOnly)
+        .with_multiple_service_packet(MultipleServiceSupport::Unsupported)
+        .with_file_metadata(file);
+
+    assert_eq!(desc.profile(), ProfileKind::Emfc);
+    assert_eq!(desc.capabilities(), DeviceCapabilities::emfc().with_real());
+    assert_eq!(desc.identity(), emfc_identity());
+    assert_eq!(desc.product_name(), "DP-6000-D");
+    assert_eq!(
+        desc.vendor_name(),
+        "Shenzhen Blue Dynamics Precision Co., Ltd."
+    );
+    assert_eq!(desc.catalog(), Some("DP-6004-NC-VS-DS"));
+    assert_eq!(desc.stc_name(), Some("h06_emfc"));
+    assert_eq!(desc.file_metadata(), file);
+    assert_eq!(desc.default_mac().get(), 2);
+    assert_eq!(desc.out_of_box_mac().get(), 10);
+    assert_eq!(desc.default_baud_rate(), BaudRate::Baud500k);
+    assert_eq!(
+        desc.supported_baud_rates(),
+        SupportedBaudRates::BAUD_250K | SupportedBaudRates::BAUD_500K
+    );
+    assert_eq!(desc.mac_setting(), SettingMechanism::SoftwareOnly);
+    assert_eq!(desc.baud_setting(), SettingMechanism::HardwareSwitchOnly);
+    assert_eq!(desc.transport(), TransportMode::Ucmm);
+    assert_eq!(
+        desc.io_connections(),
+        AllocationChoice::EXPLICIT | AllocationChoice::COS
+    );
+    assert_eq!(desc.explicit_capacity(), 64);
+    assert_eq!(desc.io_capacity(), 16);
+    assert_eq!(desc.default_poll_input(), Some(14));
+    assert_eq!(desc.default_poll_output(), Some(19));
+    assert_eq!(desc.vendor_assemblies(), &vendor_assemblies);
+    assert_eq!(desc.vendor_classes(), &vendor_classes);
+    assert_eq!(desc.vendor_params(), &vendor_params);
+    assert_eq!(desc.gas_calibration_slots(), 5);
+    assert_eq!(desc.reset_wait_ms(), 20_000);
+    assert_eq!(desc.boi_access(), BoiAccess::ReadOnly);
+    assert_eq!(
+        desc.multiple_service_packet(),
+        MultipleServiceSupport::Unsupported
     );
 }

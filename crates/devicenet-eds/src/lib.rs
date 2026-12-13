@@ -117,6 +117,7 @@ pub(crate) const STANDARD_LAYOUTS: [AssemblyLayout; 10] = [
 ];
 
 /// Error returned while validating a [`DeviceDescriptor`] or emitting EDS/STC output.
+#[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Error {
@@ -137,12 +138,20 @@ pub enum Error {
         max: usize,
     },
     /// A text field contained a character rejected by CT31.5 `.stc` or ODVA `.eds` syntax
-    /// (such as `'|'`, `'"'`, EDS delimiters in decimal literals, or non-printable ASCII control characters).
+    /// (such as `'|'`, `'"'`, `'\\'`, `')'` in `product_name`, EDS delimiters in unquoted fields,
+    /// or non-printable ASCII control characters).
     ForbiddenCharacter {
         /// Name of the invalid field.
         field: &'static str,
         /// First forbidden character encountered.
         ch: char,
+    },
+    /// A metadata field did not match the required CIP/EDS syntax or value range.
+    InvalidFormat {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Expected format description (e.g. `"MM-DD-YYYY"` or `"HH:MM:SS"`).
+        expected: &'static str,
     },
     /// [`Identity::device_type`] does not match the selected [`ProfileKind`].
     DeviceTypeMismatch {
@@ -190,7 +199,8 @@ pub enum Error {
     },
     /// Predefined I/O selection is empty or uses `ACK_SUPPRESS` without COS/Cyclic.
     InvalidIoConnections(AllocationChoice),
-    /// `GAS_CALIBRATION` capability was enabled with zero gas calibration slots.
+    /// `gas_calibration_slots` is inconsistent with the `GAS_CALIBRATION` capability
+    /// (zero when enabled, or non-zero when disabled).
     InvalidGasCalibrationSlots(u16),
     /// A vendor-specific CIP Class ID was outside `0x64..=0xC7` (CIP Vol. 1 §4-3 Table 4-3.1).
     InvalidVendorClass(u16),
@@ -224,6 +234,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "metadata field `{field}` contains forbidden character {ch:?}"
+                )
+            }
+            Self::InvalidFormat { field, expected } => {
+                write!(
+                    f,
+                    "metadata field `{field}` does not match expected format `{expected}`"
                 )
             }
             Self::DeviceTypeMismatch {
@@ -284,7 +300,7 @@ impl fmt::Display for Error {
             ),
             Self::InvalidGasCalibrationSlots(count) => write!(
                 f,
-                "invalid S-Gas Calibration slot count {count} when GAS_CALIBRATION is enabled"
+                "invalid S-Gas Calibration slot count {count} for GAS_CALIBRATION capability"
             ),
             Self::InvalidVendorClass(class_id) => write!(
                 f,
@@ -923,6 +939,66 @@ impl<'a> DeviceDescriptor<'a> {
         self.catalog
     }
 
+    /// Returns the optional `.stc` configuration name override.
+    #[must_use]
+    pub const fn stc_name(&self) -> Option<&'a str> {
+        self.stc_name
+    }
+
+    /// Returns the EDS `[File]` section metadata.
+    #[must_use]
+    pub const fn file_metadata(&self) -> FileMetadata<'a> {
+        self.file
+    }
+
+    /// Returns the active/test MAC ID written in `.stc` `DevData`.
+    #[must_use]
+    pub const fn default_mac(&self) -> MacId {
+        self.default_mac
+    }
+
+    /// Returns the factory out-of-box MAC ID written in `.stc` `MAC Set` and EDS `Param1`.
+    #[must_use]
+    pub const fn out_of_box_mac(&self) -> MacId {
+        self.out_of_box_mac
+    }
+
+    /// Returns the default CAN bit rate.
+    #[must_use]
+    pub const fn default_baud_rate(&self) -> BaudRate {
+        self.default_baud_rate
+    }
+
+    /// Returns the supported CAN bit-rate bitmask.
+    #[must_use]
+    pub const fn supported_baud_rates(&self) -> SupportedBaudRates {
+        self.supported_baud_rates
+    }
+
+    /// Returns the MAC ID hardware/software setting mechanism.
+    #[must_use]
+    pub const fn mac_setting(&self) -> SettingMechanism {
+        self.mac_setting
+    }
+
+    /// Returns the CAN bit-rate hardware/software setting mechanism.
+    #[must_use]
+    pub const fn baud_setting(&self) -> SettingMechanism {
+        self.baud_setting
+    }
+
+    /// Returns the `DeviceNet` transport personality (`Group2Only` or `Ucmm`).
+    #[must_use]
+    pub const fn transport(&self) -> TransportMode {
+        self.transport
+    }
+
+    /// Returns the supported predefined connection bitmask.
+    #[must_use]
+    pub const fn io_connections(&self) -> AllocationChoice {
+        self.io_connections
+    }
+
     /// Returns the explicit buffer capacity (`EXP_CAP`).
     #[must_use]
     pub const fn explicit_capacity(&self) -> u16 {
@@ -933,6 +1009,54 @@ impl<'a> DeviceDescriptor<'a> {
     #[must_use]
     pub const fn io_capacity(&self) -> u8 {
         self.io_capacity
+    }
+
+    /// Returns the default Poll input Assembly (`0x04`) instance ID, if configured.
+    #[must_use]
+    pub const fn default_poll_input(&self) -> Option<u16> {
+        self.default_poll_input
+    }
+
+    /// Returns the default Poll output Assembly (`0x04`) instance ID, if configured.
+    #[must_use]
+    pub const fn default_poll_output(&self) -> Option<u16> {
+        self.default_poll_output
+    }
+
+    /// Returns the attached vendor-specific Assembly (`0x04`) descriptors.
+    #[must_use]
+    pub const fn vendor_assemblies(&self) -> &'a [VendorAssemblySpec] {
+        self.vendor_assemblies
+    }
+
+    /// Returns the declared vendor-specific CIP Class IDs (`0x64..=0xC7`).
+    #[must_use]
+    pub const fn vendor_classes(&self) -> &'a [u16] {
+        self.vendor_classes
+    }
+
+    /// Returns the attached vendor-specific EDS `[Params]` descriptors.
+    #[must_use]
+    pub const fn vendor_params(&self) -> &'a [VendorParam<'a>] {
+        self.vendor_params
+    }
+
+    /// Returns the configured S-Gas Calibration (`0x34`) instance count.
+    #[must_use]
+    pub const fn gas_calibration_slots(&self) -> u16 {
+        self.gas_calibration_slots
+    }
+
+    /// Returns the CT31.5 `.stc` reset recovery delay in milliseconds.
+    #[must_use]
+    pub const fn reset_wait_ms(&self) -> u32 {
+        self.reset_wait_ms
+    }
+
+    /// Returns the `DeviceNet` (`0x03/1/3`) Bus-Off Interrupt (`BOI`) access mode.
+    #[must_use]
+    pub const fn boi_access(&self) -> BoiAccess {
+        self.boi_access
     }
 
     /// Returns `true` when hardware switches can differ from online MAC/baud values, requiring
@@ -1023,6 +1147,13 @@ impl<'a> DeviceDescriptor<'a> {
             self.product_name,
             Some(MAX_PRODUCT_NAME_LEN),
         )?;
+        // CT31.5 STC [<01>] emits `IAL | ... | =(<product_name>)|`; ')' closes the value prematurely.
+        if self.product_name.contains(')') {
+            return Err(Error::ForbiddenCharacter {
+                field: "product_name",
+                ch: ')',
+            });
+        }
         validate_text("vendor_name", self.vendor_name, None)?;
         if let Some(cat) = self.catalog {
             validate_text("catalog", cat, None)?;
@@ -1031,10 +1162,10 @@ impl<'a> DeviceDescriptor<'a> {
             validate_text("stc_name", name, None)?;
         }
         validate_text("file.desc_text", self.file.desc_text, None)?;
-        validate_text("file.create_date", self.file.create_date, None)?;
-        validate_text("file.create_time", self.file.create_time, None)?;
-        validate_text("file.mod_date", self.file.mod_date, None)?;
-        validate_text("file.mod_time", self.file.mod_time, None)?;
+        validate_eds_date("file.create_date", self.file.create_date)?;
+        validate_eds_time("file.create_time", self.file.create_time)?;
+        validate_eds_date("file.mod_date", self.file.mod_date)?;
+        validate_eds_time("file.mod_time", self.file.mod_time)?;
         if let Some(url) = self.file.home_url {
             validate_text("file.home_url", url, None)?;
         }
@@ -1057,7 +1188,9 @@ impl<'a> DeviceDescriptor<'a> {
 
         let io_mask = self.io_connections.difference(AllocationChoice::EXPLICIT);
         let io_modes = io_mask.difference(AllocationChoice::ACK_SUPPRESS);
-        if io_modes.is_empty() {
+        let explicit_only_g2o = matches!(self.transport, TransportMode::Group2Only)
+            && self.io_connections.contains(AllocationChoice::EXPLICIT);
+        if io_modes.is_empty() && !explicit_only_g2o {
             return Err(Error::InvalidIoConnections(self.io_connections));
         }
         if self.io_connections.contains(AllocationChoice::ACK_SUPPRESS)
@@ -1065,7 +1198,9 @@ impl<'a> DeviceDescriptor<'a> {
         {
             return Err(Error::InvalidIoConnections(self.io_connections));
         }
-        if self.capabilities.supports_gas_calibration() && self.gas_calibration_slots == 0 {
+        if (self.capabilities.supports_gas_calibration() && self.gas_calibration_slots == 0)
+            || (!self.capabilities.supports_gas_calibration() && self.gas_calibration_slots > 0)
+        {
             return Err(Error::InvalidGasCalibrationSlots(
                 self.gas_calibration_slots,
             ));
@@ -1148,20 +1283,14 @@ impl<'a> DeviceDescriptor<'a> {
             validate_text("vendor_param.name", param.name, Some(MAX_PARAM_NAME_LEN))?;
             validate_printable_chars("vendor_param.help", param.help)?;
             validate_text("vendor_param.default_decimal", param.default_decimal, None)?;
-            for ch in param.default_decimal.chars() {
-                if matches!(ch, ',' | ';' | '$') {
-                    return Err(Error::ForbiddenCharacter {
-                        field: "vendor_param.default_decimal",
-                        ch,
-                    });
-                }
-            }
+            validate_unquoted_delimiters("vendor_param.default_decimal", param.default_decimal)?;
             if param.byte_len == 0 {
                 return Err(Error::InvalidVendorParam { name: "byte_len" });
             }
             if param.path.0 == 0 || param.path.2 == 0 {
                 return Err(Error::InvalidVendorParam { name: "path" });
             }
+            validate_vendor_param_type_and_default(param)?;
         }
         Ok(())
     }
@@ -1320,10 +1449,194 @@ fn validate_text(field: &'static str, text: &str, max_len: Option<usize>) -> Res
 fn validate_printable_chars(field: &'static str, text: &str) -> Result<(), Error> {
     for ch in text.chars() {
         // CT31.5 CStcData (0x0e4650..0x0e4687) forbids '|' in STC text fields;
-        // '"' and non-printable ASCII break EDS quoted string syntax.
-        if ch == '|' || ch == '"' || !ch.is_ascii() || (ch as u8) < 0x20 || (ch as u8) > 0x7E {
+        // '"', '\\' (Vol. 1 §7-3.5.1.1.8 escape introducer), and non-printable ASCII
+        // break verbatim EDS quoted strings or cause EDS/STC divergence.
+        if ch == '|'
+            || ch == '"'
+            || ch == '\\'
+            || !ch.is_ascii()
+            || (ch as u8) < 0x20
+            || (ch as u8) > 0x7E
+        {
             return Err(Error::ForbiddenCharacter { field, ch });
         }
+    }
+    Ok(())
+}
+
+fn validate_unquoted_delimiters(field: &'static str, text: &str) -> Result<(), Error> {
+    for ch in text.chars() {
+        if matches!(ch, ',' | ';' | '$') || ch.is_ascii_whitespace() {
+            return Err(Error::ForbiddenCharacter { field, ch });
+        }
+    }
+    Ok(())
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc = 0u16;
+    for &b in bytes {
+        acc = acc.checked_mul(10)?.checked_add(u16::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn validate_eds_date(field: &'static str, text: &str) -> Result<(), Error> {
+    validate_text(field, text, None)?;
+    validate_unquoted_delimiters(field, text)?;
+    let &[m0, m1, b'-', d0, d1, b'-', y0, y1, y2, y3] = text.as_bytes() else {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "MM-DD-YYYY",
+        });
+    };
+    let (Some(month), Some(day), Some(year)) = (
+        parse_ascii_digits(&[m0, m1]),
+        parse_ascii_digits(&[d0, d1]),
+        parse_ascii_digits(&[y0, y1, y2, y3]),
+    ) else {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "MM-DD-YYYY",
+        });
+    };
+    // CIP Vol. 1 §7-3.5.3.1: mm 01..=12, yyyy 1994..=9999, dd valid for month/year.
+    if !(1..=12).contains(&month) || !(1994..=9999).contains(&year) {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "MM-DD-YYYY",
+        });
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "MM-DD-YYYY",
+        });
+    }
+    Ok(())
+}
+
+fn validate_eds_time(field: &'static str, text: &str) -> Result<(), Error> {
+    validate_text(field, text, None)?;
+    validate_unquoted_delimiters(field, text)?;
+    let &[h0, h1, b':', m0, m1, b':', s0, s1] = text.as_bytes() else {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "HH:MM:SS",
+        });
+    };
+    let (Some(hour), Some(minute), Some(second)) = (
+        parse_ascii_digits(&[h0, h1]),
+        parse_ascii_digits(&[m0, m1]),
+        parse_ascii_digits(&[s0, s1]),
+    ) else {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "HH:MM:SS",
+        });
+    };
+    // CIP Vol. 1 §7-3.5.3.2: hh 00..=23, mm 00..=59, ss 00..=59.
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(Error::InvalidFormat {
+            field,
+            expected: "HH:MM:SS",
+        });
+    }
+    Ok(())
+}
+
+const fn expected_cip_type_byte_len(cip_data_type: u8) -> Option<u8> {
+    // CIP Vol. 1 Appendix C Table C-6.1 & §C-5.2 compact sizes for fixed-size scalar types
+    // representable as unquoted decimal literals in EDS [Params].
+    match cip_data_type {
+        0xC1 | 0xC2 | 0xC6 | 0xD1 => Some(1),
+        0xC3 | 0xC7 | 0xCD | 0xD2 | 0xD8 | 0xDD => Some(2),
+        0xC4 | 0xC8 | 0xCA | 0xCE | 0xD3 | 0xD6 | 0xDB => Some(4),
+        0xC0 | 0xC5 | 0xC9 | 0xCB | 0xCC | 0xD4 | 0xD7 | 0xDF => Some(8),
+        _ => None,
+    }
+}
+
+fn is_unsigned_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_signed_digits(s: &str) -> bool {
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    is_unsigned_digits(rest)
+}
+
+fn is_valid_eds_float_syntax(s: &str) -> bool {
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exp_part) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (rest, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((whole, frac)) => is_unsigned_digits(whole) && is_unsigned_digits(frac),
+        None => is_unsigned_digits(mantissa),
+    };
+    if !mantissa_ok {
+        return false;
+    }
+    match exp_part {
+        Some(exp) => is_signed_digits(exp),
+        None => true,
+    }
+}
+
+fn validate_vendor_param_type_and_default(param: &VendorParam<'_>) -> Result<(), Error> {
+    let Some(expected_len) = expected_cip_type_byte_len(param.cip_data_type) else {
+        return Err(Error::InvalidVendorParam {
+            name: "cip_data_type",
+        });
+    };
+    if param.byte_len != expected_len {
+        return Err(Error::InvalidVendorParam { name: "byte_len" });
+    }
+    let raw = param.default_decimal;
+    let valid_default = match param.cip_data_type {
+        // BOOL: 0 or 1.
+        0xC1 => is_unsigned_digits(raw) && matches!(raw.parse::<u8>(), Ok(0 | 1)),
+        // 8-bit unsigned (USINT, BYTE).
+        0xC6 | 0xD1 => is_unsigned_digits(raw) && raw.parse::<u8>().is_ok(),
+        // 16-bit unsigned (UINT, DATE, WORD, ENGUNIT).
+        0xC7 | 0xCD | 0xD2 | 0xDD => is_unsigned_digits(raw) && raw.parse::<u16>().is_ok(),
+        // 32-bit unsigned (UDINT, DWORD).
+        0xC8 | 0xD3 => is_unsigned_digits(raw) && raw.parse::<u32>().is_ok(),
+        // TIME_OF_DAY: 0..=86_399_999 ms (Vol. 1 §7-3.5.1.7).
+        0xCE => is_unsigned_digits(raw) && raw.parse::<u32>().is_ok_and(|v| v <= 86_399_999),
+        // 64-bit unsigned (UTIME, ULINT, STIME, LWORD).
+        0xC0 | 0xC9 | 0xCC | 0xD4 => is_unsigned_digits(raw) && raw.parse::<u64>().is_ok(),
+        // 8-bit signed (SINT).
+        0xC2 => is_signed_digits(raw) && raw.parse::<i8>().is_ok(),
+        // 16-bit signed (INT, ITIME).
+        0xC3 | 0xD8 => is_signed_digits(raw) && raw.parse::<i16>().is_ok(),
+        // 32-bit signed (DINT, FTIME, TIME).
+        0xC4 | 0xD6 | 0xDB => is_signed_digits(raw) && raw.parse::<i32>().is_ok(),
+        // 64-bit signed (LINT, LTIME, NTIME).
+        0xC5 | 0xD7 | 0xDF => is_signed_digits(raw) && raw.parse::<i64>().is_ok(),
+        // 32-bit IEEE 754 REAL.
+        0xCA => is_valid_eds_float_syntax(raw) && raw.parse::<f32>().is_ok_and(f32::is_finite),
+        // 64-bit IEEE 754 LREAL.
+        0xCB => is_valid_eds_float_syntax(raw) && raw.parse::<f64>().is_ok_and(f64::is_finite),
+        _ => false,
+    };
+    if !valid_default {
+        return Err(Error::InvalidVendorParam {
+            name: "default_decimal",
+        });
     }
     Ok(())
 }

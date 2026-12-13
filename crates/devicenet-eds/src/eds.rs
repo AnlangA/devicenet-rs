@@ -226,6 +226,10 @@ fn write_io_info_section<W: fmt::Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     let mask = eds_io_mask(desc.io_connections);
+    if mask == 0 {
+        // Vol. 3 Ed. 1.16 §7-6: [IO_Info] is only emitted when at least one I/O connection exists.
+        return Ok(());
+    }
     let idx = resolve_default_io_indices(desc);
     write_io_mode_headers(desc, mask, &idx, out)?;
 
@@ -1066,8 +1070,10 @@ const fn default_io_mask(mask: u16) -> u16 {
         EDS_IO_COS
     } else if mask & EDS_IO_CYCLIC != 0 {
         EDS_IO_CYCLIC
-    } else {
+    } else if mask & EDS_IO_MULTICAST_POLL != 0 {
         EDS_IO_MULTICAST_POLL
+    } else {
+        0
     }
 }
 
