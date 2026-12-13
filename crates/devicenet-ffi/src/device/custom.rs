@@ -364,7 +364,7 @@ impl GenericAssemblies {
     /// When `hooks.assembly_count > 0` and `hooks.assemblies` is non-null and aligned,
     /// `hooks.assemblies` must point to `hooks.assembly_count` initialized `DnAssemblySpec` items
     /// readable for the duration of this call.
-    unsafe fn from_raw(hooks: DnAssemblyHooks) -> Result<Self, DnStatus> {
+    pub(crate) unsafe fn from_raw(hooks: DnAssemblyHooks) -> Result<Self, DnStatus> {
         if hooks.assembly_count > DN_MAX_CUSTOM_ASSEMBLIES {
             return Err(DN_INVALID);
         }
@@ -507,13 +507,18 @@ impl GenericAssemblies {
             .ok_or(CipError::ReplyDataTooLarge)?;
         let read = self.read_cb.ok_or(CipError::ObjectDoesNotExist)?;
         let mut written = 0usize;
+        let buf_ptr = if buf.is_empty() {
+            ptr::null_mut()
+        } else {
+            buf.as_mut_ptr()
+        };
         // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
-        // `buf` is a valid mutable slice and `&raw mut written` is a local `usize`.
+        // `buf_ptr` matches `buf` (or `NULL` when empty) and `&raw mut written` is a local `usize`.
         let status = unsafe {
             read(
                 self.ctx,
                 entry.instance(),
-                buf.as_mut_ptr(),
+                buf_ptr,
                 buf.len(),
                 &raw mut written,
             )
@@ -537,9 +542,14 @@ impl GenericAssemblies {
             return Err(CipError::TooMuchData.into());
         }
         let write = self.write_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        let data_ptr = if data.is_empty() {
+            ptr::null()
+        } else {
+            data.as_ptr()
+        };
         // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
-        // `data` is a valid initialized byte slice of length `expected >= 1`.
-        let status = unsafe { write(self.ctx, entry.instance(), data.as_ptr(), data.len()) };
+        // `data_ptr` points to `data.len()` initialized bytes (or `NULL` when empty).
+        let status = unsafe { write(self.ctx, entry.instance(), data_ptr, data.len()) };
         status_to_explicit(status)
     }
 

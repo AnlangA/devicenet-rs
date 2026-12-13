@@ -1373,11 +1373,13 @@ dn_status_t dn_device_next_deadline(dn_device_storage_t *storage, uint64_t *dead
  * Dispatches a local CIP explicit request against the device's object dictionary.
  *
  * Returns [`DN_OK`] on success with `*written` set to the number of bytes written into
- * `output[..*written]`. Returns [`DN_INVALID`] if `storage`, `req`, or `written` is
- * null/misaligned, `req.has_attribute` is not `0`/`1`, or a non-zero buffer has a null pointer
- * or length exceeding `isize::MAX`; [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or
- * `output` if `storage` is inactive or busy; or a positive CIP General Status code
- * (`0x01..=0xFF`, setting `*written = 0`).
+ * `output[..*written]` (capped at `1024` bytes per local dispatch call; responses exceeding
+ * `output_capacity.min(1024)` fail with CIP status `0x11`, `ReplyDataTooLarge`). Returns
+ * [`DN_INVALID`] if `storage`, `req`, or `written` is null/misaligned, `req.has_attribute` is
+ * not `0`/`1`, or a non-zero buffer has a null pointer or length exceeding `isize::MAX`;
+ * [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or `output` if `storage` is inactive or
+ * busy; or a positive CIP General Status code (`0x01..=0xFF`, setting `*written = 0`, while
+ * `output` contents are unspecified).
  *
  * # Safety
  *
@@ -1388,10 +1390,12 @@ dn_status_t dn_device_next_deadline(dn_device_storage_t *storage, uint64_t *dead
  * - When `input_len > 0`, `input` must point to `input_len` initialized, readable bytes (`input`
  *   may be null only when `input_len == 0`).
  * - When `output_capacity > 0`, `output` must point to `output_capacity` writable bytes (`output`
- *   may be null only when `output_capacity == 0`; bytes may be uninitialized on entry, and only
- *   `output[..*written]` is guaranteed initialized on [`DN_OK`]).
- * - All writable locations (`storage`, `output`, `written`) must be pairwise disjoint and must
- *   not alias `req` or `input`.
+ *   may be null only when `output_capacity == 0`; bytes may be uninitialized on entry, up to
+ *   `output_capacity.min(1024)` bytes may be zero-initialized/used as scratch during dispatch,
+ *   and only `output[..*written]` is guaranteed meaningful on [`DN_OK`]).
+ * - All writable locations (`storage`, `output[..output_capacity]`, `written`) must be pairwise
+ *   disjoint, must not alias `req` or `input[..input_len]`, and must not alias any caller memory
+ *   read or written by registered C callbacks during synchronous dispatch.
  * - Registered C callbacks may execute synchronously during dispatch and must not unwind or
  *   `longjmp` across FFI; reentrant calls on `storage` return [`DN_BUSY`].
  */

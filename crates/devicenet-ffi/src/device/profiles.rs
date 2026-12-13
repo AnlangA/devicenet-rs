@@ -17,7 +17,7 @@ use cip_semiconductor_objects::{
 };
 use core::ffi::c_void;
 use core::fmt;
-#[cfg(feature = "custom-objects")]
+use core::mem::MaybeUninit;
 use core::ptr;
 #[cfg(feature = "custom-objects")]
 use devicenet_core::IoDirection;
@@ -256,30 +256,39 @@ pub struct DnGasFullScale {
     pub units: u16,
 }
 
+const fn canonical_real(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
 /// Compact union payload carried inside [`DnStandardValue`] (`dn_standard_payload_t`).
+///
+/// Every union member is wrapped in [`MaybeUninit`] on the Rust side because C callbacks
+/// populate only the active member matching `kind` (and `bytes[..len]`) and may leave
+/// unused tail bytes or struct padding uninitialized. The C header preserves the exact
+/// unwrapped field types for C11 callers.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union DnStandardPayload {
     /// `BOOL` payload (`0` or `1`) when `kind == DN_STANDARD_BOOL`.
-    pub bool_val: u8,
+    pub bool_val: MaybeUninit<u8>,
     /// `USINT` / `BYTE` payload when `kind == DN_STANDARD_USINT`.
-    pub usint_val: u8,
+    pub usint_val: MaybeUninit<u8>,
     /// `UINT` / `ENGUNIT` payload when `kind == DN_STANDARD_UINT`.
-    pub uint_val: u16,
+    pub uint_val: MaybeUninit<u16>,
     /// `UDINT` payload when `kind == DN_STANDARD_UDINT`.
-    pub udint_val: u32,
+    pub udint_val: MaybeUninit<u32>,
     /// `INT` payload when `kind == DN_STANDARD_INT`.
-    pub int_val: i16,
+    pub int_val: MaybeUninit<i16>,
     /// `DINT` payload when `kind == DN_STANDARD_DINT`.
-    pub dint_val: i32,
+    pub dint_val: MaybeUninit<i32>,
     /// Finite `REAL` payload when `kind == DN_STANDARD_REAL`.
-    pub real_val: f32,
+    pub real_val: MaybeUninit<f32>,
     /// Supervisor exception detail when `kind == DN_STANDARD_EXCEPTION_DETAIL`.
-    pub exception_detail: DnExceptionDetail,
+    pub exception_detail: MaybeUninit<DnExceptionDetail>,
     /// Gas calibration full scale when `kind == DN_STANDARD_GAS_FULL_SCALE`.
-    pub gas_full_scale: DnGasFullScale,
+    pub gas_full_scale: MaybeUninit<DnGasFullScale>,
     /// Raw byte or UTF-8 string payload (`bytes[..len]`) for `DN_STANDARD_TEXT` / `DN_STANDARD_BYTES`.
-    pub bytes: [u8; 64],
+    pub bytes: [MaybeUninit<u8>; 64],
 }
 
 impl fmt::Debug for DnStandardPayload {
@@ -302,82 +311,262 @@ pub struct DnStandardValue {
 
 impl Default for DnStandardValue {
     fn default() -> Self {
-        Self {
-            kind: DN_STANDARD_UNSET,
-            len: 0,
-            data: DnStandardPayload { bytes: [0; 64] },
-        }
+        Self::zeroed()
     }
 }
 
 impl fmt::Debug for DnStandardValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut ds = f.debug_struct("DnStandardValue");
-        ds.field("kind", &self.kind);
-        match self.kind {
-            DN_STANDARD_BOOL => {
-                // SAFETY: `self.kind == DN_STANDARD_BOOL` selects `bool_val`.
-                let v = unsafe { self.data.bool_val };
-                ds.field("bool_val", &v)
-            }
-            DN_STANDARD_USINT => {
-                // SAFETY: `self.kind == DN_STANDARD_USINT` selects `usint_val`.
-                let v = unsafe { self.data.usint_val };
-                ds.field("usint_val", &v)
-            }
-            DN_STANDARD_UINT => {
-                // SAFETY: `self.kind == DN_STANDARD_UINT` selects `uint_val`.
-                let v = unsafe { self.data.uint_val };
-                ds.field("uint_val", &v)
-            }
-            DN_STANDARD_UDINT => {
-                // SAFETY: `self.kind == DN_STANDARD_UDINT` selects `udint_val`.
-                let v = unsafe { self.data.udint_val };
-                ds.field("udint_val", &v)
-            }
-            DN_STANDARD_INT => {
-                // SAFETY: `self.kind == DN_STANDARD_INT` selects `int_val`.
-                let v = unsafe { self.data.int_val };
-                ds.field("int_val", &v)
-            }
-            DN_STANDARD_DINT => {
-                // SAFETY: `self.kind == DN_STANDARD_DINT` selects `dint_val`.
-                let v = unsafe { self.data.dint_val };
-                ds.field("dint_val", &v)
-            }
-            DN_STANDARD_REAL => {
-                // SAFETY: `self.kind == DN_STANDARD_REAL` selects `real_val`.
-                let v = unsafe { self.data.real_val };
-                ds.field("real_val", &v)
-            }
-            DN_STANDARD_EXCEPTION_DETAIL => {
-                // SAFETY: `self.kind == DN_STANDARD_EXCEPTION_DETAIL` selects `exception_detail`.
-                let v = unsafe { self.data.exception_detail };
-                ds.field("exception_detail", &v)
-            }
-            DN_STANDARD_GAS_FULL_SCALE => {
-                // SAFETY: `self.kind == DN_STANDARD_GAS_FULL_SCALE` selects `gas_full_scale`.
-                let v = unsafe { self.data.gas_full_scale };
-                ds.field("gas_full_scale", &v)
-            }
-            DN_STANDARD_TEXT | DN_STANDARD_BYTES => {
-                // SAFETY: `DN_STANDARD_TEXT`/`DN_STANDARD_BYTES` select `bytes`; all 64 bytes are initialized.
-                let bytes = unsafe { self.data.bytes };
-                let slice = bytes.get(..usize::from(self.len)).unwrap_or(&[]);
-                ds.field("len", &self.len).field("bytes", &slice)
-            }
-            _ => ds.field("len", &self.len),
-        };
-        ds.finish()
+        // `kind`, `len`, and `data` are `pub` for C ABI / cbindgen emission, so safe Rust
+        // callers may mismatch them or leave union members uninitialized; never read `data` here.
+        f.debug_struct("DnStandardValue")
+            .field("kind", &self.kind)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
     }
 }
 
 impl DnStandardValue {
-    pub(crate) fn decode(&self) -> Result<StandardValue, CipError> {
-        match self.kind {
+    /// Returns a zero-initialized [`DnStandardValue`] with `kind == DN_STANDARD_UNSET`.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            kind: DN_STANDARD_UNSET,
+            len: 0,
+            data: DnStandardPayload {
+                bytes: [MaybeUninit::new(0); 64],
+            },
+        }
+    }
+
+    /// Constructs a zero-padded `BOOL` [`DnStandardValue`].
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "explicit CIP BOOL constructor matching new_<type> naming"
+    )]
+    #[must_use]
+    pub const fn new_bool(val: bool) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_BOOL;
+        out.data.bool_val = MaybeUninit::new(if val { 1 } else { 0 });
+        out
+    }
+
+    /// Constructs a zero-padded `USINT` / `BYTE` [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_usint(val: u8) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_USINT;
+        out.data.usint_val = MaybeUninit::new(val);
+        out
+    }
+
+    /// Constructs a zero-padded `UINT` / `ENGUNIT` [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_uint(val: u16) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_UINT;
+        out.data.uint_val = MaybeUninit::new(val);
+        out
+    }
+
+    /// Constructs a zero-padded CIP `DATE` (`UINT` days since 1972-01-01) [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_date(days_since_1972: u16) -> Self {
+        Self::new_uint(days_since_1972)
+    }
+
+    /// Constructs a zero-padded `INT` [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_int(val: i16) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_INT;
+        out.data.int_val = MaybeUninit::new(val);
+        out
+    }
+
+    /// Constructs a zero-padded `UDINT` [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_udint(val: u32) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_UDINT;
+        out.data.udint_val = MaybeUninit::new(val);
+        out
+    }
+
+    /// Constructs a zero-padded `DINT` [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_dint(val: i32) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_DINT;
+        out.data.dint_val = MaybeUninit::new(val);
+        out
+    }
+
+    /// Constructs a zero-padded finite `REAL` [`DnStandardValue`], normalizing `-0.0` to `+0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `val` is `NaN` or infinite.
+    pub const fn new_real(val: f32) -> Result<Self, CipError> {
+        if !val.is_finite() {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_REAL;
+        out.data.real_val = MaybeUninit::new(canonical_real(val));
+        Ok(out)
+    }
+
+    /// Constructs a zero-padded `SHORT_STRING` [`DnStandardValue`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `text.len() > 64`.
+    pub fn new_text(text: &str) -> Result<Self, CipError> {
+        let raw = text.as_bytes();
+        let len = u8::try_from(raw.len()).map_err(|_err| CipError::InvalidAttributeValue)?;
+        let mut buf = [MaybeUninit::new(0u8); 64];
+        let dst = buf
+            .get_mut(..raw.len())
+            .ok_or(CipError::InvalidAttributeValue)?;
+        for (slot, &b) in dst.iter_mut().zip(raw.iter()) {
+            slot.write(b);
+        }
+        Ok(Self {
+            kind: DN_STANDARD_TEXT,
+            len,
+            data: DnStandardPayload { bytes: buf },
+        })
+    }
+
+    /// Constructs a zero-padded raw-byte [`DnStandardValue`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `bytes.len() > 64`.
+    pub fn new_bytes(bytes: &[u8]) -> Result<Self, CipError> {
+        let len = u8::try_from(bytes.len()).map_err(|_err| CipError::InvalidAttributeValue)?;
+        let mut buf = [MaybeUninit::new(0u8); 64];
+        let dst = buf
+            .get_mut(..bytes.len())
+            .ok_or(CipError::InvalidAttributeValue)?;
+        for (slot, &b) in dst.iter_mut().zip(bytes.iter()) {
+            slot.write(b);
+        }
+        Ok(Self {
+            kind: DN_STANDARD_BYTES,
+            len,
+            data: DnStandardPayload { bytes: buf },
+        })
+    }
+
+    /// Constructs a zero-padded S-Gas Calibration `Full_Scale` [`DnStandardValue`],
+    /// normalizing `-0.0` to `+0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `amount` is `NaN` or infinite.
+    pub const fn new_gas_full_scale(amount: f32, units: u16) -> Result<Self, CipError> {
+        if !amount.is_finite() {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_GAS_FULL_SCALE;
+        out.data.gas_full_scale = MaybeUninit::new(DnGasFullScale {
+            amount: canonical_real(amount),
+            units,
+        });
+        Ok(out)
+    }
+
+    /// Constructs a zero-padded S-Device Supervisor `Exception_Detail_*` [`DnStandardValue`].
+    #[must_use]
+    pub const fn new_exception_detail(detail: DnExceptionDetail) -> Self {
+        let mut out = Self::zeroed();
+        out.kind = DN_STANDARD_EXCEPTION_DETAIL;
+        out.data.exception_detail = MaybeUninit::new(detail);
+        out
+    }
+
+    /// Converts a typed [`StandardValue`] into a fully zero-padded [`DnStandardValue`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if a float is non-finite or a byte/text
+    /// payload exceeds `64` bytes.
+    pub fn from_standard(value: StandardValue) -> Result<Self, CipError> {
+        match value {
+            StandardValue::Bool(v) => Ok(Self::new_bool(v)),
+            StandardValue::Usint(v) => Ok(Self::new_usint(v)),
+            StandardValue::Uint(v) => Ok(Self::new_uint(v)),
+            StandardValue::Udint(v) => Ok(Self::new_udint(v)),
+            StandardValue::Int(v) => Ok(Self::new_int(v)),
+            StandardValue::Dint(v) => Ok(Self::new_dint(v)),
+            StandardValue::Real(v) => Self::new_real(v),
+            StandardValue::ShortString(text) => Self::new_text(text.as_str()),
+            StandardValue::ExceptionDetail(detail) => {
+                Ok(Self::new_exception_detail(DnExceptionDetail {
+                    common: detail.common,
+                    device: detail.device,
+                    manufacturer: detail.manufacturer,
+                }))
+            }
+            StandardValue::GasFullScale(fs) => Self::new_gas_full_scale(fs.amount, fs.units),
+            StandardValue::Bytes(bytes) => Self::new_bytes(bytes.as_slice()),
+            _ => Err(CipError::InvalidAttributeValue),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Caller guarantees `ptr` is non-null and aligned, `(*ptr).len` is initialized, and
+    /// `(*data_ptr).bytes[..len]` is initialized whenever `len <= 64`.
+    unsafe fn decode_bytes_slice(
+        ptr: *const Self,
+        data_ptr: *const DnStandardPayload,
+    ) -> Result<([u8; 64], usize), CipError> {
+        // SAFETY: Caller guarantees `ptr` points to aligned `DnStandardValue` with initialized `len`.
+        let len_ptr = unsafe { &raw const (*ptr).len };
+        // SAFETY: `len` is initialized by caller contract for `DN_STANDARD_TEXT` / `DN_STANDARD_BYTES`.
+        let len = unsafe { len_ptr.read() };
+        let byte_len = usize::from(len);
+        if byte_len > 64 {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        let mut buf = [0u8; 64];
+        if byte_len > 0 {
+            let base = data_ptr.cast::<u8>();
+            // SAFETY: `#[repr(C)]` union field `bytes` starts at offset 0 of `data_ptr`,
+            // `byte_len <= 64`, and caller guarantees `bytes[..byte_len]` is initialized.
+            unsafe {
+                ptr::copy_nonoverlapping(base, buf.as_mut_ptr(), byte_len);
+            }
+        }
+        Ok((buf, byte_len))
+    }
+
+    /// Decodes a [`DnStandardValue`] via raw-pointer field projection without reading
+    /// uninitialized union tail bytes or struct padding.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, properly aligned for [`Self`], and valid for reads of `kind`,
+    /// `len` (only required when `kind` is [`DN_STANDARD_TEXT`] or [`DN_STANDARD_BYTES`]), and
+    /// whichever active payload bytes or scalar fields `kind` (and `len <= 64` for
+    /// [`DN_STANDARD_TEXT`] / [`DN_STANDARD_BYTES`]) selects.
+    pub(crate) unsafe fn decode_ptr(ptr: *const Self) -> Result<StandardValue, CipError> {
+        // SAFETY: Caller guarantees `ptr` is non-null, aligned, and points to `DnStandardValue`.
+        let kind_ptr = unsafe { &raw const (*ptr).kind };
+        // SAFETY: `kind_ptr` points to initialized `kind` by caller contract.
+        let kind = unsafe { kind_ptr.read() };
+        // SAFETY: `ptr` points to `DnStandardValue`; `&raw const (*ptr).data` stays in bounds.
+        let data_ptr = unsafe { &raw const (*ptr).data };
+        // All `DnStandardPayload` `#[repr(C)]` union variants start at offset 0 (`data_ptr`).
+        match kind {
             DN_STANDARD_BOOL => {
-                // SAFETY: `self.kind == DN_STANDARD_BOOL` selects `bool_val` (zero-initialized before callback).
-                let raw = unsafe { self.data.bool_val };
+                // SAFETY: `kind == DN_STANDARD_BOOL` selects initialized `bool_val` (`u8`) at offset 0.
+                let raw = unsafe { data_ptr.cast::<u8>().read() };
                 match raw {
                     0 => Ok(StandardValue::Bool(false)),
                     1 => Ok(StandardValue::Bool(true)),
@@ -385,68 +574,89 @@ impl DnStandardValue {
                 }
             }
             DN_STANDARD_USINT => {
-                // SAFETY: `self.kind == DN_STANDARD_USINT` selects `usint_val`.
-                Ok(StandardValue::Usint(unsafe { self.data.usint_val }))
+                // SAFETY: `kind == DN_STANDARD_USINT` selects initialized `usint_val` (`u8`).
+                let v = unsafe { data_ptr.cast::<u8>().read() };
+                Ok(StandardValue::Usint(v))
             }
             DN_STANDARD_UINT => {
-                // SAFETY: `self.kind == DN_STANDARD_UINT` selects `uint_val`.
-                Ok(StandardValue::Uint(unsafe { self.data.uint_val }))
+                // SAFETY: `kind == DN_STANDARD_UINT` selects initialized `uint_val` (`u16`).
+                let v = unsafe { data_ptr.cast::<u16>().read_unaligned() };
+                Ok(StandardValue::Uint(v))
             }
             DN_STANDARD_UDINT => {
-                // SAFETY: `self.kind == DN_STANDARD_UDINT` selects `udint_val`.
-                Ok(StandardValue::Udint(unsafe { self.data.udint_val }))
+                // SAFETY: `kind == DN_STANDARD_UDINT` selects initialized `udint_val` (`u32`).
+                let v = unsafe { data_ptr.cast::<u32>().read_unaligned() };
+                Ok(StandardValue::Udint(v))
             }
             DN_STANDARD_INT => {
-                // SAFETY: `self.kind == DN_STANDARD_INT` selects `int_val`.
-                Ok(StandardValue::Int(unsafe { self.data.int_val }))
+                // SAFETY: `kind == DN_STANDARD_INT` selects initialized `int_val` (`i16`).
+                let v = unsafe { data_ptr.cast::<i16>().read_unaligned() };
+                Ok(StandardValue::Int(v))
             }
             DN_STANDARD_DINT => {
-                // SAFETY: `self.kind == DN_STANDARD_DINT` selects `dint_val`.
-                Ok(StandardValue::Dint(unsafe { self.data.dint_val }))
+                // SAFETY: `kind == DN_STANDARD_DINT` selects initialized `dint_val` (`i32`).
+                let v = unsafe { data_ptr.cast::<i32>().read_unaligned() };
+                Ok(StandardValue::Dint(v))
             }
             DN_STANDARD_REAL => {
-                // SAFETY: `self.kind == DN_STANDARD_REAL` selects `real_val`.
-                let v = unsafe { self.data.real_val };
+                // SAFETY: `kind == DN_STANDARD_REAL` selects initialized `real_val` (`f32`).
+                let v = unsafe { data_ptr.cast::<f32>().read_unaligned() };
                 if !v.is_finite() {
                     return Err(CipError::InvalidAttributeValue);
                 }
-                Ok(StandardValue::Real(v))
+                Ok(StandardValue::Real(canonical_real(v)))
             }
             DN_STANDARD_TEXT => {
-                // SAFETY: `self.kind == DN_STANDARD_TEXT` selects `bytes` (zero-initialized before callback).
-                let raw = unsafe { self.data.bytes };
-                let slice = raw
-                    .get(..usize::from(self.len))
-                    .ok_or(CipError::InvalidAttributeValue)?;
+                // SAFETY: Caller guarantees `len` and `bytes[..len]` are initialized when `len <= 64`.
+                let (buf, byte_len) = unsafe { Self::decode_bytes_slice(ptr, data_ptr)? };
+                let slice = buf.get(..byte_len).ok_or(CipError::InvalidAttributeValue)?;
                 let text =
                     core::str::from_utf8(slice).map_err(|_err| CipError::InvalidAttributeValue)?;
                 Ok(StandardValue::ShortString(ShortText::try_new(text)?))
             }
             DN_STANDARD_EXCEPTION_DETAIL => {
-                // SAFETY: `self.kind == DN_STANDARD_EXCEPTION_DETAIL` selects `exception_detail`.
-                let d = unsafe { self.data.exception_detail };
+                let detail_ptr = data_ptr.cast::<DnExceptionDetail>();
+                // SAFETY: `detail_ptr` points to initialized `exception_detail` inside `data_ptr`.
+                let common_ptr = unsafe { &raw const (*detail_ptr).common };
+                // SAFETY: `common` is initialized by caller contract.
+                let common = unsafe { common_ptr.read() };
+                // SAFETY: `detail_ptr` points to `DnExceptionDetail`.
+                let device_ptr = unsafe { &raw const (*detail_ptr).device };
+                // SAFETY: `device` is initialized by caller contract.
+                let device = unsafe { device_ptr.read() };
+                // SAFETY: `detail_ptr` points to `DnExceptionDetail`.
+                let mfg_ptr = unsafe { &raw const (*detail_ptr).manufacturer };
+                // SAFETY: `manufacturer` is initialized by caller contract.
+                let manufacturer = unsafe { mfg_ptr.read() };
                 Ok(StandardValue::ExceptionDetail(ExceptionDetail {
-                    common: d.common,
-                    device: d.device,
-                    manufacturer: d.manufacturer,
+                    common,
+                    device,
+                    manufacturer,
                 }))
             }
             DN_STANDARD_GAS_FULL_SCALE => {
-                // SAFETY: `self.kind == DN_STANDARD_GAS_FULL_SCALE` selects `gas_full_scale`.
-                let fs = unsafe { self.data.gas_full_scale };
-                if !fs.amount.is_finite() {
+                // Read `amount` and `units` individually so 2-byte tail padding is never read.
+                let fs_ptr = data_ptr.cast::<DnGasFullScale>();
+                // SAFETY: `fs_ptr` points to `DnGasFullScale` inside `data_ptr`.
+                let amount_ptr = unsafe { &raw const (*fs_ptr).amount };
+                // SAFETY: `amount` is initialized by caller contract.
+                let amount = unsafe { amount_ptr.read_unaligned() };
+                // SAFETY: `fs_ptr` points to `DnGasFullScale`.
+                let units_ptr = unsafe { &raw const (*fs_ptr).units };
+                // SAFETY: `units` is initialized by caller contract.
+                let units = unsafe { units_ptr.read_unaligned() };
+                if !amount.is_finite() {
                     return Err(CipError::InvalidAttributeValue);
                 }
                 Ok(StandardValue::GasFullScale(GasFullScale::new(
-                    fs.amount, fs.units,
+                    canonical_real(amount),
+                    units,
                 )))
             }
             DN_STANDARD_BYTES => {
-                // SAFETY: `self.kind == DN_STANDARD_BYTES` selects `bytes` (zero-initialized before callback).
-                let raw = unsafe { self.data.bytes };
-                let slice = raw
-                    .get(..usize::from(self.len))
-                    .ok_or(CipError::InvalidAttributeValue)?;
+                // SAFETY: Caller guarantees `len` and `bytes[..len]` are initialized when `len <= 64`.
+                let (buf, byte_len) = unsafe { Self::decode_bytes_slice(ptr, data_ptr)? };
+                let slice = buf.get(..byte_len).ok_or(CipError::InvalidAttributeValue)?;
                 StandardValue::bytes(slice)
             }
             _ => Err(CipError::InvalidAttributeValue),
@@ -458,85 +668,7 @@ impl TryFrom<StandardValue> for DnStandardValue {
     type Error = CipError;
 
     fn try_from(value: StandardValue) -> Result<Self, Self::Error> {
-        let mut out = Self::default();
-        match value {
-            StandardValue::Bool(v) => {
-                out.kind = DN_STANDARD_BOOL;
-                out.data.bool_val = u8::from(v);
-            }
-            StandardValue::Usint(v) => {
-                out.kind = DN_STANDARD_USINT;
-                out.data.usint_val = v;
-            }
-            StandardValue::Uint(v) => {
-                out.kind = DN_STANDARD_UINT;
-                out.data.uint_val = v;
-            }
-            StandardValue::Udint(v) => {
-                out.kind = DN_STANDARD_UDINT;
-                out.data.udint_val = v;
-            }
-            StandardValue::Int(v) => {
-                out.kind = DN_STANDARD_INT;
-                out.data.int_val = v;
-            }
-            StandardValue::Dint(v) => {
-                out.kind = DN_STANDARD_DINT;
-                out.data.dint_val = v;
-            }
-            StandardValue::Real(v) => {
-                if !v.is_finite() {
-                    return Err(CipError::InvalidAttributeValue);
-                }
-                out.kind = DN_STANDARD_REAL;
-                out.data.real_val = v;
-            }
-            StandardValue::ShortString(text) => {
-                let b = text.as_bytes();
-                let len = u8::try_from(b.len()).map_err(|_err| CipError::InvalidAttributeValue)?;
-                let mut buf = [0u8; 64];
-                let dst = buf
-                    .get_mut(..b.len())
-                    .ok_or(CipError::InvalidAttributeValue)?;
-                dst.copy_from_slice(b);
-                out.kind = DN_STANDARD_TEXT;
-                out.len = len;
-                out.data = DnStandardPayload { bytes: buf };
-            }
-            StandardValue::ExceptionDetail(detail) => {
-                out.kind = DN_STANDARD_EXCEPTION_DETAIL;
-                out.data.exception_detail = DnExceptionDetail {
-                    common: detail.common,
-                    device: detail.device,
-                    manufacturer: detail.manufacturer,
-                };
-            }
-            StandardValue::GasFullScale(fs) => {
-                if !fs.amount.is_finite() {
-                    return Err(CipError::InvalidAttributeValue);
-                }
-                out.kind = DN_STANDARD_GAS_FULL_SCALE;
-                out.data.gas_full_scale = DnGasFullScale {
-                    amount: fs.amount,
-                    units: fs.units,
-                };
-            }
-            StandardValue::Bytes(bytes) => {
-                let slice = bytes.as_slice();
-                let len =
-                    u8::try_from(slice.len()).map_err(|_err| CipError::InvalidAttributeValue)?;
-                let mut buf = [0u8; 64];
-                let dst = buf
-                    .get_mut(..slice.len())
-                    .ok_or(CipError::InvalidAttributeValue)?;
-                dst.copy_from_slice(slice);
-                out.kind = DN_STANDARD_BYTES;
-                out.len = len;
-                out.data = DnStandardPayload { bytes: buf };
-            }
-            _ => return Err(CipError::InvalidAttributeValue),
-        }
-        Ok(out)
+        Self::from_standard(value)
     }
 }
 
@@ -646,7 +778,7 @@ pub type DnReadStandardFn = Option<
     unsafe extern "C" fn(
         ctx: *mut c_void,
         key: DnStandardKey,
-        value: *mut DnStandardValue,
+        value: *mut MaybeUninit<DnStandardValue>,
     ) -> DnCipStatus,
 >;
 /// Callback writing an optional standard S-series (`0x30..=0x34`) attribute.
@@ -751,18 +883,15 @@ impl VendorAssemblyTable {
 
     pub(crate) fn read(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
         let read = self.read_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        let out_ptr = if output.is_empty() {
+            ptr::null_mut()
+        } else {
+            output.as_mut_ptr()
+        };
         let mut written = 0usize;
         // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
-        // `output` is a valid mutable slice and `&raw mut written` is a local `usize`.
-        let status = unsafe {
-            read(
-                self.ctx,
-                instance,
-                output.as_mut_ptr(),
-                output.len(),
-                &raw mut written,
-            )
-        };
+        // `out_ptr` matches `output` (or `NULL` when empty) and `&raw mut written` is a local `usize`.
+        let status = unsafe { read(self.ctx, instance, out_ptr, output.len(), &raw mut written) };
         cip_status_result(status)?;
         if written > output.len() {
             return Err(CipError::ReplyDataTooLarge);
@@ -772,9 +901,14 @@ impl VendorAssemblyTable {
 
     pub(crate) fn write(&self, instance: u16, data: &[u8]) -> Result<(), CipError> {
         let write = self.write_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        let data_ptr = if data.is_empty() {
+            ptr::null()
+        } else {
+            data.as_ptr()
+        };
         // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
-        // `data` is a valid initialized byte slice of `data.len()` bytes.
-        let status = unsafe { write(self.ctx, instance, data.as_ptr(), data.len()) };
+        // `data_ptr` points to `data.len()` initialized bytes (or `NULL` when empty).
+        let status = unsafe { write(self.ctx, instance, data_ptr, data.len()) };
         cip_status_result(status)
     }
 }
@@ -978,12 +1112,14 @@ impl<R: ProfileInputReaders> SemiconductorDevice for ProfileBackend<R> {
             .read_standard
             .ok_or(CipError::AttributeNotSupported)?;
         let key = DnStandardKey::try_from(path)?;
-        let mut out = DnStandardValue::default();
+        let mut out = MaybeUninit::new(DnStandardValue::zeroed());
         // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `&raw mut out` is a valid, initialized local `DnStandardValue` for the synchronous call.
+        // `&raw mut out` points to a valid, zero-initialized `MaybeUninit<DnStandardValue>`.
         let status = unsafe { read(self.common.ctx, key, &raw mut out) };
         cip_status_result(status)?;
-        out.decode()
+        // SAFETY: Callback returned `DN_CIP_STATUS_SUCCESS` and wrote `kind` (and active payload);
+        // `decode_ptr` reads only the active bytes/fields without touching uninit tail/padding.
+        unsafe { DnStandardValue::decode_ptr(out.as_ptr()) }
     }
 
     fn write_standard(&mut self, path: ObjectPath, value: StandardValue) -> Result<(), CipError> {

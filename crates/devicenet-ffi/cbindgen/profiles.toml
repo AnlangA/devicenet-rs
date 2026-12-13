@@ -17,6 +17,8 @@ after_includes = """
 #endif
 #endif"""
 
+# Profile declarations are opt-in in C (`-DDN_ENABLE_MFC` / `-DDN_ENABLE_EMFC`),
+# matching Cargo's `mfc` and `emfc` features.
 [defines]
 "feature = device" = "DN_ENABLE_DEVICE"
 "feature = mfc" = "DN_ENABLE_MFC"

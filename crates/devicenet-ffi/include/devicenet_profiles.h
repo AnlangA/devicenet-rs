@@ -378,6 +378,11 @@ typedef struct {
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
  * Compact union payload carried inside [`DnStandardValue`] (`dn_standard_payload_t`).
+ *
+ * Every union member is wrapped in [`MaybeUninit`] on the Rust side because C callbacks
+ * populate only the active member matching `kind` (and `bytes[..len]`) and may leave
+ * unused tail bytes or struct padding uninitialized. The C header preserves the exact
+ * unwrapped field types for C11 callers.
  */
 typedef union {
   /**

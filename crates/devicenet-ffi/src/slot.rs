@@ -8,6 +8,8 @@
 //!   cross-handle casts fail deterministically with [`DN_STATE`].
 //! - `LIVE_TAG | IN_CALL_BIT`: active call or lifecycle transition; reentrant calls into the same
 //!   handle fail deterministically with [`DN_BUSY`] without creating overlapping `&mut` borrows.
+//! - `POISONED_TAG`: slot unwound during a Rust panic inside an active call; all subsequent calls
+//!   fail deterministically with [`DN_STATE`] until zero-reinitialized by the caller.
 //!
 //! The `state` tag lives inside [`UnsafeCell`] and is always accessed through raw-pointer field
 //! projections (`&raw const (*slot).state` / `&raw mut (*slot).value`), never as part of a
@@ -22,19 +24,34 @@ use core::{
 
 const UNINITIALIZED: u32 = 0;
 const IN_CALL_BIT: u32 = 1 << 31;
+const POISONED_TAG: u32 = 0x504F_4953; // "POIS", distinct from UNINITIALIZED, LIVE_TAG, and IN_CALL
 
 struct CallGuard {
     state: *mut u32,
-    restore: u32,
+    next_state: u32,
+}
+
+impl CallGuard {
+    const fn new(state: *mut u32) -> Self {
+        Self {
+            state,
+            next_state: POISONED_TAG,
+        }
+    }
+
+    fn finish(mut self, next_state: u32) {
+        self.next_state = next_state;
+    }
 }
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
+        // When `finish()` was not reached (panic unwind), `next_state` remains `POISONED_TAG`
+        // so partially mutated state cannot be accessed again.
         // SAFETY: `self.state` points to the `UnsafeCell<u32>` tag of a pinned, caller-owned
-        // `FfiSlot`, disjoint from any `&mut` borrow of `value` which has already ended before
-        // this guard drops.
+        // `FfiSlot`, disjoint from any `&mut` borrow of `value` which has already ended.
         unsafe {
-            self.state.write(self.restore);
+            self.state.write(self.next_state);
         }
     }
 }
@@ -54,8 +71,8 @@ impl<T, const LIVE_TAG: u32> FfiSlot<T, LIVE_TAG> {
     /// Asserts at compile time that `Self` fits inside opaque storage `S` and has no drop glue.
     pub(crate) const fn assert_fits<S>() {
         assert!(
-            LIVE_TAG != UNINITIALIZED && (LIVE_TAG & IN_CALL_BIT) == 0,
-            "FfiSlot LIVE_TAG must be non-zero with the high bit clear"
+            LIVE_TAG != UNINITIALIZED && LIVE_TAG != POISONED_TAG && (LIVE_TAG & IN_CALL_BIT) == 0,
+            "FfiSlot LIVE_TAG must be non-zero, distinct from POISONED_TAG, with the high bit clear"
         );
         assert!(
             mem::size_of::<Self>() <= mem::size_of::<S>(),
@@ -109,19 +126,19 @@ impl<T, const LIVE_TAG: u32> FfiSlot<T, LIVE_TAG> {
         unsafe {
             tag.write(Self::IN_CALL);
         }
-        let mut guard = CallGuard {
-            state: tag,
-            restore: UNINITIALIZED,
-        };
+        let guard = CallGuard::new(tag);
         // SAFETY: `value` is disjoint from `state` inside caller-owned, aligned `storage`, and
-        // `state` was `UNINITIALIZED`. The borrow ends before `guard` drops.
+        // `state` was `UNINITIALIZED`. The borrow ends before `guard` finishes or drops.
         let value_slot = unsafe { &mut (*slot).value };
         match init(value_slot) {
             Ok(()) => {
-                guard.restore = LIVE_TAG;
+                guard.finish(LIVE_TAG);
                 DN_OK
             }
-            Err(status) => status,
+            Err(status) => {
+                guard.finish(UNINITIALIZED);
+                status
+            }
         }
     }
 
@@ -195,18 +212,16 @@ impl<T, const LIVE_TAG: u32> FfiSlot<T, LIVE_TAG> {
         unsafe {
             tag.write(Self::IN_CALL);
         }
-        let _guard = CallGuard {
-            state: tag,
-            restore: LIVE_TAG,
-        };
+        let guard = CallGuard::new(tag);
         // SAFETY: `state` was `LIVE_TAG`, so `value` was initialized by `try_init_in_place` and
         // not yet deinitialized. Projecting `(&raw mut (*slot).value).cast::<T>()` leaves `state`
         // completely unborrowed so any reentrant callback can soundly read `state` and see
-        // `IN_CALL`. The borrow ends before `_guard` drops and restores `LIVE_TAG`.
+        // `IN_CALL`. The borrow ends before `guard.finish` restores `LIVE_TAG`.
         let value_ptr = unsafe { &raw mut (*slot).value }.cast::<T>();
         // SAFETY: `value_ptr` points to the initialized, aligned, exclusively accessed `T`.
-        let value = unsafe { &mut *value_ptr };
-        operation(value)
+        let status = operation(unsafe { &mut *value_ptr });
+        guard.finish(LIVE_TAG);
+        status
     }
 
     /// Deinitializes a live slot and resets its lifecycle tag to `UNINITIALIZED`.
@@ -234,16 +249,14 @@ impl<T, const LIVE_TAG: u32> FfiSlot<T, LIVE_TAG> {
         unsafe {
             tag.write(Self::IN_CALL);
         }
-        let _guard = CallGuard {
-            state: tag,
-            restore: UNINITIALIZED,
-        };
+        let guard = CallGuard::new(tag);
         // SAFETY: `slot` is valid for `Self`; raw projection keeps `state` unborrowed.
         let value_ptr = unsafe { &raw mut (*slot).value }.cast::<T>();
         // SAFETY: `state` was `LIVE_TAG`, so `value_ptr` points to an initialized `T`.
         unsafe {
             value_ptr.drop_in_place();
         }
+        guard.finish(UNINITIALIZED);
         DN_OK
     }
 }
@@ -424,5 +437,94 @@ mod tests {
         // SAFETY: `storage` holds a live `SlotA`.
         let rc_deinit = unsafe { SlotA::deinit(storage_ptr) };
         assert_eq!(rc_deinit, DN_OK, "deinit must succeed");
+    }
+
+    #[test]
+    fn panic_unwind_inside_slot_poisons_slot_as_dn_state() {
+        extern crate std;
+
+        let mut storage = TestStorage { words: [0; 8] };
+        let storage_ptr = &raw mut storage;
+
+        // Panic during `try_init_in_place` must poison the slot rather than leave it live or uninit.
+        let init_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `storage` is zero-initialized and stack-owned.
+            let _ = unsafe {
+                SlotA::try_init_in_place(storage_ptr, 64, |_| {
+                    panic!("simulated init panic");
+                })
+            };
+        }));
+        assert!(init_panicked.is_err(), "init panic must unwind");
+        // SAFETY: `storage` tag was poisoned by the unwind above.
+        let rc_poisoned_with = unsafe { SlotA::with(storage_ptr, |_| DN_OK) };
+        assert_eq!(
+            rc_poisoned_with, DN_STATE,
+            "poisoned init slot must reject with()"
+        );
+        // SAFETY: `storage` tag was poisoned by the unwind above.
+        let rc_poisoned_deinit = unsafe { SlotA::deinit(storage_ptr) };
+        assert_eq!(
+            rc_poisoned_deinit, DN_STATE,
+            "poisoned init slot must reject deinit()"
+        );
+        // SAFETY: `storage` tag was poisoned by the unwind above.
+        let rc_init_retry = unsafe {
+            SlotA::try_init_in_place(storage_ptr, 64, |s| {
+                s.write(1);
+                Ok(())
+            })
+        };
+        assert_eq!(
+            rc_init_retry, DN_STATE,
+            "poisoned init slot must reject re-init until caller zeroes storage"
+        );
+
+        // Fresh storage: panic during `SlotA::with` must poison instead of restoring `LIVE_TAG`.
+        storage = TestStorage { words: [0; 8] };
+        let storage_ptr = &raw mut storage;
+        // SAFETY: `storage` is freshly zero-initialized.
+        let rc_init = unsafe {
+            SlotA::try_init_in_place(storage_ptr, 64, |s| {
+                s.write(77);
+                Ok(())
+            })
+        };
+        assert_eq!(rc_init, DN_OK, "init must succeed");
+
+        let with_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `storage` holds a live `SlotA`.
+            let _ = unsafe {
+                SlotA::with(storage_ptr, |val| {
+                    *val = 999;
+                    panic!("simulated callback panic");
+                })
+            };
+        }));
+        assert!(with_panicked.is_err(), "with panic must unwind");
+
+        // SAFETY: `storage` tag was poisoned during unwind.
+        let rc_with_after = unsafe { SlotA::with(storage_ptr, |_| DN_OK) };
+        assert_eq!(
+            rc_with_after, DN_STATE,
+            "poisoned slot after with() panic must not restore LIVE_TAG"
+        );
+        // SAFETY: `storage` tag was poisoned during unwind.
+        let rc_deinit_after = unsafe { SlotA::deinit(storage_ptr) };
+        assert_eq!(
+            rc_deinit_after, DN_STATE,
+            "poisoned slot after with() panic must reject deinit()"
+        );
+        // SAFETY: `storage` tag was poisoned during unwind.
+        let rc_retry_after = unsafe {
+            SlotA::try_init_in_place(storage_ptr, 64, |s| {
+                s.write(1);
+                Ok(())
+            })
+        };
+        assert_eq!(
+            rc_retry_after, DN_STATE,
+            "poisoned slot after with() panic must reject re-init"
+        );
     }
 }

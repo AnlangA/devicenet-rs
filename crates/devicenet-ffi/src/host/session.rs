@@ -12,6 +12,7 @@ use crate::{
     DnTxToken, OutputBuffer, read_input_slice, slot::FfiSlot, valid,
 };
 use core::fmt;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use devicenet_core::protocol::{connection, service};
 use devicenet_core::{
     ExplicitGroup, MacId, Node, ObjectPath, Request, TxCompletion, TxOutcome, TxToken,
@@ -215,19 +216,45 @@ impl DnSessionResult {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "no_std fixed-size static FFI storage cannot heap-box Group2Client"
-)]
-enum Group2Phase {
-    Admitting(Group2Admission),
-    Client(Group2Client<DN_SESSION_EXPLICIT_CAP, DN_SESSION_IO_CAP>),
-    Stopped(Option<DnSessionResult>),
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Group2Tag {
+    Admitting,
+    Client,
+    Stopped,
+}
+
+#[repr(C)]
+union Group2Payload {
+    admitting: ManuallyDrop<MaybeUninit<Group2Admission>>,
+    client: ManuallyDrop<MaybeUninit<Group2Client<DN_SESSION_EXPLICIT_CAP, DN_SESSION_IO_CAP>>>,
+    stopped: MaybeUninit<Option<DnSessionResult>>,
+}
+
+const _: () = assert!(
+    !core::mem::needs_drop::<Group2Admission>(),
+    "Group2Payload ManuallyDrop assumes Group2Admission has no Drop glue"
+);
+const _: () = assert!(
+    !core::mem::needs_drop::<Group2Client<DN_SESSION_EXPLICIT_CAP, DN_SESSION_IO_CAP>>(),
+    "Group2Payload ManuallyDrop assumes Group2Client has no Drop glue"
+);
+
+enum Group2PhaseRef<'a> {
+    Admitting(&'a Group2Admission),
+    Client(&'a Group2Client<DN_SESSION_EXPLICIT_CAP, DN_SESSION_IO_CAP>),
+    Stopped,
+}
+
+enum Group2PhaseMut<'a> {
+    Admitting(&'a mut Group2Admission),
+    Client(&'a mut Group2Client<DN_SESSION_EXPLICIT_CAP, DN_SESSION_IO_CAP>),
+    Stopped(&'a mut Option<DnSessionResult>),
 }
 
 struct Group2Inner {
     now_ms: u64,
-    phase: Group2Phase,
+    tag: Group2Tag,
+    payload: Group2Payload,
 }
 
 type Group2Slot = FfiSlot<Group2Inner, GROUP2_MARKER>;
@@ -247,26 +274,83 @@ const fn tag_admission_token(token: TxToken) -> DnTxToken {
 }
 
 impl Group2Inner {
+    fn phase(&self) -> Group2PhaseRef<'_> {
+        match self.tag {
+            Group2Tag::Admitting => {
+                // SAFETY: `self.tag == Group2Tag::Admitting` guarantees `payload.admitting` is initialized.
+                let slot = unsafe { &self.payload.admitting };
+                // SAFETY: `payload.admitting` was initialized before setting `Group2Tag::Admitting`.
+                Group2PhaseRef::Admitting(unsafe { slot.assume_init_ref() })
+            }
+            Group2Tag::Client => {
+                // SAFETY: `self.tag == Group2Tag::Client` guarantees `payload.client` is initialized.
+                let slot = unsafe { &self.payload.client };
+                // SAFETY: `payload.client` was initialized before setting `Group2Tag::Client`.
+                Group2PhaseRef::Client(unsafe { slot.assume_init_ref() })
+            }
+            Group2Tag::Stopped => Group2PhaseRef::Stopped,
+        }
+    }
+
+    fn phase_mut(&mut self) -> Group2PhaseMut<'_> {
+        match self.tag {
+            Group2Tag::Admitting => {
+                // SAFETY: `self.tag == Group2Tag::Admitting` guarantees `payload.admitting` is initialized.
+                let slot = unsafe { &mut self.payload.admitting };
+                // SAFETY: `payload.admitting` was initialized before setting `Group2Tag::Admitting`.
+                Group2PhaseMut::Admitting(unsafe { slot.assume_init_mut() })
+            }
+            Group2Tag::Client => {
+                // SAFETY: `self.tag == Group2Tag::Client` guarantees `payload.client` is initialized.
+                let slot = unsafe { &mut self.payload.client };
+                // SAFETY: `payload.client` was initialized before setting `Group2Tag::Client`.
+                Group2PhaseMut::Client(unsafe { slot.assume_init_mut() })
+            }
+            Group2Tag::Stopped => {
+                // SAFETY: `self.tag == Group2Tag::Stopped` guarantees `payload.stopped` is initialized.
+                let slot = unsafe { &mut self.payload.stopped };
+                // SAFETY: `payload.stopped` was initialized before setting `Group2Tag::Stopped`.
+                Group2PhaseMut::Stopped(unsafe { slot.assume_init_mut() })
+            }
+        }
+    }
+
+    fn stop_with(&mut self, result: DnSessionResult) {
+        // SAFETY: All `Group2Payload` variants have no drop glue (`!needs_drop`); writing
+        // `payload.stopped` and immediately updating `self.tag = Group2Tag::Stopped` preserves the invariant.
+        let slot = unsafe { &mut self.payload.stopped };
+        slot.write(Some(result));
+        self.tag = Group2Tag::Stopped;
+    }
+
     fn advance(&mut self) {
-        if let Group2Phase::Admitting(node) = &mut self.phase
-            && let Some(result) = node.take_result()
-        {
-            self.phase = match result {
-                Ok(proof) => {
-                    let mut client = Group2Client::allocate(proof);
-                    client.on_time(self.now_ms);
-                    Group2Phase::Client(client)
-                }
-                Err(error) => Group2Phase::Stopped(Some(DnSessionResult::admission(error))),
-            };
+        let result = if let Group2PhaseMut::Admitting(node) = self.phase_mut() {
+            node.take_result()
+        } else {
+            return;
+        };
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(proof) => {
+                // SAFETY: `Group2Admission` and `Group2Client` have no drop glue (`!needs_drop`);
+                // obtaining `&mut MaybeUninit<Group2Client>` before `allocate_in_place` avoids
+                // staging `Group2Client` in a `Group2Phase` enum temporary.
+                let slot = unsafe { &mut *self.payload.client };
+                let client = Group2Client::allocate_in_place(slot, proof);
+                client.on_time(self.now_ms);
+                self.tag = Group2Tag::Client;
+            }
+            Err(error) => self.stop_with(DnSessionResult::admission(error)),
         }
     }
 
     fn node(&mut self) -> Option<&mut dyn Node> {
-        match &mut self.phase {
-            Group2Phase::Admitting(node) => Some(node),
-            Group2Phase::Client(node) => Some(node),
-            Group2Phase::Stopped(_) => None,
+        match self.phase_mut() {
+            Group2PhaseMut::Admitting(node) => Some(node),
+            Group2PhaseMut::Client(node) => Some(node),
+            Group2PhaseMut::Stopped(_) => None,
         }
     }
 
@@ -277,8 +361,8 @@ impl Group2Inner {
         ) -> Result<(), ClientError>,
     ) -> DnStatus {
         self.advance();
-        match &mut self.phase {
-            Group2Phase::Client(client) => {
+        match self.phase_mut() {
+            Group2PhaseMut::Client(client) => {
                 f(client).map_or_else(DnSessionResult::client_status, |()| DN_OK)
             }
             _ => DN_STATE,
@@ -388,17 +472,27 @@ pub unsafe extern "C" fn dn_group2_init(
     if local == remote {
         return DN_INVALID;
     }
+    let init = |slot: &mut MaybeUninit<Group2Inner>| -> Result<(), DnStatus> {
+        let admission =
+            Group2Admission::new(local, remote).map_err(DnSessionResult::client_status)?;
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<Group2Inner>`.
+        let now_ptr = unsafe { &raw mut (*ptr).now_ms };
+        // SAFETY: `now_ptr` points to uninitialized `now_ms` inside `slot`.
+        unsafe { now_ptr.write(0) };
+        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<Group2Inner>`.
+        let tag_ptr = unsafe { &raw mut (*ptr).tag };
+        // SAFETY: `tag_ptr` points to uninitialized `tag` inside `slot`.
+        unsafe { tag_ptr.write(Group2Tag::Admitting) };
+        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<Group2Inner>`.
+        let payload_ptr = unsafe { &raw mut (*ptr).payload };
+        let admitting_ptr = payload_ptr.cast::<ManuallyDrop<MaybeUninit<Group2Admission>>>();
+        // SAFETY: `admitting_ptr` points to uninitialized `admitting` inside `slot`.
+        unsafe { admitting_ptr.write(ManuallyDrop::new(MaybeUninit::new(admission))) };
+        Ok(())
+    };
     // SAFETY: Caller upholds the `DnGroup2Storage` zero-initialization and serialization contract.
-    unsafe {
-        Group2Slot::try_init(storage, storage_bytes, || {
-            let admission =
-                Group2Admission::new(local, remote).map_err(DnSessionResult::client_status)?;
-            Ok(Group2Inner {
-                now_ms: 0,
-                phase: Group2Phase::Admitting(admission),
-            })
-        })
-    }
+    unsafe { Group2Slot::try_init_in_place(storage, storage_bytes, init) }
 }
 
 /// Deinitializes a live Group 2 session and marks its storage reusable.
@@ -440,9 +534,9 @@ pub unsafe extern "C" fn dn_group2_state(
     }
     let op = |s: &mut Group2Inner| {
         s.advance();
-        let state = match &s.phase {
-            Group2Phase::Admitting(_) => DN_GROUP2_ADMITTING,
-            Group2Phase::Client(node) => match node.state() {
+        let state = match s.phase() {
+            Group2PhaseRef::Admitting(_) => DN_GROUP2_ADMITTING,
+            Group2PhaseRef::Client(node) => match node.state() {
                 Group2State::Allocating => DN_GROUP2_ALLOCATING,
                 Group2State::ConfiguringPoll => DN_GROUP2_CONFIGURING_POLL,
                 Group2State::Ready => DN_GROUP2_READY,
@@ -450,7 +544,7 @@ pub unsafe extern "C" fn dn_group2_state(
                 Group2State::Closed => DN_GROUP2_CLOSED,
                 _ => return DN_INVALID,
             },
-            Group2Phase::Stopped(_) => DN_GROUP2_CLOSED,
+            Group2PhaseRef::Stopped => DN_GROUP2_CLOSED,
         };
         // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
         unsafe { out.write(state) };
@@ -581,8 +675,8 @@ pub unsafe extern "C" fn dn_group2_pending_tx(
     }
     let op = |s: &mut Group2Inner| {
         s.advance();
-        let (raw_frame, raw_token) = match &s.phase {
-            Group2Phase::Admitting(node) => {
+        let (raw_frame, raw_token) = match s.phase() {
+            Group2PhaseRef::Admitting(node) => {
                 let Some(pending) = node.pending_tx() else {
                     return DN_EMPTY;
                 };
@@ -591,13 +685,13 @@ pub unsafe extern "C" fn dn_group2_pending_tx(
                     tag_admission_token(pending.token),
                 )
             }
-            Group2Phase::Client(node) => {
+            Group2PhaseRef::Client(node) => {
                 let Some(pending) = node.pending_tx() else {
                     return DN_EMPTY;
                 };
                 (DnCanFrame::from(pending.frame), pending.token.raw())
             }
-            Group2Phase::Stopped(_) => return DN_EMPTY,
+            Group2PhaseRef::Stopped => return DN_EMPTY,
         };
         // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
         unsafe { out.write(raw_frame) };
@@ -637,16 +731,16 @@ pub unsafe extern "C" fn dn_group2_tx_complete(
         with_group2(storage, |s| {
             s.advance();
             let is_admission = (token >> ADMISSION_TOKEN_SHIFT) == ADMISSION_TOKEN_TAG;
-            let completion = match &mut s.phase {
-                Group2Phase::Admitting(node) if is_admission => {
+            let completion = match s.phase_mut() {
+                Group2PhaseMut::Admitting(node) if is_admission => {
                     node.complete_tx(TxToken::from_raw(token & ADMISSION_TOKEN_MASK), outcome)
                 }
-                Group2Phase::Client(node) if !is_admission => {
+                Group2PhaseMut::Client(node) if !is_admission => {
                     node.complete_tx(TxToken::from_raw(token), outcome)
                 }
-                Group2Phase::Admitting(_) | Group2Phase::Client(_) | Group2Phase::Stopped(_) => {
-                    TxCompletion::Stale
-                }
+                Group2PhaseMut::Admitting(_)
+                | Group2PhaseMut::Client(_)
+                | Group2PhaseMut::Stopped(_) => TxCompletion::Stale,
             };
             s.advance();
             match completion {
@@ -671,14 +765,14 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> D
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_group2(storage, |s| {
-            if let Group2Phase::Admitting(node) = &mut s.phase
+            if let Group2PhaseMut::Admitting(node) = s.phase_mut()
                 && let Some(token) = node.pending_tx().map(|tx| tx.token)
             {
                 let _completion = node.complete_tx(token, TxOutcome::Retry);
             }
             s.advance();
-            match &mut s.phase {
-                Group2Phase::Admitting(node) => {
+            match s.phase_mut() {
+                Group2PhaseMut::Admitting(node) => {
                     let result = match node.pending_close_instance() {
                         Some(instance) => {
                             DnSessionResult::admission(AdmissionError::CloseUnconfirmed {
@@ -687,10 +781,10 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> D
                         }
                         None => DnSessionResult::with_status(DN_LINK_LOST),
                     };
-                    s.phase = Group2Phase::Stopped(Some(result));
+                    s.stop_with(result);
                 }
-                Group2Phase::Client(node) => node.link_lost(),
-                Group2Phase::Stopped(_) => {}
+                Group2PhaseMut::Client(node) => node.link_lost(),
+                Group2PhaseMut::Stopped(_) => {}
             }
             DN_OK
         })
@@ -842,7 +936,7 @@ pub unsafe extern "C" fn dn_group2_peek_result_len(
     }
     let op = |s: &mut Group2Inner| {
         s.advance();
-        let Group2Phase::Client(client) = &s.phase else {
+        let Group2PhaseRef::Client(client) = s.phase() else {
             return DN_EMPTY;
         };
         let Some(len) = client.peek_result_len() else {
@@ -993,9 +1087,9 @@ pub unsafe extern "C" fn dn_group2_take_result(
     };
     let op = |s: &mut Group2Inner| {
         s.advance();
-        match &mut s.phase {
-            Group2Phase::Admitting(_) => DN_EMPTY,
-            Group2Phase::Stopped(res) => {
+        match s.phase_mut() {
+            Group2PhaseMut::Admitting(_) => DN_EMPTY,
+            Group2PhaseMut::Stopped(res) => {
                 let Some(r) = res.take() else {
                     return DN_EMPTY;
                 };
@@ -1003,7 +1097,7 @@ pub unsafe extern "C" fn dn_group2_take_result(
                 unsafe { out.write(r) };
                 DN_OK
             }
-            Group2Phase::Client(client) => {
+            Group2PhaseMut::Client(client) => {
                 // SAFETY: `out` and `out_buf` are validated writable and disjoint from `storage`.
                 unsafe { take_group2_client_result(client, out_buf, out) }
             }
@@ -1047,14 +1141,25 @@ pub unsafe extern "C" fn dn_ucmm_init(
     if local == remote {
         return DN_INVALID;
     }
+    let init = |slot: &mut MaybeUninit<UcmmInner>| -> Result<(), DnStatus> {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<UcmmInner>`.
+        let now_ptr = unsafe { &raw mut (*ptr).now_ms };
+        // SAFETY: `now_ptr` points to uninitialized `now_ms` inside `slot`.
+        unsafe { now_ptr.write(0) };
+        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<UcmmInner>`.
+        let client_ptr = unsafe { &raw mut (*ptr).client };
+        match UcmmClient::open(local, remote, group) {
+            Ok(client) => {
+                // SAFETY: `client_ptr` points to uninitialized `client` inside `slot`.
+                unsafe { client_ptr.write(client) };
+                Ok(())
+            }
+            Err(err) => Err(DnSessionResult::client_status(err)),
+        }
+    };
     // SAFETY: Caller upholds the `DnUcmmStorage` zero-initialization and serialization contract.
-    unsafe {
-        UcmmSlot::try_init(storage, storage_bytes, || {
-            let client =
-                UcmmClient::open(local, remote, group).map_err(DnSessionResult::client_status)?;
-            Ok(UcmmInner { now_ms: 0, client })
-        })
-    }
+    unsafe { UcmmSlot::try_init_in_place(storage, storage_bytes, init) }
 }
 
 /// Deinitializes a live UCMM session and marks its storage reusable.

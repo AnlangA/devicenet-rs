@@ -85,7 +85,6 @@ const _: () = assert!(
     DN_DEVICE_STORAGE_WORDS * 8 == DN_DEVICE_STORAGE_BYTES,
     "DN_DEVICE_STORAGE_WORDS * 8 must equal DN_DEVICE_STORAGE_BYTES"
 );
-const DISPATCH_STAGE_CAP: usize = 256;
 const MAX_LOCAL_DISPATCH_CAP: usize = 1024;
 
 /// Transport personality selector (`dn_device_mode_t`, `DN_MODE_*`).
@@ -914,7 +913,7 @@ pub(crate) unsafe fn initialize(
     config: *const DnDeviceConfig,
     device_type: u16,
     hooks: *const DnDeviceHooks,
-    mut dictionary: FfiDictionary,
+    make_profile: impl FnOnce() -> ProfileDictionary,
 ) -> DnStatus {
     if !valid(storage) || storage_bytes < mem::size_of::<DnDeviceStorage>() || !valid(config) {
         return DN_INVALID;
@@ -939,14 +938,17 @@ pub(crate) unsafe fn initialize(
     };
     #[cfg(not(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll")))]
     let _ = mode;
+    let mut initial_product_hooks = None;
     let mut initial_nv = None;
     if let Some(parsed) = parsed_hooks {
-        if let Some(product_hooks) = parsed.product {
-            dictionary.product.hooks = product_hooks;
-        }
+        initial_product_hooks = parsed.product;
         initial_nv = parsed.nv;
     }
     let init = |slot: &mut mem::MaybeUninit<FfiDevice>| -> Result<(), DnStatus> {
+        let mut dictionary = FfiDictionary::new(make_profile());
+        if let Some(product_hooks) = initial_product_hooks {
+            dictionary.product.hooks = product_hooks;
+        }
         let device = Device::init_in_place(slot, dev_cfg, dictionary);
         #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll"))]
         if mode != DeviceMode::Local
@@ -1007,20 +1009,18 @@ pub unsafe extern "C" fn dn_device_init(
     device_type: u16,
     hooks: *const DnDeviceHooks,
 ) -> DnStatus {
-    #[cfg(feature = "custom-objects")]
-    let generic = ProfileDictionary::Generic(custom::GenericAssemblies::empty());
-    #[cfg(not(feature = "custom-objects"))]
-    let generic = ProfileDictionary::Generic;
     // SAFETY: Caller upholds the `dn_device_init` storage, config, and optional hooks contract.
     unsafe {
-        initialize(
-            storage,
-            storage_bytes,
-            config,
-            device_type,
-            hooks,
-            FfiDictionary::new(generic),
-        )
+        initialize(storage, storage_bytes, config, device_type, hooks, || {
+            #[cfg(feature = "custom-objects")]
+            {
+                ProfileDictionary::Generic(custom::GenericAssemblies::empty())
+            }
+            #[cfg(not(feature = "custom-objects"))]
+            {
+                ProfileDictionary::Generic
+            }
+        })
     }
 }
 
@@ -1744,11 +1744,13 @@ pub unsafe extern "C" fn dn_device_next_deadline(
 /// Dispatches a local CIP explicit request against the device's object dictionary.
 ///
 /// Returns [`DN_OK`] on success with `*written` set to the number of bytes written into
-/// `output[..*written]`. Returns [`DN_INVALID`] if `storage`, `req`, or `written` is
-/// null/misaligned, `req.has_attribute` is not `0`/`1`, or a non-zero buffer has a null pointer
-/// or length exceeding `isize::MAX`; [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or
-/// `output` if `storage` is inactive or busy; or a positive CIP General Status code
-/// (`0x01..=0xFF`, setting `*written = 0`).
+/// `output[..*written]` (capped at `1024` bytes per local dispatch call; responses exceeding
+/// `output_capacity.min(1024)` fail with CIP status `0x11`, `ReplyDataTooLarge`). Returns
+/// [`DN_INVALID`] if `storage`, `req`, or `written` is null/misaligned, `req.has_attribute` is
+/// not `0`/`1`, or a non-zero buffer has a null pointer or length exceeding `isize::MAX`;
+/// [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or `output` if `storage` is inactive or
+/// busy; or a positive CIP General Status code (`0x01..=0xFF`, setting `*written = 0`, while
+/// `output` contents are unspecified).
 ///
 /// # Safety
 ///
@@ -1759,10 +1761,12 @@ pub unsafe extern "C" fn dn_device_next_deadline(
 /// - When `input_len > 0`, `input` must point to `input_len` initialized, readable bytes (`input`
 ///   may be null only when `input_len == 0`).
 /// - When `output_capacity > 0`, `output` must point to `output_capacity` writable bytes (`output`
-///   may be null only when `output_capacity == 0`; bytes may be uninitialized on entry, and only
-///   `output[..*written]` is guaranteed initialized on [`DN_OK`]).
-/// - All writable locations (`storage`, `output`, `written`) must be pairwise disjoint and must
-///   not alias `req` or `input`.
+///   may be null only when `output_capacity == 0`; bytes may be uninitialized on entry, up to
+///   `output_capacity.min(1024)` bytes may be zero-initialized/used as scratch during dispatch,
+///   and only `output[..*written]` is guaranteed meaningful on [`DN_OK`]).
+/// - All writable locations (`storage`, `output[..output_capacity]`, `written`) must be pairwise
+///   disjoint, must not alias `req` or `input[..input_len]`, and must not alias any caller memory
+///   read or written by registered C callbacks during synchronous dispatch.
 /// - Registered C callbacks may execute synchronously during dispatch and must not unwind or
 ///   `longjmp` across FFI; reentrant calls on `storage` return [`DN_BUSY`].
 #[unsafe(no_mangle)]
@@ -1806,26 +1810,11 @@ pub unsafe extern "C" fn dn_device_dispatch(
             },
             data,
         };
-        let mut stage = [0u8; DISPATCH_STAGE_CAP];
-        let result = if let Some(stage_slice) = stage.get_mut(..out_buf.len()) {
-            dev.dispatch(request, stage_slice).and_then(|len| {
-                let src = stage
-                    .get(..len)
-                    .ok_or(ExplicitError::from(CipError::ReplyDataTooLarge))?;
-                // SAFETY: `len <= out_buf.len()` and `out_buf` is valid and disjoint from `stage`.
-                if unsafe { out_buf.write_from(src) }.is_err() {
-                    return Err(ExplicitError::from(CipError::ReplyDataTooLarge));
-                }
-                Ok(len)
-            })
-        } else {
-            // SAFETY: `out_buf` is valid for `out_buf.len()` writable bytes and disjoint from
-            // `storage` and `data`; `zero_prefix_as_mut_slice` initializes at most
-            // `MAX_LOCAL_DISPATCH_CAP` bytes before forming `&mut [u8]`.
-            let slice = unsafe { out_buf.zero_prefix_as_mut_slice(MAX_LOCAL_DISPATCH_CAP) };
-            dev.dispatch(request, slice)
-        };
-        match result {
+        // SAFETY: `out_buf` is valid for `out_buf.len()` writable bytes and disjoint from
+        // `storage`, `req`, `data`, and `written`; `zero_prefix_as_mut_slice` initializes at most
+        // `MAX_LOCAL_DISPATCH_CAP` (1024) bytes directly in caller memory without stack staging.
+        let slice = unsafe { out_buf.zero_prefix_as_mut_slice(MAX_LOCAL_DISPATCH_CAP) };
+        match dev.dispatch(request, slice) {
             Ok(len) => {
                 // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `storage`.
                 unsafe { written.write(len) };

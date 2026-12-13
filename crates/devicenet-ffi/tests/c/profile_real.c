@@ -132,10 +132,25 @@ static dn_cip_status_t read_std(void *ctx, dn_standard_key_t key, dn_standard_va
             return DN_CIP_STATUS_SUCCESS;
         }
         if (key.attribute_id == 5) {
-            val->kind = DN_STANDARD_TEXT;
-            val->len = 2;
-            val->data.bytes[0] = 'G';
-            val->data.bytes[1] = (uint8_t)('1' + idx);
+            /* Intentional uninitialized stack temporary copy (`dnet_port_objects.c` pattern):
+             * leave `tmp.data.bytes[2..64]` uninitialized so Rust `decode_ptr` proves
+             * it never reads past `tmp.len`. */
+            dn_standard_value_t tmp;
+            tmp.kind = DN_STANDARD_TEXT;
+            tmp.len = 2u;
+            tmp.data.bytes[0] = 'G';
+            tmp.data.bytes[1] = (uint8_t)('1' + idx);
+            *val = tmp;
+            return DN_CIP_STATUS_SUCCESS;
+        }
+        if (key.attribute_id == 6) {
+            /* Intentional uninitialized stack temporary copy with 2-byte `dn_gas_full_scale_t`
+             * tail padding left uninitialized. */
+            dn_standard_value_t tmp;
+            tmp.kind = DN_STANDARD_GAS_FULL_SCALE;
+            tmp.data.gas_full_scale.amount = 100.0f * (float)(idx + 1u);
+            tmp.data.gas_full_scale.units = 0x1401u;
+            *val = tmp;
             return DN_CIP_STATUS_SUCCESS;
         }
     }
@@ -223,6 +238,7 @@ static int test_mfc_real_and_lock(void) {
         const dn_request_t get_std_id = {0x34, inst, 3, 0x0e, 1};
         const dn_request_t get_sensor = {0x34, inst, 4, 0x0e, 1};
         const dn_request_t get_sym = {0x34, inst, 5, 0x0e, 1};
+        const dn_request_t get_fs = {0x34, inst, 6, 0x0e, 1};
         const dn_request_t get_99 = {0x34, inst, 99, 0x0e, 1};
         CHECK(dn_device_dispatch(&dev, &get_std_id, NULL, 0, buf, sizeof buf, &written) == DN_OK);
         CHECK(written == 2 && buf[0] == (uint8_t)k_gas_std[inst - 1u]);
@@ -230,6 +246,8 @@ static int test_mfc_real_and_lock(void) {
         CHECK(written == 2 && buf[0] == (uint8_t)k_gas_sensor[inst - 1u]);
         CHECK(dn_device_dispatch(&dev, &get_sym, NULL, 0, buf, sizeof buf, &written) == DN_OK);
         CHECK(written == 3 && buf[0] == 2 && buf[1] == 'G' && buf[2] == (uint8_t)('0' + inst));
+        CHECK(dn_device_dispatch(&dev, &get_fs, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+        CHECK(written == 6 && buf[4] == 0x01 && buf[5] == 0x14);
         CHECK(dn_device_dispatch(&dev, &get_99, NULL, 0, buf, sizeof buf, &written) == DN_OK);
         CHECK(written == 2 && buf[0] == 1);
     }

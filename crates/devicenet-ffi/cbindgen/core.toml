@@ -7,6 +7,12 @@ no_includes = true
 sys_includes = ["stddef.h", "stdint.h"]
 includes = ["devicenet_cip.h"]
 include_guard = "DEVICENET_H"
+# C headers preserve opt-out defaults (`DN_ENABLE_DEVICE`, `DN_ENABLE_CUSTOM_OBJECTS`,
+# `DN_ENABLE_DIAGNOSTICS`) so companion firmware compiling only with `-DDN_ENABLE_EMFC`
+# gets full device/extension/diagnostics declarations without extra flags. Cargo's own
+# `default` feature set is lean (`["group2-only", "poll"]`), so trimmed C builds linking
+# against `--no-default-features` Rust archives should pass `-DDN_DISABLE_CUSTOM_OBJECTS`
+# and/or `-DDN_DISABLE_DIAGNOSTICS` (or `-DDN_HOST_ONLY`) to match enabled Cargo features.
 after_includes = """
 #ifndef DN_HOST_ONLY
 #define DN_ENABLE_DEVICE 1

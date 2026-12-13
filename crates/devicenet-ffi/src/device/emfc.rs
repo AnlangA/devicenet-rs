@@ -9,10 +9,7 @@ use super::profiles::{
     ProfileBackend, ProfileInputReaders, cip_status_result, decode_flow_int, decode_flow_real,
     validate_capabilities,
 };
-use super::{
-    DnDeviceConfig, DnDeviceHooks, DnDeviceStorage, FfiDictionary, ProfileDictionary, initialize,
-    valid,
-};
+use super::{DnDeviceConfig, DnDeviceHooks, DnDeviceStorage, ProfileDictionary, initialize, valid};
 use crate::{DN_INVALID, DnCipStatus, DnStatus};
 use cip_semiconductor_objects::{
     DeviceCapabilities, IntInputs, IntUpstream, RealInputs, RealUpstream,
@@ -228,9 +225,6 @@ pub unsafe extern "C" fn dn_emfc_init(
             vendor_assemblies: VendorAssemblyTable::default(),
         },
     };
-    let dictionary = FfiDictionary::new(ProfileDictionary::Emfc(
-        devicenet_emfc::Emfc::with_capabilities(backend, caps),
-    ));
     // SAFETY: Caller upholds the `dn_emfc_init` storage, config, and optional device_hooks contract.
     unsafe {
         initialize(
@@ -239,7 +233,7 @@ pub unsafe extern "C" fn dn_emfc_init(
             config,
             devicenet_emfc::DEVICE_TYPE,
             device_hooks,
-            dictionary,
+            || ProfileDictionary::Emfc(devicenet_emfc::Emfc::with_capabilities(backend, caps)),
         )
     }
 }

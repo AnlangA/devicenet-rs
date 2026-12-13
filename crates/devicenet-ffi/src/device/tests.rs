@@ -918,7 +918,7 @@ unsafe extern "C" fn cal_apply_int(
 unsafe extern "C" fn cal_read_std(
     ctx: *mut c_void,
     key: profiles::DnStandardKey,
-    out: *mut profiles::DnStandardValue,
+    out: *mut mem::MaybeUninit<profiles::DnStandardValue>,
 ) -> DnCipStatus {
     // SAFETY: Test binds `ctx` to stack-owned `CalPlant`.
     let plant = unsafe { &*(ctx.cast::<CalPlant>()) };
@@ -942,11 +942,11 @@ unsafe extern "C" fn cal_read_std(
         }
         _ => return CipError::AttributeNotSupported.as_u8(),
     };
-    let Ok(raw) = profiles::DnStandardValue::try_from(val) else {
+    let Ok(raw) = profiles::DnStandardValue::from_standard(val) else {
         return CipError::InvalidAttributeValue.as_u8();
     };
-    // SAFETY: `out` is a valid local struct pointer supplied by `ProfileBackend`.
-    unsafe { out.write(raw) };
+    // SAFETY: `out` is a valid local `MaybeUninit<DnStandardValue>` pointer supplied by `ProfileBackend`.
+    unsafe { out.write(mem::MaybeUninit::new(raw)) };
     0
 }
 
@@ -1510,8 +1510,8 @@ fn verify_emfc_vendor_assembly_registration(s: *mut DnDeviceStorage, st: &mut Ve
         attr::assembly::DATA,
     );
     // SAFETY: `s` is live.
-    let res = unsafe { dispatch_raw(s, req, &[], &mut out) };
-    assert_eq!(res, (DN_OK, 32), "vendor assembly 0x64 -> 32 bytes");
+    let reply = unsafe { dispatch_raw(s, req, &[], &mut out) };
+    assert_eq!(reply, (DN_OK, 32), "vendor assembly 0x64 -> 32 bytes");
     assert_eq!(
         st.last_read_inst, 0x64,
         "assembly callback must receive DnAssemblyHooks.ctx"
@@ -2855,4 +2855,368 @@ fn diagnostics_api_tracks_counters_across_reset_and_clears_on_reset_diagnostics(
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };
     assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(any(feature = "mfc", feature = "emfc"))]
+#[test]
+fn standard_value_debug_and_constructors_are_sound() {
+    extern crate std;
+    use cip_semiconductor_objects::{StandardValue, protocol::limits};
+
+    // Safe Rust callers can construct mismatched `(kind, len)` with uninit union bytes;
+    // `Debug::fmt` must never touch `data` or call `assume_init`.
+    let untrusted = profiles::DnStandardValue {
+        kind: profiles::DN_STANDARD_TEXT,
+        len: 255,
+        data: profiles::DnStandardPayload {
+            bytes: [mem::MaybeUninit::uninit(); 64],
+        },
+    };
+    let dbg = std::format!("{untrusted:?}");
+    assert!(
+        dbg.contains("DnStandardValue") && dbg.contains("kind: 8") && dbg.contains("len: 255"),
+        "safe Debug must format kind/len safely: {dbg}"
+    );
+
+    // Safe constructors zero all 64 payload bytes and canonicalize -0.0f32 -> +0.0f32.
+    let v_bool = profiles::DnStandardValue::new_bool(true);
+    let v_date = profiles::DnStandardValue::new_date(1234);
+    let v_neg_zero = profiles::DnStandardValue::new_real(-0.0f32).expect("-0.0 is finite");
+    let v_fs = profiles::DnStandardValue::new_gas_full_scale(-0.0f32, 0x1401).expect("-0.0 fs");
+    let v_text = profiles::DnStandardValue::new_text("N2").expect("short text fits");
+    let v_bytes = profiles::DnStandardValue::new_bytes(&[1, 2, 3]).expect("bytes fit");
+    assert_eq!(v_bool.kind, profiles::DN_STANDARD_BOOL);
+    assert_eq!(v_date.kind, profiles::DN_STANDARD_UINT);
+    // SAFETY: `v_text` was constructed via `new_text` which zero-initializes all 64 bytes.
+    let text_bytes = unsafe { &v_text.data.bytes };
+    // SAFETY: `new_text` initialized all 64 bytes of `v_text.data.bytes`.
+    let text_tail = unsafe { text_bytes[2].assume_init() };
+    assert_eq!(text_tail, 0, "new_text must zero-pad unused tail bytes");
+    // SAFETY: `v_bytes` was constructed via `new_bytes` which zero-initializes all 64 bytes.
+    let raw_bytes = unsafe { &v_bytes.data.bytes };
+    // SAFETY: `new_bytes` initialized all 64 bytes of `v_bytes.data.bytes`.
+    let bytes_tail = unsafe { raw_bytes[3].assume_init() };
+    assert_eq!(bytes_tail, 0, "new_bytes must zero-pad unused tail bytes");
+    assert!(
+        profiles::DnStandardValue::new_real(f32::NAN).is_err(),
+        "new_real must reject NaN"
+    );
+    assert!(
+        profiles::DnStandardValue::new_gas_full_scale(f32::INFINITY, 0x1401).is_err(),
+        "new_gas_full_scale must reject Infinity"
+    );
+    assert!(
+        profiles::DnStandardValue::new_text(&"x".repeat(65)).is_err(),
+        "new_text must reject > 64 bytes"
+    );
+    assert!(
+        profiles::DnStandardValue::new_bytes(&[0u8; 65]).is_err(),
+        "new_bytes must reject > 64 bytes"
+    );
+
+    // SAFETY: `v_neg_zero` was initialized via `new_real`.
+    let decoded_neg_zero = unsafe { profiles::DnStandardValue::decode_ptr(&raw const v_neg_zero) }
+        .expect("decode -0.0");
+    assert_eq!(
+        decoded_neg_zero,
+        StandardValue::Real(0.0f32),
+        "decoded -0.0 must be canonical +0.0"
+    );
+    if let StandardValue::Real(f) = decoded_neg_zero {
+        assert_eq!(f.to_bits(), 0.0f32.to_bits(), "sign bit must be cleared");
+    }
+
+    // SAFETY: `v_fs` was initialized via `new_gas_full_scale`.
+    let decoded_fs = unsafe { profiles::DnStandardValue::decode_ptr(&raw const v_fs) }
+        .expect("decode -0.0 GasFullScale");
+    if let StandardValue::GasFullScale(fs) = decoded_fs {
+        assert_eq!(
+            fs.amount.to_bits(),
+            0.0f32.to_bits(),
+            "GasFullScale -0.0 sign bit must be cleared"
+        );
+        assert_eq!(fs.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);
+    } else {
+        panic!("expected GasFullScale");
+    }
+}
+
+#[cfg(any(feature = "mfc", feature = "emfc"))]
+#[test]
+fn standard_value_decode_ptr_handles_uninit_tail_and_padding() {
+    use cip_semiconductor_objects::StandardValue;
+
+    // Simulate C callback leaving tail bytes (`bytes[len..64]`) AND `DnGasFullScale` 2-byte
+    // struct tail padding completely uninitialized (`MaybeUninit::uninit()`).
+    let mut c_text = mem::MaybeUninit::<profiles::DnStandardValue>::uninit();
+    let ptr = c_text.as_mut_ptr();
+    // SAFETY: `ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let kind_ptr = unsafe { &raw mut (*ptr).kind };
+    // SAFETY: Writing `kind`.
+    unsafe { kind_ptr.write(profiles::DN_STANDARD_TEXT) };
+    // SAFETY: `ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let len_ptr = unsafe { &raw mut (*ptr).len };
+    // SAFETY: Writing `len = 2`.
+    unsafe { len_ptr.write(2) };
+    let data_base = c_text.as_mut_ptr().cast::<u8>();
+    let payload_offset = mem::offset_of!(profiles::DnStandardValue, data);
+    // SAFETY: Offset 0 of `data` is writable inside `c_text` while leaving `bytes[2..64]` uninit.
+    let dst0 = unsafe { data_base.add(payload_offset) };
+    // SAFETY: Offset 1 of `data` is writable inside `c_text`.
+    let dst1 = unsafe { data_base.add(payload_offset + 1) };
+    // SAFETY: Writing `bytes[0] = b'N'`.
+    unsafe { dst0.write(b'N') };
+    // SAFETY: Writing `bytes[1] = b'2'`.
+    unsafe { dst1.write(b'2') };
+    // SAFETY: `kind`, `len = 2`, and `bytes[0..2]` are initialized.
+    let decoded_c_text = unsafe { profiles::DnStandardValue::decode_ptr(c_text.as_ptr()) }
+        .expect("C callback text with uninit tail must decode");
+    assert_eq!(
+        decoded_c_text,
+        StandardValue::ShortString(
+            cip_semiconductor_objects::ShortText::try_new("N2").expect("N2")
+        )
+    );
+
+    // Invalid `len > 64` from C must return Err without reading past the union.
+    // SAFETY: Updating `len = 65` on `c_text`.
+    unsafe { len_ptr.write(65) };
+    // SAFETY: `kind` and `len = 65` are initialized; `decode_ptr` rejects before reading `bytes`.
+    let bad_len = unsafe { profiles::DnStandardValue::decode_ptr(c_text.as_ptr()) };
+    assert_eq!(bad_len, Err(CipError::InvalidAttributeValue));
+
+    // Simulate C callback writing `dn_gas_full_scale_t` fields individually with uninit tail padding.
+    let mut c_fs = mem::MaybeUninit::<profiles::DnStandardValue>::uninit();
+    let fs_ptr = c_fs.as_mut_ptr();
+    // SAFETY: `fs_ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let fs_kind_ptr = unsafe { &raw mut (*fs_ptr).kind };
+    // SAFETY: Writing `kind`.
+    unsafe { fs_kind_ptr.write(profiles::DN_STANDARD_GAS_FULL_SCALE) };
+    // SAFETY: `fs_ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let fs_data_ptr = unsafe { &raw mut (*fs_ptr).data }.cast::<profiles::DnGasFullScale>();
+    // SAFETY: `fs_data_ptr` points to `gas_full_scale` inside `c_fs`.
+    let amount_ptr = unsafe { &raw mut (*fs_data_ptr).amount };
+    // SAFETY: Writing `amount` without touching 2-byte struct tail padding.
+    unsafe { amount_ptr.write(-0.0f32) };
+    // SAFETY: `fs_data_ptr` points to `gas_full_scale`.
+    let units_ptr = unsafe { &raw mut (*fs_data_ptr).units };
+    // SAFETY: Writing `units` without touching 2-byte struct tail padding.
+    unsafe { units_ptr.write(0x1401) };
+    // SAFETY: `kind`, `amount`, and `units` are initialized; tail padding stays uninitialized.
+    let decoded_c_fs = unsafe { profiles::DnStandardValue::decode_ptr(c_fs.as_ptr()) }
+        .expect("C GasFullScale with uninit tail padding must decode");
+    if let StandardValue::GasFullScale(fs) = decoded_c_fs {
+        assert_eq!(fs.amount.to_bits(), 0.0f32.to_bits());
+        assert_eq!(fs.units, 0x1401);
+    } else {
+        panic!("expected GasFullScale");
+    }
+
+    // Numeric / struct variants also succeed when `len` is uninitialized or garbage (`0xAA`),
+    // matching `bd_h06_firmware`'s `obj_set_numeric_value` C pattern.
+    let mut c_real = mem::MaybeUninit::<profiles::DnStandardValue>::uninit();
+    let real_ptr = c_real.as_mut_ptr();
+    // SAFETY: `real_ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let real_kind_ptr = unsafe { &raw mut (*real_ptr).kind };
+    // SAFETY: Writing `kind = DN_STANDARD_REAL`.
+    unsafe { real_kind_ptr.write(profiles::DN_STANDARD_REAL) };
+    // SAFETY: `real_ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let real_len_ptr = unsafe { &raw mut (*real_ptr).len };
+    // SAFETY: Explicitly poison `len = 0xAA` (garbage/stale value ignored for scalars).
+    unsafe { real_len_ptr.write(0xAA) };
+    // SAFETY: `real_ptr` points to stack-owned `MaybeUninit<DnStandardValue>`.
+    let real_val_ptr = unsafe { &raw mut (*real_ptr).data }.cast::<f32>();
+    // SAFETY: Writing `real_val = 42.5` while leaving `bytes[4..64]` uninitialized.
+    unsafe { real_val_ptr.write(42.5f32) };
+    // SAFETY: `kind` and `real_val` are initialized; `len` (0xAA) and tail bytes are ignored.
+    let decoded_c_real = unsafe { profiles::DnStandardValue::decode_ptr(c_real.as_ptr()) }
+        .expect("C REAL with garbage len and uninit tail must decode");
+    assert_eq!(decoded_c_real, StandardValue::Real(42.5));
+}
+
+#[test]
+fn c_storage_passes_null_for_zero_length_slices() {
+    use devicenet_device::NonvolatileStore;
+
+    struct NullCheckCtx {
+        load_saw_null: bool,
+        save_saw_null: bool,
+    }
+
+    unsafe extern "C" fn check_load(
+        ctx: *mut c_void,
+        _key: persistent::DnNvKey,
+        dest: *mut u8,
+        capacity: usize,
+        written: *mut usize,
+    ) -> persistent::DnNvStatus {
+        // SAFETY: Test binds `ctx` to `NullCheckCtx` and `written` to a local `usize`.
+        let state = unsafe { &mut *ctx.cast::<NullCheckCtx>() };
+        assert_eq!(capacity, 0);
+        state.load_saw_null = dest.is_null();
+        // SAFETY: `written` is valid.
+        unsafe { written.write(0) };
+        persistent::DN_NV_OK
+    }
+
+    unsafe extern "C" fn check_save(
+        ctx: *mut c_void,
+        _key: persistent::DnNvKey,
+        data: *const u8,
+        len: usize,
+    ) -> persistent::DnNvStatus {
+        // SAFETY: Test binds `ctx` to `NullCheckCtx`.
+        let state = unsafe { &mut *ctx.cast::<NullCheckCtx>() };
+        assert_eq!(len, 0);
+        state.save_saw_null = data.is_null();
+        persistent::DN_NV_OK
+    }
+
+    let mut ctx = NullCheckCtx {
+        load_saw_null: false,
+        save_saw_null: false,
+    };
+    let mut store = persistent::CStorage {
+        ctx: (&raw mut ctx).cast(),
+        load: check_load,
+        save: check_save,
+        clear_all: None,
+    };
+    let path = ObjectPath::attribute(3, 1, 1);
+    assert_eq!(store.load(path, &mut []), Ok(Some(0)));
+    assert_eq!(store.save(path, &[]), Ok(()));
+    assert!(
+        ctx.load_saw_null,
+        "CStorage::load must pass NULL (not 0x1) for 0-len slice"
+    );
+    assert!(
+        ctx.save_saw_null,
+        "CStorage::save must pass NULL (not 0x1) for 0-len slice"
+    );
+}
+
+#[cfg(all(feature = "custom-objects", any(feature = "mfc", feature = "emfc")))]
+#[test]
+fn vendor_assembly_table_passes_null_for_zero_length_slices() {
+    struct AsmNullCtx {
+        read_saw_null: bool,
+        write_saw_null: bool,
+    }
+
+    unsafe extern "C" fn check_read(
+        ctx: *mut c_void,
+        _inst: u16,
+        out: *mut u8,
+        cap: usize,
+        written: *mut usize,
+    ) -> DnCipStatus {
+        // SAFETY: Test binds `ctx` to `AsmNullCtx` and `written` to a local `usize`.
+        let state = unsafe { &mut *ctx.cast::<AsmNullCtx>() };
+        assert_eq!(cap, 0);
+        state.read_saw_null = out.is_null();
+        // SAFETY: `written` is valid.
+        unsafe { written.write(0) };
+        0
+    }
+
+    unsafe extern "C" fn check_write(
+        ctx: *mut c_void,
+        _inst: u16,
+        data: *const u8,
+        len: usize,
+    ) -> DnCipStatus {
+        // SAFETY: Test binds `ctx` to `AsmNullCtx`.
+        let state = unsafe { &mut *ctx.cast::<AsmNullCtx>() };
+        assert_eq!(len, 0);
+        state.write_saw_null = data.is_null();
+        0
+    }
+
+    let mut ctx = AsmNullCtx {
+        read_saw_null: false,
+        write_saw_null: false,
+    };
+    let spec = [custom::DnAssemblySpec {
+        instance_id: 100,
+        direction: custom::DN_IO_DIR_OUTPUT,
+        byte_len: 1,
+    }];
+    let raw_hooks = custom::DnAssemblyHooks {
+        ctx: (&raw mut ctx).cast(),
+        assemblies: spec.as_ptr(),
+        assembly_count: 1,
+        read_assembly: Some(check_read),
+        write_assembly: Some(check_write),
+    };
+    // SAFETY: `spec` is valid for 1 entry.
+    let generic = unsafe { custom::GenericAssemblies::from_raw(raw_hooks) }.expect("valid spec");
+    let table = profiles::VendorAssemblyTable::try_from_generic(&generic).expect("vendor table");
+    assert_eq!(table.read(100, &mut []), Ok(0));
+    assert_eq!(table.write(100, &[]), Ok(()));
+    assert!(
+        ctx.read_saw_null,
+        "VendorAssemblyTable::read must pass NULL (not 0x1) for 0-len slice"
+    );
+    assert!(
+        ctx.write_saw_null,
+        "VendorAssemblyTable::write must pass NULL (not 0x1) for 0-len slice"
+    );
+}
+
+#[cfg(all(feature = "ucmm", not(feature = "group2-only"), feature = "poll"))]
+#[test]
+fn ucmm_only_build_ignores_group2_msg6_and_accepts_ucmm_open() {
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let cfg = DnDeviceConfig {
+        mode: DN_MODE_UCMM,
+        ..base_config(6, 0)
+    };
+    // SAFETY: Stack-owned storage and config are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "UCMM-only init must succeed");
+    // SAFETY: `s` is live.
+    unsafe { bring_online(s) };
+
+    // Group 2 Only Unconnected Port (Msg 6 = 0x436 for MAC 6): must be silently ignored (no TX).
+    let g2_alloc = DnCanFrame {
+        id: 0x400 | (6 << 3) | 6,
+        len: 6,
+        data: [1, 0x4B, 3, 1, 3, 1, 0, 0],
+    };
+    // SAFETY: `s` is live and disjoint from `g2_alloc`.
+    let g2_rc = unsafe { dn_device_on_frame(s, &raw const g2_alloc) };
+    assert_eq!(g2_rc, DN_OK);
+    let mut tx = DnCanFrame::default();
+    // SAFETY: `s` is live and disjoint from `tx`.
+    let g2_tx_rc = unsafe { dn_device_pending_tx(s, &raw mut tx, ptr::null_mut()) };
+    assert_eq!(
+        g2_tx_rc, DN_EMPTY,
+        "UCMM-only device must not respond on Group 2 Msg 6"
+    );
+
+    // UCMM Open request from peer MAC 1 on Group 3 (`0x781`), targeting MAC 6, source_id 0 -> responds on 0x746.
+    let ucmm_open = DnCanFrame {
+        id: 0x780 | 1,
+        len: 4,
+        data: [6, 0x4B, 0x00, 0x30, 0, 0, 0, 0],
+    };
+    // SAFETY: `s` is live and disjoint from `ucmm_open`.
+    let open_rc = unsafe { dn_device_on_frame(s, &raw const ucmm_open) };
+    assert_eq!(open_rc, DN_OK);
+    // SAFETY: `s` is live and disjoint from `tx`.
+    let open_tx_rc = unsafe { dn_device_pending_tx(s, &raw mut tx, ptr::null_mut()) };
+    assert_eq!(
+        open_tx_rc, DN_OK,
+        "UCMM-only device must reply to UCMM Open"
+    );
+    assert_eq!(
+        tx.id, 0x746,
+        "UCMM Open reply transmits on Group 3 server MAC 6 (0x740 | 6)"
+    );
+    assert_eq!(tx.data[0], 1, "UCMM Open reply targets peer MAC 1");
+    assert_eq!(tx.data[1], 0xCB, "UCMM Open reply service 0xCB");
+
+    // SAFETY: `s` is live.
+    assert_eq!(unsafe { dn_device_deinit(s) }, DN_OK);
 }

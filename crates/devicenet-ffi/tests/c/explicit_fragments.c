@@ -137,9 +137,10 @@ int main(void)
     CHECK(process.writes == 1 && process.override_mode == 3 && process.setpoint == 0x02ef);
     CHECK(matches(&device, 0x413, set_ok, sizeof(set_ok)));
     CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
+    /* Vol. 3 §2-10.2: once the unfragmented Explicit Response leaves CAN, completed request
+     * reception is retired so a late stray final fragment is ignored without false ACK or re-apply. */
     CHECK(dn_device_on_frame(&device, &set_last) == DN_OK);
-    CHECK(matches(&device, 0x413, rx_last_ack, sizeof(rx_last_ack)) && process.writes == 1);
-    CHECK(dn_device_tx_complete(&device, last_tx_token, 1) == DN_OK);
+    CHECK(dn_device_pending_tx(&device, &frame, NULL) == DN_EMPTY && process.writes == 1);
 
     CHECK(dn_device_on_frame(&device, &get) == DN_OK);
     CHECK(dn_device_pending_tx(&device, &frame, &token) == DN_OK);

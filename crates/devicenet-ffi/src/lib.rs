@@ -116,8 +116,13 @@
 //!
 //! # Cargo Features and Link-Time Trimming
 //!
-//! Default features are intentionally lean (`default = ["group2-only", "poll"]`). Enable only what
-//! the target firmware requires so disabled protocol engines and state are omitted at compile time:
+//! Default Cargo features are intentionally lean (`default = ["group2-only", "poll"]`). Enable
+//! only what the target firmware requires so disabled protocol engines and state are omitted at
+//! compile time. In the generated C headers (`include/devicenet.h`), `DN_ENABLE_DEVICE`,
+//! `DN_ENABLE_CUSTOM_OBJECTS`, and `DN_ENABLE_DIAGNOSTICS` default to `1` (opt-out via
+//! `-DDN_HOST_ONLY`, `-DDN_DISABLE_CUSTOM_OBJECTS`, `-DDN_DISABLE_DIAGNOSTICS`) for companion
+//! firmware compatibility, whereas `DN_ENABLE_MFC`, `DN_ENABLE_EMFC`, and `DN_ENABLE_HOST` are
+//! opt-in:
 //!
 //! - Transport & I/O: `group2-only`, `poll`, `ucmm`, `bit-strobe`, `multicast-poll`, `cos`,
 //!   `cyclic`.
@@ -490,6 +495,7 @@ impl OutputBuffer {
         }
     }
 
+    #[cfg(feature = "host")]
     pub(crate) const fn len(self) -> usize {
         self.len
     }
@@ -499,6 +505,7 @@ impl OutputBuffer {
     /// # Safety
     /// Whenever `src.len() > 0` and `src.len() <= self.len`, `self.ptr` must point to at least
     /// `src.len()` writable bytes disjoint from `src`.
+    #[cfg(feature = "host")]
     pub(crate) unsafe fn write_from(self, src: &[u8]) -> Result<usize, DnStatus> {
         if src.len() > self.len {
             return Err(DN_TOO_SMALL);

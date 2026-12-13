@@ -1,6 +1,7 @@
 //! Optional non-volatile attribute persistence hooks for the C11 device ABI.
 
 use core::ffi::c_void;
+use core::ptr;
 use devicenet_core::{CipError, ObjectPath};
 use devicenet_device::NonvolatileStore;
 
@@ -75,10 +76,14 @@ impl NonvolatileStore for CStorage {
     fn load(&mut self, path: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
         let mut written = 0usize;
         let key = nv_key(path)?;
-        // SAFETY: `load` and `self.ctx` remain valid until `dn_device_deinit`; `out` and
-        // `written` are valid, disjoint, initialized Rust locations for the duration of the call.
-        let status =
-            unsafe { (self.load)(self.ctx, key, out.as_mut_ptr(), out.len(), &raw mut written) };
+        let out_ptr = if out.is_empty() {
+            ptr::null_mut()
+        } else {
+            out.as_mut_ptr()
+        };
+        // SAFETY: `load` and `self.ctx` remain valid until `dn_device_deinit`; `out_ptr` (or `NULL`
+        // when `out.is_empty()`) and `written` are valid, disjoint locations for the call.
+        let status = unsafe { (self.load)(self.ctx, key, out_ptr, out.len(), &raw mut written) };
         match status {
             DN_NV_OK if written <= out.len() => Ok(Some(written)),
             DN_NV_NOT_FOUND => Ok(None),
@@ -88,9 +93,14 @@ impl NonvolatileStore for CStorage {
 
     fn save(&mut self, path: ObjectPath, data: &[u8]) -> Result<(), CipError> {
         let key = nv_key(path)?;
-        // SAFETY: `save` and `self.ctx` remain valid until `dn_device_deinit`; `data` points
-        // to `data.len()` initialized readable bytes for the duration of the call.
-        let status = unsafe { (self.save)(self.ctx, key, data.as_ptr(), data.len()) };
+        let data_ptr = if data.is_empty() {
+            ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        // SAFETY: `save` and `self.ctx` remain valid until `dn_device_deinit`; `data_ptr` points
+        // to `data.len()` initialized readable bytes (or `NULL` when empty) for the call.
+        let status = unsafe { (self.save)(self.ctx, key, data_ptr, data.len()) };
         if status == DN_NV_OK {
             Ok(())
         } else {

@@ -41,6 +41,22 @@ fn find_git_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
+fn resolve_common_git_dir(git_dir: &Path) -> PathBuf {
+    let commondir = git_dir.join("commondir");
+    if let Ok(content) = fs::read_to_string(&commondir) {
+        let rel = content.trim();
+        if !rel.is_empty() {
+            let target = Path::new(rel);
+            return if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                git_dir.join(target)
+            };
+        }
+    }
+    git_dir.to_path_buf()
+}
+
 fn emit_git_rerun_hints(git_dir: &Path) {
     let head = git_dir.join("HEAD");
     if !head.exists() {
@@ -51,14 +67,25 @@ fn emit_git_rerun_hints(git_dir: &Path) {
     if index.exists() {
         println!("cargo:rerun-if-changed={}", index.display());
     }
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.exists() {
+        println!("cargo:rerun-if-changed={}", commondir_file.display());
+    }
+    let common_dir = resolve_common_git_dir(git_dir);
     if let Ok(content) = fs::read_to_string(&head)
         && let Some(ref_path) = content.trim().strip_prefix("ref:")
     {
-        let resolved = git_dir.join(ref_path.trim());
+        let ref_rel = ref_path.trim();
+        let resolved = git_dir.join(ref_rel);
         if resolved.exists() {
             println!("cargo:rerun-if-changed={}", resolved.display());
+        } else if common_dir != git_dir {
+            let common_resolved = common_dir.join(ref_rel);
+            if common_resolved.exists() {
+                println!("cargo:rerun-if-changed={}", common_resolved.display());
+            }
         }
-        let packed = git_dir.join("packed-refs");
+        let packed = common_dir.join("packed-refs");
         if packed.exists() {
             println!("cargo:rerun-if-changed={}", packed.display());
         }
@@ -93,7 +120,9 @@ fn read_head_short_sha(git_dir: &Path) -> Option<String> {
     let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let trimmed = head.trim();
     let full = if let Some(ref_path) = trimmed.strip_prefix("ref:") {
-        fs::read_to_string(git_dir.join(ref_path.trim()))
+        let ref_rel = ref_path.trim();
+        fs::read_to_string(git_dir.join(ref_rel))
+            .or_else(|_| fs::read_to_string(resolve_common_git_dir(git_dir).join(ref_rel)))
             .ok()?
             .trim()
             .to_owned()
@@ -159,10 +188,6 @@ fn main() {
     let git_suffix = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .and_then(|manifest_dir| {
-            let src_dir = manifest_dir.join("src");
-            if src_dir.exists() {
-                println!("cargo:rerun-if-changed={}", src_dir.display());
-            }
             if let Some(lockfile) = manifest_dir
                 .ancestors()
                 .map(|dir| dir.join("Cargo.lock"))
