@@ -302,6 +302,7 @@ pub type MfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: us
     Device<Mfc<A>, S, EXP_CAP, IO_CAP>;
 
 /// Constructs an [`MfcDevice`] hosting an [`Mfc`] object dictionary with locked `capabilities`.
+#[inline]
 #[must_use]
 pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP: usize>(
     config: DeviceConfig,
@@ -312,6 +313,7 @@ pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP:
 }
 
 /// Initializes an [`MfcDevice`] directly in caller-owned [`MaybeUninit`] storage.
+#[inline]
 #[must_use]
 pub fn init_device_in_place<
     A: SemiconductorDevice,
@@ -365,17 +367,30 @@ impl<A> Mfc<A> {
 
 impl<A: SemiconductorDevice> Mfc<A> {
     /// Wraps `app` with default mandatory MFC capabilities ([`DeviceCapabilities::mfc`]).
+    #[inline]
     #[must_use]
     pub const fn new(app: A) -> Self {
         Self::with_capabilities(app, DeviceCapabilities::mfc())
     }
 
     /// Wraps `app` as an MFC (`SENSORS = 1`) profile with explicit locked `capabilities`.
+    #[inline]
     #[must_use]
     pub const fn with_capabilities(app: A, capabilities: DeviceCapabilities) -> Self {
         Self {
             profile: FlowControllerProfile::new(app, capabilities),
         }
+    }
+
+    /// Initializes an [`Mfc`] profile directly in caller-owned [`MaybeUninit`] storage.
+    #[inline]
+    #[must_use]
+    pub fn init_in_place(
+        slot: &mut MaybeUninit<Self>,
+        app: A,
+        capabilities: DeviceCapabilities,
+    ) -> &mut Self {
+        slot.write(Self::with_capabilities(app, capabilities))
     }
 
     /// Borrows the underlying application device.
@@ -509,6 +524,10 @@ impl<A: SemiconductorDevice> ObjectDictionary for Mfc<A> {
         self.profile.io_connection_opened(pair);
     }
 
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.profile.try_io_connection_opened(pair)
+    }
+
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
         self.profile.io_connection_closed(pair);
     }
@@ -523,6 +542,10 @@ impl<A: SemiconductorDevice> ObjectDictionary for Mfc<A> {
 
     fn reset_application(&mut self, kind: ResetKind) {
         self.profile.reset_application(kind);
+    }
+
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.profile.try_reset_application(kind)
     }
 
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
@@ -580,6 +603,7 @@ mod tests {
         real_setpoint: f32,
         real_valve: f32,
         nv_types: [DataType; 3], // 0x31/1, 0x32/1, 0x33/1
+        fail_nv: bool,
         nv_units: u16,
         resets: [Option<ResetKind>; 4],
         reset_count: usize,
@@ -602,6 +626,7 @@ mod tests {
                 real_setpoint: 25.25,
                 real_valve: 60.0,
                 nv_types: [DataType::Int; 3],
+                fail_nv: false,
                 nv_units: 0x1001,
                 resets: [None; 4],
                 reset_count: 0,
@@ -697,6 +722,9 @@ mod tests {
             path: ObjectPath,
             value: StandardValue,
         ) -> Result<(), CipError> {
+            if self.fail_nv && path.attribute == Some(3) {
+                return Err(CipError::StoreOperationFailure);
+            }
             match (path.class, path.instance, path.attribute, value) {
                 (0x31, 1, Some(3), StandardValue::Usint(raw)) => {
                     self.nv_types[0] = DataType::try_from(raw)?;
@@ -1364,5 +1392,95 @@ mod tests {
         assert_eq!(flags.bits(), 0x02);
         assert_eq!(u8::from(flags), 0x02);
         assert_eq!(MfcDeviceException::from(0x02), MfcDeviceException::FLOW_LOW);
+    }
+
+    #[test]
+    fn mfc_device_nv_failure_propagates_on_io_open_and_reset_type1_and_init_in_place() {
+        use devicenet_core::{CanFrame, CanId, TxOutcome};
+
+        let mut mfc_slot = MaybeUninit::<Mfc<TestMfcApp>>::uninit();
+        let mfc_ref = Mfc::init_in_place(
+            &mut mfc_slot,
+            TestMfcApp::default(),
+            DeviceCapabilities::mfc().with_real(),
+        );
+        assert_eq!(
+            mfc_ref.capabilities(),
+            DeviceCapabilities::mfc().with_real()
+        );
+
+        let cfg = DeviceConfig::group2_only(
+            MacId::new(2).unwrap(),
+            identity(ProductIdentity {
+                vendor_id: 0x1234,
+                product_code: 0x001A,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 1,
+            }),
+        );
+        let mut dev_slot = MaybeUninit::<MfcDevice<TestMfcApp, NoStorage, 64, 32>>::uninit();
+        let dev = init_device_in_place(
+            &mut dev_slot,
+            cfg,
+            TestMfcApp::new(DeviceCapabilities::mfc().with_real()),
+            DeviceCapabilities::mfc().with_real(),
+        );
+        dev.select_poll(DEFAULT_POLL_PAIR).unwrap();
+
+        // Bring online via DupMAC check.
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(1_000);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(2_000);
+
+        // Wire 0x4B allocate Explicit + Poll.
+        let msg6 = CanId::new(0x416).unwrap();
+        let msg4 = CanId::new(0x414).unwrap();
+        dev.on_frame(&CanFrame::new(msg6, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0xcb, 0]);
+        dev.tx_result(TxOutcome::Sent);
+
+        // Inject StoreOperationFailure during Set(0x05/2/9 EPR = 100 ms) -> try_io_connection_opened.
+        dev.dictionary_mut().app_mut().fail_nv = true;
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
+            .unwrap();
+        assert_eq!(
+            dev.pending_frame().unwrap().data(),
+            &[1, 0x94, CipError::StoreOperationFailure as u8, 0xff],
+            "NV sync failure on 0x05/2/9 must propagate StoreOperationFailure on wire"
+        );
+        dev.tx_result(TxOutcome::Sent);
+
+        // Connection 2 remains in Configuring (1) after failed establishment.
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x0e, 5, 2, 1]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 1]);
+        dev.tx_result(TxOutcome::Sent);
+
+        // Recover NV and retry EPR -> Established (3).
+        dev.dictionary_mut().app_mut().fail_nv = false;
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x90, 100, 0]);
+        dev.tx_result(TxOutcome::Sent);
+
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x0e, 5, 2, 1]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 3]);
+        dev.tx_result(TxOutcome::Sent);
+
+        // Local Reset(1) (RestoreDefaults) propagates StoreOperationFailure via try_reset_application.
+        dev.dictionary_mut().app_mut().fail_nv = true;
+        assert_eq!(
+            dev.reset_with(ResetKind::RestoreDefaults),
+            Err(CipError::StoreOperationFailure)
+        );
+        let mut out = [0u8; 8];
+        assert_eq!(
+            dev.dispatch(Request::service(0x05, 1, 1, &[1]), &mut out),
+            Err(ExplicitError::from(CipError::StoreOperationFailure))
+        );
     }
 }

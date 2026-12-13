@@ -90,14 +90,21 @@ impl fmt::Display for DataType {
     }
 }
 
-/// Decodes a finite IEEE-754 little-endian `f32` from `data`.
+/// Normalizes `-0.0` to `+0.0` while preserving all other IEEE-754 values.
+#[inline]
+#[must_use]
+pub(crate) const fn canonical_real(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// Decodes a finite IEEE-754 little-endian `f32` from `data`, normalizing `-0.0` to `+0.0`.
 pub(crate) fn decode_f32(data: &[u8]) -> Result<f32, CipError> {
     let bytes = decode_array::<4>(data)?;
     let val = f32::from_le_bytes(bytes);
     if !val.is_finite() {
         return Err(CipError::InvalidAttributeValue);
     }
-    Ok(val)
+    Ok(canonical_real(val))
 }
 
 /// Decodes a little-endian `i16` from `data`.
@@ -105,12 +112,12 @@ pub(crate) fn decode_i16(data: &[u8]) -> Result<i16, CipError> {
     Ok(i16::from_le_bytes(decode_array::<2>(data)?))
 }
 
-/// Encodes a finite IEEE-754 little-endian `f32` into `output`.
+/// Encodes a finite IEEE-754 little-endian `f32` into `output`, normalizing `-0.0` to `+0.0`.
 pub(crate) fn encode_f32(value: f32, output: &mut [u8]) -> Result<usize, CipError> {
     if !value.is_finite() {
         return Err(CipError::InvalidAttributeValue);
     }
-    write_value(output, &value.to_le_bytes())
+    write_value(output, &canonical_real(value).to_le_bytes())
 }
 
 /// Owns per-instance `Data_Type` (`0x31..=0x33` Attr `3`) state, optional NV synchronization,
@@ -291,19 +298,26 @@ impl NumericState {
         capabilities: DeviceCapabilities,
         profile: ProfileKind,
         format: DataType,
-    ) {
+    ) -> Result<(), CipError> {
         for (class, instance) in Self::ALL_SLOTS {
             if !Self::slot_active(class, instance, capabilities, profile) {
                 continue;
             }
-            // Optional NV synchronization is best-effort during I/O open and factory reset.
-            device
-                .write_standard(
-                    ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
-                    StandardValue::Usint(format.as_u8()),
-                )
-                .ok();
+            match device.write_standard(
+                ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
+                StandardValue::Usint(format.as_u8()),
+            ) {
+                Ok(())
+                | Err(
+                    CipError::AttributeNotSupported
+                    | CipError::AttributeNotSettable
+                    | CipError::ObjectDoesNotExist
+                    | CipError::ResourceUnavailable,
+                ) => {}
+                Err(err) => return Err(err),
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn on_io_close(&mut self, format: Option<DataType>) {
@@ -325,13 +339,13 @@ impl NumericState {
         }
     }
 
-    pub(crate) fn reset<D: SemiconductorDevice + ?Sized>(
+    pub(crate) fn try_reset<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &mut D,
         capabilities: DeviceCapabilities,
         profile: ProfileKind,
         kind: ResetKind,
-    ) {
+    ) -> Result<(), CipError> {
         self.standard_io = None;
         self.untyped_io = 0;
 
@@ -339,14 +353,16 @@ impl NumericState {
             ResetKind::PowerCycle => {
                 device.reset_application(ResetKind::PowerCycle);
                 self.reload_after_power_cycle(device, capabilities, profile);
+                Ok(())
             }
             ResetKind::RestoreDefaults => {
                 self.formats = [Some(DataType::Int); 5];
                 device.reset_application(ResetKind::RestoreDefaults);
-                Self::sync_nv(device, capabilities, profile, DataType::Int);
+                Self::sync_nv(device, capabilities, profile, DataType::Int)
             }
             _ => {
                 device.reset_application(kind);
+                Ok(())
             }
         }
     }
@@ -371,16 +387,15 @@ impl NumericState {
                 attr::sensor::DATA_TYPE,
             )) {
                 Ok(StandardValue::Usint(raw)) => {
-                    if let Some(fmt) = DataType::from_u8(raw) {
-                        *slot = Some(fmt);
-                    } else if slot.is_none() {
-                        *slot = Some(DataType::Int);
-                    }
+                    *slot = Some(DataType::from_u8(raw).unwrap_or(DataType::Int));
                 }
-                _ => {
+                Err(CipError::AttributeNotSupported | CipError::ResourceUnavailable) => {
                     if slot.is_none() {
                         *slot = Some(DataType::Int);
                     }
+                }
+                Ok(_) | Err(_) => {
+                    *slot = Some(DataType::Int);
                 }
             }
         }
@@ -887,15 +902,17 @@ mod tests {
             .unwrap();
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Real);
 
-        num.reset(&mut dev, caps, ProfileKind::Emfc, ResetKind::PowerCycle);
+        num.try_reset(&mut dev, caps, ProfileKind::Emfc, ResetKind::PowerCycle)
+            .unwrap();
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Real);
 
-        num.reset(
+        num.try_reset(
             &mut dev,
             caps,
             ProfileKind::Emfc,
             ResetKind::RestoreDefaults,
-        );
+        )
+        .unwrap();
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Int);
     }
 
@@ -917,12 +934,13 @@ mod tests {
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Real);
 
         dev.fail_nv_write = false;
-        num.reset(
+        num.try_reset(
             &mut dev,
             caps,
             ProfileKind::Emfc,
             ResetKind::RestoreDefaults,
-        );
+        )
+        .unwrap();
         assert_eq!(dev.nv_formats[0], DataType::Int.as_u8());
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Int);
     }
@@ -1066,7 +1084,7 @@ mod tests {
         )
         .unwrap();
         num.on_io_open(real_binding).unwrap();
-        NumericState::sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real);
+        NumericState::sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real).unwrap();
 
         for (class, inst) in [(0x31, 1), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)] {
             assert_eq!(
@@ -1337,5 +1355,158 @@ mod tests {
             ),
             Err(CipError::DeviceStateConflict)
         );
+    }
+
+    #[test]
+    fn reload_after_power_cycle_clears_stale_real_on_nv_error_or_invalid_byte() {
+        struct CorruptNvDevice {
+            responses: [Result<StandardValue, CipError>; 5],
+        }
+
+        impl SemiconductorDevice for CorruptNvDevice {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs::default())
+            }
+
+            fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+
+            fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+                if path.attribute == Some(attr::sensor::DATA_TYPE)
+                    && let Some(idx) = NumericState::slot_index(path.class, path.instance)
+                {
+                    return self.responses[idx].clone();
+                }
+                Err(CipError::AttributeNotSupported)
+            }
+
+            fn write_standard(
+                &mut self,
+                path: ObjectPath,
+                _value: StandardValue,
+            ) -> Result<(), CipError> {
+                if path.attribute == Some(attr::sensor::DATA_TYPE) {
+                    return Ok(());
+                }
+                Err(CipError::AttributeNotSupported)
+            }
+        }
+
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut dev = CorruptNvDevice {
+            responses: [
+                Ok(StandardValue::Usint(DataType::Real.as_u8())),
+                Ok(StandardValue::Usint(DataType::Real.as_u8())),
+                Ok(StandardValue::Usint(DataType::Real.as_u8())),
+                Ok(StandardValue::Usint(DataType::Real.as_u8())),
+                Ok(StandardValue::Usint(DataType::Real.as_u8())),
+            ],
+        };
+        let mut num = NumericState::new();
+        for (class, inst) in NumericState::ALL_SLOTS {
+            assert_eq!(num.current(&dev, caps, class, inst), Ok(DataType::Real));
+        }
+
+        // Simulate NV corruption / hard read failures across active slots on PowerCycle:
+        // slot 0: invalid USINT byte (0xFF)
+        // slot 1: wrong StandardValue variant
+        // slot 2: hard NV error (StoreOperationFailure)
+        // slot 3: valid REAL (must remain REAL)
+        // slot 4: valid INT (must update to INT)
+        dev.responses = [
+            Ok(StandardValue::Usint(0xFF)),
+            Ok(StandardValue::Uint(DataType::Real.as_u8().into())),
+            Err(CipError::StoreOperationFailure),
+            Ok(StandardValue::Usint(DataType::Real.as_u8())),
+            Ok(StandardValue::Usint(DataType::Int.as_u8())),
+        ];
+        num.try_reset(&mut dev, caps, ProfileKind::Emfc, ResetKind::PowerCycle)
+            .unwrap();
+
+        // Replace responses with valid INT for slot 0..=2 reads? No, slot 0..=2 were reset
+        // to Some(DataType::Int) in RAM, so `current` returns cached Int without reading NV again.
+        assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Int));
+        assert_eq!(num.current(&dev, caps, 0x31, 2), Ok(DataType::Int));
+        assert_eq!(num.current(&dev, caps, 0x31, 3), Ok(DataType::Int));
+        assert_eq!(num.current(&dev, caps, 0x32, 1), Ok(DataType::Real));
+        assert_eq!(num.current(&dev, caps, 0x33, 1), Ok(DataType::Int));
+    }
+
+    #[test]
+    fn sync_nv_and_try_reset_propagate_hard_nv_errors_and_tolerate_optional_absence() {
+        struct SelectiveNvDevice {
+            errors: [Result<(), CipError>; 5],
+        }
+
+        impl SemiconductorDevice for SelectiveNvDevice {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs::default())
+            }
+
+            fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+
+            fn write_standard(
+                &mut self,
+                path: ObjectPath,
+                _value: StandardValue,
+            ) -> Result<(), CipError> {
+                if path.attribute == Some(attr::sensor::DATA_TYPE)
+                    && let Some(idx) = NumericState::slot_index(path.class, path.instance)
+                {
+                    return self.errors[idx];
+                }
+                Err(CipError::AttributeNotSupported)
+            }
+        }
+
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut optional_absent = SelectiveNvDevice {
+            errors: [
+                Ok(()),
+                Err(CipError::AttributeNotSupported),
+                Err(CipError::AttributeNotSettable),
+                Err(CipError::ObjectDoesNotExist),
+                Err(CipError::ResourceUnavailable),
+            ],
+        };
+        assert_eq!(
+            NumericState::sync_nv(
+                &mut optional_absent,
+                caps,
+                ProfileKind::Emfc,
+                DataType::Real
+            ),
+            Ok(())
+        );
+
+        let mut dev = MockDevice::with_nv();
+        dev.fail_nv_write = true;
+        let mut num = NumericState::new();
+        assert_eq!(
+            NumericState::sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real),
+            Err(CipError::StoreOperationFailure)
+        );
+        assert_eq!(
+            num.try_reset(
+                &mut dev,
+                caps,
+                ProfileKind::Emfc,
+                ResetKind::RestoreDefaults,
+            ),
+            Err(CipError::StoreOperationFailure)
+        );
+    }
+
+    #[test]
+    fn real_scalar_codec_canonicalizes_negative_zero() {
+        let mut out = [0xAA; 4];
+        assert_eq!(encode_f32(-0.0f32, &mut out), Ok(4));
+        assert_eq!(out, 0.0f32.to_le_bytes());
+
+        let decoded = decode_f32(&(-0.0f32).to_le_bytes()).unwrap();
+        assert_eq!(decoded.to_bits(), 0.0f32.to_bits());
     }
 }

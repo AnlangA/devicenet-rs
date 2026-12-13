@@ -12,7 +12,7 @@ use devicenet_core::{AssemblyEndpoint, CipError, IoAssemblyPair, IoDirection, Io
 
 #[cfg(feature = "host-codec")]
 use crate::ExceptionStatus;
-use crate::numeric::{DataType, decode_f32, encode_f32};
+use crate::numeric::{DataType, canonical_real, decode_f32, encode_f32};
 use crate::protocol::assembly;
 use crate::standard::{ProfileKind, decode_array};
 use crate::{
@@ -501,7 +501,7 @@ pub(crate) fn encode_real_input_assembly(
             if !inputs.flow.is_finite() {
                 return Err(CipError::InvalidAttributeValue);
             }
-            let [f0, f1, f2, f3] = inputs.flow.to_le_bytes();
+            let [f0, f1, f2, f3] = canonical_real(inputs.flow).to_le_bytes();
             write_value(output, &[inputs.status.bits(), f0, f1, f2, f3])
         }
         AssemblyLayout::Input18 => {
@@ -509,9 +509,9 @@ pub(crate) fn encode_real_input_assembly(
             {
                 return Err(CipError::InvalidAttributeValue);
             }
-            let [f0, f1, f2, f3] = inputs.flow.to_le_bytes();
-            let [s0, s1, s2, s3] = inputs.setpoint.to_le_bytes();
-            let [v0, v1, v2, v3] = inputs.valve.to_le_bytes();
+            let [f0, f1, f2, f3] = canonical_real(inputs.flow).to_le_bytes();
+            let [s0, s1, s2, s3] = canonical_real(inputs.setpoint).to_le_bytes();
+            let [v0, v1, v2, v3] = canonical_real(inputs.valve).to_le_bytes();
             write_value(
                 output,
                 &[
@@ -540,9 +540,9 @@ pub(crate) fn encode_real_input_assembly(
             {
                 return Err(CipError::InvalidAttributeValue);
             }
-            let [f0, f1, f2, f3] = inputs.flow.to_le_bytes();
-            let [p0, p1, p2, p3] = upstream.pressure.to_le_bytes();
-            let [t0, t1, t2, t3] = upstream.temperature.to_le_bytes();
+            let [f0, f1, f2, f3] = canonical_real(inputs.flow).to_le_bytes();
+            let [p0, p1, p2, p3] = canonical_real(upstream.pressure).to_le_bytes();
+            let [t0, t1, t2, t3] = canonical_real(upstream.temperature).to_le_bytes();
             write_value(
                 output,
                 &[
@@ -613,7 +613,7 @@ pub(crate) fn encode_real_output_image(
     match layout {
         AssemblyLayout::Output19 => encode_f32(setpoint, output),
         AssemblyLayout::Output20 => {
-            let [s0, s1, s2, s3] = setpoint.to_le_bytes();
+            let [s0, s1, s2, s3] = canonical_real(setpoint).to_le_bytes();
             write_value(output, &[override_mode.as_u8(), s0, s1, s2, s3])
         }
         _ => Err(CipError::AttributeNotSupported),
@@ -798,7 +798,7 @@ pub(crate) const fn check_exact_len(data_len: usize, expected: usize) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RealUpstream;
+    use crate::{ExceptionStatus, RealUpstream};
 
     #[test]
     fn standard_binding_rejects_mixed_int_and_real_and_leaves_empty_untyped() {
@@ -1121,5 +1121,66 @@ mod tests {
             encode_real_output_assembly(AssemblyLayout::Input14, out19, &mut buf),
             Err(CipError::AttributeNotSupported)
         );
+    }
+
+    #[test]
+    fn real_assembly_encoding_canonicalizes_negative_zero() {
+        let mut neg_buf = [0u8; 16];
+        let mut pos_buf = [0u8; 16];
+
+        let neg_inputs = RealInputs {
+            status: ExceptionStatus::from_bits(0x03),
+            flow: -0.0,
+            setpoint: -0.0,
+            valve: -0.0,
+            override_mode: ValveOverride::Normal,
+            upstream: Some(RealUpstream {
+                pressure: -0.0,
+                temperature: -0.0,
+            }),
+        };
+        let pos_inputs = RealInputs {
+            status: ExceptionStatus::from_bits(0x03),
+            flow: 0.0,
+            setpoint: 0.0,
+            valve: 0.0,
+            override_mode: ValveOverride::Normal,
+            upstream: Some(RealUpstream {
+                pressure: 0.0,
+                temperature: 0.0,
+            }),
+        };
+
+        for layout in [
+            AssemblyLayout::Input14,
+            AssemblyLayout::Input18,
+            AssemblyLayout::Input23,
+        ] {
+            let n_neg = encode_real_input_assembly(layout, &neg_inputs, &mut neg_buf).unwrap();
+            let n_pos = encode_real_input_assembly(layout, &pos_inputs, &mut pos_buf).unwrap();
+            assert_eq!(n_neg, n_pos);
+            assert_eq!(
+                &neg_buf[..n_neg],
+                &pos_buf[..n_pos],
+                "{layout:?} must encode -0.0 identically to +0.0"
+            );
+        }
+
+        for layout in [AssemblyLayout::Output19, AssemblyLayout::Output20] {
+            let n_neg = encode_real_output_image(layout, -0.0, ValveOverride::Normal, &mut neg_buf)
+                .unwrap();
+            let n_pos =
+                encode_real_output_image(layout, 0.0, ValveOverride::Normal, &mut pos_buf).unwrap();
+            assert_eq!(n_neg, n_pos);
+            assert_eq!(
+                &neg_buf[..n_neg],
+                &pos_buf[..n_pos],
+                "{layout:?} must encode -0.0 identically to +0.0"
+            );
+        }
+
+        let cmd19 = decode_real_output_assembly(AssemblyLayout::Output19, &(-0.0f32).to_le_bytes())
+            .unwrap();
+        assert_eq!(cmd19.setpoint().unwrap().to_bits(), 0.0f32.to_bits());
     }
 }

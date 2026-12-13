@@ -9,7 +9,7 @@ use devicenet_core::objects::write_value;
 use devicenet_core::{CipError, ObjectPath};
 
 use crate::SemiconductorDevice;
-use crate::numeric::{decode_f32, encode_f32};
+use crate::numeric::{canonical_real, decode_f32, encode_f32};
 use crate::protocol::{EMFC_SENSOR_INSTANCES, GasCalSubclass, MFC_SENSOR_INSTANCES, attr, limits};
 
 use super::decode_array;
@@ -44,7 +44,7 @@ impl fmt::Display for ProfileKind {
 }
 
 /// Fixed-capacity CIP `SHORT_STRING` payload (`1`-byte length + up to `64` UTF-8 bytes).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ShortText {
     len: u8,
     bytes: [u8; Self::MAX_LEN],
@@ -148,9 +148,15 @@ impl Ord for ShortText {
     }
 }
 
+impl fmt::Debug for ShortText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ShortText").field(&self.as_str()).finish()
+    }
+}
+
 impl Hash for ShortText {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_bytes().hash(state);
+        self.as_str().hash(state);
     }
 }
 
@@ -302,22 +308,48 @@ pub struct GasFullScale {
 }
 
 impl GasFullScale {
-    /// Constructs a [`GasFullScale`] with explicit `amount` and CIP `ENGUNIT` code.
+    /// Constructs a [`GasFullScale`] with explicit `amount` and CIP `ENGUNIT` code,
+    /// normalizing `-0.0` to `+0.0`.
     #[must_use]
     pub const fn new(amount: f32, units: u16) -> Self {
-        Self { amount, units }
-    }
-
-    /// Constructs a [`GasFullScale`] using default flow units (`0x1401`, sccm).
-    #[must_use]
-    pub const fn sccm(amount: f32) -> Self {
         Self {
-            amount,
-            units: limits::GAS_FULL_SCALE_DEFAULT_UNITS,
+            amount: canonical_real(amount),
+            units,
         }
     }
 
-    /// Encodes as 6 little-endian bytes (`[amount: f32 LE, units: u16 LE]`).
+    /// Constructs a [`GasFullScale`] using default flow units (`0x1401`, sccm),
+    /// normalizing `-0.0` to `+0.0`.
+    #[must_use]
+    pub const fn sccm(amount: f32) -> Self {
+        Self::new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+    }
+
+    /// Validates and constructs a [`GasFullScale`] with finite `amount` (normalizing `-0.0`
+    /// to `+0.0`) and CIP `ENGUNIT` code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `amount` is `NaN` or infinite.
+    pub const fn try_new(amount: f32, units: u16) -> Result<Self, CipError> {
+        if !amount.is_finite() {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        Ok(Self::new(amount, units))
+    }
+
+    /// Validates and constructs a [`GasFullScale`] using default flow units (`0x1401`, sccm),
+    /// rejecting `NaN` and infinite values and normalizing `-0.0` to `+0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `amount` is `NaN` or infinite.
+    pub const fn try_sccm(amount: f32) -> Result<Self, CipError> {
+        Self::try_new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+    }
+
+    /// Encodes as 6 little-endian bytes (`[amount: f32 LE, units: u16 LE]`),
+    /// normalizing `-0.0` to `+0.0`.
     ///
     /// # Errors
     ///
@@ -327,7 +359,7 @@ impl GasFullScale {
         if !self.amount.is_finite() {
             return Err(CipError::InvalidAttributeValue);
         }
-        let [a0, a1, a2, a3] = self.amount.to_le_bytes();
+        let [a0, a1, a2, a3] = canonical_real(self.amount).to_le_bytes();
         let [u0, u1] = self.units.to_le_bytes();
         write_value(output, &[a0, a1, a2, a3, u0, u1])
     }
@@ -343,7 +375,7 @@ impl GasFullScale {
 /// Fixed-capacity raw byte payload (up to `64` bytes) for [`StandardValue::Bytes`].
 ///
 /// Guarantees `len <= MAX_LEN` by construction so slice access never panics.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StandardBytes {
     len: u8,
     data: [u8; Self::MAX_LEN],
@@ -421,6 +453,14 @@ impl PartialOrd for StandardBytes {
 impl Ord for StandardBytes {
     fn cmp(&self, other: &Self) -> Ordering {
         self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl fmt::Debug for StandardBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("StandardBytes")
+            .field(&self.as_slice())
+            .finish()
     }
 }
 
@@ -680,15 +720,19 @@ pub fn read_gas_slot_attribute(
         }
         Some(attr::gas_calibration::FULL_SCALE) => {
             let fs = slot.full_scale.ok_or(CipError::AttributeNotSupported)?;
-            if !fs.amount.is_finite() {
+            Ok(StandardValue::GasFullScale(GasFullScale::try_new(
+                fs.amount, fs.units,
+            )?))
+        }
+        Some(attr::gas_calibration::ADDITIONAL_SCALER) => {
+            let v = slot
+                .additional_scaler
+                .ok_or(CipError::AttributeNotSupported)?;
+            if !v.is_finite() {
                 return Err(CipError::InvalidAttributeValue);
             }
-            Ok(StandardValue::GasFullScale(fs))
+            Ok(StandardValue::Real(canonical_real(v)))
         }
-        Some(attr::gas_calibration::ADDITIONAL_SCALER) => slot
-            .additional_scaler
-            .map(StandardValue::Real)
-            .ok_or(CipError::AttributeNotSupported),
         Some(attr::gas_calibration::CALIBRATION_DATE) => slot
             .calibration_date
             .map(StandardValue::Uint)
@@ -697,18 +741,33 @@ pub fn read_gas_slot_attribute(
             .calibration_gas_number
             .map(StandardValue::Uint)
             .ok_or(CipError::AttributeNotSupported),
-        Some(attr::gas_calibration::GAS_CORRECTION_FACTOR) => slot
-            .gas_correction_factor
-            .map(StandardValue::Real)
-            .ok_or(CipError::AttributeNotSupported),
-        Some(attr::gas_calibration::CALIBRATION_PRESSURE) => slot
-            .calibration_pressure
-            .map(StandardValue::Real)
-            .ok_or(CipError::AttributeNotSupported),
-        Some(attr::gas_calibration::CALIBRATION_TEMPERATURE) => slot
-            .calibration_temperature
-            .map(StandardValue::Real)
-            .ok_or(CipError::AttributeNotSupported),
+        Some(attr::gas_calibration::GAS_CORRECTION_FACTOR) => {
+            let v = slot
+                .gas_correction_factor
+                .ok_or(CipError::AttributeNotSupported)?;
+            if !v.is_finite() {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            Ok(StandardValue::Real(canonical_real(v)))
+        }
+        Some(attr::gas_calibration::CALIBRATION_PRESSURE) => {
+            let v = slot
+                .calibration_pressure
+                .ok_or(CipError::AttributeNotSupported)?;
+            if !v.is_finite() {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            Ok(StandardValue::Real(canonical_real(v)))
+        }
+        Some(attr::gas_calibration::CALIBRATION_TEMPERATURE) => {
+            let v = slot
+                .calibration_temperature
+                .ok_or(CipError::AttributeNotSupported)?;
+            if !v.is_finite() {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            Ok(StandardValue::Real(canonical_real(v)))
+        }
         Some(attr::gas_calibration::SUBCLASS) => {
             Ok(StandardValue::Uint(GasCalSubclass::StdTp.as_u16()))
         }
@@ -777,17 +836,14 @@ pub fn write_gas_slot_attribute(
             Ok(())
         }
         (Some(attr::gas_calibration::FULL_SCALE), StandardValue::GasFullScale(fs)) => {
-            if !fs.amount.is_finite() {
-                return Err(CipError::InvalidAttributeValue);
-            }
-            slot.full_scale = Some(fs);
+            slot.full_scale = Some(GasFullScale::try_new(fs.amount, fs.units)?);
             Ok(())
         }
         (Some(attr::gas_calibration::ADDITIONAL_SCALER), StandardValue::Real(scaler)) => {
             if !scaler.is_finite() {
                 return Err(CipError::InvalidAttributeValue);
             }
-            slot.additional_scaler = Some(scaler);
+            slot.additional_scaler = Some(canonical_real(scaler));
             Ok(())
         }
         (
@@ -940,5 +996,143 @@ mod tests {
         assert_eq!(<ShortText as AsRef<[u8]>>::as_ref(&a), b"ab");
         assert_eq!(<ShortText as AsRef<str>>::as_ref(&a), "ab");
         assert!(a < z, "ab sorts before z lexicographically");
+    }
+
+    #[test]
+    fn short_text_hash_matches_str_and_debug_is_concise() {
+        struct RecordingHasher {
+            buf: [u8; 128],
+            len: usize,
+        }
+
+        impl RecordingHasher {
+            const fn new() -> Self {
+                Self {
+                    buf: [0; 128],
+                    len: 0,
+                }
+            }
+
+            fn bytes(&self) -> &[u8] {
+                &self.buf[..self.len]
+            }
+        }
+
+        impl Hasher for RecordingHasher {
+            fn finish(&self) -> u64 {
+                0
+            }
+
+            fn write(&mut self, bytes: &[u8]) {
+                let end = self.len + bytes.len();
+                self.buf[self.len..end].copy_from_slice(bytes);
+                self.len = end;
+            }
+        }
+
+        struct StackFmt {
+            buf: [u8; 128],
+            len: usize,
+        }
+
+        impl StackFmt {
+            const fn new() -> Self {
+                Self {
+                    buf: [0; 128],
+                    len: 0,
+                }
+            }
+
+            fn as_str(&self) -> &str {
+                core::str::from_utf8(&self.buf[..self.len]).unwrap()
+            }
+        }
+
+        impl fmt::Write for StackFmt {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let end = self.len + bytes.len();
+                let Some(dst) = self.buf.get_mut(self.len..end) else {
+                    return Err(fmt::Error);
+                };
+                dst.copy_from_slice(bytes);
+                self.len = end;
+                Ok(())
+            }
+        }
+
+        for sample in ["", "N2", "EMFC-100"] {
+            let text = ShortText::try_new(sample).unwrap();
+            let mut text_hasher = RecordingHasher::new();
+            let mut str_hasher = RecordingHasher::new();
+            text.hash(&mut text_hasher);
+            sample.hash(&mut str_hasher);
+            assert_eq!(
+                text_hasher.bytes(),
+                str_hasher.bytes(),
+                "ShortText hash bytes must match str::hash for {sample:?}"
+            );
+        }
+
+        let text = ShortText::try_new("N2").unwrap();
+        let mut text_out = StackFmt::new();
+        fmt::write(&mut text_out, format_args!("{text:?}")).unwrap();
+        assert_eq!(text_out.as_str(), "ShortText(\"N2\")");
+
+        let bytes = StandardBytes::try_new(&[1, 2, 3]).unwrap();
+        let mut bytes_out = StackFmt::new();
+        fmt::write(&mut bytes_out, format_args!("{bytes:?}")).unwrap();
+        assert_eq!(bytes_out.as_str(), "StandardBytes([1, 2, 3])");
+    }
+
+    #[test]
+    fn gas_full_scale_try_constructors_reject_non_finite_and_normalize_negative_zero() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                GasFullScale::try_new(bad, 0x1401),
+                Err(CipError::InvalidAttributeValue)
+            );
+            assert_eq!(
+                GasFullScale::try_sccm(bad),
+                Err(CipError::InvalidAttributeValue)
+            );
+            let mut out = [0xAA; 6];
+            assert_eq!(
+                GasFullScale {
+                    amount: bad,
+                    units: 0x1401
+                }
+                .encode(&mut out),
+                Err(CipError::InvalidAttributeValue)
+            );
+            assert_eq!(out, [0xAA; 6]);
+            let mut raw = [0u8; 6];
+            raw[..4].copy_from_slice(&bad.to_le_bytes());
+            raw[4..6].copy_from_slice(&0x1401u16.to_le_bytes());
+            assert_eq!(
+                GasFullScale::decode(&raw),
+                Err(CipError::InvalidAttributeValue)
+            );
+        }
+
+        let fs = GasFullScale::try_new(-0.0, 0x1401).unwrap();
+        assert_eq!(fs.amount.to_bits(), 0.0f32.to_bits());
+        let fs_sccm = GasFullScale::try_sccm(-0.0).unwrap();
+        assert_eq!(fs_sccm.amount.to_bits(), 0.0f32.to_bits());
+        assert_eq!(fs_sccm.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);
+
+        let fs_raw = GasFullScale {
+            amount: -0.0,
+            units: 0x1401,
+        };
+        let mut out = [0u8; 6];
+        assert_eq!(fs_raw.encode(&mut out), Ok(6));
+        assert_eq!(&out[..4], &0.0f32.to_le_bytes());
+
+        let mut neg_wire = [0u8; 6];
+        neg_wire[..4].copy_from_slice(&(-0.0f32).to_le_bytes());
+        neg_wire[4..6].copy_from_slice(&0x1401u16.to_le_bytes());
+        let decoded = GasFullScale::decode(&neg_wire).unwrap();
+        assert_eq!(decoded.amount.to_bits(), 0.0f32.to_bits());
     }
 }

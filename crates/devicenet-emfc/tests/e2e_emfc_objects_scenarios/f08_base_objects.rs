@@ -370,7 +370,7 @@ fn tier2_f08_message_router_errors_and_gt7f_silent_drop() {
 
     // Absent class -> 0x16, unsupported service <= 0x7F -> 0x08, absent attr -> 0x14, absent inst -> 0x16
     assert_eq!(bus.get_attr(0x66, 1, 1), Err((0x16, 0xff)));
-    assert_eq!(bus.explicit(0x35, 0x01, 1, Some(1), &[]), Err((0x08, 0xff)));
+    assert_eq!(bus.explicit(0x35, 0x01, 1, None, &[]), Err((0x08, 0xff)));
     assert_eq!(bus.get_attr(0x02, 1, 99), Err((0x14, 0xff)));
     assert_eq!(bus.get_attr(0x02, 2, 1), Err((0x16, 0xff)));
 

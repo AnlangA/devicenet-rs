@@ -353,6 +353,7 @@ pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: u
     Device<Emfc<A>, S, EXP_CAP, IO_CAP>;
 
 /// Constructs an [`EmfcDevice`] hosting an [`Emfc`] object dictionary with locked `capabilities`.
+#[inline]
 #[must_use]
 pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP: usize>(
     config: DeviceConfig,
@@ -363,6 +364,7 @@ pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP:
 }
 
 /// Initializes an [`EmfcDevice`] directly in caller-owned [`MaybeUninit`] storage.
+#[inline]
 #[must_use]
 pub fn init_device_in_place<
     A: SemiconductorDevice,
@@ -416,17 +418,30 @@ impl<A> Emfc<A> {
 
 impl<A: SemiconductorDevice> Emfc<A> {
     /// Wraps `app` with default mandatory EMFC capabilities ([`DeviceCapabilities::emfc`]).
+    #[inline]
     #[must_use]
     pub const fn new(app: A) -> Self {
         Self::with_capabilities(app, DeviceCapabilities::emfc())
     }
 
     /// Wraps `app` as an EMFC (`SENSORS = 3`) profile with explicit locked `capabilities`.
+    #[inline]
     #[must_use]
     pub const fn with_capabilities(app: A, capabilities: DeviceCapabilities) -> Self {
         Self {
             profile: FlowControllerProfile::new(app, capabilities),
         }
+    }
+
+    /// Initializes an [`Emfc`] profile directly in caller-owned [`MaybeUninit`] storage.
+    #[inline]
+    #[must_use]
+    pub fn init_in_place(
+        slot: &mut MaybeUninit<Self>,
+        app: A,
+        capabilities: DeviceCapabilities,
+    ) -> &mut Self {
+        slot.write(Self::with_capabilities(app, capabilities))
     }
 
     /// Borrows the underlying application device.
@@ -560,6 +575,10 @@ impl<A: SemiconductorDevice> ObjectDictionary for Emfc<A> {
         self.profile.io_connection_opened(pair);
     }
 
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.profile.try_io_connection_opened(pair)
+    }
+
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
         self.profile.io_connection_closed(pair);
     }
@@ -574,6 +593,10 @@ impl<A: SemiconductorDevice> ObjectDictionary for Emfc<A> {
 
     fn reset_application(&mut self, kind: ResetKind) {
         self.profile.reset_application(kind);
+    }
+
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.profile.try_reset_application(kind)
     }
 
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
@@ -1442,6 +1465,87 @@ mod tests {
         assert!(
             b1.intersects(EmfcDeviceException1::PRESSURE_HIGH),
             "PRESSURE_HIGH set"
+        );
+    }
+
+    #[test]
+    fn emfc_init_in_place_and_nv_failure_propagation_end_to_end() {
+        use devicenet_core::{CanFrame, CanId};
+
+        let full_caps = DeviceCapabilities::emfc().with_real();
+        let mut emfc_slot = MaybeUninit::<Emfc<TestEmfc>>::uninit();
+        let emfc_ref = Emfc::init_in_place(&mut emfc_slot, TestEmfc::new(full_caps), full_caps);
+        assert_eq!(emfc_ref.capabilities(), full_caps);
+
+        let cfg = DeviceConfig::group2_only(
+            MacId::new(2).unwrap(),
+            identity(ProductIdentity {
+                vendor_id: 0x1234,
+                product_code: 0x0027,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 2,
+            }),
+        );
+        let mut dev_slot = MaybeUninit::<EmfcDevice<TestEmfc, NoStorage, 64, 32>>::uninit();
+        let mut app = TestEmfc::new(full_caps);
+        app.nv_backed = true;
+        let dev = init_device_in_place(&mut dev_slot, cfg, app, full_caps);
+        dev.select_poll(DEFAULT_POLL_PAIR).unwrap();
+
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(1_000);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(2_000);
+        assert_eq!(dev.state(), NetworkState::Online);
+
+        // Wire 0x4B allocate Explicit + Poll.
+        let msg6 = CanId::new(0x416).unwrap();
+        let msg4 = CanId::new(0x414).unwrap();
+        dev.on_frame(&CanFrame::new(msg6, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0xcb, 0]);
+        dev.tx_result(TxOutcome::Sent);
+
+        // Fail NV on Poll EPR set (0x05/2/9) -> StoreOperationFailure propagated from sync_nv.
+        dev.dictionary_mut().app_mut().fail_nv = true;
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
+            .unwrap();
+        assert_eq!(
+            dev.pending_frame().unwrap().data(),
+            &[1, 0x94, CipError::StoreOperationFailure as u8, 0xff],
+            "Emfc try_io_connection_opened must propagate StoreOperationFailure"
+        );
+        dev.tx_result(TxOutcome::Sent);
+
+        // Instance 2 remains Configuring (1).
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x0e, 5, 2, 1]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 1]);
+        dev.tx_result(TxOutcome::Sent);
+
+        // Clear NV failure -> EPR succeeds and transitions Instance 2 to Established (3).
+        dev.dictionary_mut().app_mut().fail_nv = false;
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x90, 100, 0]);
+        dev.tx_result(TxOutcome::Sent);
+
+        dev.on_frame(&CanFrame::new(msg4, &[1, 0x0e, 5, 2, 1]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 3]);
+        dev.tx_result(TxOutcome::Sent);
+
+        // Reset(1) (RestoreDefaults) propagates StoreOperationFailure via try_reset_application.
+        dev.dictionary_mut().app_mut().fail_nv = true;
+        assert_eq!(
+            dev.reset_with(ResetKind::RestoreDefaults),
+            Err(CipError::StoreOperationFailure)
+        );
+        let mut out = [0u8; 8];
+        assert_eq!(
+            dev.dispatch(Request::service(0x05, 1, 1, &[1]), &mut out),
+            Err(ExplicitError::from(CipError::StoreOperationFailure))
         );
     }
 }

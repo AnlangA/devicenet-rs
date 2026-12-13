@@ -1424,10 +1424,13 @@ mod harness {
         let mut client =
             Group2Client::<64, 16>::allocate_prequalified(mac(master_mac), mac(bus.dut_mac()))
                 .expect("allocate_prequalified");
-        let mut buf = [0u8; 64];
+        let mut reply_buf = [0u8; 64];
         for _ in 0..16 {
             bus.pump_with_peer(&mut client);
-            if let Some(outcome) = client.take_result(&mut buf).expect("allocation result") {
+            if let Some(outcome) = client
+                .take_result(&mut reply_buf)
+                .expect("allocation result")
+            {
                 assert!(
                     matches!(outcome, Group2Outcome::Allocated { .. }),
                     "expected Allocated outcome, got {outcome:?}"
@@ -1655,10 +1658,10 @@ fn ct31_5_dupmac_03_online_and_connected_defense_vs_other_mac_silence() {
     // Connected (Poll established) defense + Poll keeps working
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
     client.configure_poll(100).expect("configure_poll");
-    let mut buf = [0u8; 64];
+    let mut reply_buf = [0u8; 64];
     loop {
         bus.pump_with_peer(&mut client);
-        if client.take_result(&mut buf).expect("epr").is_some() {
+        if client.take_result(&mut reply_buf).expect("epr").is_some() {
             break;
         }
         bus.now_ms += 1;
@@ -1671,9 +1674,11 @@ fn ct31_5_dupmac_03_online_and_connected_defense_vs_other_mac_silence() {
     client.poll(&123i16.to_le_bytes()).expect("poll");
     loop {
         bus.pump_with_peer(&mut client);
-        if let Some(Group2Outcome::Poll { len }) = client.take_result(&mut buf).expect("poll rsp") {
+        if let Some(Group2Outcome::Poll { len }) =
+            client.take_result(&mut reply_buf).expect("poll rsp")
+        {
             assert_eq!(len, 3);
-            assert_eq!(i16::from_le_bytes([buf[1], buf[2]]), 123);
+            assert_eq!(i16::from_le_bytes([reply_buf[1], reply_buf[2]]), 123);
             break;
         }
         bus.now_ms += 1;
@@ -2018,12 +2023,12 @@ fn ct31_5_xprt_03_fragmented_explicit_consumption_errors_and_overflow() {
         "N2-Gas-01"
     );
 
-    // Mutate gas_symbol locally, then resend duplicate final 0x82: must re-ACK without overwriting
+    // Mutate gas_symbol locally, then resend duplicate final 0x82 after 0x90 left CAN:
+    // per Vol. 3 §2-10.2, reception is retired so stray duplicate final is ignored without overwriting.
     bus.plant.borrow_mut().gas_slots[0].gas_symbol =
         ShortText::try_new("SENTINEL").expect("SENTINEL");
     let dup_fin = bus.send_raw_and_collect(g2_id(DUT_MAC, 4), &fin);
-    assert_eq!(dup_fin.len(), 1);
-    assert_eq!(dup_fin[0].data(), &[0x80 | MASTER_MAC, 0xc2, 0x00]);
+    assert!(dup_fin.is_empty());
     assert_eq!(
         bus.plant.borrow().gas_slots[0].gas_symbol.as_str(),
         "SENTINEL"
@@ -2033,7 +2038,7 @@ fn ct31_5_xprt_03_fragmented_explicit_consumption_errors_and_overflow() {
 }
 
 fn verify_xprt_03_dup_final_and_overflow(bus: &mut CatalogBus) {
-    // 2) 2-fragment 0x4C Gain_Adjust (0x31/1, INT 100): duplicate final 0x81 leaves calibration_calls unchanged
+    // 2) 2-fragment 0x4C Gain_Adjust (0x31/1, INT 100): duplicate final 0x81 after 0xCC leaves calibration_calls unchanged
     let before_calls = bus.plant.borrow().calibration_calls.len();
     let gain_f0 = bus.send_raw_and_collect(
         g2_id(DUT_MAC, 4),
@@ -2074,16 +2079,9 @@ fn verify_xprt_03_dup_final_and_overflow(bus: &mut CatalogBus) {
         "Gain_Adjust must dispatch once"
     );
     let gain_dup = bus.send_raw_and_collect(g2_id(DUT_MAC, 4), &gain_fin);
-    let [gain_dup_ack] = gain_dup.as_slice() else {
-        panic!(
-            "expected single re-ACK on duplicate Gain_Adjust final frag, got {}",
-            gain_dup.len()
-        );
-    };
-    assert_eq!(
-        gain_dup_ack.data(),
-        &[0x80 | MASTER_MAC, 0xc1, 0x00],
-        "duplicate final frag must re-ACK count 1"
+    assert!(
+        gain_dup.is_empty(),
+        "stray final frag after 0xCC reply must be ignored"
     );
     assert_eq!(
         bus.plant.borrow().calibration_calls.len(),
@@ -2235,10 +2233,10 @@ fn ct31_5_xprt_04_fragmented_io_prod_cons_snapshot_idle_and_overflow() {
     bus.bring_online();
     let mut client = harness::connect_client(&mut bus, MASTER_MAC);
     client.configure_poll(100).expect("epr");
-    let mut buf = [0u8; 64];
+    let mut reply_buf = [0u8; 64];
     loop {
         bus.pump_with_peer(&mut client);
-        if client.take_result(&mut buf).expect("epr").is_some() {
+        if client.take_result(&mut reply_buf).expect("epr").is_some() {
             break;
         }
         bus.now_ms += 1;
@@ -2255,9 +2253,11 @@ fn ct31_5_xprt_04_fragmented_io_prod_cons_snapshot_idle_and_overflow() {
     client.poll(&[]).expect("idle poll");
     loop {
         bus.pump_with_peer(&mut client);
-        if let Some(Group2Outcome::Poll { len }) = client.take_result(&mut buf).expect("idle rsp") {
+        if let Some(Group2Outcome::Poll { len }) =
+            client.take_result(&mut reply_buf).expect("idle rsp")
+        {
             assert_eq!(len, 14);
-            assert_eq!(&buf[1..5], &12.5f32.to_le_bytes());
+            assert_eq!(&reply_buf[1..5], &12.5f32.to_le_bytes());
             break;
         }
         bus.now_ms += 1;
@@ -2375,7 +2375,7 @@ fn ct31_5_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
         devicenet_host::MessageBodyFormat::EightEight,
     )
     .expect("attach");
-    let mut buf = [0u8; 64];
+    let mut reply_buf = [0u8; 64];
     let alloc_poll = bus.exchange_msg6(MASTER_MAC, 0x4b, &[3, 1, 0x02, MASTER_MAC]);
     assert_eq!(alloc_poll.data(), &[MASTER_MAC, 0xcb, 0x00]);
 
@@ -2397,7 +2397,7 @@ fn ct31_5_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
     client.configure_poll(100).expect("epr 100");
     loop {
         bus.pump_with_peer(&mut client);
-        if client.take_result(&mut buf).expect("epr").is_some() {
+        if client.take_result(&mut reply_buf).expect("epr").is_some() {
             break;
         }
         bus.now_ms += 1;
@@ -2413,10 +2413,10 @@ fn ct31_5_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
         loop {
             bus.pump_with_peer(&mut client);
             if let Some(Group2Outcome::Poll { len }) =
-                client.take_result(&mut buf).expect("poll rsp")
+                client.take_result(&mut reply_buf).expect("poll rsp")
             {
                 assert_eq!(len, 3);
-                assert_eq!(i16::from_le_bytes([buf[1], buf[2]]), sp);
+                assert_eq!(i16::from_le_bytes([reply_buf[1], reply_buf[2]]), sp);
                 break;
             }
             bus.now_ms += 1;
@@ -2436,9 +2436,11 @@ fn ct31_5_g2srvr_01_unconfigured_ignore_10x_run_idle_and_concurrent_em_poll() {
     client.poll(&[]).expect("idle poll");
     loop {
         bus.pump_with_peer(&mut client);
-        if let Some(Group2Outcome::Poll { len }) = client.take_result(&mut buf).expect("idle rsp") {
+        if let Some(Group2Outcome::Poll { len }) =
+            client.take_result(&mut reply_buf).expect("idle rsp")
+        {
             assert_eq!(len, 3);
-            assert_eq!(i16::from_le_bytes([buf[1], buf[2]]), 190);
+            assert_eq!(i16::from_le_bytes([reply_buf[1], reply_buf[2]]), 190);
             break;
         }
         bus.now_ms += 1;
@@ -3201,10 +3203,10 @@ fn ct31_5_asm_01_class0_attr3_4_sync_emfc_sizes_and_int_real_lock() {
 
     // Default Poll paths 0x05/2/14 & 0x05/2/16 (2 / 7)
     client.configure_poll(100).expect("epr 100");
-    let mut buf = [0u8; 64];
+    let mut reply_buf = [0u8; 64];
     loop {
         bus.pump_with_peer(&mut client);
-        if client.take_result(&mut buf).expect("epr").is_some() {
+        if client.take_result(&mut reply_buf).expect("epr").is_some() {
             break;
         }
         bus.now_ms += 1;

@@ -5,9 +5,20 @@
 //! - `DeviceNet` Vol. 3 Ed. 1.16 §3-5, §3-14, §3-15 (Predefined Master/Slave, Group 2 Only, Admission)
 //! - `DeviceNet` PCTS §3.0 (Group 2 Only Server & Unconnected Explicit)
 
-use devicenet_core::{MessageBodyFormat, Request};
+use devicenet_core::protocol::AllocationChoice;
+use devicenet_core::{CipError, MessageBodyFormat, Node, Request, TxCompletion, TxOutcome};
 use devicenet_device::{DeviceMode, PredefinedConnection};
-use devicenet_host::{Group2Admission, Group2Client, Group2Outcome, Group2State, PollSizes};
+use devicenet_emfc::cip_semiconductor_objects::{IntInputs, IntOutputCommand};
+use devicenet_emfc::{
+    DEFAULT_POLL_MAPPING, DeviceCapabilities, DeviceConfig, EmfcDevice, NoStorage, ProductIdentity,
+    SemiconductorDevice, identity, new_device,
+};
+use devicenet_host::io::{AckPolicy, IoChannelConfig, TriggerDirection};
+use devicenet_host::scanner::{PeerConfig, PeerStatus, Scanner};
+use devicenet_host::{
+    Group2Admission, Group2Client, Group2Outcome, Group2Prequalified, Group2State, LinkState,
+    PollSizes,
+};
 
 use crate::harness::{
     ALT_MASTER_MAC, DEVICE_TYPE_EMFC, DUT_MAC, DutHarness, MASTER_MAC, VENDOR_ID, g1_cos_cyclic_id,
@@ -511,4 +522,144 @@ fn tier2_f04_unallocated_release_and_io_before_allocation() {
     assert_eq!(alloc_exp.data(), &[MASTER_MAC, 0xcb, 0x00]);
     let rel_poll = h.exchange_msg6(MASTER_MAC, 0x4c, &[3, 1, 0x02]);
     assert_eq!(rel_poll.data(), &[MASTER_MAC, 0x94, 0x0b, 0x02]);
+}
+
+struct MinimalEmfc;
+
+impl SemiconductorDevice for MinimalEmfc {
+    fn int_inputs(&self) -> Result<IntInputs, CipError> {
+        Ok(IntInputs::default())
+    }
+
+    fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+        Ok(())
+    }
+}
+
+fn new_online_emfc() -> EmfcDevice<MinimalEmfc, NoStorage, 64, 32> {
+    let mut dev: EmfcDevice<MinimalEmfc, NoStorage, 64, 32> = new_device(
+        DeviceConfig::group2_only(
+            mac(DUT_MAC),
+            identity(ProductIdentity {
+                vendor_id: VENDOR_ID,
+                product_code: 0x0027,
+                major_revision: 1,
+                minor_revision: 0,
+                serial_number: 0x1234,
+            }),
+        ),
+        MinimalEmfc,
+        DeviceCapabilities::emfc(),
+    );
+    dev.configure_predefined(PredefinedConnection::ChangeOfState, DEFAULT_POLL_MAPPING)
+        .expect("configure COS");
+    dev.configure_predefined(PredefinedConnection::Cyclic, DEFAULT_POLL_MAPPING)
+        .expect("configure Cyclic");
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+    dev
+}
+
+fn pump_pair(a: &mut impl Node, b: &mut impl Node) {
+    for _ in 0..128 {
+        let mut progressed = false;
+        while let Some(tx) = a.pending_tx() {
+            let (tok, frame) = (tx.token, *tx.frame);
+            assert_eq!(
+                a.complete_tx(tok, TxOutcome::Sent),
+                TxCompletion::Applied,
+                "tx completion on node A must apply"
+            );
+            b.on_frame(&frame).expect("node B accepts frame");
+            progressed = true;
+        }
+        while let Some(tx) = b.pending_tx() {
+            let (tok, frame) = (tx.token, *tx.frame);
+            assert_eq!(
+                b.complete_tx(tok, TxOutcome::Sent),
+                TxCompletion::Applied,
+                "tx completion on node B must apply"
+            );
+            a.on_frame(&frame).expect("node A accepts frame");
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
+#[test]
+fn tier1_f04_release_master_slave_strips_ack_suppress_with_group2_client_and_scanner() {
+    // Vol. 3 Ed. 1.16 §3-5.3.1 Table 3-5.5: RELEASE_MASTER_SLAVE (0x4C) must clear
+    // reserved bit 6 (ACK_SUPPRESS = 0x40) for COS | ACK_SUPPRESS and Cyclic | ACK_SUPPRESS.
+
+    // 1. Group2Client with EXPLICIT | COS | ACK_SUPPRESS and EXPLICIT | CYCLIC | ACK_SUPPRESS.
+    for event_choice in [AllocationChoice::COS, AllocationChoice::CYCLIC] {
+        let mut dev = new_online_emfc();
+        let proof = Group2Prequalified::assume(mac(MASTER_MAC), mac(DUT_MAC)).unwrap();
+        let mut client = Group2Client::<64, 32>::allocate_set(
+            proof,
+            AllocationChoice::EXPLICIT | event_choice | AllocationChoice::ACK_SUPPRESS,
+        )
+        .unwrap();
+        let mut out = [0u8; 32];
+        pump_pair(&mut client, &mut dev);
+        assert!(matches!(
+            client.take_result(&mut out),
+            Ok(Some(Group2Outcome::Allocated { .. }))
+        ));
+
+        client.release().unwrap();
+        pump_pair(&mut client, &mut dev);
+        assert_eq!(
+            client.take_result(&mut out),
+            Ok(Some(Group2Outcome::Released))
+        );
+    }
+
+    // 2. Scanner with COS | ACK_SUPPRESS and Cyclic | ACK_SUPPRESS against EmfcDevice.
+    for io_cfg in [
+        IoChannelConfig::change_of_state(
+            mac(DUT_MAC),
+            AckPolicy::Unacknowledged,
+            TriggerDirection::InputOnly,
+            0,
+            0,
+            100,
+        ),
+        IoChannelConfig::cyclic(
+            mac(DUT_MAC),
+            AckPolicy::Unacknowledged,
+            TriggerDirection::InputOnly,
+            0,
+            0,
+            100,
+        ),
+    ] {
+        let mut dev = new_online_emfc();
+        let mut scanner = Scanner::<1, 1, 64, 32, 1, 0>::new(mac(MASTER_MAC));
+        scanner.add(mac(DUT_MAC), PeerConfig::default()).unwrap();
+        scanner.configure_io(io_cfg).unwrap();
+        scanner.on_time(2_000);
+        scanner.set_link_state(LinkState::Online).unwrap();
+
+        let mut now = 2_000u64;
+        for _ in 0..40 {
+            pump_pair(&mut scanner, &mut dev);
+            if scanner.status(mac(DUT_MAC)) == Some(PeerStatus::OnlineGroup2) {
+                break;
+            }
+            now = scanner.next_deadline().unwrap().max(now + 1);
+            scanner.on_time(now);
+            dev.on_time(now);
+        }
+        assert_eq!(scanner.status(mac(DUT_MAC)), Some(PeerStatus::OnlineGroup2));
+
+        scanner.remove(mac(DUT_MAC)).unwrap();
+        pump_pair(&mut scanner, &mut dev);
+        assert_eq!(scanner.status(mac(DUT_MAC)), None);
+    }
 }

@@ -348,17 +348,20 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     /// - Returns [`CipError::InvalidAttributeValue`] if the assembly pair is invalid.
     /// - Returns [`CipError::ObjectStateConflict`] if an active standard I/O connection uses
     ///   the opposite numeric representation.
+    /// - Propagates non-optional persistence errors (such as [`CipError::StoreOperationFailure`])
+    ///   when synchronizing S-series `Data_Type` attributes fails.
     pub fn on_io_open(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
         let binding = self.resolve_binding(pair)?;
-        self.numeric.on_io_open(binding)?;
+        self.numeric.validate_io_open(binding)?;
         if let Some(fmt) = binding.format {
             NumericState::sync_nv(
                 &mut self.device,
                 self.capabilities,
                 Self::profile_kind(),
                 fmt,
-            );
+            )?;
         }
+        self.numeric.on_io_open(binding)?;
         self.device.supervisor_event(SupervisorEvent::IoOpened);
         Ok(())
     }
@@ -643,8 +646,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
-        // `validate_io_assemblies` guards openings; discard errors defensively on direct calls.
+        // `validate_io_assemblies` guards openings; ignore NV sync errors on infallible trait method.
         self.on_io_open(pair).ok();
+    }
+
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.on_io_open(pair)
     }
 
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
@@ -666,12 +673,16 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn reset_application(&mut self, kind: ResetKind) {
-        self.numeric.reset(
+        self.try_reset_application(kind).ok();
+    }
+
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.numeric.try_reset(
             &mut self.device,
             self.capabilities,
             Self::profile_kind(),
             kind,
-        );
+        )
     }
 
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
@@ -1325,5 +1336,152 @@ mod tests {
             "standard endpoint must sync NV Data_Type"
         );
         emfc.on_io_close(mixed_pair);
+    }
+
+    #[test]
+    fn try_io_connection_opened_and_try_reset_propagate_store_operation_failure() {
+        struct NvFailDevice {
+            inner: DummyController,
+            fail_nv: bool,
+        }
+
+        impl SemiconductorDevice for NvFailDevice {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                self.inner.int_inputs()
+            }
+
+            fn apply_int_outputs(&mut self, command: IntOutputCommand) -> Result<(), CipError> {
+                self.inner.apply_int_outputs(command)
+            }
+
+            fn real_inputs(&self) -> Result<RealInputs, CipError> {
+                self.inner.real_inputs()
+            }
+
+            fn apply_real_outputs(&mut self, command: RealOutputCommand) -> Result<(), CipError> {
+                self.inner.apply_real_outputs(command)
+            }
+
+            fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
+                self.inner.supervisor_state()
+            }
+
+            fn supervisor_event(&mut self, event: SupervisorEvent) {
+                self.inner.supervisor_event(event);
+            }
+
+            fn write_standard(
+                &mut self,
+                path: ObjectPath,
+                value: StandardValue,
+            ) -> Result<(), CipError> {
+                if path.attribute == Some(attr::sensor::DATA_TYPE) && self.fail_nv {
+                    return Err(CipError::StoreOperationFailure);
+                }
+                self.inner.write_standard(path, value)
+            }
+
+            fn reset_application(&mut self, kind: ResetKind) {
+                self.inner.reset_application(kind);
+            }
+        }
+
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut profile = FlowControllerProfile::<_, 3>::new(
+            NvFailDevice {
+                inner: DummyController::new(caps),
+                fail_nv: true,
+            },
+            caps,
+        );
+        let real_pair = IoAssemblyPair::new(Some(14), Some(19));
+
+        assert_eq!(
+            profile.try_io_connection_opened(real_pair),
+            Err(CipError::StoreOperationFailure)
+        );
+        assert_eq!(profile.device().inner.event_count, 0);
+        // Since NV write failed before committing RAM lock, INT assembly remains valid.
+        profile
+            .validate_io_assemblies(IoAssemblyPair::new(Some(2), Some(7)))
+            .unwrap();
+
+        assert_eq!(
+            profile.try_reset_application(ResetKind::RestoreDefaults),
+            Err(CipError::StoreOperationFailure)
+        );
+        assert_eq!(
+            profile.device().inner.reset_seen,
+            Some(ResetKind::RestoreDefaults)
+        );
+
+        profile.device_mut().fail_nv = false;
+        assert_eq!(profile.try_io_connection_opened(real_pair), Ok(()));
+        assert_eq!(profile.active_representation(), Ok(DataType::Real));
+        assert_eq!(
+            profile.try_reset_application(ResetKind::RestoreDefaults),
+            Ok(())
+        );
+        assert_eq!(profile.active_representation(), Ok(DataType::Int));
+    }
+
+    #[test]
+    fn real_profile_dispatch_and_assembly_canonicalize_negative_zero() {
+        struct NegZeroDevice;
+
+        impl SemiconductorDevice for NegZeroDevice {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs::default())
+            }
+
+            fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+
+            fn real_inputs(&self) -> Result<RealInputs, CipError> {
+                Ok(RealInputs {
+                    status: ExceptionStatus::from_bits(0x01),
+                    flow: -0.0,
+                    setpoint: -0.0,
+                    valve: -0.0,
+                    override_mode: ValveOverride::Normal,
+                    upstream: Some(RealUpstream {
+                        pressure: -0.0,
+                        temperature: -0.0,
+                    }),
+                })
+            }
+        }
+
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut profile = FlowControllerProfile::<_, 3>::new(NegZeroDevice, caps);
+        let mut neg_img = [0u8; 16];
+        let mut pos_img = [0u8; 16];
+
+        let n1 = profile.read_input_assembly(18, &mut neg_img).unwrap();
+        assert_eq!(n1, 14);
+        assert_eq!(&neg_img[1..5], &0.0f32.to_le_bytes());
+        assert_eq!(&neg_img[5..9], &0.0f32.to_le_bytes());
+        assert_eq!(&neg_img[9..13], &0.0f32.to_le_bytes());
+
+        let n2 = profile
+            .dispatch(Request::get_attribute(0x04, 23, 3), &mut pos_img)
+            .unwrap();
+        assert_eq!(n2, 13);
+        assert_eq!(&pos_img[1..5], &0.0f32.to_le_bytes());
+        assert_eq!(&pos_img[5..9], &0.0f32.to_le_bytes());
+        assert_eq!(&pos_img[9..13], &0.0f32.to_le_bytes());
+
+        profile
+            .dispatch(
+                Request::set_attribute(0x31, 1, 3, &[DataType::Real.as_u8()]),
+                &mut [],
+            )
+            .unwrap();
+        let n3 = profile
+            .dispatch(Request::get_attribute(0x31, 1, 6), &mut neg_img)
+            .unwrap();
+        assert_eq!(n3, 4);
+        assert_eq!(&neg_img[..4], &0.0f32.to_le_bytes());
     }
 }

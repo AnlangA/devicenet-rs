@@ -143,9 +143,10 @@ fn duplicate_output_fragments_apply_one_complete_emfc_command() {
     assert_eq!(plant.writes.get(), 0);
     sent(&mut node, &[0xc1, 0xc1, 0]);
     assert_eq!(plant.writes.get(), 1);
+    assert_eq!(node.on_frame(&frame(0x414, &last)), Err(ReceiveBusy));
     sent(&mut node, &[0x41, 0x90]);
+    // Vol. 3 §2-10.2: once the unfragmented Explicit Response leaves CAN, reception is retired.
     receive(&mut node, 0x414, &last);
-    sent(&mut node, &[0xc1, 0xc1, 0]);
     assert!(node.pending_frame().is_none(), "no further frames queued");
     assert_eq!(plant.writes.get(), 1);
     assert_eq!(

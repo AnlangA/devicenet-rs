@@ -1076,15 +1076,15 @@ impl CanBus {
         client.explicit(req).expect("explicit enqueue succeeds");
         self.pump();
         let mut buf = [0u8; 64];
-        let res = self
+        let reply = self
             .client
             .as_mut()
             .expect("client present")
             .take_result(&mut buf);
-        if let Err(ClientError::Remote(err)) = res {
+        if let Err(ClientError::Remote(err)) = reply {
             return Err(err.codes());
         }
-        let outcome = res
+        let outcome = reply
             .expect("unexpected explicit transport error")
             .expect("explicit response ready before timeout");
         let (reply_svc, len) = match outcome {
