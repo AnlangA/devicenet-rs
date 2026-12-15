@@ -236,8 +236,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::ServiceNotSupported.into());
         };
         if svc == service::ALLOCATE_MASTER_SLAVE {
-            predefined.allocation_request(body, now, parent)?;
             let first = out.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
+            predefined.allocation_request(body, now, parent)?;
             *first = port.body_format().as_u8(); // Vol. 3 §3-5.1.3: format of the requesting port.
             Ok(1)
         } else {

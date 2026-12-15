@@ -237,6 +237,10 @@ fn reallocation_discards_a_previous_owners_partial_output() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequentially exercises fragmented, unfragmented, and GET-failure poll error cases in one test"
+)]
 fn poll_dispatch_errors_follow_vol3_empty_reply_and_keep_fragmentation_clean() {
     let mut device = online(15, 15);
 
@@ -244,8 +248,12 @@ fn poll_dispatch_errors_follow_vol3_empty_reply_and_keep_fragmentation_clean() {
     //    skips GET, refreshes Poll EPR, and keeps Sequence clean for the next Poll command.
     device.dictionary_mut().fail_write = true;
     device.on_time(2_020); // Refresh Poll watchdog past initial 2000ms mark via empty reply.
-    device.on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7])).unwrap();
-    device.on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14])).unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7]))
+        .unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]))
+        .unwrap();
     device.on_frame(&frame(0x415, &[0x82, 15])).unwrap();
     assert_eq!(device.pending_frame(), Some(&frame(0x3c2, &[0x3f])));
     device.tx_result(TxOutcome::Sent);
@@ -258,17 +266,27 @@ fn poll_dispatch_errors_follow_vol3_empty_reply_and_keep_fragmentation_clean() {
     // 2. Subsequent valid Poll command still produces a complete fragmented reply.
     device.dictionary_mut().fail_write = false;
     device.dictionary_mut().sample = 0x55;
-    device.on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7])).unwrap();
-    device.on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14])).unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7]))
+        .unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]))
+        .unwrap();
     device.on_frame(&frame(0x415, &[0x82, 15])).unwrap();
     assert_eq!(
         device.pending_frame(),
-        Some(&frame(0x3c2, &[0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]))
+        Some(&frame(
+            0x3c2,
+            &[0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]
+        ))
     );
     device.tx_result(TxOutcome::Sent);
     assert_eq!(
         device.pending_frame(),
-        Some(&frame(0x3c2, &[0x41, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]))
+        Some(&frame(
+            0x3c2,
+            &[0x41, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]
+        ))
     );
     device.tx_result(TxOutcome::Sent);
     assert_eq!(device.pending_frame(), Some(&frame(0x3c2, &[0x82, 0x55])));
@@ -290,10 +308,7 @@ fn poll_dispatch_errors_follow_vol3_empty_reply_and_keep_fragmentation_clean() {
     small.on_time(2_045);
     let mut conn_state = [0u8; 1];
     assert_eq!(
-        small.dispatch(
-            Request::get_attribute(5, 2, 1),
-            &mut conn_state
-        ),
+        small.dispatch(Request::get_attribute(5, 2, 1), &mut conn_state),
         Ok(1)
     );
     assert_eq!(conn_state, [3]);
@@ -304,23 +319,37 @@ fn poll_dispatch_errors_follow_vol3_empty_reply_and_keep_fragmentation_clean() {
     // 4. Input GET fails after valid write: must NOT emit a spurious 0-byte Poll Response,
     //    and subsequent Poll exchanges must still work cleanly.
     device.dictionary_mut().fail_read = true;
-    device.on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7])).unwrap();
-    device.on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14])).unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7]))
+        .unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]))
+        .unwrap();
     device.on_frame(&frame(0x415, &[0x82, 15])).unwrap();
     assert_eq!(device.pending_frame(), None);
     device.dictionary_mut().fail_read = false;
     device.dictionary_mut().sample = 0x77;
-    device.on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7])).unwrap();
-    device.on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14])).unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x00, 1, 2, 3, 4, 5, 6, 7]))
+        .unwrap();
+    device
+        .on_frame(&frame(0x415, &[0x41, 8, 9, 10, 11, 12, 13, 14]))
+        .unwrap();
     device.on_frame(&frame(0x415, &[0x82, 15])).unwrap();
     assert_eq!(
         device.pending_frame(),
-        Some(&frame(0x3c2, &[0x00, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77]))
+        Some(&frame(
+            0x3c2,
+            &[0x00, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77]
+        ))
     );
     device.tx_result(TxOutcome::Sent);
     assert_eq!(
         device.pending_frame(),
-        Some(&frame(0x3c2, &[0x41, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77]))
+        Some(&frame(
+            0x3c2,
+            &[0x41, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77]
+        ))
     );
     device.tx_result(TxOutcome::Sent);
     assert_eq!(device.pending_frame(), Some(&frame(0x3c2, &[0x82, 0x77])));
@@ -336,12 +365,18 @@ fn poll_dispatch_errors_follow_vol3_empty_reply_and_keep_fragmentation_clean() {
     zero_out.on_frame(&frame(0x415, &[])).unwrap();
     assert_eq!(
         zero_out.pending_frame(),
-        Some(&frame(0x3c2, &[0x00, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88]))
+        Some(&frame(
+            0x3c2,
+            &[0x00, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88]
+        ))
     );
     zero_out.tx_result(TxOutcome::Sent);
     assert_eq!(
         zero_out.pending_frame(),
-        Some(&frame(0x3c2, &[0x41, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88]))
+        Some(&frame(
+            0x3c2,
+            &[0x41, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88]
+        ))
     );
     zero_out.tx_result(TxOutcome::Sent);
     assert_eq!(zero_out.pending_frame(), Some(&frame(0x3c2, &[0x82, 0x88])));

@@ -46,7 +46,7 @@ fn claims(path: ObjectPath, service: u8) -> bool {
         (path.class, path.instance, path.attribute, service),
         (1, 1, Some(1), 0x0e | 0x10)
             | (1, 1, Some(0x80), 0x0e)
-            | (2, 2, Some(9), 0x0e)
+            | (2, 1 | 2, Some(9), 0x0e)
             | (3, 1, None, 0x60 | 0x4b)
             | (5, 1 | 2, Some(0x80), 0x0e)
     )
@@ -65,7 +65,7 @@ fn declared_operations_extend_builtins_and_preserve_existing_checks() {
     let mut out = [0; 2];
     for req in [
         request(1, 1, Some(0x80), 0x0e),
-        request(2, 2, Some(9), 0x0e),
+        request(2, 1, Some(9), 0x0e),
         request(3, 1, None, 0x60),
     ] {
         assert_eq!(device.dispatch(req, &mut out), Ok(1));
@@ -85,6 +85,7 @@ fn declared_operations_extend_builtins_and_preserve_existing_checks() {
             },
             CipError::TooMuchData,
         ),
+        (request(2, 2, Some(9), 0x0e), CipError::ObjectDoesNotExist),
         #[cfg(feature = "group2-only")]
         (
             request(5, 1, Some(0x80), 0x0e),
@@ -341,4 +342,85 @@ fn custom_vendor_attributes_on_builtin_classes_preserve_mandatory_attributes() {
             );
         }
     }
+}
+
+#[test]
+fn nonexistent_builtin_instances_never_route_to_extension_dictionary() {
+    let mac = MacId::new(2).expect("valid MAC");
+    #[cfg(feature = "group2-only")]
+    let cfg = DeviceConfig::group2_only(mac, identity());
+    #[cfg(not(feature = "group2-only"))]
+    let cfg = DeviceConfig::new(mac, identity());
+
+    let mut device: Device<_, NoStorage> =
+        Device::new(cfg, DeclaredDictionary::new(Vendor(0), |_, _| true));
+    let mut out = [0u8; 4];
+
+    for (class, inst) in [(0x01u16, 2u16), (0x02, 2), (0x03, 2), (0x05, 7), (0x05, 99)] {
+        assert_eq!(
+            device.dispatch(request(class, inst, Some(100), 0x0E), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+            "non-existent built-in instance 0x{class:02X}/{inst}/100 must return ObjectDoesNotExist"
+        );
+    }
+    #[cfg(all(feature = "group2-only", any(feature = "cos", feature = "cyclic")))]
+    assert_eq!(
+        device.dispatch(request(0x2B, 2, Some(100), 0x0E), &mut out),
+        Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+        "non-existent Ack Handler instance 0x2B/2/100 must return ObjectDoesNotExist"
+    );
+    assert_eq!(
+        device.dictionary().inner().0,
+        0,
+        "extension dictionary must never be called for non-existent built-in instances"
+    );
+
+    // Local mode has no Connection instances (1..=6), so 0x05/1/100 must return ObjectDoesNotExist.
+    let mut local_dev: Device<_, NoStorage> = Device::new(
+        DeviceConfig::new(mac, identity()).with_mode(DeviceMode::Local),
+        DeclaredDictionary::new(Vendor(0), |_, _| true),
+    );
+    assert_eq!(
+        local_dev.dispatch(request(0x05, 1, Some(100), 0x0E), &mut out),
+        Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+        "Local mode Connection 0x05/1/100 must return ObjectDoesNotExist"
+    );
+    assert_eq!(
+        local_dev.dictionary().inner().0,
+        0,
+        "Local mode must not dispatch 0x05/1/100 to extension dictionary"
+    );
+}
+
+#[cfg(feature = "ucmm")]
+#[test]
+fn unallocated_multicast_poll_set_consumed_id_returns_object_does_not_exist() {
+    use devicenet_core::{CanFrame, StaticDictionary, TxOutcome};
+
+    let mac = MacId::new(5).expect("valid MAC");
+    let mut dev: Device<_, NoStorage> =
+        Device::new(DeviceConfig::ucmm(mac, identity()), StaticDictionary::new());
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+
+    // Open dynamic Group 2 UCMM link (group select nibble 1 = ExplicitGroup::Two).
+    dev.on_frame(&CanFrame::from_raw(0x781, &[5, 0x4b, 0, 0x10]).expect("valid UCMM open"))
+        .expect("UCMM Group 2 open accepted");
+    assert_eq!(
+        dev.pending_frame().expect("UCMM open reply").data()[1],
+        0xcb,
+        "UCMM Group 2 open must succeed"
+    );
+    dev.tx_result(TxOutcome::Sent);
+
+    // Instance 5 (Multicast Poll) is unallocated -> SET 0x05/5/5 must return ObjectDoesNotExist
+    // rather than ResourceUnavailable even while dynamic Group 2 UCMM is open.
+    let multicast_cmd_id = (0x400u16 | (5 << 3) | 1).to_le_bytes();
+    assert_eq!(
+        dev.dispatch(Request::set_attribute(5, 5, 5, &multicast_cmd_id), &mut []),
+        Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+        "unallocated SET 0x05/5/5 must return ObjectDoesNotExist"
+    );
 }

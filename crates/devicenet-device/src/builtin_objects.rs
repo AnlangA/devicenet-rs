@@ -1,6 +1,7 @@
 //! Built-in CIP object implementations (`0x01` Identity, `0x02` Message Router,
 //! `0x03` `DeviceNet`, `0x05` Connection, `0x2B` Ack Handler) and unified request routing.
 
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::config::DeviceMode;
 use crate::device::DeviceCore;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -239,8 +240,31 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         Ok(len)
     }
 
+    const fn builtin_instance_exists(&self, class: u16, instance: u16) -> bool {
+        if instance == 0 {
+            return true;
+        }
+        match class {
+            class_id::IDENTITY
+            | class_id::MESSAGE_ROUTER
+            | class_id::DEVICENET
+            | class_id::ACK_HANDLER => instance == 1,
+            class_id::CONNECTION => match instance {
+                connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL => {
+                    self.predefined_instance_present(instance)
+                }
+                devicenet_core::UCMM_INSTANCE => self.transport.dynamic_open(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn application_extends(&self, request: Request<'_>) -> bool {
         let path = request.path;
+        if !self.builtin_instance_exists(path.class, path.instance) {
+            return false;
+        }
         let access = matches!(
             request.service,
             service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
@@ -257,18 +281,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         let standard = match (path.class, path.instance) {
             (
                 class_id::CONNECTION,
-                connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL,
-            ) if self.mode() != DeviceMode::Local => {
-                request.service == service::DELETE
-                    || connection_attribute
-                    || !self.predefined_instance_present(path.instance)
-            }
-            (class_id::CONNECTION, devicenet_core::UCMM_INSTANCE)
-                if self.mode() != DeviceMode::Local =>
-            {
-                let open = self.transport.dynamic_open();
-                !open || request.service == service::DELETE || connection_attribute
-            }
+                connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL
+                | devicenet_core::UCMM_INSTANCE,
+            ) => request.service == service::DELETE || connection_attribute,
             (class_id::IDENTITY, 1)
                 if matches!(
                     request.service,
@@ -705,6 +720,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         }
         #[cfg(feature = "ucmm")]
         if request.path.instance == connection::INSTANCE_MULTICAST_POLL
+            && self.predefined_instance_present(connection::INSTANCE_MULTICAST_POLL)
             && request.path.attribute == Some(attr::connection::CONSUMED_CONN_ID)
             && request.service == service::SET_ATTRIBUTE_SINGLE
             && request.data

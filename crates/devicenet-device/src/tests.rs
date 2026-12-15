@@ -852,7 +852,10 @@ fn runtime_baud_pgm_noop_nv_sync_and_ct71_hw_to_pgm_handoff() {
         for pgm_baud in 3u8..=9 {
             dev.update_hardware_switches(42, pgm_baud);
             assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
-            assert_eq!(out[0], 1, "switching 2 -> PGM baud {pgm_baud} must latch Attr 7");
+            assert_eq!(
+                out[0], 1,
+                "switching 2 -> PGM baud {pgm_baud} must latch Attr 7"
+            );
             assert_eq!(dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
             assert_eq!(out[0], pgm_baud);
             assert_eq!(dev.core.identity_status_word().bits() & 0x0100, 0);
@@ -2045,41 +2048,47 @@ fn pending_reply_action_cleared_on_ack_rejected_and_fragment_abort() {
 }
 
 #[cfg(all(feature = "group2-only", feature = "poll"))]
+struct FailingIoResetApp {
+    fail_open: bool,
+    fail_reset: bool,
+    reset_calls: usize,
+}
+
+#[cfg(all(feature = "group2-only", feature = "poll"))]
+impl ObjectDictionary for FailingIoResetApp {
+    fn try_io_connection_opened(&mut self, _pair: IoAssemblyPair) -> Result<(), CipError> {
+        if self.fail_open {
+            Err(CipError::StoreOperationFailure)
+        } else {
+            Ok(())
+        }
+    }
+    fn try_reset_application(&mut self, _kind: ResetKind) -> Result<(), CipError> {
+        self.reset_calls += 1;
+        if self.fail_reset {
+            Err(CipError::StoreOperationFailure)
+        } else {
+            Ok(())
+        }
+    }
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+        if req.service == GET && req.path == ObjectPath::attribute(4, 1, 3) {
+            out[0] = 0x55;
+            return Ok(1);
+        }
+        Err(CipError::PathDestinationUnknown.into())
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "poll"))]
 #[test]
 fn dictionary_try_io_open_and_try_reset_propagate_store_operation_failure() {
-    struct FailingApp {
-        fail_open: bool,
-        fail_reset: bool,
-    }
-    impl ObjectDictionary for FailingApp {
-        fn try_io_connection_opened(&mut self, _pair: IoAssemblyPair) -> Result<(), CipError> {
-            if self.fail_open {
-                Err(CipError::StoreOperationFailure)
-            } else {
-                Ok(())
-            }
-        }
-        fn try_reset_application(&mut self, _kind: ResetKind) -> Result<(), CipError> {
-            if self.fail_reset {
-                Err(CipError::StoreOperationFailure)
-            } else {
-                Ok(())
-            }
-        }
-        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
-            if req.service == GET && req.path == ObjectPath::attribute(4, 1, 3) {
-                out[0] = 0x55;
-                return Ok(1);
-            }
-            Err(CipError::PathDestinationUnknown.into())
-        }
-    }
-
-    let mut dev = Device::<FailingApp, NoStorage, 64, 16>::new(
+    let mut dev = Device::<FailingIoResetApp, NoStorage, 64, 16>::new(
         test_config(DeviceMode::Group2Only),
-        FailingApp {
+        FailingIoResetApp {
             fail_open: true,
             fail_reset: true,
+            reset_calls: 0,
         },
     );
     dev.configure_poll(IoMapping::new(AssemblyEndpoint::new(1, 1), None))
@@ -2093,7 +2102,7 @@ fn dictionary_try_io_open_and_try_reset_propagate_store_operation_failure() {
         .unwrap();
     dev.tx_result(TxOutcome::Sent);
 
-    // SET EPR fails with StoreOperationFailure (0x19) and rolls back Poll state to Configuring (2).
+    // SET EPR fails with StoreOperationFailure (0x19) and rolls back Poll state to Configuring (1).
     dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
         .unwrap();
     assert_eq!(
@@ -2113,6 +2122,49 @@ fn dictionary_try_io_open_and_try_reset_propagate_store_operation_failure() {
         Err(CipError::StoreOperationFailure)
     );
     assert_eq!(dev.state(), NetworkState::Checking);
+    assert_eq!(
+        dev.dictionary().reset_calls,
+        1,
+        "local reset_with must invoke try_reset_application once"
+    );
+
+    // Wire Reset(1) with failing try_reset_application must invoke try_reset_application
+    // exactly once (not twice) and still complete the reset into Checking.
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(3_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(4_000);
+    assert_eq!(
+        dev.state(),
+        NetworkState::Online,
+        "device must return Online"
+    );
+    dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x05, 1, 1, 1]).unwrap())
+        .unwrap();
+    assert_eq!(
+        dev.pending_frame().unwrap().data(),
+        &[1, 0x85],
+        "wire Reset(1) must queue positive reply before resetting"
+    );
+    assert_eq!(
+        dev.dictionary().reset_calls,
+        1,
+        "wire Reset(1) must wait for TX confirmation before calling try_reset_application"
+    );
+    dev.tx_result(TxOutcome::Sent);
+    assert_eq!(
+        dev.state(),
+        NetworkState::Checking,
+        "wire Reset(1) must still complete into Checking when try_reset_application fails"
+    );
+    assert_eq!(
+        dev.dictionary().reset_calls,
+        2,
+        "wire Reset(1) must invoke try_reset_application exactly once"
+    );
 }
 
 #[cfg(feature = "ucmm")]
@@ -2172,8 +2224,8 @@ fn ucmm_device_ignores_group2_unconnected_port_msg6_and_supports_explicit_get_se
 
 #[test]
 fn pgm_baud_without_valid_nv_defaults_to_125k_on_reset0() {
-    let cfg = test_config(DeviceMode::Group2Only)
-        .with_switches(SwitchConfig::from_rotary_switches(5, 2));
+    let cfg =
+        test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::from_rotary_switches(5, 2));
     let mut dev = Device::<_, NoStorage, 64, 16>::new(cfg, StaticDictionary::new());
     assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
 
@@ -2182,4 +2234,364 @@ fn pgm_baud_without_valid_nv_defaults_to_125k_on_reset0() {
     dev.reset_with(ResetKind::PowerCycle).unwrap();
     assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
     assert_eq!(dev.pending_baud_rate(), BaudRate::Baud125k);
+}
+
+#[cfg(feature = "group2-only")]
+#[test]
+fn bus_off_in_communication_fault_and_after_dupmac_conflict_is_ignored() {
+    // Vol. 3 Table 2-3.1 & §5-4.2.4: Bus-Off Counter must not increment once already in
+    // CommunicationFault (whether from a prior bus-off or Duplicate MAC conflict).
+    let mut dev = Device::<StaticDictionary, NoStorage, 64, 16>::new(
+        test_config(DeviceMode::Group2Only),
+        StaticDictionary::new(),
+    );
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+    assert_eq!(dev.state(), NetworkState::Online, "device must be Online");
+
+    dev.bus_off();
+    assert_eq!(
+        dev.state(),
+        NetworkState::CommunicationFault,
+        "first bus_off enters CommunicationFault"
+    );
+    assert_eq!(
+        dev.bus_off_counter(),
+        1,
+        "first bus_off increments 0x03/1/4"
+    );
+
+    // Subsequent bus_off calls while in CommunicationFault must be ignored.
+    dev.bus_off();
+    dev.bus_off();
+    let mut out = [0u8; 4];
+    assert_eq!(
+        dev.dispatch(get_req(3, 1, 4), &mut out),
+        Ok(1),
+        "GET 0x03/1/4 must succeed"
+    );
+    assert_eq!(out[0], 1, "0x03/1/4 must stay 1 during CommunicationFault");
+    #[cfg(feature = "diagnostics")]
+    assert_eq!(
+        dev.diagnostics().bus_off_events,
+        1,
+        "diagnostics.bus_off_events must stay 1 during CommunicationFault"
+    );
+
+    // Dup-MAC conflict enters CommunicationFault; subsequent bus_off must not increment.
+    let mut conflict_dev = Device::<StaticDictionary, NoStorage, 64, 16>::new(
+        test_config(DeviceMode::Group2Only),
+        StaticDictionary::new(),
+    );
+    conflict_dev
+        .on_frame(&CanFrame::from_raw(0x42f, &[0x80, 0x99, 0x00, 1, 2, 3, 4]).unwrap())
+        .unwrap();
+    assert_eq!(
+        conflict_dev.state(),
+        NetworkState::CommunicationFault,
+        "Dup-MAC conflict must enter CommunicationFault"
+    );
+    conflict_dev.bus_off();
+    assert_eq!(
+        conflict_dev.bus_off_counter(),
+        0,
+        "bus_off after Dup-MAC conflict must not increment 0x03/1/4"
+    );
+    assert_eq!(
+        conflict_dev.dispatch(get_req(3, 1, 4), &mut out),
+        Ok(1),
+        "GET 0x03/1/4 after Dup-MAC conflict must succeed"
+    );
+    assert_eq!(
+        out[0], 0,
+        "0x03/1/4 must remain 0 after Dup-MAC conflict + bus_off"
+    );
+    #[cfg(feature = "diagnostics")]
+    assert_eq!(
+        conflict_dev.diagnostics().bus_off_events,
+        0,
+        "diagnostics.bus_off_events must remain 0 after Dup-MAC conflict + bus_off"
+    );
+}
+
+#[cfg(feature = "group2-only")]
+#[test]
+fn bind_storage_baud_change_restarts_dupmac_and_invalidates_old_tx_token() {
+    let cfg = DeviceConfig::group2_only(MacId::new(5).unwrap(), test_identity())
+        .with_baud_rate(BaudRate::Baud125k)
+        .with_switches(SwitchConfig::software(99, 3));
+
+    // Case 1: baud changes in NV while first Dup-MAC probe is pending.
+    let mut dev: Device<StaticDictionary, MapStore, 64, 16> =
+        Device::new(cfg, StaticDictionary::new());
+    let old_tok = dev.pending_tx().unwrap().token;
+    dev.bind_storage(MapStore {
+        mac: Some(5),
+        baud: Some(BaudRate::Baud500k.as_u8()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        dev.baud_rate(),
+        BaudRate::Baud500k,
+        "bind_storage must adopt NV baud rate"
+    );
+    assert_eq!(
+        dev.complete_tx(old_tok, TxOutcome::Sent),
+        TxCompletion::Stale,
+        "old tx_token from pre-baud-change probe must be Stale"
+    );
+    assert_eq!(
+        dev.next_deadline(),
+        None,
+        "restarted Dup-MAC must await fresh probe TX completion"
+    );
+    let fresh_tx = dev.pending_tx().unwrap();
+    assert_ne!(
+        fresh_tx.token, old_tok,
+        "fresh probe must carry a new tx_token"
+    );
+    assert_eq!(
+        dev.complete_tx(fresh_tx.token, TxOutcome::Sent),
+        TxCompletion::Applied,
+        "fresh probe token must apply"
+    );
+    assert_eq!(
+        dev.next_deadline(),
+        Some(1_000),
+        "first wait deadline starts after fresh probe completion"
+    );
+
+    // Case 2: baud changes in NV mid-wait (after stage-1 probe already sent at t = 0).
+    let mut dev_wait: Device<StaticDictionary, MapStore, 64, 16> =
+        Device::new(cfg, StaticDictionary::new());
+    dev_wait.tx_result(TxOutcome::Sent);
+    dev_wait.on_time(500);
+    assert!(
+        dev_wait.pending_tx().is_none(),
+        "mid-wait device has no pending probe"
+    );
+    assert_eq!(
+        dev_wait.next_deadline(),
+        Some(1_000),
+        "stage-1 wait expires at 1000 ms"
+    );
+    dev_wait
+        .bind_storage(MapStore {
+            baud: Some(BaudRate::Baud250k.as_u8()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        dev_wait.baud_rate(),
+        BaudRate::Baud250k,
+        "mid-wait bind_storage must adopt NV baud rate"
+    );
+    assert_eq!(
+        dev_wait.next_deadline(),
+        None,
+        "baud change must cancel prior wait and restart stage 1"
+    );
+    let restarted_tx = dev_wait.pending_tx().unwrap();
+    assert_eq!(
+        dev_wait.complete_tx(restarted_tx.token, TxOutcome::Sent),
+        TxCompletion::Applied,
+        "restarted stage-1 probe must apply"
+    );
+    assert_eq!(
+        dev_wait.next_deadline(),
+        Some(1_500),
+        "restarted wait must anchor at current clock (500 + 1000)"
+    );
+}
+
+#[cfg(all(feature = "group2-only", feature = "poll"))]
+#[test]
+fn queued_poll_reply_is_withdrawn_on_poll_timeout_and_rejects_stale_token() {
+    let mut dev: Device<FaultyPollApp, NoStorage, 64, 16> = Device::new(
+        DeviceConfig::group2_only(MacId::new(5).unwrap(), test_identity()),
+        FaultyPollApp {
+            app_status: IdentityStatus::EMPTY,
+            input: [0x11, 0x22],
+            output: [0, 0],
+        },
+    );
+    dev.select_poll(IoAssemblyPair::new(Some(1), Some(2)))
+        .unwrap();
+    let mut t = 0u64;
+    bring_poll_device_online(&mut dev, &mut t);
+
+    // Allocate Explicit + Poll and establish Poll with EPR = 100 ms (watchdog = 400 ms).
+    dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+
+    // Receive Poll command at t = 2_000 -> queues Group 1 Poll reply (0x3c5) and sets deadline 2_400.
+    dev.on_frame(&CanFrame::from_raw(0x42d, &[0xaa, 0xbb]).unwrap())
+        .unwrap();
+    let pending = dev.pending_tx().unwrap();
+    let stale_tok = pending.token;
+    assert_eq!(
+        pending.frame.id().raw(),
+        0x3c5,
+        "Group 1 Poll response must be queued"
+    );
+
+    // Poll times out at t = 2_400 while Explicit stays alive (12_000 ms) -> Poll reply withdrawn.
+    dev.on_time(2_400);
+    assert!(
+        dev.pending_tx().is_none(),
+        "queued Poll reply must be withdrawn when Poll times out"
+    );
+    assert_eq!(
+        dev.complete_tx(stale_tok, TxOutcome::Sent),
+        TxCompletion::Stale,
+        "stale token for withdrawn Poll reply must be rejected"
+    );
+}
+
+#[cfg(all(feature = "group2-only", feature = "cos"))]
+#[test]
+fn local_delete_instance4_bumps_tx_token_for_queued_producer_frame() {
+    struct CosDeleteApp;
+    impl ObjectDictionary for CosDeleteApp {
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            if req.service == GET && req.path == ObjectPath::attribute(4, 1, 3) {
+                out[0] = 0x42;
+                return Ok(1);
+            }
+            Err(CipError::PathDestinationUnknown.into())
+        }
+    }
+
+    let mut dev = Device::<CosDeleteApp, NoStorage, 64, 16>::new(
+        test_config(DeviceMode::Group2Only).with_cos_sample_period_ms(0),
+        CosDeleteApp,
+    );
+    dev.configure_predefined(
+        PredefinedConnection::ChangeOfState,
+        IoMapping::new(AssemblyEndpoint::new(1, 1), None),
+    )
+    .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+
+    dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 0x11, 1]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x10, 5, 4, 9, 100, 0]).unwrap())
+        .unwrap();
+    dev.tx_result(TxOutcome::Sent); // SET EPR reply sent -> initial COS frame (0x345) now pending.
+
+    let prod_tx = dev.pending_tx().unwrap();
+    let old_tok = prod_tx.token;
+    assert_eq!(
+        prod_tx.frame.id().raw(),
+        0x345,
+        "initial COS producer frame must be pending"
+    );
+
+    // Local DELETE 0x05/4 withdraws the Producer frame and bumps tx_token.
+    assert_eq!(
+        dev.dispatch(Request::service(service::DELETE, 5, 4, &[]), &mut []),
+        Ok(0),
+        "local DELETE 0x05/4 must succeed"
+    );
+    assert!(
+        dev.pending_tx().is_none(),
+        "Producer frame must be cleared after local DELETE 0x05/4"
+    );
+    assert_ne!(
+        dev.core.tx_token, old_tok,
+        "local DELETE 0x05/4 must bump tx_token"
+    );
+    assert_eq!(
+        dev.complete_tx(old_tok, TxOutcome::Sent),
+        TxCompletion::Stale,
+        "old Producer tx_token must be Stale"
+    );
+
+    // Even after a new frame is queued on Explicit, old_tok must remain Stale.
+    dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x0e, 1, 1, 1]).unwrap())
+        .unwrap();
+    let next_tok = dev.pending_tx().unwrap().token;
+    assert_ne!(
+        next_tok, old_tok,
+        "subsequent pending frame must not reuse invalidated Producer token"
+    );
+    assert_eq!(
+        dev.complete_tx(old_tok, TxOutcome::Sent),
+        TxCompletion::Stale,
+        "stale Producer token must not complete subsequent Explicit reply"
+    );
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "multiple-service-packet"
+))]
+#[test]
+fn msp_allocate_with_zero_sub_output_returns_reply_data_too_large_without_leaking_owner() {
+    use crate::builtin_objects::DispatchOrigin;
+    use crate::device::ExplicitOrigin;
+
+    let mut dev = Device::<StaticDictionary, NoStorage, 64, 16>::new(
+        test_config(DeviceMode::Group2Only),
+        StaticDictionary::new(),
+    );
+    dev.configure_poll(IoMapping::new(AssemblyEndpoint::new(1, 1), None))
+        .unwrap();
+
+    // 1-subrequest MSP containing 0x4B Allocate(Explicit | Poll, MAC 1).
+    // With an 8-byte output buffer (4-byte MSP header + 4-byte embedded reply header),
+    // `sub_output.len() == 0`, so 0x4B must fail before mutating PredefinedSet!
+    let msp_payload = [1u8, 0, 4, 0, 0x4b, 0x02, 0x20, 0x03, 0x24, 0x01, 0x03, 0x01];
+    let req = Request::service(
+        service::MULTIPLE_SERVICE_PACKET,
+        class_id::MESSAGE_ROUTER,
+        1,
+        &msp_payload,
+    );
+    let mut exact_header_out = [0u8; 8];
+    assert_eq!(
+        dev.core.dispatch_request(
+            64,
+            req,
+            &mut exact_header_out,
+            DispatchOrigin::Wire(ExplicitOrigin::Predefined),
+        ),
+        Err(CipError::ReplyDataTooLarge.into()),
+        "MSP 0x4B with zero sub_output must return ReplyDataTooLarge"
+    );
+
+    let predefined = dev.core.transport.predefined().unwrap();
+    assert_eq!(
+        predefined.owner(),
+        None,
+        "failed MSP 0x4B must not leak PredefinedSet owner"
+    );
+    assert_eq!(
+        predefined.allocation().bits(),
+        0,
+        "failed MSP 0x4B must not leak allocated connections"
+    );
+    let mut alloc_info = [0u8; 4];
+    assert_eq!(
+        dev.dispatch(get_req(3, 1, 5), &mut alloc_info),
+        Ok(2),
+        "GET 0x03/1/5 must succeed"
+    );
+    assert_eq!(
+        &alloc_info[..2],
+        &[0, 0xff],
+        "Allocation_Info must remain unallocated with owner 0xFF"
+    );
 }

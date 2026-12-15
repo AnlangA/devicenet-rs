@@ -312,6 +312,102 @@ fn deferred_explicit_reopens_on_activity_and_expires_with_last_child() {
     assert!(!f.set.explicit_available());
 }
 
+#[cfg(feature = "poll")]
+#[test]
+fn set_epr_on_timed_out_connection_skips_validate_assemblies_for_start() {
+    use core::cell::Cell;
+    use devicenet_core::IoAssemblyPair;
+
+    struct ValidateToggleDict {
+        calls: Cell<usize>,
+        reject: bool,
+    }
+    impl ObjectDictionary for ValidateToggleDict {
+        fn validate_io_assemblies(&self, _pair: IoAssemblyPair) -> Result<(), CipError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.reject {
+                Err(CipError::InvalidAttributeValue)
+            } else {
+                Ok(())
+            }
+        }
+        fn dispatch(&mut self, _req: Request<'_>, _out: &mut [u8]) -> Result<usize, ExplicitError> {
+            Err(CipError::PathDestinationUnknown.into())
+        }
+    }
+
+    let mut set = PredefinedSet::<16>::new();
+    set.configure(Kind::Poll, MAP).unwrap();
+    let mut dict = ValidateToggleDict {
+        calls: Cell::new(0),
+        reject: false,
+    };
+    let mac = MacId::new(LOCAL).unwrap();
+
+    set.allocation_request(&[EXPLICIT | POLL, OWNER], 0, AllocationParent::Predefined)
+        .unwrap();
+    let mut reply = [0u8; 2];
+    // Disable Explicit watchdog so Poll stays present in TimedOut.
+    set.dispatch(
+        mac,
+        EXP_CAP,
+        Request::set_attribute(5, 1, 9, &0u16.to_le_bytes()),
+        &mut reply,
+        0,
+        &mut dict,
+    )
+    .unwrap();
+    // Establish Poll from Configuring -> validates assemblies once.
+    set.dispatch(
+        mac,
+        EXP_CAP,
+        Request::set_attribute(5, 2, 9, &100u16.to_le_bytes()),
+        &mut reply,
+        0,
+        &mut dict,
+    )
+    .unwrap();
+    assert_eq!(
+        dict.calls.get(),
+        1,
+        "transitioning from Configuring must call validate_io_assemblies once"
+    );
+    set.on_time(10_000);
+    assert!(
+        set.instance2.endpoint.is_timed_out(),
+        "Poll must transition to TimedOut"
+    );
+
+    // Rejecting validation now must NOT affect SET EPR on an already TimedOut connection.
+    dict.reject = true;
+    assert_eq!(
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 2, 9, &200u16.to_le_bytes()),
+            &mut reply,
+            10_001,
+            &mut dict,
+        ),
+        Ok(2),
+        "SET EPR on TimedOut connection must skip validate_assemblies_for_start"
+    );
+    assert_eq!(
+        reply,
+        200u16.to_le_bytes(),
+        "SET EPR reply must echo updated rate"
+    );
+    assert_eq!(
+        dict.calls.get(),
+        1,
+        "SET EPR on TimedOut connection must not invoke validate_io_assemblies"
+    );
+    assert!(
+        set.instance2.endpoint.is_timed_out(),
+        "SET EPR on TimedOut connection must keep TimedOut state"
+    );
+}
+
 #[cfg(all(
     feature = "poll",
     feature = "bit-strobe",
@@ -778,11 +874,320 @@ mod full_predefined_tests {
         f.release(EXPLICIT | Kind::Cyclic.as_u8()).unwrap();
 
         // COS still permits EPR == 0.
-        f.allocate(EXPLICIT | Kind::ChangeOfState.as_u8(), 100).unwrap();
-        assert_eq!(
-            f.access(SET, 4, 9, &[0, 0], &mut [0; 2], 100),
-            Ok(2)
-        );
+        f.allocate(EXPLICIT | Kind::ChangeOfState.as_u8(), 100)
+            .unwrap();
+        assert_eq!(f.access(SET, 4, 9, &[0, 0], &mut [0; 2], 100), Ok(2));
         f.read(4, 1, &[ConnectionState::Established.as_u8()]);
+    }
+
+    #[test]
+    fn auto_delete_cleans_all_io_endpoint_fields_on_instances_2_3_5() {
+        let mut f = Fixture::new();
+        f.allocate(0x0f, 0).unwrap();
+        f.set_epr(1, 0, 0);
+        assert_eq!(
+            f.access(SET, 5, 5, &[0x19, 4], &mut [], 0),
+            Ok(0),
+            "assign Multicast consumed CAN ID"
+        );
+        for inst in [2u16, 3, 5] {
+            assert_eq!(
+                f.access(SET, inst, 17, &25u16.to_le_bytes(), &mut [0; 2], 0),
+                Ok(2),
+                "set PIT on instance {inst}"
+            );
+            assert_eq!(
+                f.access(SET, inst, 12, &[1], &mut [], 0),
+                Ok(0),
+                "set AutoDelete WTA on instance {inst}"
+            );
+            f.set_epr(inst, 100, 0);
+        }
+        assert!(
+            f.set.multicast.consumed_id.is_some(),
+            "Multicast consumed_id must be set before expiry"
+        );
+        f.set.on_time(10_000);
+        for (label, ep) in [
+            ("instance 2", &f.set.instance2.endpoint),
+            ("instance 3", &f.set.strobe),
+            ("instance 5", &f.set.multicast),
+        ] {
+            assert!(!ep.is_present(), "{label} must be deleted on AutoDelete");
+            assert_eq!(ep.trigger, 0, "{label} trigger must be cleared");
+            assert_eq!(ep.pit, 0, "{label} pit must be cleared");
+            assert_eq!(ep.consumed_id, None, "{label} consumed_id must be cleared");
+        }
+        assert_eq!(
+            f.set.instance2.owner, None,
+            "instance 2 owner must be cleared on AutoDelete"
+        );
+    }
+
+    #[test]
+    fn auto_delete_cleans_instance_4_and_resets_producer() {
+        let mut set = PredefinedSet::<16>::new();
+        set.configure(
+            Kind::ChangeOfState,
+            IoMapping::new(AssemblyEndpoint::new(2, 3), None),
+        )
+        .unwrap();
+        let mut dict = StaticDictionary::new();
+        let mac = MacId::new(LOCAL).unwrap();
+        let mut reply = [0u8; 4];
+
+        set.allocation_request(&[0x11, OWNER], 0, AllocationParent::Predefined)
+            .unwrap();
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 1, 9, &[0, 0]),
+            &mut reply[..2],
+            0,
+            &mut dict,
+        )
+        .unwrap();
+        set.ack_object_dispatch(
+            Request::set_attribute(0x2b, 1, 1, &50u16.to_le_bytes()),
+            &mut reply[..2],
+        )
+        .unwrap();
+        set.ack_object_dispatch(Request::set_attribute(0x2b, 1, 2, &[3]), &mut [])
+            .unwrap();
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 4, 17, &20u16.to_le_bytes()),
+            &mut reply[..2],
+            0,
+            &mut dict,
+        )
+        .unwrap();
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 4, 12, &[1]),
+            &mut [],
+            0,
+            &mut dict,
+        )
+        .unwrap();
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 4, 9, &100u16.to_le_bytes()),
+            &mut reply[..2],
+            0,
+            &mut dict,
+        )
+        .unwrap();
+        set.synchronize_io(mac, 0, &mut dict);
+        assert!(
+            set.producer_frame().is_some(),
+            "COS producer frame must be queued before AutoDelete"
+        );
+
+        set.on_time(10_000);
+        assert!(!set.producer_ep.is_present(), "instance 4 must be deleted");
+        assert_eq!(set.producer_ep.trigger, 0, "instance 4 trigger cleared");
+        assert_eq!(set.producer_ep.pit, 0, "instance 4 pit cleared");
+        assert_eq!(
+            set.producer_ep.consumed_id, None,
+            "instance 4 consumed_id cleared"
+        );
+        assert!(
+            set.producer_frame().is_none(),
+            "AutoDelete must clear pending producer frame"
+        );
+        let n = set
+            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 1), &mut reply)
+            .unwrap();
+        assert_eq!(
+            &reply[..n],
+            &16u16.to_le_bytes(),
+            "AutoDelete must reset ack_ms to 16"
+        );
+        let n = set
+            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 2), &mut reply)
+            .unwrap();
+        assert_eq!(&reply[..n], &[1], "AutoDelete must reset retry_limit to 1");
+    }
+
+    #[test]
+    fn timed_out_stops_instance_4_producer_preserving_ack_handler() {
+        let mut set = PredefinedSet::<16>::new();
+        set.configure(
+            Kind::ChangeOfState,
+            IoMapping::new(AssemblyEndpoint::new(2, 3), None),
+        )
+        .unwrap();
+        let mut dict = StaticDictionary::new();
+        let mac = MacId::new(LOCAL).unwrap();
+        let mut reply = [0u8; 4];
+
+        set.allocation_request(&[0x11, OWNER], 0, AllocationParent::Predefined)
+            .unwrap();
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 1, 9, &[0, 0]),
+            &mut reply[..2],
+            0,
+            &mut dict,
+        )
+        .unwrap();
+        set.ack_object_dispatch(
+            Request::set_attribute(0x2b, 1, 1, &50u16.to_le_bytes()),
+            &mut reply[..2],
+        )
+        .unwrap();
+        set.ack_object_dispatch(Request::set_attribute(0x2b, 1, 2, &[3]), &mut [])
+            .unwrap();
+        set.dispatch(
+            mac,
+            EXP_CAP,
+            Request::set_attribute(5, 4, 9, &100u16.to_le_bytes()),
+            &mut reply[..2],
+            0,
+            &mut dict,
+        )
+        .unwrap();
+        set.synchronize_io(mac, 0, &mut dict);
+        assert!(
+            set.producer_frame().is_some(),
+            "COS producer frame must be queued before TimedOut"
+        );
+
+        set.on_time(10_000);
+        assert!(
+            set.producer_ep.is_timed_out(),
+            "instance 4 must be TimedOut"
+        );
+        assert!(
+            set.producer_frame().is_none(),
+            "TimedOut must stop pending producer frame immediately"
+        );
+        let n = set
+            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 1), &mut reply)
+            .unwrap();
+        assert_eq!(
+            &reply[..n],
+            &50u16.to_le_bytes(),
+            "TimedOut must preserve ack_ms"
+        );
+        let n = set
+            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 2), &mut reply)
+            .unwrap();
+        assert_eq!(&reply[..n], &[3], "TimedOut must preserve retry_limit");
+    }
+
+    #[test]
+    fn timed_out_bidirectional_event_can_reallocate_while_active_companion_rejects() {
+        for event in [Kind::ChangeOfState, Kind::Cyclic] {
+            let bit = event.as_u8();
+            let mut f = Fixture::new();
+            f.allocate(EXPLICIT | bit, 0).unwrap();
+            f.set_epr(1, 0, 0);
+            f.set_epr(2, 100, 0);
+            f.set_epr(4, 100, 0);
+            f.set.on_time(10_000);
+            f.read(2, 1, &[ConnectionState::TimedOut.as_u8()]);
+            f.read(4, 1, &[ConnectionState::TimedOut.as_u8()]);
+
+            assert_eq!(
+                f.allocate(bit, 10_001),
+                Ok(()),
+                "re-allocating timed-out bidirectional {event:?} must succeed"
+            );
+            f.read(2, 1, &[ConnectionState::Configuring.as_u8()]);
+            f.read(4, 1, &[ConnectionState::Configuring.as_u8()]);
+            assert_eq!(
+                f.allocate(bit, 10_002),
+                Err((0x0b, 2)),
+                "duplicate allocation while Configuring must fail with AlreadyInRequestedMode"
+            );
+        }
+
+        // Active (Established) companion blocks EVENT_MASK re-allocation after Instance 4 expires.
+        let mut f = Fixture::new();
+        f.allocate(EXPLICIT | Kind::ChangeOfState.as_u8(), 0)
+            .unwrap();
+        f.set_epr(1, 0, 0);
+        f.set_epr(2, 0, 0);
+        f.set_epr(4, 100, 0);
+        f.set.on_time(10_000);
+        assert!(f.set.producer_ep.is_timed_out(), "instance 4 timed out");
+        assert!(
+            f.set.instance2.endpoint.is_established(),
+            "companion still established"
+        );
+        assert_eq!(
+            f.allocate(Kind::ChangeOfState.as_u8(), 10_001),
+            Err((0x0b, 2)),
+            "active companion must reject COS re-allocation"
+        );
+        assert_eq!(
+            f.allocate(Kind::ChangeOfState.as_u8() | SUPPRESS_ACK, 10_001),
+            Err((0x0b, 2)),
+            "active companion must reject COS | ACK_SUPPRESS re-allocation"
+        );
+    }
+
+    #[test]
+    fn ack_suppress_reallocation_clears_timed_out_companion() {
+        let mut set = PredefinedSet::<16>::new();
+        set.configure(
+            Kind::ChangeOfState,
+            IoMapping::new(AssemblyEndpoint::new(2, 3), None),
+        )
+        .unwrap();
+        set.configure_ack(IoMapping::new(AssemblyEndpoint::new(11, 2), None))
+            .unwrap();
+        let mut dict = StaticDictionary::new();
+        let mac = MacId::new(LOCAL).unwrap();
+        let mut reply = [0u8; 2];
+
+        set.allocation_request(
+            &[EXPLICIT | Kind::ChangeOfState.as_u8(), OWNER],
+            0,
+            AllocationParent::Predefined,
+        )
+        .unwrap();
+        assert!(
+            set.instance_present(2),
+            "acknowledged COS with ACK produced needs companion"
+        );
+        for (inst, epr) in [(1u16, 0u16), (2, 100), (4, 100)] {
+            let epr_bytes = epr.to_le_bytes();
+            let req = Request::set_attribute(5, inst, 9, &epr_bytes);
+            set.dispatch(mac, EXP_CAP, req, &mut reply, 0, &mut dict)
+                .unwrap();
+        }
+        set.on_time(10_000);
+        assert!(
+            set.instance2.endpoint.is_timed_out(),
+            "companion must be TimedOut"
+        );
+        assert!(set.producer_ep.is_timed_out(), "producer must be TimedOut");
+
+        set.allocation_request(
+            &[Kind::ChangeOfState.as_u8() | SUPPRESS_ACK, OWNER],
+            10_001,
+            AllocationParent::Predefined,
+        )
+        .unwrap();
+        assert!(
+            !set.instance_present(2),
+            "ACK_SUPPRESS re-allocation must clear timed-out companion instance 2"
+        );
+        assert!(
+            set.instance_present(4),
+            "ACK_SUPPRESS re-allocation must recreate producer instance 4"
+        );
+        assert_eq!(
+            set.allocation().bits(),
+            EXPLICIT | Kind::ChangeOfState.as_u8() | SUPPRESS_ACK,
+            "allocation mask must reflect ACK_SUPPRESS"
+        );
     }
 }

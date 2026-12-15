@@ -234,7 +234,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         self.generation
     }
 
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         let (timer, limit, event) = (self.ack_ms, self.retry_limit, self.retry_limit_reached);
         self.reset();
         (self.ack_ms, self.retry_limit, self.retry_limit_reached) = (timer, limit, event);

@@ -12,13 +12,15 @@ use crate::switches::{ActiveBaudMode, ActiveMacMode, load_nv_byte, sync_nv_byte_
 use crate::transport::{CoreTransport, ExplicitPorts};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::CanFrame;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use devicenet_core::PredefinedConnection;
 #[cfg(all(
     any(feature = "group2-only", feature = "ucmm"),
     feature = "multiple-service-packet"
 ))]
 use devicenet_core::protocol::general_status;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use devicenet_core::protocol::{fragment, service};
+use devicenet_core::protocol::{can_id, fragment, service};
 use devicenet_core::{BaudRate, CipError, MacId, NetworkState, ObjectDictionary, ResetKind};
 
 impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
@@ -36,6 +38,29 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             if old != new
                 && let Some(pair) = old
             {
+                let closed_reply_id = match kind {
+                    PredefinedConnection::Poll => {
+                        Some(can_id::Group1Message::Poll.can_id(self.mac))
+                    }
+                    PredefinedConnection::BitStrobe => {
+                        Some(can_id::Group1Message::BitStrobe.can_id(self.mac))
+                    }
+                    PredefinedConnection::MulticastPoll => {
+                        Some(can_id::Group1Message::MulticastPoll.can_id(self.mac))
+                    }
+                    PredefinedConnection::Explicit
+                    | PredefinedConnection::ChangeOfState
+                    | PredefinedConnection::Cyclic => None,
+                };
+                if let Some(reply_id) = closed_reply_id
+                    && self.reply.is_some_and(|frame| frame.id() == reply_id)
+                {
+                    self.reply = None;
+                    if self.head_tx == Some(TxSource::Reply) {
+                        self.head_tx = None;
+                        self.tx_token = self.tx_token.next();
+                    }
+                }
                 if let Some(predefined) = self.transport.predefined_mut() {
                     predefined.clear_io_run(kind);
                 }
@@ -223,6 +248,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// With Bus-Off Interrupt (BOI) enabled, an online port restarts duplicate MAC ID detection
     /// (`DeviceNet` Vol. 3 §2-3.1, §5-4).
     pub fn bus_off(&mut self) {
+        if self.mode() != DeviceMode::Local
+            && !matches!(self.state(), NetworkState::Checking | NetworkState::Online)
+        {
+            return;
+        }
         self.core.bus_off_counter = self.core.bus_off_counter.saturating_add(1);
         #[cfg(feature = "diagnostics")]
         self.core.diagnostics.inc_bus_off_events();
@@ -390,22 +420,21 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         kind: ResetKind,
         pending_mac: Option<MacId>,
     ) {
+        if kind == ResetKind::RestoreDefaults {
+            if let Some(store) = &mut self.core.store
+                && store.clear_all().is_err()
+            {
+                // Best-effort NV erase; wire reset must still restore volatile defaults.
+            }
+            self.core.restart_on_bus_off = false;
+            self.core.transport.restore_defaults();
+        }
         if self
             .core
-            .reset_with_core_and_mac(kind, pending_mac)
+            .apply_core_reset_state_with_mac(kind, pending_mac)
             .is_err()
         {
-            if kind == ResetKind::RestoreDefaults {
-                self.core.restart_on_bus_off = false;
-                self.core.transport.restore_defaults();
-            }
-            if self
-                .core
-                .apply_core_reset_state_with_mac(kind, pending_mac)
-                .is_err()
-            {
-                // Wire reset must always complete even when NV storage fails.
-            }
+            // Wire reset must always complete even when NV storage fails.
         }
         let _ = self.core.take_ports_need_reset();
         self.ports.reset();

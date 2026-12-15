@@ -112,7 +112,14 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let overlap = choice
             .intersection(self.allocation())
             .difference(AllocationChoice::ACK_SUPPRESS);
+        #[cfg(any(feature = "cos", feature = "cyclic"))]
+        let companion_allocated = choice.intersects(AllocationChoice::EVENT_MASK)
+            && self.has_event_companion()
+            && self.instance2.endpoint.is_allocated();
+        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
+        let companion_allocated = false;
         if !overlap.is_empty()
+            || companion_allocated
             || (choice.contains(AllocationChoice::EXPLICIT) && self.explicit_available())
         {
             return Err(
@@ -160,7 +167,19 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 AckSuppression::Acknowledged
             };
             if self.event_needs_companion(kind, ack) {
+                let same_event_companion = self.producer_kind == Some(kind)
+                    && matches!(
+                        self.instance2.owner,
+                        Some(Instance2Owner::EventCompanion { .. })
+                    );
                 if self.instance2.endpoint.is_present() {
+                    if same_event_companion && self.instance2.endpoint.is_timed_out() {
+                        return Ok(CompanionPlan::Required);
+                    }
+                    if same_event_companion {
+                        return Err(CipError::AlreadyInRequestedMode
+                            .with_additional(alloc_status::ALREADY_ALLOCATED));
+                    }
                     return Err(CipError::ResourceUnavailable
                         .with_additional(alloc_status::INSTANCE_CONFLICT));
                 }
@@ -233,11 +252,19 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             } else {
                 class
             });
-            if !choice.contains(AllocationChoice::POLL) && companion == CompanionPlan::Required {
-                self.instance2.allocate(
-                    Instance2Owner::EventCompanion { ack },
-                    TRIGGER_EVENT_BASE_MASK | class,
-                );
+            if !choice.contains(AllocationChoice::POLL) {
+                if companion == CompanionPlan::Required {
+                    self.instance2.allocate(
+                        Instance2Owner::EventCompanion { ack },
+                        TRIGGER_EVENT_BASE_MASK | class,
+                    );
+                } else if matches!(
+                    self.instance2.owner,
+                    Some(Instance2Owner::EventCompanion { .. })
+                ) && self.instance2.endpoint.is_timed_out()
+                {
+                    self.instance2.reset();
+                }
             }
         }
         #[cfg(not(any(feature = "cos", feature = "cyclic")))]

@@ -234,6 +234,103 @@ fn stale_mailbox_confirmations_do_not_advance_restarted_admission() {
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+struct MacStore {
+    mac: u8,
+    fail_baud_load: bool,
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+impl NonvolatileStore for MacStore {
+    fn load(&mut self, path: ObjectPath, out: &mut [u8]) -> Result<Option<usize>, CipError> {
+        if path == ObjectPath::attribute(3, 1, 1) {
+            *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = self.mac;
+            return Ok(Some(1));
+        }
+        if self.fail_baud_load && path == ObjectPath::attribute(3, 1, 2) {
+            return Err(CipError::StoreOperationFailure);
+        }
+        Ok(None)
+    }
+
+    fn save(&mut self, _: ObjectPath, _: &[u8]) -> Result<(), CipError> {
+        Err(CipError::StoreOperationFailure)
+    }
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[test]
+fn bind_storage_retires_the_previous_mac_check_only_after_commit() {
+    let cfg = network_config(MacId::new(63).unwrap())
+        .with_switches(devicenet_device::SwitchConfig::software(99, 3));
+    let mut device: Device<_, MacStore> = Device::new(cfg, StaticDictionary::new());
+    let old = device.pending_tx().unwrap().token;
+    device
+        .bind_storage(MacStore {
+            mac: 10,
+            fail_baud_load: false,
+        })
+        .unwrap();
+
+    // DeviceNet Vol. 3 Ed. 1.16 §2-3.3: start the wait on successful transmission
+    // of the new address check, even if the previous mailbox completes late.
+    assert_eq!(
+        device.complete_tx(old, TxOutcome::Sent),
+        TxCompletion::Stale
+    );
+    assert_eq!(device.next_deadline(), None);
+    let pending = device.pending_tx().unwrap();
+    assert_eq!(pending.frame.id().raw(), 0x457);
+    let current = pending.token;
+    assert_ne!(current, old);
+    device.on_time(50);
+    assert_eq!(
+        device.complete_tx(current, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    assert_eq!(device.next_deadline(), Some(1050));
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[test]
+fn bind_storage_preserves_admission_for_same_mac_or_failed_load() {
+    let cfg = network_config(MacId::new(63).unwrap())
+        .with_switches(devicenet_device::SwitchConfig::software(99, 3));
+    for (mac, fail_baud_load, expected) in [
+        (63, false, Ok(())),
+        (10, true, Err(CipError::StoreOperationFailure)),
+    ] {
+        let mut device: Device<_, MacStore> = Device::new(cfg, StaticDictionary::new());
+        let old = device.pending_tx().unwrap().token;
+        assert_eq!(
+            device.bind_storage(MacStore {
+                mac,
+                fail_baud_load
+            }),
+            expected
+        );
+        assert_eq!(device.mac().get(), 63);
+        assert_eq!(
+            device.complete_tx(old, TxOutcome::Sent),
+            TxCompletion::Applied
+        );
+        assert_eq!(device.next_deadline(), Some(1000));
+    }
+
+    // Binding the same address during a running wait must not restart stage one.
+    let mut device: Device<_, MacStore> = Device::new(cfg, StaticDictionary::new());
+    device.tx_result(TxOutcome::Sent);
+    device.on_time(500);
+    device
+        .bind_storage(MacStore {
+            mac: 63,
+            fail_baud_load: false,
+        })
+        .unwrap();
+    assert!(device.pending_tx().is_none(), "no replacement MAC check");
+    assert_eq!(device.next_deadline(), Some(1000));
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 #[test]
 fn recovered_port_rechecks_address_and_second_bus_off_holds_in_reset() {
     let mut saved = Some(1);

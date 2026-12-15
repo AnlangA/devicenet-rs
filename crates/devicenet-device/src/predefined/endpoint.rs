@@ -14,7 +14,7 @@ pub(super) enum WatchdogArm {
     Refresh,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AckSuppression {
     Acknowledged,
     #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -107,6 +107,13 @@ impl IoEndpoint {
         self.connection.state = ConnectionState::Configuring;
     }
 
+    pub(super) fn expire(&mut self, now: u64) {
+        self.connection.expire_io(now);
+        if !self.is_present() {
+            *self = Self::new();
+        }
+    }
+
     pub(super) const fn is_present(&self) -> bool {
         !matches!(self.connection.state, ConnectionState::NonExistent)
     }
@@ -127,7 +134,7 @@ impl IoEndpoint {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Instance2Owner {
     Poll,
     #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -172,7 +179,7 @@ impl<const IO_CAP: usize> IoSlot<IO_CAP> {
     }
 
     pub(super) fn expire(&mut self, now: u64) {
-        self.endpoint.connection.expire_io(now);
+        self.endpoint.expire(now);
         if !self.endpoint.is_present() {
             self.owner = None;
         }

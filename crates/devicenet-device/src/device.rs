@@ -123,7 +123,7 @@ pub(crate) enum TxSource {
     Predefined,
     #[cfg(feature = "ucmm")]
     Ucmm,
-    Network,
+    Network(TxToken),
     Producer,
 }
 
@@ -540,7 +540,12 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
             }
             #[cfg(feature = "ucmm")]
             TxSource::Ucmm => self.ports.ucmm().and_then(|p| p.engine.pending()),
-            TxSource::Network => self.core.network.pending_frame(),
+            TxSource::Network(net_tok) => self
+                .core
+                .network
+                .pending_tx()
+                .filter(|pending| pending.token == net_tok)
+                .map(|pending| pending.frame),
             TxSource::Producer => {
                 #[cfg(all(
                     any(feature = "group2-only", feature = "ucmm"),
@@ -569,16 +574,22 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
         {
             return;
         }
+        let network_source = self
+            .core
+            .network
+            .pending_tx()
+            .map(|pending| TxSource::Network(pending.token));
         let candidates = [
-            TxSource::Reply,
-            TxSource::Predefined,
+            Some(TxSource::Reply),
+            Some(TxSource::Predefined),
             #[cfg(feature = "ucmm")]
-            TxSource::Ucmm,
-            TxSource::Network,
-            TxSource::Producer,
+            Some(TxSource::Ucmm),
+            network_source,
+            Some(TxSource::Producer),
         ];
         self.core.head_tx = candidates
             .into_iter()
+            .flatten()
             .find(|&src| self.source_frame(src).is_some());
     }
 }
@@ -592,6 +603,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// reaches [`NetworkState::Online`] or [`NetworkState::CommunicationFault`]. All
     /// fallible storage reads and hardware-switch sync writes complete before live device
     /// state is modified; on error, the device remains unchanged with `has_storage() == false`.
+    /// A change of MAC ID or baud rate restarts duplicate address checks and invalidates the
+    /// previous [`TxToken`]. Unchanged MAC ID and baud rate preserve any pending check or wait timer.
     ///
     /// # Examples
     ///
@@ -695,15 +708,25 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         // Commit live state atomically once all storage I/O succeeded.
         self.core.switches.mac.changed = false;
         self.core.switches.baud.changed = false;
+        let mac_changed = next_mac.is_some_and(|new_mac| new_mac != self.core.mac);
+        let baud_changed = next_baud.is_some_and(|new_baud| new_baud != self.core.baud_rate);
         if let Some(new_mac) = next_mac {
             self.core.mac = new_mac;
-            if self.mode() != DeviceMode::Local {
-                self.core.network.set_mac(new_mac);
-            }
         }
         if let Some(new_baud) = next_baud {
             self.core.baud_rate = new_baud;
             self.core.configured_baud_rate = new_baud;
+        }
+        if (mac_changed || baud_changed) && self.mode() != DeviceMode::Local {
+            // Vol. 3 Ed. 1.16 §§5-4.2.1/.2, 2-3.3: only a check on the new MAC/baud can
+            // start its wait. Retire the driver-visible token as well as the network slot.
+            self.core.tx_token = self.core.tx_token.next();
+            self.core.head_tx = None;
+            if mac_changed {
+                self.core.network.set_mac(self.core.mac);
+            } else {
+                self.core.network.reset_at(self.core.now);
+            }
         }
         self.core
             .switches
@@ -1020,6 +1043,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
+        let prev_frame = self.pending_frame().copied();
         let res = self.core.dispatch_request(
             exp_cap_u16::<EXP_CAP>(),
             request,
@@ -1027,6 +1051,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             DispatchOrigin::Local,
         );
         self.reconcile_closed_ports();
+        if let Some(head) = self.core.head_tx
+            && self.source_frame(head) != prev_frame.as_ref()
+        {
+            self.core.tx_token = self.core.tx_token.next();
+        }
         self.refresh_tx_head();
         res
     }
@@ -1121,20 +1150,49 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         if token != self.core.tx_token || self.pending_frame().is_none() {
             return TxCompletion::Stale;
         }
-        self.tx_result(outcome);
-        TxCompletion::Applied
+        self.apply_tx_result(outcome)
     }
 
     /// Reports the CAN transmission result for the currently pending frame returned by [`Self::pending_tx`].
     pub fn tx_result(&mut self, outcome: TxOutcome) {
+        if self.apply_tx_result(outcome) == TxCompletion::Stale {
+            // Tokenless tx_result ignores stale or idle completions.
+        }
+    }
+
+    fn record_sent(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        self.core.diagnostics.inc_tx_frames();
+        self.core.tx_token = self.core.tx_token.next();
+    }
+
+    fn apply_tx_result(&mut self, outcome: TxOutcome) -> TxCompletion {
         let Some(head) = self.core.head_tx else {
-            return;
+            return TxCompletion::Stale;
         };
+        if self.source_frame(head).is_none() {
+            self.refresh_tx_head();
+            return TxCompletion::Stale;
+        }
         let sent = outcome == TxOutcome::Sent;
-        if sent && self.source_frame(head).is_some() {
-            #[cfg(feature = "diagnostics")]
-            self.core.diagnostics.inc_tx_frames();
-            self.core.tx_token = self.core.tx_token.next();
+        if let TxSource::Network(net_tok) = head {
+            if self
+                .core
+                .network
+                .complete_tx_at(net_tok, outcome, self.core.now)
+                == TxCompletion::Stale
+            {
+                self.refresh_tx_head();
+                return TxCompletion::Stale;
+            }
+            if sent {
+                self.record_sent();
+            }
+            self.refresh_tx_head();
+            return TxCompletion::Applied;
+        }
+        if sent {
+            self.record_sent();
         }
         match head {
             TxSource::Reply => {
@@ -1164,8 +1222,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     let _ = previous;
                 }
             }
+            #[cfg(any(feature = "group2-only", feature = "ucmm"))]
             TxSource::Predefined => {
-                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
                 self.complete_explicit_port(crate::explicit::ExplicitPort::Predefined, outcome);
             }
             #[cfg(feature = "ucmm")]
@@ -1180,25 +1238,27 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     outcome,
                 );
             }
-            TxSource::Network => {
-                self.core.network.tx_result_at(outcome, self.core.now);
-            }
+            #[cfg(all(
+                any(feature = "group2-only", feature = "ucmm"),
+                any(feature = "cos", feature = "cyclic")
+            ))]
             TxSource::Producer => {
-                #[cfg(all(
-                    any(feature = "group2-only", feature = "ucmm"),
-                    any(feature = "cos", feature = "cyclic")
-                ))]
-                {
-                    let mac = self.core.mac;
-                    let now = self.core.now;
-                    if let Some(predefined) = self.core.transport.predefined_mut() {
-                        predefined.producer_sent(outcome, now, &mut self.core.dictionary);
-                        predefined.synchronize_io(mac, now, &mut self.core.dictionary);
+                let mac = self.core.mac;
+                let now = self.core.now;
+                if let Some(predefined) = self.core.transport.predefined_mut() {
+                    predefined.producer_sent(outcome, now, &mut self.core.dictionary);
+                    // Re-arbitrate after the final fragment so a fresh production
+                    // cannot starve a queued Duplicate MAC reply (Vol. 3 §2-3.1).
+                    if sent && predefined.producer_frame().is_none() {
+                        self.core.head_tx = None;
                     }
+                    predefined.synchronize_io(mac, now, &mut self.core.dictionary);
                 }
             }
+            _ => {}
         }
         self.refresh_tx_head();
+        TxCompletion::Applied
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]

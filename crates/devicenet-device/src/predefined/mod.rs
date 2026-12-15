@@ -674,17 +674,23 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
         self.instance2.expire(now);
         #[cfg(feature = "bit-strobe")]
-        self.strobe.connection.expire_io(now);
+        self.strobe.expire(now);
         #[cfg(feature = "multicast-poll")]
         {
-            self.multicast.connection.expire_io(now);
+            self.multicast.expire(now);
             if !self.multicast.is_established() {
                 self.multicast_io.reset();
             }
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
-            self.producer_ep.connection.expire_io(now);
+            let producer_was_present = self.producer_ep.is_present();
+            self.producer_ep.expire(now);
+            if producer_was_present && !self.producer_ep.is_present() {
+                self.producer.reset();
+            } else if !self.producer_ep.is_established() {
+                self.producer.stop();
+            }
             if !self.producer_ep.is_present() && !self.has_event_companion() {
                 self.producer_kind = None;
                 self.producer_ack = AckSuppression::Acknowledged;

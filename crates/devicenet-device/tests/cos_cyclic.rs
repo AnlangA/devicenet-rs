@@ -236,6 +236,42 @@ fn poll_and_cos_instance2_rules_are_symmetric_in_both_allocation_orders() {
 
 #[cfg(feature = "cos")]
 #[test]
+fn continuous_cos_yields_to_duplicate_mac_defense_between_productions() {
+    // DeviceNet Vol. 3 Ed. 1.16 §§2-3.1, 2-9.2, 3-13: defend the local MAC
+    // without replacing a pending frame or splitting a frozen COS production.
+    for size in [2, 12] {
+        let mut node = setup(PredefinedConnection::ChangeOfState, size, 0);
+        explicit(&mut node, 0x44e, &[1, 0x4b, 3, 1, 0x51, 1], &[1, 0xcb, 0]);
+        explicit(
+            &mut node,
+            0x44c,
+            &[1, 0x10, 5, 4, 9, 100, 0],
+            &[1, 0x90, 100, 0],
+        );
+        let pending = node.pending_tx().unwrap();
+        let (token, first) = (pending.token, *pending.frame);
+        assert_eq!(first.id().raw(), 0x349);
+        send(&mut node, 0x44f, &[0, 1, 0, 0x99, 0x88, 0x77, 0x66]);
+        node.dictionary_mut().input = 1;
+        node.on_time(2001);
+        assert!(node.complete_tx(token, TxOutcome::Retry).is_applied());
+        assert_eq!(node.pending_frame(), Some(&first));
+        assert!(node.complete_tx(token, TxOutcome::Sent).is_applied());
+        if size == 12 {
+            deliver(&mut node, 0x349, &[0x81, 0, 0, 0, 0, 0]);
+        }
+        deliver(&mut node, 0x44f, &[0x80, 1, 0, 1, 0, 0, 0]);
+        if size == 12 {
+            deliver(&mut node, 0x349, &[0, 1, 1, 1, 1, 1, 1, 1]);
+            deliver(&mut node, 0x349, &[0x81, 1, 1, 1, 1, 1]);
+        } else {
+            deliver(&mut node, 0x349, &[1, 1]);
+        }
+    }
+}
+
+#[cfg(feature = "cos")]
+#[test]
 fn cos_sample_period_zero_wakes_only_on_notify_or_heartbeat() {
     let config = DeviceConfig::new(
         MacId::new(9).unwrap(),

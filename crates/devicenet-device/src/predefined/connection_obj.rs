@@ -337,7 +337,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     return Err(CipError::InvalidAttributeValue
                         .with_additional(conn_status::PIT_EXCEEDS_EPR));
                 }
-                if !endpoint.is_established() {
+                if endpoint.connection.state == ConnectionState::Configuring {
                     validate_assemblies_for_start(dict, mapping.instances())?;
                 }
                 let n = emit(out, data)?;
