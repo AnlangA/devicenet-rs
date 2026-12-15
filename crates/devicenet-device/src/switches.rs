@@ -158,7 +158,7 @@ impl HardwareSwitches {
         if mac_switch != self.mac.boot_value {
             self.mac.changed = true;
         }
-        if baud_switch <= MAX_BAUD_RATE_RAW && baud_switch != self.baud.boot_value {
+        if baud_switch != self.baud.boot_value {
             self.baud.changed = true;
         }
         self.mac.mismatch = mac_switch <= can_id::MAX_MAC_ID && mac_switch != active_mac.get();

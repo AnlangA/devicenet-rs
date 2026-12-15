@@ -581,6 +581,10 @@ impl UcmmResponder {
         out: &mut [u8],
         now: u64,
     ) -> Result<usize, ExplicitError> {
+        let raw_format = first & BODY_FORMAT_MASK;
+        if raw_format > 4 {
+            return Err(CipError::InvalidParameter.into());
+        }
         let group = ExplicitGroup::from_select(second >> can_id::UCMM_GROUP_SHIFT)
             .ok_or(CipError::InvalidParameter.with_additional(ucmm_status::INVALID_GROUP_SELECT))?;
         if self.role == ResponderRole::Scanner && group != ExplicitGroup::Three {
@@ -593,16 +597,17 @@ impl UcmmResponder {
             return Err(CipError::InvalidParameter.with_additional(ucmm_status::INVALID_SOURCE_ID));
         }
         if let Some(existing) = &self.active {
-            if existing.client == peer
+            if group != ExplicitGroup::Two
+                && existing.client == peer
                 && existing.group == group
-                && (group == ExplicitGroup::Two || existing.client_id.raw() == requested_id)
+                && existing.client_id.raw() == requested_id
             {
                 return Err(
                     CipError::ResourceUnavailable.with_additional(ucmm_status::DUPLICATE_OPEN)
                 );
             }
             return Err(
-                CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS)
+                CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS),
             );
         }
         // Reserve Group 2 identifiers 2..7 for the predefined ports. The two
@@ -865,5 +870,65 @@ mod tests {
             crate::test_support::fmt_to_buf(&mut buf, format_args!("{combined:#04x}")),
             "0x0b"
         );
+    }
+
+    #[test]
+    fn group2_open_conflict_returns_no_more_connections_or_identifiers_never_duplicate_open() {
+        let mut ucmm = UcmmResponder::new();
+        let peer = MacId::new(0).unwrap();
+        let mut out = [0u8; 4];
+
+        // Open a Group 2 dynamic explicit connection (group=2 -> selector nibble 1 -> 0x10).
+        assert_eq!(ucmm.management(peer, 0x4b, &[0, 0x10], &mut out, 0), Ok(4));
+
+        // Second Group 2 Open from the same peer must return NO_MORE_CONNECTIONS (0x02, 0x02),
+        // never DUPLICATE_OPEN (0x02, 0x04).
+        let err = ucmm
+            .management(peer, 0x4b, &[0, 0x10], &mut out, 10)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS)
+        );
+
+        // Close and immediately reopen within cooldown -> NO_MORE_IDENTIFIERS (0x02, 0x03).
+        ucmm.close(20);
+        let cooldown_err = ucmm
+            .management(peer, 0x4b, &[0, 0x10], &mut out, 25)
+            .unwrap_err();
+        assert_eq!(
+            cooldown_err,
+            CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS)
+        );
+
+        // Meanwhile Group 3 duplicate open from the same peer/source ID still returns DUPLICATE_OPEN.
+        let mut g3 = UcmmResponder::new();
+        assert_eq!(g3.management(peer, 0x4b, &[0, 0x31], &mut out, 0), Ok(4));
+        assert_eq!(
+            g3.management(peer, 0x4b, &[0, 0x31], &mut out, 10),
+            Err(CipError::ResourceUnavailable.with_additional(ucmm_status::DUPLICATE_OPEN))
+        );
+    }
+
+    #[test]
+    fn reserved_body_formats_rejected_with_invalid_parameter_while_cip_path_falls_back() {
+        let peer = MacId::new(0).unwrap();
+        let mut out = [0u8; 4];
+
+        // Format 4 (CIP Path) still falls back to the lowest supported short format.
+        let mut ucmm = UcmmResponder::new();
+        assert_eq!(ucmm.management(peer, 0x4b, &[4, 0x30], &mut out, 0), Ok(4));
+        assert_eq!(out[0], MessageBodyFormat::EightEight.as_u8());
+
+        // Reserved formats 5..=0x0F must return InvalidParameter (0x20).
+        for reserved in 5u8..=0x0f {
+            let mut resp = UcmmResponder::new();
+            assert_eq!(
+                resp.management(peer, 0x4b, &[reserved, 0x30], &mut out, 0),
+                Err(ExplicitError::from(CipError::InvalidParameter)),
+                "reserved format {reserved} must be rejected"
+            );
+            assert!(!resp.is_open());
+        }
     }
 }

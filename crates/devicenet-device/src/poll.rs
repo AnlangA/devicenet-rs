@@ -1,6 +1,6 @@
 //! One half-duplex Poll exchange (Volume 3 Ed. 1.16 §§2-9.2, 3-11).
 
-use devicenet_core::protocol::{attr, can_id, class_id};
+use devicenet_core::protocol::{attr, can_id, class_id, fragment};
 use devicenet_core::{
     CanFrame, CanId, IoFragmentRx, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
 };
@@ -88,6 +88,7 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         } else if frame.data().len() <= limit {
             frame.data()
         } else {
+            self.sequence = Sequence::default();
             return PollRxOutcome::Malformed;
         };
         // Zero-length data is an idle command (Vol. 3 §3-11.2), even when
@@ -109,39 +110,50 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
             _ => false,
         };
 
-        if valid {
-            if data.is_empty() {
-                self.event = Some(IoRunState::Idle);
-            } else {
-                self.event = Some(IoRunState::Run);
-                application.io_data_received();
-            }
-        }
         let produced_len = mapping.produced.map_or(0, |ep| usize::from(ep.size()));
+        if !valid {
+            // Vol. 3 §3-11.2 ("no valid Poll data for the controller"): valid-framing
+            // Poll commands whose application write fails or carry wrong payload length
+            // keep event = None, skip GET, reset fragmentation state, and emit an empty
+            // Poll Response (0-byte or single-fragment [0x3F]) so the EPR watchdog refreshes.
+            self.sequence = Sequence::default();
+            let reply = if produced_len > can_id::MAX_DLC {
+                CanFrame::new(response_id, &[fragment::IO_SINGLE_HEADER]).ok()
+            } else {
+                CanFrame::new(response_id, &[]).ok()
+            };
+            return match reply {
+                Some(frame) => PollRxOutcome::Replied(frame),
+                None => PollRxOutcome::Malformed,
+            };
+        }
+
+        if data.is_empty() {
+            self.event = Some(IoRunState::Idle);
+        } else {
+            self.event = Some(IoRunState::Run);
+            application.io_data_received();
+        }
         let Some(input) = self.image.get_mut(..produced_len) else {
+            self.sequence = Sequence::default();
             return PollRxOutcome::Malformed;
         };
-        let sampled = valid
-            && match mapping.produced {
-                None => true,
-                Some(produced) => {
-                    application.dispatch(
-                        Request::get_attribute(
-                            class_id::ASSEMBLY,
-                            produced.instance(),
-                            attr::assembly::DATA,
-                        ),
-                        input,
-                    ) == Ok(input.len())
-                }
-            };
-        let len_u8 = if sampled {
-            let Ok(len) = u8::try_from(produced_len) else {
-                return PollRxOutcome::Malformed;
-            };
-            len
-        } else {
-            0
+        if let Some(produced) = mapping.produced
+            && application.dispatch(
+                Request::get_attribute(
+                    class_id::ASSEMBLY,
+                    produced.instance(),
+                    attr::assembly::DATA,
+                ),
+                input,
+            ) != Ok(input.len())
+        {
+            self.sequence = Sequence::default();
+            return PollRxOutcome::Malformed;
+        }
+        let Ok(len_u8) = u8::try_from(produced_len) else {
+            self.sequence = Sequence::default();
+            return PollRxOutcome::Malformed;
         };
         let reply = if produced_len > can_id::MAX_DLC {
             self.sequence = Sequence::Producing {
@@ -151,6 +163,7 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
             self.next_response(response_id)
         } else {
             let Some(payload) = self.image.get(..usize::from(len_u8)) else {
+                self.sequence = Sequence::default();
                 return PollRxOutcome::Malformed;
             };
             CanFrame::new(response_id, payload).ok()

@@ -727,4 +727,62 @@ mod full_predefined_tests {
             Err(CipError::InvalidAttributeValue.into())
         );
     }
+
+    #[test]
+    #[cfg(feature = "poll")]
+    fn reap_preserves_configuring_and_timed_out_io_siblings_with_parent_and_reaps_orphans() {
+        // 1. Predefined allocation: releasing Explicit while Poll is only Configuring reaps the set
+        //    (CT31.5 g2srvr_01).
+        let mut f = Fixture::new();
+        f.allocate(EXPLICIT | POLL, 0).unwrap();
+        f.read(2, 1, &[ConnectionState::Configuring.as_u8()]);
+        f.release(EXPLICIT).unwrap();
+        assert_eq!(f.set.owner(), None);
+        assert_eq!(f.set.present().bits(), 0);
+
+        // 2. Dynamic UCMM parent preserves both Configuring and TimedOut I/O siblings across
+        //    on_time ticks until dynamic_parent_closed().
+        #[cfg(all(feature = "ucmm", feature = "bit-strobe"))]
+        {
+            let strobe_bit = AllocationChoice::BIT_STROBE.bits();
+            f.set
+                .allocation_request(&[POLL | strobe_bit, OWNER], 0, AllocationParent::Dynamic)
+                .unwrap();
+            f.set_epr(3, 100, 0);
+            f.set.on_time(10_000);
+            // Poll is Configuring and Strobe is TimedOut; dynamic_parent keeps both alive.
+            f.read(2, 1, &[ConnectionState::Configuring.as_u8()]);
+            f.read(3, 1, &[ConnectionState::TimedOut.as_u8()]);
+            assert_eq!(f.set.owner(), MacId::new(OWNER));
+            assert_eq!(f.set.present().bits(), POLL | strobe_bit);
+
+            // Once dynamic parent closes with no Established I/O, reap() resets the set.
+            f.set.dynamic_parent_closed();
+            assert_eq!(f.set.owner(), None);
+            assert_eq!(f.set.present().bits(), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "cyclic")]
+    fn cyclic_rejects_zero_epr_while_cos_allows_zero_epr() {
+        let mut f = Fixture::new();
+        f.allocate(EXPLICIT | Kind::Cyclic.as_u8(), 0).unwrap();
+        assert_eq!(
+            f.access(SET, 4, 9, &[0, 0], &mut [0; 2], 0),
+            Err(CipError::InvalidAttributeValue.into())
+        );
+        f.read(4, 1, &[ConnectionState::Configuring.as_u8()]);
+        f.set_epr(4, 50, 0);
+        f.read(4, 1, &[ConnectionState::Established.as_u8()]);
+        f.release(EXPLICIT | Kind::Cyclic.as_u8()).unwrap();
+
+        // COS still permits EPR == 0.
+        f.allocate(EXPLICIT | Kind::ChangeOfState.as_u8(), 100).unwrap();
+        assert_eq!(
+            f.access(SET, 4, 9, &[0, 0], &mut [0; 2], 100),
+            Ok(2)
+        );
+        f.read(4, 1, &[ConnectionState::Established.as_u8()]);
+    }
 }

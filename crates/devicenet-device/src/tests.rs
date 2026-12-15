@@ -852,7 +852,7 @@ fn runtime_baud_pgm_noop_nv_sync_and_ct71_hw_to_pgm_handoff() {
         for pgm_baud in 3u8..=9 {
             dev.update_hardware_switches(42, pgm_baud);
             assert_eq!(dev.dispatch(get_req(3, 1, 7), &mut out), Ok(1));
-            assert_eq!(out[0], 0, "PGM baud {pgm_baud} must not set Attr 7");
+            assert_eq!(out[0], 1, "switching 2 -> PGM baud {pgm_baud} must latch Attr 7");
             assert_eq!(dev.dispatch(get_req(3, 1, 9), &mut out), Ok(1));
             assert_eq!(out[0], pgm_baud);
             assert_eq!(dev.core.identity_status_word().bits() & 0x0100, 0);
@@ -2168,4 +2168,18 @@ fn ucmm_device_ignores_group2_unconnected_port_msg6_and_supports_explicit_get_se
     dev.on_frame(&CanFrame::from_raw(0x601, &[5, GET, 0x64, 1, 1]).unwrap())
         .unwrap();
     assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 0x99]);
+}
+
+#[test]
+fn pgm_baud_without_valid_nv_defaults_to_125k_on_reset0() {
+    let cfg = test_config(DeviceMode::Group2Only)
+        .with_switches(SwitchConfig::from_rotary_switches(5, 2));
+    let mut dev = Device::<_, NoStorage, 64, 16>::new(cfg, StaticDictionary::new());
+    assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
+
+    // Dial baud switch to PGM (3) and execute Type 0 Reset with no valid NV baud.
+    dev.update_hardware_switches(5, 3);
+    dev.reset_with(ResetKind::PowerCycle).unwrap();
+    assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
+    assert_eq!(dev.pending_baud_rate(), BaudRate::Baud125k);
 }

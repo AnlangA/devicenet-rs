@@ -186,7 +186,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 }
             }
             ActiveBaudMode::Software => {
-                // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.2: software-settable (PGM) baud defaults to 125 kbps on Type 1 Reset.
+                // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.2: software-settable (PGM) baud defaults to 125 kbps
+                // when no valid NV baud is stored or on Type 1 Reset.
                 if kind == ResetKind::RestoreDefaults {
                     self.configured_baud_rate = BaudRate::Baud125k;
                 } else if let Some(store) = &mut self.store
@@ -194,6 +195,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                     && let Some(nv_baud) = BaudRate::from_u8(raw_baud)
                 {
                     self.configured_baud_rate = nv_baud;
+                } else {
+                    self.configured_baud_rate = BaudRate::Baud125k;
                 }
             }
         }

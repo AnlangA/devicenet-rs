@@ -720,8 +720,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// - Keeps the active boot/reset `Hardware`/`Software` mode intact until reset.
     /// - Updates live switch values (`Attr 8` / `Attr 9`).
     /// - Latches `Attr 6` (`MACID_Switch_Changed`) when `mac_switch != boot_mac_value`, and
-    ///   `Attr 7` (`BaudRate_Switch_Changed`) when `baud_switch <= 2 && baud_switch != boot_baud_value`
-    ///   (dialing baud to PGM `> 2` is ignored at runtime).
+    ///   `Attr 7` (`BaudRate_Switch_Changed`) when `baud_switch != boot_baud_value`
+    ///   (including dialing baud from `0..=2` to `PGM >= 3`).
     /// - Recomputes live mismatch flags (`mac_switch <= 63 && mac_switch != active_mac`,
     ///   `baud_switch <= 2 && baud_switch != active_baud`) without latching so dialing back or
     ///   to PGM clears Identity Bit 8 (`0x0100` `MINOR_RECOVERABLE_FAULT`) immediately.

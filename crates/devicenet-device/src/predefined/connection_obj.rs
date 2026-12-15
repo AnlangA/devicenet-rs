@@ -294,6 +294,11 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             instance == connection::INSTANCE_COS_CYCLIC && self.producer_ack.is_suppressed();
         #[cfg(not(any(feature = "cos", feature = "cyclic")))]
         let inst4_suppressed = false;
+        #[cfg(feature = "cyclic")]
+        let reject_zero_epr = instance == connection::INSTANCE_COS_CYCLIC
+            && self.producer_kind == Some(super::Kind::Cyclic);
+        #[cfg(not(feature = "cyclic"))]
+        let reject_zero_epr = false;
 
         let endpoint = self
             .endpoint_mut(instance)
@@ -319,6 +324,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             }
             attr::connection::EXPECTED_PACKET_RATE => {
                 let rate = read_u16(data)?;
+                if rate == 0 && reject_zero_epr {
+                    return Err(CipError::InvalidAttributeValue.into());
+                }
                 #[cfg(feature = "multicast-poll")]
                 if instance == connection::INSTANCE_MULTICAST_POLL && endpoint.consumed_id.is_none()
                 {
