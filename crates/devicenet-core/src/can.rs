@@ -436,14 +436,14 @@ impl TxSlot {
         }
     }
 
-    /// Places `frame` into the slot without bumping the token if the slot was already empty.
+    /// Places `frame` into the slot and unconditionally advances the generation token.
     ///
-    /// If replacing an existing frame, bumps the generation token so stale driver completions
-    /// for the displaced frame are ignored.
+    /// Always advancing the token prevents any token observed while the slot was empty
+    /// (via [`Self::token`] or [`crate::NetworkAccess::tx_token`]) or while holding a
+    /// displaced frame from confirming the newly queued frame.
     pub fn queue(&mut self, frame: CanFrame) {
-        if self.frame.replace(frame).is_some() {
-            self.token = self.token.next();
-        }
+        self.frame = Some(frame);
+        self.token = self.token.next();
     }
 
     /// Clears any queued frame and advances the generation token.
@@ -809,14 +809,24 @@ mod tests {
     fn tx_slot_tracks_generations_and_rejects_stale_tokens() {
         let mut slot = TxSlot::new();
         assert!(!slot.is_occupied());
+        let empty_token = slot.token();
         assert_eq!(
-            slot.complete(slot.token(), TxOutcome::Sent),
+            slot.complete(empty_token, TxOutcome::Sent),
             (TxCompletion::Stale, None)
         );
         let f1 = CanFrame::from_array(CanId::new(0x413).unwrap(), [1, 2]);
         let f2 = CanFrame::from_array(CanId::new(0x413).unwrap(), [3, 4]);
         slot.queue(f1);
         let t1 = slot.pending().unwrap().token;
+        assert_ne!(
+            t1, empty_token,
+            "queueing into an empty slot must advance the generation token"
+        );
+        assert_eq!(
+            slot.complete(empty_token, TxOutcome::Sent),
+            (TxCompletion::Stale, None),
+            "token observed while empty must not confirm a subsequently queued frame"
+        );
         assert_eq!(
             slot.complete(t1.next(), TxOutcome::Sent),
             (TxCompletion::Stale, None)

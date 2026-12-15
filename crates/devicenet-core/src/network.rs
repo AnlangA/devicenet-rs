@@ -202,9 +202,14 @@ impl NetworkAccess {
     }
 
     /// Enters [`NetworkState::CommunicationFault`] using the default Hold-in-Reset bus-off action (Vol. 3 §2-3.1, §5-4).
+    ///
+    /// Has no effect while [`NetworkState::AwaitingIdentity`] or already in
+    /// [`NetworkState::CommunicationFault`] (Vol. 3 Table 2-3.1).
     pub fn bus_off(&mut self) {
-        self.access = Access::Fault;
-        self.tx.clear();
+        if matches!(self.access, Access::AwaitingIdentity | Access::Fault) {
+            return;
+        }
+        self.enter_fault();
     }
 
     /// Advances the duplicate-MAC wait timer to `now` milliseconds.
@@ -308,12 +313,17 @@ impl NetworkAccess {
                     }
                 }
                 Access::Sending { .. } | Access::Waiting { .. } | Access::Online => {
-                    self.bus_off();
+                    self.enter_fault();
                 }
                 Access::AwaitingIdentity | Access::Fault => {}
             }
         }
         Ok(DuplicateFrame::Matched)
+    }
+
+    fn enter_fault(&mut self) {
+        self.access = Access::Fault;
+        self.tx.clear();
     }
 
     fn send_check(&mut self, stage: CheckStage) {
@@ -516,15 +526,77 @@ mod tests {
     }
 
     #[test]
+    fn tx_token_observed_while_waiting_cannot_confirm_second_dupmac_check() {
+        let mut node = node();
+        let t1 = node.pending_tx().unwrap().token;
+        assert_eq!(
+            node.complete_tx(t1, TxOutcome::Sent),
+            TxCompletion::Applied,
+            "first DupMAC check token must be accepted"
+        );
+        assert!(
+            node.pending_tx().is_none(),
+            "slot must be empty while waiting for second DupMAC check"
+        );
+        let idle_tok = node.tx_token();
+
+        node.on_time(1_000);
+        let t2 = node.pending_tx().unwrap().token;
+        assert_ne!(
+            t2, idle_tok,
+            "queueing the second DupMAC check must advance the TX token"
+        );
+        assert_eq!(
+            node.complete_tx(idle_tok, TxOutcome::Sent),
+            TxCompletion::Stale,
+            "token observed while waiting must not confirm the second DupMAC check"
+        );
+        assert!(
+            node.pending_tx().is_some(),
+            "stale completion must leave the second DupMAC check pending"
+        );
+        assert_eq!(
+            node.complete_tx(t2, TxOutcome::Sent),
+            TxCompletion::Applied,
+            "current token must confirm the second DupMAC check"
+        );
+    }
+
+    #[test]
     fn identity_is_required_and_bus_off_uses_hold_in_reset() {
         let mut node = NetworkAccess::new(MacId::new(10).unwrap(), None);
         assert_eq!(node.state(), NetworkState::AwaitingIdentity);
         assert!(node.pending_tx().is_none());
+        let awaiting_tok = node.tx_token();
+        // Vol. 3 Table 2-3.1: bus_off while AwaitingIdentity is a no-op.
+        node.bus_off();
+        assert_eq!(
+            node.state(),
+            NetworkState::AwaitingIdentity,
+            "bus_off while AwaitingIdentity must not enter CommunicationFault"
+        );
+        assert_eq!(
+            node.tx_token(),
+            awaiting_tok,
+            "no-op bus_off while AwaitingIdentity must not bump tx_token"
+        );
         node.set_identity(5, 0x1122_3344);
         node.tx_result(TxOutcome::Sent);
         node.bus_off();
         assert_eq!(node.next_deadline(), None);
         assert_eq!(node.state(), NetworkState::CommunicationFault);
+        let fault_tok = node.tx_token();
+        node.bus_off();
+        assert_eq!(
+            node.state(),
+            NetworkState::CommunicationFault,
+            "repeated bus_off while Fault must remain CommunicationFault"
+        );
+        assert_eq!(
+            node.tx_token(),
+            fault_tok,
+            "repeated bus_off while Fault must not bump tx_token"
+        );
         node.reset();
         assert_eq!(
             node.pending_frame().unwrap().data(),

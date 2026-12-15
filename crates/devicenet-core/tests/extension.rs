@@ -270,6 +270,7 @@ fn unified_dispatch_preserves_detailed_explicit_errors_through_composition() {
     assert_eq!(err.codes(), (0x0c, 0x11));
 }
 
+#[derive(Default)]
 struct BaseIo {
     fail_nv: bool,
     opened: Option<devicenet_core::IoAssemblyPair>,
@@ -300,6 +301,9 @@ impl ObjectDictionary for BaseIo {
         }
         self.opened = Some(pair);
         Ok(())
+    }
+    fn io_connection_closed(&mut self, pair: devicenet_core::IoAssemblyPair) {
+        assert_eq!(self.opened.take(), Some(pair), "unmatched base close");
     }
     fn try_reset_application(&mut self, _kind: devicenet_core::ResetKind) -> Result<(), CipError> {
         self.reset_calls += 1;
@@ -351,6 +355,7 @@ impl devicenet_core::IoAssemblyMap for BaseIo {
     }
 }
 
+#[derive(Default)]
 struct ExtIo {
     opened: Option<devicenet_core::IoAssemblyPair>,
     fail_nv: bool,
@@ -390,6 +395,9 @@ impl ObjectDictionary for ExtIo {
         }
         self.opened = Some(pair);
         Ok(())
+    }
+    fn io_connection_closed(&mut self, pair: devicenet_core::IoAssemblyPair) {
+        assert_eq!(self.opened.take(), Some(pair), "unmatched extension close");
     }
     fn try_reset_application(&mut self, _kind: devicenet_core::ResetKind) -> Result<(), CipError> {
         self.reset_calls += 1;
@@ -504,6 +512,7 @@ fn extended_dictionary_resolves_io_assembly_map_for_base_extension_and_mixed_pai
         wrapped.inner().extension.opened,
         Some(IoAssemblyPair::new(None, Some(101)))
     );
+    wrapped.io_connection_closed(IoAssemblyPair::new(Some(6), Some(101)));
 
     wrapped.inner_mut().extension.fail_nv = true;
     assert_eq!(
@@ -514,6 +523,42 @@ fn extended_dictionary_resolves_io_assembly_map_for_base_extension_and_mixed_pai
         wrapped.try_reset_application(ResetKind::RestoreDefaults),
         Err(CipError::StoreOperationFailure)
     );
+}
+
+#[test]
+fn extended_dictionary_rolls_back_only_the_owner_opened_by_this_attempt() {
+    use devicenet_core::IoAssemblyPair;
+
+    // DeviceNet Vol. 3 Ed. 1.16 Table 3-8.8 and CIP Vol. 1 Ed. 3.37 Table 3-4.23.
+    // A failed Apply_Attributes leaves the connection in Configuring, ready for retry.
+    let mut dict = ExtendedDictionary::new(BaseIo::default(), ExtIo::default());
+    let base = IoAssemblyPair::new(Some(6), Some(8));
+    let ext = IoAssemblyPair::new(Some(100), Some(101));
+    let mixed = IoAssemblyPair::new(Some(6), Some(101));
+    let failure = Err(CipError::StoreOperationFailure);
+
+    dict.extension.fail_nv = true;
+    assert_eq!(dict.try_io_connection_opened(base), Ok(()));
+    assert_eq!(dict.try_io_connection_opened(ext), failure);
+    assert_eq!(dict.base.opened, Some(base));
+    dict.io_connection_closed(base);
+
+    for _ in 0..2 {
+        assert_eq!(dict.try_io_connection_opened(mixed), failure);
+        assert_eq!(dict.base.opened, None);
+        assert_eq!(dict.extension.opened, None);
+    }
+    dict.extension.fail_nv = false;
+    assert_eq!(dict.try_io_connection_opened(mixed), Ok(()));
+    dict.io_connection_closed(mixed);
+    assert_eq!(dict.base.opened, None);
+    assert_eq!(dict.extension.opened, None);
+
+    dict.base.fail_nv = true;
+    assert_eq!(dict.try_io_connection_opened(mixed), failure);
+    assert_eq!(dict.extension.opened, None);
+    assert_eq!(dict.try_io_connection_opened(ext), Ok(()));
+    dict.io_connection_closed(ext);
 }
 
 #[test]

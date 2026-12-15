@@ -306,8 +306,14 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         if !base.is_empty() {
             self.base.try_io_connection_opened(base)?;
         }
-        if !ext.is_empty() {
-            self.extension.try_io_connection_opened(ext)?;
+        if !ext.is_empty()
+            && let Err(err) = self.extension.try_io_connection_opened(ext)
+        {
+            // No established connection will deliver a close for this attempt.
+            if !base.is_empty() {
+                self.base.io_connection_closed(base);
+            }
+            return Err(err);
         }
         Ok(())
     }

@@ -607,7 +607,7 @@ impl UcmmResponder {
                 );
             }
             return Err(
-                CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS),
+                CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS)
             );
         }
         // Reserve Group 2 identifiers 2..7 for the predefined ports. The two
