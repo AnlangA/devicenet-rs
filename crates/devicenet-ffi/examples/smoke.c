@@ -188,7 +188,7 @@ int main(void)
     static struct process mfc_data = {.node = &mfc, .status = 1, .flow = 0x1234};
     const dn_mfc_hooks_t mfc_hooks = {
         .ctx = &mfc_data,
-        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = 0u,
         .read_int_inputs = read_mfc,
         .apply_int_outputs = apply_outputs,
     };
@@ -199,7 +199,7 @@ int main(void)
     static struct process emfc_data = {.node = &emfc, .status = 2, .flow = -100};
     const dn_emfc_hooks_t emfc_hooks = {
         .ctx = &emfc_data,
-        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT,
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT & ~DN_PROFILE_CAP_REAL,
         .read_int_inputs = read_emfc,
         .apply_int_outputs = apply_outputs,
     };

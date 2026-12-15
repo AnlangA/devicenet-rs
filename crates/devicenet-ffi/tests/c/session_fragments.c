@@ -204,7 +204,8 @@ static int test_group2_fragments(void) {
     CHECK(dn_group2_take_result(&g2, buf, sizeof buf, &res) == DN_OK &&
           res.status == DN_OK && res.length == 14 && res.service == 0);
     CHECK(plant.setpoint == 1.0f && plant.override_mode == DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM);
-    CHECK(buf[0] == 3 && buf[13] == DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM);
+    CHECK(buf[0] == 3 && buf[9] == DN_SEMI_ACTUATOR_OVERRIDE_MAXIMUM &&
+          buf[10] == 0x00 && buf[11] == 0x00 && buf[12] == 0x00 && buf[13] == 0x3f);
 
     CHECK(dn_group2_deinit(&g2) == DN_OK);
     CHECK(dn_device_deinit(&dev) == DN_OK);

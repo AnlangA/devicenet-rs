@@ -16,8 +16,8 @@ use core::ffi::c_void;
 use core::ptr;
 use devicenet_core::CipError;
 
-/// Default capability bitmask for a baseline MFC (`0x1A`) device (`0x00`).
-pub const DN_PROFILE_CAP_MFC_DEFAULT: DnProfileCaps = 0x00;
+/// Default capability bitmask for a baseline MFC (`0x1A`) device (`REAL = 0x02`).
+pub const DN_PROFILE_CAP_MFC_DEFAULT: DnProfileCaps = 0x02;
 
 const _: () = assert!(
     DN_PROFILE_CAP_MFC_DEFAULT == DeviceCapabilities::mfc().bits(),

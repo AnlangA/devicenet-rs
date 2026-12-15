@@ -359,14 +359,28 @@ static int test_generic_slave_extensions_msp_and_diagnostics(void) {
 
     CHECK(dn_device_init(&g_dev, sizeof g_dev, &cfg, 0x00u, NULL) == DN_OK);
 
-    /* Reject built-in class 0x04 in custom class registration. */
-    const dn_custom_class_hooks_t bad_custom = {
+    /* Reject non-vendor classes (0x04, 0x63, 0xC8, 0xF1..=0xF6, 0x2FF, 0x500) and accept boundaries. */
+    const uint16_t rejected_cls[] = {
+        bad_cls[0], 0x0063u, 0x00C8u, 0x00F1u, 0x00F2u, 0x00F3u, 0x00F4u, 0x00F5u, 0x00F6u, 0x02FFu, 0x0500u
+    };
+    for (size_t i = 0; i < sizeof(rejected_cls) / sizeof(rejected_cls[0]); ++i) {
+        const dn_custom_class_hooks_t bad_custom = {
+            .ctx = &g_app,
+            .dispatch = custom_dispatch,
+            .class_ids = &rejected_cls[i],
+            .class_count = 1u,
+        };
+        CHECK(dn_device_set_custom_classes(&g_dev, &bad_custom) == DN_INVALID);
+    }
+
+    const uint16_t boundary_cls[4] = {0x0064u, 0x00C7u, 0x0300u, 0x04FFu};
+    const dn_custom_class_hooks_t boundary_custom = {
         .ctx = &g_app,
         .dispatch = custom_dispatch,
-        .class_ids = bad_cls,
-        .class_count = 1u,
+        .class_ids = boundary_cls,
+        .class_count = 4u,
     };
-    CHECK(dn_device_set_custom_classes(&g_dev, &bad_custom) == DN_INVALID);
+    CHECK(dn_device_set_custom_classes(&g_dev, &boundary_custom) == DN_OK);
 
     /* Validate custom attribute rejection rules: <100, class 0, bad access, RW w/o writer, overlap. */
     const dn_custom_attr_spec_t bad_low[1] = {
@@ -587,7 +601,7 @@ static int test_emfc_unified_assemblies_custom_attrs_vendor_class_and_msp(void) 
     };
     const dn_emfc_hooks_t emfc_hooks = {
         .ctx = &g_app,
-        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT,
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT & ~DN_PROFILE_CAP_REAL,
         .read_int_inputs = emfc_read_int,
         .apply_int_outputs = emfc_apply_int,
     };

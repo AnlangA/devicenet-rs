@@ -369,7 +369,7 @@ typedef struct {
    */
   float amount;
   /**
-   * CIP engineering unit code (`ENGUNIT`, e.g. `0x1401` sccm).
+   * CIP engineering unit code (`ENGUNIT`, e.g. `0x1401` SLM).
    */
   uint16_t units;
 } dn_gas_full_scale_t;
@@ -727,16 +727,16 @@ typedef struct {
 #if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_EMFC))
 /**
  * Default capability bitmask for a standard EMFC (`0x27`) device
- * (`ACTUATOR | GAS_CALIBRATION | EXTENDED_EXCEPTION = 0x0D`).
+ * (`ACTUATOR | REAL | GAS_CALIBRATION | EXTENDED_EXCEPTION = 0x0F`).
  */
-#define DN_PROFILE_CAP_EMFC_DEFAULT 13
+#define DN_PROFILE_CAP_EMFC_DEFAULT 15
 #endif
 
 #if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_MFC))
 /**
- * Default capability bitmask for a baseline MFC (`0x1A`) device (`0x00`).
+ * Default capability bitmask for a baseline MFC (`0x1A`) device (`REAL = 0x02`).
  */
-#define DN_PROFILE_CAP_MFC_DEFAULT 0
+#define DN_PROFILE_CAP_MFC_DEFAULT 2
 #endif
 
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))

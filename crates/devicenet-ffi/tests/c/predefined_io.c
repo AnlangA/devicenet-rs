@@ -100,7 +100,7 @@ static int start(uint8_t choice, uint8_t modifier, uint16_t output_assembly, uin
 {
     const dn_mfc_hooks_t hooks = {
         .ctx = &app,
-        .capabilities = actuator ? DN_PROFILE_CAP_ACTUATOR : DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = actuator ? DN_PROFILE_CAP_ACTUATOR : 0u,
         .read_int_inputs = read_inputs,
         .apply_int_outputs = write_outputs,
     };
@@ -218,7 +218,7 @@ static int cyclic_with_ack_data(void)
     };
     const uint8_t data_in[] = {0, 0x34, 0x12};
     const uint8_t ack_out[] = {DN_SEMI_ACTUATOR_OVERRIDE_HOLD, 0x56, 0x34};
-    const uint8_t ack_in[] = {0, 0x34, 0x12, 0x67, 0x45, 0x78, 0x56, DN_SEMI_ACTUATOR_OVERRIDE_HOLD};
+    const uint8_t ack_in[] = {0, 0x34, 0x12, 0x67, 0x45, DN_SEMI_ACTUATOR_OVERRIDE_HOLD, 0x78, 0x56};
     app = (struct process){.flow = 0x1234};
     CHECK(dn_mfc_init(&device, sizeof(device), &config, NULL, &hooks) == DN_OK);
     CHECK(dn_device_select_predefined(&device, DN_DN_ALLOC_CYCLIC, 2, 7) == DN_OK);

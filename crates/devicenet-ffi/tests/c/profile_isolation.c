@@ -117,7 +117,7 @@ int main(void) {
     };
     const dn_mfc_hooks_t mfc_hooks = {
         .ctx = &mfc_ctx,
-        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = 0u,
         .read_int_inputs = mfc_read,
         .apply_int_outputs = mfc_apply,
     };

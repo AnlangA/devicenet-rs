@@ -152,13 +152,13 @@ static int test_hardware_switches_and_bus_off(void) {
     CHECK(dn_device_baud_rate(&dev, &baud) == DN_OK && baud == DN_BAUD_250K);
     CHECK(dn_device_pending_baud_rate(&dev, &pending) == DN_OK && pending == DN_BAUD_250K);
 
-    /* Runtime Baud -> PGM (3) raises no fault, no Attr 7, and no baud_switch_mismatch */
+    /* Runtime Baud -> PGM (3) latches Attr 7 (Baud_Switch_Changed) without fault or mismatch */
     CHECK(dn_device_update_hardware_switches(&dev, 14, 3) == DN_OK);
     uint8_t buf[8];
     size_t written = 0;
     const dn_request_t sw7_check = {3, 1, 7, 0x0e, 1};
     const dn_request_t sw9_check = {3, 1, 9, 0x0e, 1};
-    CHECK(dn_device_dispatch(&dev, &sw7_check, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 0);
+    CHECK(dn_device_dispatch(&dev, &sw7_check, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 1);
     CHECK(dn_device_dispatch(&dev, &sw9_check, NULL, 0, buf, sizeof buf, &written) == DN_OK && buf[0] == 3);
     CHECK(dn_device_indicator_status(&dev, &ind) == DN_OK &&
           !(ind.switch_mismatches & DN_SWITCH_MISMATCH_BAUD) &&
@@ -272,13 +272,13 @@ static int test_software_switches_and_profile_hooks(void) {
 
     /* MFC & EMFC init with embedded switches + sensor calibration callback */
     const dn_mfc_hooks_t mfc_hooks = {
-        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = 0u,
         .read_int_inputs = mfc_read_stub,
         .apply_int_outputs = apply_stub,
     };
     const dn_emfc_hooks_t emfc_hooks = {
         .ctx = &cal_ctx,
-        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT,
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT & ~DN_PROFILE_CAP_REAL,
         .read_int_inputs = emfc_read_stub,
         .apply_int_outputs = apply_stub,
         .calibrate_sensor = on_cal,

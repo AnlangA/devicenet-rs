@@ -1442,10 +1442,12 @@ dn_status_t dn_device_predefined_capability(dn_device_storage_t *device,
  * advertised in Message Router (`0x02/1/1`) `Object_list`. Passing `{0}` (`class_count == 0`,
  * `dispatch == NULL`) clears previously registered custom classes.
  *
- * Built-in CIP classes (`0x01..=0x05`, `0x2B`) and class ID `0` are always rejected with
- * [`DN_INVALID`]; on MFC/EMFC devices, semiconductor profile classes (`0x30..=0x34`) are also
- * rejected with [`DN_INVALID`]. Returns [`DN_STATE`] if `device` is inactive or already
- * `Online`/`CommunicationFault`, or [`DN_BUSY`](crate::DN_BUSY) on reentrant invocation.
+ * Every entry in `class_ids` must fall within the ODVA CIP vendor-specific Class ID ranges
+ * (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4); all other class IDs (including
+ * `0`, built-in CIP classes, semiconductor classes `0x30..=0x34`, reserved `0xC8..=0x2FF` such as
+ * `0xF1..=0xF6`, and `>= 0x500`) are rejected with [`DN_INVALID`]. Returns [`DN_STATE`] if
+ * `device` is inactive or already `Online`/`CommunicationFault`, or [`DN_BUSY`](crate::DN_BUSY)
+ * on reentrant invocation.
  *
  * # Safety
  *

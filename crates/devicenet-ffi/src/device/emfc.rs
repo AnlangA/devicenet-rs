@@ -19,8 +19,8 @@ use core::ptr;
 use devicenet_core::CipError;
 
 /// Default capability bitmask for a standard EMFC (`0x27`) device
-/// (`ACTUATOR | GAS_CALIBRATION | EXTENDED_EXCEPTION = 0x0D`).
-pub const DN_PROFILE_CAP_EMFC_DEFAULT: DnProfileCaps = 0x0D;
+/// (`ACTUATOR | REAL | GAS_CALIBRATION | EXTENDED_EXCEPTION = 0x0F`).
+pub const DN_PROFILE_CAP_EMFC_DEFAULT: DnProfileCaps = 0x0F;
 
 const _: () = assert!(
     DN_PROFILE_CAP_EMFC_DEFAULT == DeviceCapabilities::emfc().bits(),

@@ -426,7 +426,7 @@ fn profile_mfc_hooks(ctx: &mut ProfileAppCtx) -> mfc::DnMfcHooks {
 fn profile_emfc_hooks(ctx: &mut ProfileAppCtx) -> emfc::DnEmfcHooks {
     emfc::DnEmfcHooks {
         ctx: (&raw mut *ctx).cast(),
-        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
+        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT & !profiles::DN_PROFILE_CAP_REAL,
         read_int_inputs: Some(read_emfc_int),
         apply_int_outputs: Some(apply_profile_int),
         ..emfc::DnEmfcHooks::default()
@@ -1004,7 +1004,7 @@ unsafe extern "C" fn cal_on_sensor(
 fn cal_hooks(plant: &mut CalPlant) -> emfc::DnEmfcHooks {
     emfc::DnEmfcHooks {
         ctx: (&raw mut *plant).cast(),
-        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
+        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT & !profiles::DN_PROFILE_CAP_REAL,
         read_int_inputs: Some(cal_read_emfc_int),
         apply_int_outputs: Some(cal_apply_int),
         read_standard: Some(cal_read_std),
@@ -2032,7 +2032,10 @@ fn verify_custom_class_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTestC
         "class_count == 0 with non-null dispatch -> DN_INVALID"
     );
 
-    for forbidden in [0u16, 1, 2, 3, 4, 5, 0x2B] {
+    for forbidden in [
+        0u16, 1, 2, 3, 4, 5, 0x2B, 0x30, 0x63, 0xC8, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0x2FF,
+        0x500, 0xFFFF,
+    ] {
         let bad = DnCustomClassHooks {
             ctx: (&raw mut *ctx).cast(),
             dispatch: Some(custom_dispatch_cb),
@@ -2043,9 +2046,23 @@ fn verify_custom_class_validation(s: *mut DnDeviceStorage, ctx: &mut CustomTestC
         let rc = unsafe { dn_device_set_custom_classes(s, &raw const bad) };
         assert_eq!(
             rc, DN_INVALID,
-            "built-in/zero class 0x{forbidden:02x} must be rejected"
+            "non-vendor class 0x{forbidden:04x} must be rejected"
         );
     }
+
+    let boundary_classes = [0x64u16, 0xC7, 0x300, 0x4FF];
+    let good_bounds = DnCustomClassHooks {
+        ctx: (&raw mut *ctx).cast(),
+        dispatch: Some(custom_dispatch_cb),
+        class_ids: boundary_classes.as_ptr(),
+        class_count: boundary_classes.len(),
+    };
+    // SAFETY: Stack-owned struct and array.
+    let rc = unsafe { dn_device_set_custom_classes(s, &raw const good_bounds) };
+    assert_eq!(
+        rc, DN_OK,
+        "vendor class range boundaries 0x64, 0xC7, 0x300, 0x4FF must be accepted"
+    );
 
     let dup_classes = [0x64u16, 0x64u16];
     let bad_dup = DnCustomClassHooks {
@@ -2643,7 +2660,7 @@ fn emfc_allows_vendor_class_custom_attrs_and_blocks_semiconductor_collisions() {
     };
     let emfc_hooks = emfc::DnEmfcHooks {
         ctx: (&raw mut ctx).cast(),
-        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT,
+        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT & !profiles::DN_PROFILE_CAP_REAL,
         read_int_inputs: Some(noop_emfc_int),
         apply_int_outputs: Some(noop_apply_int),
         ..emfc::DnEmfcHooks::default()

@@ -179,7 +179,7 @@ static int init_group2(void)
                                   .major_revision = 1};
     static const dn_mfc_hooks_t io = {
         .ctx = &setpoint,
-        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = 0u,
         .read_int_inputs = read_flow,
         .apply_int_outputs = apply_flow,
     };

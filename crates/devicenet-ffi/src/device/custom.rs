@@ -30,9 +30,6 @@ use devicenet_device::PredefinedCapability;
 
 const ASSEMBLY_CLASS_REVISION: u16 = 2;
 
-const SEMI_CLASS_MIN: u16 = 0x30;
-const SEMI_CLASS_MAX: u16 = 0x34;
-
 /// Minimum allowed CIP Attribute ID for custom attributes (`100`).
 ///
 /// Enforcing `attr_id >= 100` prevents custom attribute registrations from shadowing standard
@@ -643,12 +640,6 @@ impl CustomClasses {
         }
     }
 
-    fn has_semiconductor_class(&self) -> bool {
-        self.as_slice()
-            .iter()
-            .any(|&cls| (SEMI_CLASS_MIN..=SEMI_CLASS_MAX).contains(&cls))
-    }
-
     /// Validates and copies caller-provided custom CIP class IDs by value.
     ///
     /// # Safety
@@ -672,7 +663,7 @@ impl CustomClasses {
         let raw_slice = unsafe { slice::from_raw_parts(hooks.class_ids, hooks.class_count) };
         let mut table = Self::empty();
         for (idx, &cls) in raw_slice.iter().enumerate() {
-            if cls == 0 || is_builtin_class(cls) {
+            if !is_valid_vendor_class(cls) {
                 return Err(DN_INVALID);
             }
             let prev = table.classes.get(..idx).ok_or(DN_INVALID)?;
@@ -966,16 +957,8 @@ impl CustomAttributes {
     }
 }
 
-const fn is_builtin_class(cls: u16) -> bool {
-    matches!(
-        cls,
-        class_id::IDENTITY
-            | class_id::MESSAGE_ROUTER
-            | class_id::DEVICENET
-            | class_id::ASSEMBLY
-            | class_id::CONNECTION
-            | class_id::ACK_HANDLER
-    )
+const fn is_valid_vendor_class(cls: u16) -> bool {
+    matches!(cls, 0x64..=0xC7 | 0x300..=0x4FF)
 }
 
 const fn status_to_explicit(code: DnCipStatus) -> Result<(), ExplicitError> {
@@ -997,10 +980,12 @@ const fn status_to_explicit(code: DnCipStatus) -> Result<(), ExplicitError> {
 /// advertised in Message Router (`0x02/1/1`) `Object_list`. Passing `{0}` (`class_count == 0`,
 /// `dispatch == NULL`) clears previously registered custom classes.
 ///
-/// Built-in CIP classes (`0x01..=0x05`, `0x2B`) and class ID `0` are always rejected with
-/// [`DN_INVALID`]; on MFC/EMFC devices, semiconductor profile classes (`0x30..=0x34`) are also
-/// rejected with [`DN_INVALID`]. Returns [`DN_STATE`] if `device` is inactive or already
-/// `Online`/`CommunicationFault`, or [`DN_BUSY`](crate::DN_BUSY) on reentrant invocation.
+/// Every entry in `class_ids` must fall within the ODVA CIP vendor-specific Class ID ranges
+/// (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4); all other class IDs (including
+/// `0`, built-in CIP classes, semiconductor classes `0x30..=0x34`, reserved `0xC8..=0x2FF` such as
+/// `0xF1..=0xF6`, and `>= 0x500`) are rejected with [`DN_INVALID`]. Returns [`DN_STATE`] if
+/// `device` is inactive or already `Online`/`CommunicationFault`, or [`DN_BUSY`](crate::DN_BUSY)
+/// on reentrant invocation.
 ///
 /// # Safety
 ///
@@ -1037,11 +1022,7 @@ pub unsafe extern "C" fn dn_device_set_custom_classes(
             ) {
                 return DN_STATE;
             }
-            let dict = dev.dictionary_mut();
-            if dict.inner.is_profile() && parsed.has_semiconductor_class() {
-                return DN_INVALID;
-            }
-            dict.custom_classes = parsed;
+            dev.dictionary_mut().custom_classes = parsed;
             DN_OK
         })
     }

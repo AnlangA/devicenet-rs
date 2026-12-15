@@ -151,7 +151,7 @@ static int test_mfc_int(void) {
     CHECK(dn_device_dispatch(&dev, &asm6_data, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 8 && plant.reads == 1);
     CHECK(buf[0] == 3 && buf[1] == 0xe8 && buf[2] == 0x03 && buf[3] == 0xd0 &&
-          buf[4] == 0x07 && buf[5] == 0x2b && buf[6] == 0x02 && buf[7] == DN_SEMI_ACTUATOR_OVERRIDE_HOLD);
+          buf[4] == 0x07 && buf[5] == DN_SEMI_ACTUATOR_OVERRIDE_HOLD && buf[6] == 0x2b && buf[7] == 0x02);
 
     /* Atomic invalid-output rejection leaves setpoint & override untouched */
     const dn_request_t write_asm8 = {4, 8, 3, 0x10, 1};
@@ -263,7 +263,7 @@ static int test_emfc_int(void) {
     };
     const dn_emfc_hooks_t hooks = {
         .ctx = &plant,
-        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT,
+        .capabilities = DN_PROFILE_CAP_EMFC_DEFAULT & ~DN_PROFILE_CAP_REAL,
         .read_int_inputs = emfc_read_int,
         .apply_int_outputs = apply_int,
         .read_standard = read_std_exc,

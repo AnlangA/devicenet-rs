@@ -437,17 +437,6 @@ pub(crate) enum ProfileDictionary {
 
 impl ProfileDictionary {
     #[cfg(feature = "custom-objects")]
-    pub(crate) const fn is_profile(&self) -> bool {
-        match self {
-            Self::Generic(_) => false,
-            #[cfg(feature = "mfc")]
-            Self::Mfc(_) => true,
-            #[cfg(feature = "emfc")]
-            Self::Emfc(_) => true,
-        }
-    }
-
-    #[cfg(feature = "custom-objects")]
     pub(crate) fn lock_assemblies_for(&mut self, pair: IoAssemblyPair) {
         #[cfg(not(any(feature = "mfc", feature = "emfc")))]
         let _ = pair;

@@ -106,7 +106,7 @@ static int test_mfc(void) {
     };
     dn_mfc_hooks_t mfc_hooks = {
         .ctx = &st,
-        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = 0u,
         .read_int_inputs = mfc_read,
         .apply_int_outputs = mfc_write,
     };

@@ -60,7 +60,7 @@ int main(void)
     };
     const dn_mfc_hooks_t hooks = {
         .ctx = &process,
-        .capabilities = DN_PROFILE_CAP_MFC_DEFAULT,
+        .capabilities = 0u,
         .read_int_inputs = read_inputs,
         .apply_int_outputs = apply_outputs,
     };

@@ -248,8 +248,8 @@ static int test_mfc_real_and_lock(void) {
         CHECK(written == 3 && buf[0] == 2 && buf[1] == 'G' && buf[2] == (uint8_t)('0' + inst));
         CHECK(dn_device_dispatch(&dev, &get_fs, NULL, 0, buf, sizeof buf, &written) == DN_OK);
         CHECK(written == 6 && buf[4] == 0x01 && buf[5] == 0x14);
-        CHECK(dn_device_dispatch(&dev, &get_99, NULL, 0, buf, sizeof buf, &written) == DN_OK);
-        CHECK(written == 2 && buf[0] == 1);
+        CHECK(dn_device_dispatch(&dev, &get_99, NULL, 0, buf, sizeof buf, &written) ==
+              DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED);
     }
     const dn_request_t missing_gas = {0x34, 7, 3, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &missing_gas, NULL, 0, buf, sizeof buf, &written) == 0x16);
@@ -259,7 +259,8 @@ static int test_mfc_real_and_lock(void) {
     const uint8_t cal_slot1[] = {1, 0};
     const uint8_t cal_slot3[] = {3, 0};
     const uint8_t cal_slot9[] = {9, 0};
-    CHECK(dn_device_dispatch(&dev, &set_s1_cal, cal_slot3, sizeof cal_slot3, NULL, 0, &written) == 0x0c);
+    CHECK(dn_device_dispatch(&dev, &set_s1_cal, cal_slot3, sizeof cal_slot3, NULL, 0, &written) ==
+          DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE);
     CHECK(dn_device_dispatch(&dev, &set_s1_cal, cal_slot9, sizeof cal_slot9, NULL, 0, &written) == 0x09);
     CHECK(dn_device_dispatch(&dev, &set_s1_cal, cal_slot1, sizeof cal_slot1, NULL, 0, &written) == DN_OK);
     CHECK(plant.sensor_cal_id[0] == 1);
@@ -375,7 +376,8 @@ static int test_emfc_real(void) {
     const dn_request_t set_s3_cal = {0x31, 3, 35, 0x10, 1};
     const uint8_t slot3[] = {3, 0};
     const uint8_t slot5[] = {5, 0};
-    CHECK(dn_device_dispatch(&dev, &set_s2_cal, slot5, sizeof slot5, NULL, 0, &written) == 0x0c);
+    CHECK(dn_device_dispatch(&dev, &set_s2_cal, slot5, sizeof slot5, NULL, 0, &written) ==
+          DN_CIP_STATUS_INVALID_ATTRIBUTE_VALUE);
     CHECK(dn_device_dispatch(&dev, &set_s2_cal, slot3, sizeof slot3, NULL, 0, &written) == DN_OK);
     CHECK(dn_device_dispatch(&dev, &set_s3_cal, slot5, sizeof slot5, NULL, 0, &written) == DN_OK);
     CHECK(plant.sensor_cal_id[1] == 3 && plant.sensor_cal_id[2] == 5);

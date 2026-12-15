@@ -252,7 +252,7 @@ pub struct DnExceptionDetail {
 pub struct DnGasFullScale {
     /// Finite full-scale magnitude (`REAL`).
     pub amount: f32,
-    /// CIP engineering unit code (`ENGUNIT`, e.g. `0x1401` sccm).
+    /// CIP engineering unit code (`ENGUNIT`, e.g. `0x1401` SLM).
     pub units: u16,
 }
 
