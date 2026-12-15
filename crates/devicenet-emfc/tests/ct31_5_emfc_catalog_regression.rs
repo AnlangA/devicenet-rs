@@ -3822,7 +3822,7 @@ fn verify_sds_02_reset_diag_and_details(bus: &mut CatalogBus, client: &mut Group
         "Reset [0, 1] must fail with TooMuchData (0x15)"
     );
 
-    // Perform_Diagnostics (0x4E): 1..=63 -> 0x20, 0/64..=127/128 -> 0xCE
+    // Perform_Diagnostics (0x4E): 1..=127 (reserved + undefined 64..=127 per CIP PCTS p. 268) -> 0x20, 0/128..=255 -> 0xCE
     assert_eq!(
         bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[1]),
         Err((0x20, 0xff)),
@@ -3835,13 +3835,13 @@ fn verify_sds_02_reset_diag_and_details(bus: &mut CatalogBus, client: &mut Group
     );
     assert_eq!(
         bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[64]),
-        Ok((0xce, vec![])),
-        "Perform_Diagnostics(64) must succeed"
+        Err((0x20, 0xff)),
+        "Perform_Diagnostics(64) must fail with 0x20"
     );
     assert_eq!(
         bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[127]),
-        Ok((0xce, vec![])),
-        "Perform_Diagnostics(127) must succeed"
+        Err((0x20, 0xff)),
+        "Perform_Diagnostics(127) must fail with 0x20"
     );
     assert_eq!(
         bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[0]),

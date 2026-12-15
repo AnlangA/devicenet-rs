@@ -118,8 +118,8 @@ pub use profile::FlowControllerProfile;
 pub use standard::{
     ExceptionDetail, GasCalibrationEntry, GasCalibrationSlot, GasFullScale, ProfileKind, ShortText,
     StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
-    encode_gas_calibration_list, read_gas_slot_attribute, visit_gas_slots,
-    write_gas_slot_attribute,
+    encode_gas_calibration_list, ensure_gas_calibration_instance, read_gas_slot_attribute,
+    visit_gas_slots, write_gas_slot_attribute,
 };
 
 /// Default Poll I/O mapping (`Input 2` = `3` bytes, `Output 7` = `2` bytes).
@@ -196,12 +196,7 @@ impl DeviceCapabilities {
     /// Standard EMFC (Device Type `0x27`) baseline capabilities (actuator, `REAL`, gas cal, extended exception).
     #[must_use]
     pub const fn emfc() -> Self {
-        Self(
-            Self::ACTUATOR.0
-                | Self::REAL.0
-                | Self::GAS_CALIBRATION.0
-                | Self::EXTENDED_EXCEPTION.0,
-        )
+        Self(Self::ACTUATOR.0 | Self::REAL.0 | Self::GAS_CALIBRATION.0 | Self::EXTENDED_EXCEPTION.0)
     }
 
     /// Wraps raw capability bits, clearing any unknown reserved bits.

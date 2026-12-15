@@ -25,7 +25,6 @@ use crate::numeric::{DataType, NumericState};
 use crate::protocol::{EMFC_SENSOR_INSTANCES, MFC_SENSOR_INSTANCES, attr, class_id};
 use crate::standard::{
     ProfileKind, SupervisorEvent, SupervisorState, ensure_empty, ensure_output_writable,
-    standard_declares,
 };
 use crate::{DeviceCapabilities, SemiconductorDevice, unsupported_instance};
 
@@ -354,7 +353,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         let binding = self.resolve_binding(pair)?;
         self.numeric.validate_io_open(binding)?;
         if let Some(fmt) = binding.format {
-            NumericState::sync_nv(
+            self.numeric.sync_nv_for_io_open(
                 &mut self.device,
                 self.capabilities,
                 Self::profile_kind(),
@@ -514,6 +513,21 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         }
 
         (max_id, count)
+    }
+
+    fn s_series_instance_exists(&self, class: u16, instance: u16) -> bool {
+        match class {
+            class_id::SUPERVISOR | class_id::CONTROLLER => instance <= 1,
+            class_id::SENSOR => instance <= SENSORS,
+            class_id::ACTUATOR => self.capabilities.supports_actuator() && instance <= 1,
+            class_id::GAS_CALIBRATION => {
+                self.capabilities.supports_gas_calibration()
+                    && (instance == 0
+                        || crate::standard::ensure_gas_calibration_instance(&self.device, instance)
+                            .is_ok())
+            }
+            _ => false,
+        }
     }
 
     fn resolve_any_assembly(&self, instance: u16) -> Option<ResolvedAssembly> {
@@ -702,11 +716,28 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        if matches!(path.attribute, Some(attr) if attr >= crate::standard::VENDOR_ATTR_START) {
-            return false;
+        let _ = service;
+        let is_vendor_attr =
+            matches!(path.attribute, Some(attr) if attr >= crate::standard::VENDOR_ATTR_START);
+        match path.class {
+            core_class::ASSEMBLY => {
+                if !is_vendor_attr {
+                    return true;
+                }
+                path.instance != 0 && self.resolve_any_assembly(path.instance).is_none()
+            }
+            class_id::SUPERVISOR
+            | class_id::SENSOR
+            | class_id::ACTUATOR
+            | class_id::CONTROLLER
+            | class_id::GAS_CALIBRATION => {
+                if !is_vendor_attr {
+                    return true;
+                }
+                !self.s_series_instance_exists(path.class, path.instance)
+            }
+            _ => false,
         }
-        path.class == core_class::ASSEMBLY
-            || standard_declares(path, service, self.capabilities, Self::profile_kind())
     }
 
     fn dispatch(
@@ -1520,5 +1551,163 @@ mod tests {
         emfc.io_connection_closed(pair2);
         assert_eq!(emfc.device().event_count, 3);
         assert_eq!(emfc.device().events[2], Some(SupervisorEvent::IoClosed));
+    }
+
+    struct MidFailNvDevice {
+        inner: DummyController,
+        nv_formats: [u8; 5],
+        fail_sensor2: bool,
+        fail_rollback: bool,
+        sensor1_writes: usize,
+    }
+
+    impl MidFailNvDevice {
+        fn slot(class: u16, instance: u16) -> Option<usize> {
+            match (class, instance) {
+                (0x31, 1) => Some(0),
+                (0x31, 2) => Some(1),
+                (0x31, 3) => Some(2),
+                (0x32, 1) => Some(3),
+                (0x33, 1) => Some(4),
+                _ => None,
+            }
+        }
+    }
+
+    impl SemiconductorDevice for MidFailNvDevice {
+        fn int_inputs(&self) -> Result<IntInputs, CipError> {
+            self.inner.int_inputs()
+        }
+
+        fn apply_int_outputs(&mut self, command: IntOutputCommand) -> Result<(), CipError> {
+            self.inner.apply_int_outputs(command)
+        }
+
+        fn real_inputs(&self) -> Result<RealInputs, CipError> {
+            self.inner.real_inputs()
+        }
+
+        fn apply_real_outputs(&mut self, command: RealOutputCommand) -> Result<(), CipError> {
+            self.inner.apply_real_outputs(command)
+        }
+
+        fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
+            self.inner.supervisor_state()
+        }
+
+        fn supervisor_event(&mut self, event: SupervisorEvent) {
+            self.inner.supervisor_event(event);
+        }
+
+        fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+            if path.attribute == Some(attr::sensor::DATA_TYPE)
+                && let Some(idx) = Self::slot(path.class, path.instance)
+            {
+                return Ok(StandardValue::Usint(self.nv_formats[idx]));
+            }
+            self.inner.read_standard(path)
+        }
+
+        fn write_standard(
+            &mut self,
+            path: ObjectPath,
+            value: StandardValue,
+        ) -> Result<(), CipError> {
+            if path.attribute == Some(attr::sensor::DATA_TYPE)
+                && let (Some(idx), StandardValue::Usint(raw)) =
+                    (Self::slot(path.class, path.instance), &value)
+            {
+                let raw = *raw;
+                if idx == 1 && self.fail_sensor2 {
+                    return Err(CipError::StoreOperationFailure);
+                }
+                if idx == 0 {
+                    self.sensor1_writes += 1;
+                    if self.fail_rollback && raw == DataType::Int.as_u8() {
+                        return Err(CipError::StoreOperationFailure);
+                    }
+                }
+                self.nv_formats[idx] = raw;
+                return Ok(());
+            }
+            self.inner.write_standard(path, value)
+        }
+    }
+
+    #[test]
+    fn on_io_open_rolls_back_prior_nv_slots_on_mid_loop_failure() {
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut profile = FlowControllerProfile::<_, 3>::new(
+            MidFailNvDevice {
+                inner: DummyController::new(caps),
+                nv_formats: [DataType::Int.as_u8(); 5],
+                fail_sensor2: true,
+                fail_rollback: false,
+                sensor1_writes: 0,
+            },
+            caps,
+        );
+        let real_pair = IoAssemblyPair::new(Some(14), Some(19));
+
+        assert_eq!(
+            profile.on_io_open(real_pair),
+            Err(CipError::StoreOperationFailure),
+            "mid-loop NV write failure on 0x31/2/3 must abort on_io_open"
+        );
+        assert_eq!(
+            profile.device().sensor1_writes,
+            2,
+            "0x31/1/3 must be written to REAL and then rolled back to INT"
+        );
+        assert_eq!(
+            profile.device().nv_formats[0],
+            DataType::Int.as_u8(),
+            "0x31/1/3 must be rolled back to INT on the device"
+        );
+        assert_eq!(
+            profile.device().inner.event_count,
+            0,
+            "failed on_io_open must not emit IoOpened"
+        );
+        assert_eq!(
+            profile.active_representation(),
+            Ok(DataType::Int),
+            "active representation must remain INT after rollback"
+        );
+
+        let mut out = [0u8; 4];
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x31, 1, 3), &mut out),
+            Ok(1),
+            "GET 0x31/1/3 must succeed after rollback"
+        );
+        assert_eq!(
+            out[0],
+            DataType::Int.as_u8(),
+            "GET 0x31/1/3 must report INT after rollback"
+        );
+
+        // If rollback itself fails, cache for 0x31/1/3 must be invalidated instead of staying stale.
+        profile.device_mut().fail_rollback = true;
+        assert_eq!(
+            profile.on_io_open(real_pair),
+            Err(CipError::StoreOperationFailure),
+            "mid-loop NV failure still returns StoreOperationFailure when rollback fails"
+        );
+        assert_eq!(
+            profile.device().nv_formats[0],
+            DataType::Real.as_u8(),
+            "failed rollback leaves 0x31/1/3 at REAL in NV"
+        );
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x31, 1, 3), &mut out),
+            Ok(1),
+            "GET 0x31/1/3 must re-probe NV after failed rollback"
+        );
+        assert_eq!(
+            out[0],
+            DataType::Real.as_u8(),
+            "invalidated cache must observe true NV REAL value rather than stale INT"
+        );
     }
 }

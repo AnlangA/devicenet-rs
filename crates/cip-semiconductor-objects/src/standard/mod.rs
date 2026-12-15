@@ -19,6 +19,7 @@ use devicenet_core::{CipError, ObjectPath, Request};
 use crate::protocol::{attr, class_id, limits, s_service};
 use crate::{DeviceCapabilities, SemiconductorDevice};
 
+pub use gas_cal::ensure_gas_calibration_instance;
 pub(crate) use sensor::dispatch_sensor_calibration;
 pub use supervisor::{SupervisorCommand, SupervisorEvent, SupervisorState};
 pub(crate) use supervisor::{ensure_actuator_writable, ensure_output_writable};
@@ -41,28 +42,10 @@ const SINGLE_INSTANCE_COUNT: u16 = 1;
 ///
 /// Attributes `< 100` (including Class `0` attributes `1..=3` and standard S-series
 /// attributes up to Subclass `99`) are strictly owned by the profile. Attributes `>= 100`
-/// are left undeclared so composed extensions (`ExtendedDictionary`) can implement
-/// vendor attributes on `0x04` and `0x30..=0x34` without shadowing mandatory attributes.
+/// are left undeclared on existing instances of `0x04` and enabled `0x30..=0x34` classes
+/// so composed extensions (`ExtendedDictionary`) can implement vendor attributes without
+/// shadowing mandatory attributes or spoofing non-existent instances.
 pub(crate) const VENDOR_ATTR_START: u16 = 100;
-
-pub(crate) const fn standard_declares(
-    path: ObjectPath,
-    service: u8,
-    capabilities: DeviceCapabilities,
-    profile: ProfileKind,
-) -> bool {
-    let _ = service;
-    if matches!(path.attribute, Some(attr) if attr >= VENDOR_ATTR_START) {
-        return false;
-    }
-    match path.class {
-        class_id::SUPERVISOR | class_id::CONTROLLER => path.instance <= 1,
-        class_id::SENSOR => path.instance <= profile.sensors(),
-        class_id::ACTUATOR => capabilities.supports_actuator() && path.instance <= 1,
-        class_id::GAS_CALIBRATION => capabilities.supports_gas_calibration(),
-        _ => false,
-    }
-}
 
 pub(crate) fn dispatch_standard<D: SemiconductorDevice + ?Sized>(
     device: &mut D,
@@ -510,7 +493,7 @@ mod tests {
         let caps = DeviceCapabilities::emfc();
         let mut dev = TestDevice::default();
         let mut out = [0u8; 8];
-        for invalid in [1u8, 2, 63] {
+        for invalid in [1u8, 2, 63, 64, 96, 127] {
             let err = dispatch_standard(
                 &mut dev,
                 caps,
@@ -521,7 +504,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, CipError::InvalidParameter);
         }
-        for valid in [0u8, 64, 127, 128, 200, 255] {
+        for valid in [0u8, 128, 200, 255] {
             let len = dispatch_standard(
                 &mut dev,
                 caps,
@@ -1081,7 +1064,10 @@ mod tests {
             }
 
             fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
-                if matches!((path.class, path.instance, path.attribute), (0x34, 1, Some(3))) {
+                if matches!(
+                    (path.class, path.instance, path.attribute),
+                    (0x34, 1, Some(3))
+                ) {
                     return Ok(StandardValue::Uint(1));
                 }
                 Err(CipError::AttributeNotSupported)

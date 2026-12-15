@@ -251,14 +251,13 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
     );
     assert_eq!(
         profile.dispatch(Request::service(0x4e, 0x30, 1, &[64]), &mut []),
-        Ok(0)
+        Err(ExplicitError::from(CipError::InvalidParameter))
     );
-    assert_eq!(profile.device().last_diag, Some(64));
     assert_eq!(
         profile.dispatch(Request::service(0x4e, 0x30, 1, &[127]), &mut []),
-        Ok(0)
+        Err(ExplicitError::from(CipError::InvalidParameter))
     );
-    assert_eq!(profile.device().last_diag, Some(127));
+    assert_eq!(profile.device().last_diag, None);
     assert_eq!(
         profile.dispatch(Request::service(0x4e, 0x30, 1, &[]), &mut []),
         Err(ExplicitError::from(CipError::NotEnoughData))
@@ -366,19 +365,43 @@ fn class0_attributes_and_routed_declarations_follow_profile_rules() {
 
     assert!(
         mfc.declares(ObjectPath::attribute(0x31, 1, 99), 0x0e),
-        "MFC declares sensor 1"
+        "MFC declares sensor 1 standard attribute"
     );
     assert!(
-        !mfc.declares(ObjectPath::attribute(0x31, 2, 99), 0x0e),
-        "MFC does not declare sensor 2"
+        !mfc.declares(ObjectPath::attribute(0x31, 1, 100), 0x0e),
+        "MFC leaves sensor 1 vendor attribute open to extensions"
+    );
+    assert!(
+        mfc.declares(ObjectPath::attribute(0x31, 2, 99), 0x0e),
+        "MFC owns missing sensor 2 standard attribute to return ObjectDoesNotExist"
+    );
+    assert!(
+        mfc.declares(ObjectPath::attribute(0x31, 2, 100), 0x0e),
+        "MFC blocks vendor attributes on missing sensor 2"
     );
     assert!(
         emfc.declares(ObjectPath::attribute(0x31, 2, 99), 0x0e),
-        "EMFC declares sensor 2"
+        "EMFC declares sensor 2 standard attribute"
     );
     assert!(
-        !mfc.declares(ObjectPath::attribute(0x34, 1, 3), 0x0e),
-        "baseline MFC does not declare gas calibration"
+        !emfc.declares(ObjectPath::attribute(0x31, 2, 100), 0x0e),
+        "EMFC leaves sensor 2 vendor attribute open to extensions"
+    );
+    assert!(
+        mfc.declares(ObjectPath::attribute(0x34, 1, 3), 0x0e),
+        "baseline MFC owns disabled gas calibration to return ObjectDoesNotExist"
+    );
+    assert!(
+        mfc.declares(ObjectPath::attribute(0x34, 1, 100), 0x0e),
+        "baseline MFC blocks vendor attributes on disabled gas calibration"
+    );
+    assert!(
+        !emfc.declares(ObjectPath::attribute(0x34, 1, 100), 0x0e),
+        "EMFC leaves vendor attributes open on existing gas calibration instance 1"
+    );
+    assert!(
+        emfc.declares(ObjectPath::attribute(0x34, 99, 100), 0x0e),
+        "EMFC blocks vendor attributes on missing gas calibration instance 99"
     );
 }
 
@@ -483,53 +506,73 @@ fn flow_controller_profile_coheres_numeric_exception_status_and_reset_kinds() {
     assert_eq!(profile.active_representation(), Ok(DataType::Int));
 }
 
+struct VendorAttrs {
+    user_full_scale: [f32; 3],
+    calls: usize,
+}
+
+impl ObjectDictionary for VendorAttrs {
+    fn dispatch(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        self.calls += 1;
+        if request.path.class == 0x31
+            && (1..=3).contains(&request.path.instance)
+            && request.path.attribute == Some(110)
+        {
+            let idx = usize::from(request.path.instance - 1);
+            if request.service == 0x0E {
+                let value = *self
+                    .user_full_scale
+                    .get(idx)
+                    .ok_or(CipError::ObjectDoesNotExist)?;
+                let dst = output.get_mut(..4).ok_or(CipError::ReplyDataTooLarge)?;
+                dst.copy_from_slice(&value.to_le_bytes());
+                return Ok(4);
+            }
+            if request.service == 0x10 {
+                let Ok(raw) = <[u8; 4]>::try_from(request.data) else {
+                    return Err(CipError::InvalidAttributeValue.into());
+                };
+                let slot = self
+                    .user_full_scale
+                    .get_mut(idx)
+                    .ok_or(CipError::ObjectDoesNotExist)?;
+                *slot = f32::from_le_bytes(raw);
+                return Ok(0);
+            }
+        }
+        if matches!(request.path.class, 0x04 | 0x30..=0x34)
+            && request.path.attribute == Some(100)
+            && request.service == 0x0E
+        {
+            *output.first_mut().ok_or(CipError::ReplyDataTooLarge)? = 0x5A;
+            return Ok(1);
+        }
+        Err(CipError::AttributeNotSupported.into())
+    }
+}
+
+fn vendor_attr_matcher(path: ObjectPath, service: u8) -> bool {
+    matches!(service, 0x0E | 0x10)
+        && ((matches!(path.class, 0x04 | 0x30..=0x34) && path.attribute == Some(100))
+            || (path.class == 0x31
+                && (1..=3).contains(&path.instance)
+                && path.attribute == Some(110))
+            // Intentional overlaps on standard attrs (< 100) and missing instances must be ignored.
+            || (path.class == 0x31 && path.instance == 1 && path.attribute == Some(6))
+            || (path.class == 0x30 && path.instance == 2 && path.attribute == Some(1))
+            || (path.class == 0x31 && path.instance == 4 && path.attribute == Some(6)))
+}
+
 #[test]
 fn extended_profile_routes_vendor_attributes_on_assembly_and_s_series_while_protecting_standard_attrs()
  {
     // CIP Vol. 1 Ed. 3.37 Table 4-4.1: attributes >= 100 are vendor-specific and must be
-    // claimable by composed extensions without shadowing standard attributes (< 100).
+    // claimable by composed extensions ONLY on existing instances without shadowing standard attrs.
     use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
-
-    struct VendorAttrs {
-        user_full_scale: [f32; 3],
-        calls: usize,
-    }
-
-    impl ObjectDictionary for VendorAttrs {
-        fn dispatch(
-            &mut self,
-            request: Request<'_>,
-            output: &mut [u8],
-        ) -> Result<usize, ExplicitError> {
-            self.calls += 1;
-            if request.path.class == 0x31
-                && (1..=3).contains(&request.path.instance)
-                && request.path.attribute == Some(110)
-            {
-                let idx = usize::from(request.path.instance - 1);
-                if request.service == 0x0E {
-                    let dst = output.get_mut(..4).ok_or(CipError::ReplyDataTooLarge)?;
-                    dst.copy_from_slice(&self.user_full_scale[idx].to_le_bytes());
-                    return Ok(4);
-                }
-                if request.service == 0x10 {
-                    let Ok(raw) = <[u8; 4]>::try_from(request.data) else {
-                        return Err(CipError::InvalidAttributeValue.into());
-                    };
-                    self.user_full_scale[idx] = f32::from_le_bytes(raw);
-                    return Ok(0);
-                }
-            }
-            if matches!(request.path.class, 0x04 | 0x30..=0x34)
-                && request.path.attribute == Some(100)
-                && request.service == 0x0E
-            {
-                *output.first_mut().ok_or(CipError::ReplyDataTooLarge)? = 0x5A;
-                return Ok(1);
-            }
-            Err(CipError::AttributeNotSupported.into())
-        }
-    }
 
     let caps = DeviceCapabilities::emfc();
     let profile = FlowControllerProfile::<_, 3>::new(Plant::idle(caps), caps);
@@ -538,28 +581,30 @@ fn extended_profile_routes_vendor_attributes_on_assembly_and_s_series_while_prot
             user_full_scale: [100.0, 200.0, 300.0],
             calls: 0,
         },
-        |path: ObjectPath, service: u8| {
-            matches!(service, 0x0E | 0x10)
-                && ((matches!(path.class, 0x04 | 0x30..=0x34) && path.attribute == Some(100))
-                    || (path.class == 0x31
-                        && (1..=3).contains(&path.instance)
-                        && path.attribute == Some(110))
-                    // Intentional overlap on standard attribute 6 (< 100) must be ignored.
-                    || (path.class == 0x31 && path.instance == 1 && path.attribute == Some(6)))
-        },
+        vendor_attr_matcher,
     );
     let mut dict = ExtendedDictionary::new(profile, ext);
     let mut out = [0u8; 8];
 
-    // Vendor attr 100 works on 0x04 and every S-series class 0x30..=0x34.
-    for class in [0x04u16, 0x30, 0x31, 0x32, 0x33, 0x34] {
+    // Vendor attr 100 works on existing instances of 0x04 and every enabled S-series class 0x30..=0x34.
+    for (class, inst) in [
+        (0x04u16, 2u16),
+        (0x30, 1),
+        (0x31, 1),
+        (0x32, 1),
+        (0x33, 1),
+        (0x34, 1),
+    ] {
         out[0] = 0;
         assert_eq!(
-            dict.dispatch(Request::get_attribute(class, 1, 100), &mut out),
+            dict.dispatch(Request::get_attribute(class, inst, 100), &mut out),
             Ok(1),
-            "vendor attr 100 on class 0x{class:02X} must route to extension"
+            "vendor attr 100 on class 0x{class:02X}/inst {inst} must route to extension"
         );
-        assert_eq!(out[0], 0x5A);
+        assert_eq!(
+            out[0], 0x5A,
+            "extension reply for 0x{class:02X}/{inst}/100 must match"
+        );
     }
 
     // Sensor instances 1..=3 vendor attr 110 (e.g. User Full Scale) supports Get and Set.
@@ -592,5 +637,57 @@ fn extended_profile_routes_vendor_attributes_on_assembly_and_s_series_while_prot
         dict.dispatch(Request::get_attribute(0x31, 1, 199), &mut out),
         Err(ExplicitError::from(CipError::AttributeNotSupported))
     );
-    assert_eq!(dict.extension.inner().calls, calls_before);
+
+    // Non-existent instances must return ObjectDoesNotExist without invoking the extension.
+    for (class, inst, attr) in [
+        (0x04u16, 1u16, 100u16),
+        (0x04, 99, 100),
+        (0x30, 2, 100),
+        (0x30, 2, 1),
+        (0x31, 4, 100),
+        (0x31, 4, 6),
+        (0x32, 2, 100),
+        (0x33, 2, 100),
+        (0x34, 99, 100),
+    ] {
+        assert_eq!(
+            dict.dispatch(Request::get_attribute(class, inst, attr), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+            "0x{class:02X}/{inst}/{attr} must return ObjectDoesNotExist"
+        );
+    }
+    assert_eq!(
+        dict.extension.inner().calls,
+        calls_before,
+        "extension must not be called for standard attrs or missing instances"
+    );
+}
+
+#[test]
+fn disabled_s_series_classes_reject_vendor_attributes_without_calling_extension() {
+    use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
+
+    let mfc_caps = DeviceCapabilities::mfc();
+    let mfc_profile = FlowControllerProfile::<_, 1>::new(Plant::idle(mfc_caps), mfc_caps);
+    let mfc_ext = DeclaredDictionary::new(
+        VendorAttrs {
+            user_full_scale: [100.0, 200.0, 300.0],
+            calls: 0,
+        },
+        vendor_attr_matcher,
+    );
+    let mut mfc_dict = ExtendedDictionary::new(mfc_profile, mfc_ext);
+    let mut out = [0u8; 8];
+    for class in [0x32u16, 0x34] {
+        assert_eq!(
+            mfc_dict.dispatch(Request::get_attribute(class, 1, 100), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+            "disabled class 0x{class:02X}/1/100 must return ObjectDoesNotExist"
+        );
+    }
+    assert_eq!(
+        mfc_dict.extension.inner().calls,
+        0,
+        "extension must not be called for disabled S-series classes"
+    );
 }

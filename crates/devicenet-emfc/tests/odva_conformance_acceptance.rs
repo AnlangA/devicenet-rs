@@ -12,11 +12,11 @@ use core::cell::Cell;
 
 use cip_semiconductor_objects::protocol::limits;
 use cip_semiconductor_objects::{
-    read_gas_slot_attribute, visit_gas_slots, write_gas_slot_attribute, DeviceCapabilities,
-    FlowControllerProfile, GasCalibrationEntry, GasCalibrationSlot, GasFullScale, IntInputs,
-    IntOutputCommand, IntUpstream, RealInputs, RealOutputCommand, RealUpstream,
-    SemiconductorDevice, ShortText, StandardValue, SupervisorCommand, SupervisorEvent,
-    SupervisorState, ValveOverride, VendorAssemblySpec,
+    DeviceCapabilities, FlowControllerProfile, GasCalibrationEntry, GasCalibrationSlot,
+    GasFullScale, IntInputs, IntOutputCommand, IntUpstream, RealInputs, RealOutputCommand,
+    RealUpstream, SemiconductorDevice, ShortText, StandardValue, SupervisorCommand,
+    SupervisorEvent, SupervisorState, ValveOverride, VendorAssemblySpec, read_gas_slot_attribute,
+    visit_gas_slots, write_gas_slot_attribute,
 };
 use devicenet_core::protocol::{can_id, ucmm_status};
 use devicenet_core::{
@@ -26,7 +26,7 @@ use devicenet_core::{
 use devicenet_device::{
     BaudSwitchMode, Device, DeviceConfig, DeviceMode, MacSwitchMode, NonvolatileStore, SwitchConfig,
 };
-use devicenet_emfc::{identity, new_device, Emfc, EmfcDevice, ProductIdentity};
+use devicenet_emfc::{Emfc, EmfcDevice, ProductIdentity, identity, new_device};
 
 const DUT_MAC: u8 = 2;
 const MASTER_MAC: u8 = 1;
@@ -1010,7 +1010,7 @@ fn rs03_rs04_gas_full_scale_units_defaults_class0_set_and_subclass() {
 }
 
 #[test]
-fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_64_to_127() {
+fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_1_to_127() {
     let mut dev: EmfcDevice<AcceptanceApp> = new_device(
         DeviceConfig::new(mac(DUT_MAC), test_identity()).with_mode(DeviceMode::Local),
         AcceptanceApp::default(),
@@ -1087,15 +1087,16 @@ fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_64_
         "0x31/1/35 must reject unknown calibration instance with 0x09"
     );
 
-    // 0x30/1 Perform_Diagnostics (0x4E) permits TestID 64..=127 (as well as 0 and 128..=255), rejects 1..=63.
-    for invalid_id in [1u8, 32, 63] {
+    // 0x30/1 Perform_Diagnostics (0x4E): CIP_PCTS §5.2 p. 268 rejects reserved/undefined TestID 1..=127 (0x20),
+    // while permitting standard 0 and vendor-specific 128..=255.
+    for invalid_id in [1u8, 32, 63, 64, 96, 127] {
         assert_eq!(
             dev.dispatch(Request::service(0x4E, 0x30, 1, &[invalid_id]), &mut out),
             Err(ExplicitError::from(CipError::InvalidParameter)),
-            "0x30/1 Perform_Diagnostics must reject reserved TestID {invalid_id}"
+            "0x30/1 Perform_Diagnostics must reject reserved/undefined TestID {invalid_id}"
         );
     }
-    for valid_id in [0u8, 64, 96, 127, 128, 255] {
+    for valid_id in [0u8, 128, 255] {
         assert_eq!(
             dev.dispatch(Request::service(0x4E, 0x30, 1, &[valid_id]), &mut out),
             Ok(0),

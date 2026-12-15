@@ -15,10 +15,22 @@ use super::types::{
 };
 use super::{ensure_empty, write_standard_or_ro};
 
-fn gas_calibration_instance_exists<D: SemiconductorDevice + ?Sized>(
+/// Checks a nonzero S-Gas Calibration instance using the standard object's lookup rules.
+///
+/// An application-provided list is authoritative even when empty or sparse. Without a
+/// list, instance 1 exists by default and other instances are probed via attribute 3.
+///
+/// # Errors
+///
+/// Returns [`CipError::ObjectDoesNotExist`] for a missing instance or propagates a
+/// failure from the application's list or attribute reader.
+pub fn ensure_gas_calibration_instance<D: SemiconductorDevice + ?Sized>(
     device: &D,
     instance: u16,
 ) -> Result<(), CipError> {
+    if instance == 0 {
+        return Err(CipError::ObjectDoesNotExist);
+    }
     match lookup_gas_calibration_sensor(device, instance)? {
         GasListLookup::FoundSensor(_) => return Ok(()),
         GasListLookup::NotFound => return Err(CipError::ObjectDoesNotExist),
@@ -85,8 +97,9 @@ fn dispatch_gas_calibration_set<D: SemiconductorDevice + ?Sized>(
         .attribute
         .ok_or(CipError::PathDestinationUnknown)?;
     match attr_id {
-        attr::gas_calibration::GAS_STD_NUMBER
-        | attr::gas_calibration::VALID_SENSOR_INSTANCE => Err(CipError::AttributeNotSettable),
+        attr::gas_calibration::GAS_STD_NUMBER | attr::gas_calibration::VALID_SENSOR_INSTANCE => {
+            Err(CipError::AttributeNotSettable)
+        }
         attr::gas_calibration::SUBCLASS => {
             let _ = device.read_standard(request.path)?;
             Err(CipError::AttributeNotSettable)
@@ -127,7 +140,7 @@ pub(super) fn dispatch_gas_calibration<D: SemiconductorDevice + ?Sized>(
     output: &mut [u8],
     profile: ProfileKind,
 ) -> Result<usize, CipError> {
-    gas_calibration_instance_exists(device, request.path.instance)?;
+    ensure_gas_calibration_instance(device, request.path.instance)?;
     match request.service {
         service::GET_ATTRIBUTE_SINGLE => {
             dispatch_gas_calibration_get(device, request, output, profile)

@@ -1135,7 +1135,10 @@ mod tests {
         let fs = GasFullScale::try_new(-0.0, 0x1401).unwrap();
         assert_eq!(fs.amount.to_bits(), 0.0f32.to_bits());
         let fs_zero_units = GasFullScale::try_new(0.0, 0).unwrap();
-        assert_eq!((fs_zero_units.amount.to_bits(), fs_zero_units.units), (0, 0));
+        assert_eq!(
+            (fs_zero_units.amount.to_bits(), fs_zero_units.units),
+            (0, 0)
+        );
         let fs_slm = GasFullScale::try_slm(-0.0).unwrap();
         assert_eq!(fs_slm.amount.to_bits(), 0.0f32.to_bits());
         assert_eq!(fs_slm.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);

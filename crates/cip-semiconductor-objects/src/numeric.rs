@@ -320,6 +320,105 @@ impl NumericState {
         Ok(())
     }
 
+    fn probe_slot<D: SemiconductorDevice + ?Sized>(
+        self,
+        device: &D,
+        capabilities: DeviceCapabilities,
+        idx: usize,
+        class: u16,
+        instance: u16,
+    ) -> Option<DataType> {
+        if !capabilities.supports_real() {
+            return Some(DataType::Int);
+        }
+        if let Some(fmt) = self.formats.get(idx).copied().flatten() {
+            return Some(fmt);
+        }
+        match device.read_standard(ObjectPath::attribute(
+            class,
+            instance,
+            attr::sensor::DATA_TYPE,
+        )) {
+            Ok(StandardValue::Usint(raw)) => DataType::from_u8(raw),
+            Err(
+                CipError::AttributeNotSupported
+                | CipError::ObjectDoesNotExist
+                | CipError::ResourceUnavailable,
+            ) => Some(DataType::Int),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    pub(crate) fn sync_nv_for_io_open<D: SemiconductorDevice + ?Sized>(
+        &mut self,
+        device: &mut D,
+        capabilities: DeviceCapabilities,
+        profile: ProfileKind,
+        target: DataType,
+    ) -> Result<(), CipError> {
+        let mut prior = [None; 5];
+        for (idx, (class, instance)) in Self::ALL_SLOTS.into_iter().enumerate() {
+            if Self::slot_active(class, instance, capabilities, profile)
+                && let Some(slot) = prior.get_mut(idx)
+            {
+                *slot = self.probe_slot(device, capabilities, idx, class, instance);
+            }
+        }
+
+        let mut wrote = [false; 5];
+        for (idx, (class, instance)) in Self::ALL_SLOTS.into_iter().enumerate() {
+            if !Self::slot_active(class, instance, capabilities, profile) {
+                continue;
+            }
+            match device.write_standard(
+                ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
+                StandardValue::Usint(target.as_u8()),
+            ) {
+                Ok(()) => {
+                    if let Some(flag) = wrote.get_mut(idx) {
+                        *flag = true;
+                    }
+                }
+                Err(
+                    CipError::AttributeNotSupported
+                    | CipError::AttributeNotSettable
+                    | CipError::ObjectDoesNotExist
+                    | CipError::ResourceUnavailable,
+                ) => {}
+                Err(err) => {
+                    self.rollback_nv_writes(device, prior, wrote, idx);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_nv_writes<D: SemiconductorDevice + ?Sized>(
+        &mut self,
+        device: &mut D,
+        prior: [Option<DataType>; 5],
+        wrote: [bool; 5],
+        failed_idx: usize,
+    ) {
+        for (idx, (class, instance)) in Self::ALL_SLOTS.into_iter().enumerate().take(failed_idx) {
+            if !wrote.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let restored = prior.get(idx).copied().flatten().filter(|&prev| {
+                device
+                    .write_standard(
+                        ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
+                        StandardValue::Usint(prev.as_u8()),
+                    )
+                    .is_ok()
+            });
+            if let Some(cache) = self.formats.get_mut(idx) {
+                *cache = restored;
+            }
+        }
+    }
+
     pub(crate) fn on_io_close(&mut self, format: Option<DataType>) {
         match format {
             Some(fmt) => {

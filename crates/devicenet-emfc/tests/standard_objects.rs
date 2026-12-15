@@ -1,7 +1,10 @@
 //! Integration tests for EMFC S-series (`0x30`, `0x31`, `0x34`) routing through `Device::dispatch`.
 
 use core::cell::Cell;
-use devicenet_core::{CipError, MacId, ObjectPath, Request};
+use devicenet_core::{
+    CipError, DeclaredDictionary, ExplicitError, ExtendedDictionary, MacId, ObjectDictionary,
+    ObjectPath, Request,
+};
 use devicenet_device::DeviceMode;
 use devicenet_emfc::cip_semiconductor_objects::{
     GasCalibrationEntry, IntInputs, IntOutputCommand, ShortText, StandardValue, SupervisorState,
@@ -89,43 +92,51 @@ fn enhanced_dictionary_routes_supervisor_flow_diagnostics_and_calibration() {
     assert_eq!(device.dictionary().app().writes, 0);
 }
 
+struct VendorExt {
+    value: u8,
+    calls: usize,
+}
+
+impl ObjectDictionary for VendorExt {
+    fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+        self.calls += 1;
+        match req.service {
+            0x0E => {
+                *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = self.value;
+                Ok(1)
+            }
+            0x10 => {
+                let &[v] = req.data else {
+                    return Err(CipError::InvalidAttributeValue.into());
+                };
+                self.value = v;
+                Ok(0)
+            }
+            _ => Err(CipError::ServiceNotSupported.into()),
+        }
+    }
+}
+
+fn ext_matcher(path: ObjectPath, svc: u8) -> bool {
+    matches!(svc, 0x0E | 0x10)
+        && matches!(path.class, 0x01..=0x05 | 0x2B | 0x30..=0x34)
+        && path.attribute.is_some_and(|attr| attr >= 100)
+}
+
 #[test]
 fn device_with_extended_emfc_routes_custom_attrs_across_builtin_and_s_series() {
     // CIP Vol. 1 Ed. 3.37 Table 4-4.1: a single composed ExtendedDictionary(Emfc, VendorExt)
     // inside Device cleanly routes custom attributes (>= 100) across built-in classes
     // 0x01..=0x05, 0x2B AND semiconductor classes 0x30..=0x34 without shadowing mandatory attrs.
-    use devicenet_core::{DeclaredDictionary, ExplicitError, ExtendedDictionary, ObjectDictionary};
-
-    struct VendorExt {
-        value: u8,
-    }
-
-    impl ObjectDictionary for VendorExt {
-        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
-            match req.service {
-                0x0E => {
-                    *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = self.value;
-                    Ok(1)
-                }
-                0x10 => {
-                    let &[v] = req.data else {
-                        return Err(CipError::InvalidAttributeValue.into());
-                    };
-                    self.value = v;
-                    Ok(0)
-                }
-                _ => Err(CipError::ServiceNotSupported.into()),
-            }
-        }
-    }
-
     let dict = ExtendedDictionary::new(
         Emfc::new(Hardware::default()),
-        DeclaredDictionary::new(VendorExt { value: 0x42 }, |path: ObjectPath, svc: u8| {
-            matches!(svc, 0x0E | 0x10)
-                && matches!(path.class, 0x01..=0x05 | 0x2B | 0x30..=0x34)
-                && path.attribute.is_some_and(|attr| attr >= 100)
-        }),
+        DeclaredDictionary::new(
+            VendorExt {
+                value: 0x42,
+                calls: 0,
+            },
+            ext_matcher,
+        ),
     );
     let mut device: Device<_> = Device::new(
         DeviceConfig::new(
@@ -152,7 +163,7 @@ fn device_with_extended_emfc_routes_custom_attrs_across_builtin_and_s_series() {
         (0x01u16, 1u16, 100u16),
         (0x02, 1, 100),
         (0x03, 1, 100),
-        (0x04, 1, 100),
+        (0x04, 2, 100),
         (0x05, 0, 100),
         (0x2B, 1, 100),
         (0x30, 1, 100),
@@ -171,6 +182,28 @@ fn device_with_extended_emfc_routes_custom_attrs_across_builtin_and_s_series() {
         );
         assert_eq!(out[0], 0x7E);
     }
+
+    // Non-existent instances must return ObjectDoesNotExist rather than routing to extension.
+    let calls_before = device.dictionary().extension.inner().calls;
+    for (class, inst, attr) in [
+        (0x04u16, 1u16, 100u16),
+        (0x01, 2, 100),
+        (0x05, 1, 100),
+        (0x30, 2, 100),
+        (0x31, 4, 110),
+        (0x34, 99, 100),
+    ] {
+        assert_eq!(
+            device.dispatch(Request::get_attribute(class, inst, attr), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
+            "custom attr {attr} on missing 0x{class:02X}/{inst} must return ObjectDoesNotExist"
+        );
+    }
+    assert_eq!(
+        device.dictionary().extension.inner().calls,
+        calls_before,
+        "extension must not be invoked for non-existent instances"
+    );
 
     // Standard mandatory attributes on both built-in and S-series objects remain intact.
     assert_eq!(

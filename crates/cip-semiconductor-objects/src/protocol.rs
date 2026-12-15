@@ -1476,7 +1476,7 @@ pub mod limits {
     //!
     //! Wire type codes, size limits, and validation bounds shared across S-series handlers.
 
-    use super::SEMI_DIAG_TEST_DEVICE_MIN;
+    use super::SEMI_DIAG_TEST_MFG_MIN;
 
     /// CIP elementary data type code for `INT` (`0xC3`, signed 16-bit integer).
     pub const DATA_TYPE_INT: u8 = 0xC3;
@@ -1493,10 +1493,10 @@ pub mod limits {
     pub const GAS_FULL_SCALE_BYTES: usize = super::SEMI_GAS_CAL_FULL_SCALE_BYTES;
     /// Encoded byte length (`6`) of one S-Gas Calibration `Get_All_Instances` list entry.
     pub const GAS_LIST_ENTRY_BYTES: usize = super::SEMI_GAS_CAL_LIST_ENTRY_BYTES;
-    /// Lowest disallowed `Perform_Diagnostics` (`0x4E`) reserved test ID (`1`, inclusive).
+    /// Lowest disallowed `Perform_Diagnostics` (`0x4E`) test ID (`1`, inclusive).
     pub const DIAG_INVALID_ID_START: u8 = 1;
-    /// Upper bound of disallowed `Perform_Diagnostics` (`0x4E`) reserved test IDs (`64`, exclusive; `64..=127` are device-specific per CIP Vol. 1 Table 5A-35.10).
-    pub const DIAG_INVALID_ID_END_EXCL: u8 = SEMI_DIAG_TEST_DEVICE_MIN;
+    /// Upper bound of disallowed `Perform_Diagnostics` (`0x4E`) test IDs (`128`, exclusive; `1..=63` reserved and `64..=127` undefined in profile per CIP PCTS §5.2 p. 268).
+    pub const DIAG_INVALID_ID_END_EXCL: u8 = SEMI_DIAG_TEST_MFG_MIN;
     /// Maximum encoded byte length (`8`) of an EMFC `Exception_Detail` record.
     pub const EXCEPTION_DETAIL_MAX_LEN: usize = 8;
 }
