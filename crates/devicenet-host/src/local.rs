@@ -11,9 +11,9 @@ use devicenet_core::protocol::{
     identity_status, service,
 };
 use devicenet_core::{
-    CanFrame, CipError, ConnectedRoute, ExplicitFragmentEngine, Identity, MacId, Node, ObjectPath,
-    PendingTx, ReceiveBusy, Request, ResetKind, TxCompletion, TxOutcome, TxToken, UCMM_INSTANCE,
-    UcmmResponder,
+    BaudRate, CanFrame, CipError, ConnectedRoute, ExplicitFragmentEngine, Identity, MacId, Node,
+    ObjectPath, PendingTx, ReceiveBusy, Request, ResetKind, TxCompletion, TxOutcome, TxToken,
+    UCMM_INSTANCE, UcmmResponder,
 };
 
 const LOCAL_EXPLICIT_CAP: usize = 64;
@@ -61,6 +61,9 @@ enum LocalTxSource {
 /// Local UCMM explicit server handling requests addressed to the controller itself.
 pub struct LocalServer {
     mac: MacId,
+    baud_rate: BaudRate,
+    boi: bool,
+    bus_off_counter: u8,
     identity: Option<Identity>,
     status: IdentityStatus,
     reset_after_reply: bool,
@@ -96,6 +99,9 @@ impl LocalServer {
     pub const fn new(mac: MacId) -> Self {
         Self {
             mac,
+            baud_rate: BaudRate::Baud125k,
+            boi: false,
+            bus_off_counter: 0,
             identity: None,
             status: IdentityStatus::EMPTY,
             reset_after_reply: false,
@@ -148,6 +154,43 @@ impl LocalServer {
     #[cfg(test)]
     pub(crate) const fn status(&self) -> IdentityStatus {
         self.status
+    }
+
+    /// Returns the controller's configured CAN baud rate (`0x03/1/2`).
+    #[must_use]
+    pub const fn baud_rate(&self) -> BaudRate {
+        self.baud_rate
+    }
+
+    /// Sets the CAN baud rate reported by `DeviceNet` Object attribute `2`.
+    pub const fn set_baud_rate(&mut self, baud_rate: BaudRate) {
+        self.baud_rate = baud_rate;
+    }
+
+    /// Returns the Bus-Off Interrupt behavior (`0x03/1/3`: `false` = hold in reset, `true` = reset & restart).
+    #[must_use]
+    pub const fn boi(&self) -> bool {
+        self.boi
+    }
+
+    /// Sets the Bus-Off Interrupt behavior reported by `DeviceNet` Object attribute `3`.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "DeviceNet BOI attribute 0x03/1/3 models a single boolean selector"
+    )]
+    pub const fn set_boi(&mut self, boi: bool) {
+        self.boi = boi;
+    }
+
+    /// Returns the saturating bus-off event counter (`0x03/1/4`).
+    #[must_use]
+    pub const fn bus_off_counter(&self) -> u8 {
+        self.bus_off_counter
+    }
+
+    /// Increments the saturating bus-off event counter (`0x03/1/4`).
+    pub const fn record_bus_off(&mut self) {
+        self.bus_off_counter = self.bus_off_counter.saturating_add(1);
     }
 
     /// Take the latched Identity Reset trigger after the reply has left the CAN controller.
@@ -361,6 +404,9 @@ impl LocalServer {
                     let out_payload = output.get_mut(1..).ok_or(CipError::ReplyDataTooLarge)?;
                     dispatch(
                         self.mac,
+                        self.baud_rate,
+                        &mut self.boi,
+                        &mut self.bus_off_counter,
                         self.now,
                         self.identity.map(|id| (id, self.status)),
                         name,
@@ -442,8 +488,15 @@ fn is_reset_reply(frame: &CanFrame) -> bool {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dispatch helper carries DeviceNet 0x03/1 state alongside identity and UCMM responder"
+)]
 fn dispatch(
     mac: MacId,
+    baud_rate: BaudRate,
+    boi: &mut bool,
+    bus_off_counter: &mut u8,
     now: u64,
     identity: Option<(Identity, IdentityStatus)>,
     name: &str,
@@ -472,7 +525,9 @@ fn dispatch(
         class_id::MESSAGE_ROUTER if instance == 1 => {
             dispatch_message_router(link, req, attribute, out)
         }
-        class_id::DEVICENET if instance == 1 => dispatch_devicenet(mac, req, attribute, out),
+        class_id::DEVICENET if instance == 1 => {
+            dispatch_devicenet(mac, baud_rate, boi, bus_off_counter, req, attribute, out)
+        }
         class_id::MESSAGE_ROUTER | class_id::DEVICENET => Err(CipError::ObjectDoesNotExist),
         _ => Err(CipError::PathDestinationUnknown),
     }
@@ -520,6 +575,9 @@ fn dispatch_message_router(
 
 fn dispatch_devicenet(
     mac: MacId,
+    baud_rate: BaudRate,
+    boi: &mut bool,
+    bus_off_counter: &mut u8,
     req: Request<'_>,
     attribute: Option<u16>,
     out: &mut [u8],
@@ -534,6 +592,38 @@ fn dispatch_devicenet(
         Some(attr::devicenet::MAC_ID) => {
             read_only(req)?;
             write_value(out, &[mac.get()])
+        }
+        Some(attr::devicenet::BAUD_RATE) => {
+            read_only(req)?;
+            write_value(out, &[baud_rate.as_u8()])
+        }
+        Some(attr::devicenet::BOI) => {
+            if req.service == service::SET_ATTRIBUTE_SINGLE {
+                let value = match req.data {
+                    [] => return Err(CipError::NotEnoughData),
+                    [value @ 0..=1] => *value,
+                    [_] => return Err(CipError::InvalidAttributeValue),
+                    _ => return Err(CipError::TooMuchData),
+                };
+                *boi = value == 1;
+                return Ok(0);
+            }
+            read_only(req)?;
+            write_value(out, &[u8::from(*boi)])
+        }
+        Some(attr::devicenet::BUS_OFF_COUNTER) => {
+            if req.service == service::SET_ATTRIBUTE_SINGLE {
+                match req.data {
+                    [] => return Err(CipError::NotEnoughData),
+                    [_] => {
+                        *bus_off_counter = 0;
+                        return Ok(0);
+                    }
+                    _ => return Err(CipError::TooMuchData),
+                }
+            }
+            read_only(req)?;
+            write_value(out, &[*bus_off_counter])
         }
         Some(attr::devicenet::ALLOCATION_INFO) => {
             read_only(req)?;
@@ -592,6 +682,7 @@ impl Node for LocalServer {
         }
         if self.reset_after_reply && is_reset_reply(&current) {
             self.reset();
+            self.bus_off_counter = 0;
             self.reset_requested = true;
             return TxCompletion::Applied;
         }
@@ -906,5 +997,57 @@ mod tests {
         assert_eq!(node.complete_tx(t0, TxOutcome::Sent), TxCompletion::Applied);
         assert_eq!(node.complete_tx(t0, TxOutcome::Sent), TxCompletion::Stale);
         assert!(node.pending_tx().is_none());
+    }
+
+    #[test]
+    fn devicenet_object_exposes_baud_boi_and_bus_off_counter() {
+        let mut node = online();
+        node.set_baud_rate(BaudRate::Baud500k);
+        node.record_bus_off();
+        node.record_bus_off();
+
+        // Attr 2: BAUD_RATE (RO on LocalServer)
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 3, 1, 2]),
+            frame(0x703, &[5, 0x8e, 2])
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x10, 3, 1, 2, 0]),
+            frame(0x703, &[5, 0x94, 0x0e, 0xff])
+        );
+
+        // Attr 3: BOI (Get/Set 0..=1)
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 3, 1, 3]),
+            frame(0x703, &[5, 0x8e, 0])
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x10, 3, 1, 3, 1]),
+            frame(0x703, &[5, 0x90])
+        );
+        assert!(node.boi());
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 3, 1, 3]),
+            frame(0x703, &[5, 0x8e, 1])
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x10, 3, 1, 3, 2]),
+            frame(0x703, &[5, 0x94, 0x09, 0xff])
+        );
+
+        // Attr 4: BUS_OFF_COUNTER (Get + 1-byte SET resets to 0)
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 3, 1, 4]),
+            frame(0x703, &[5, 0x8e, 2])
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x10, 3, 1, 4, 99]),
+            frame(0x703, &[5, 0x90])
+        );
+        assert_eq!(node.bus_off_counter(), 0);
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 3, 1, 4]),
+            frame(0x703, &[5, 0x8e, 0])
+        );
     }
 }

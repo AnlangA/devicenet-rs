@@ -722,13 +722,13 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             }
             self.heartbeat_due(now);
         }
-        if self
-            .channel
-            .as_ref()
-            .and_then(PeerChannel::proxy)
-            .is_some_and(Group2Proxy::is_downstream_uncertain)
-        {
-            return Err(ClientError::Timeout);
+        if let Some(proxy) = self.channel.as_ref().and_then(PeerChannel::proxy) {
+            if proxy.has_duplicate_proxy() {
+                return Err(ClientError::LinkLost);
+            }
+            if proxy.is_downstream_uncertain() {
+                return Err(ClientError::Timeout);
+            }
         }
         Ok(())
     }

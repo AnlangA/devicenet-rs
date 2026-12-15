@@ -23,6 +23,7 @@ const FLAG_UNCERTAIN: u8 = 1 << 1;
 const FLAG_RETIRED: u8 = 1 << 2;
 const FLAG_YIELD_MGMT: u8 = 1 << 3;
 const FLAG_YIELD_SERVER: u8 = 1 << 4;
+const FLAG_DUPLICATE_PROXY: u8 = 1 << 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sender {
@@ -167,8 +168,15 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         self.flags & FLAG_RETIRED != 0
     }
 
+    /// Returns `true` if another node was observed transmitting on this server's
+    /// UCMM Response CAN ID (`0x740 | server`), retiring the proxy to avoid bus collisions.
+    #[must_use]
+    pub const fn has_duplicate_proxy(&self) -> bool {
+        self.flags & FLAG_DUPLICATE_PROXY != 0
+    }
+
     pub(crate) fn retire_for_recovery(&mut self) {
-        self.flags = FLAG_RETIRED;
+        self.flags = FLAG_RETIRED | (self.flags & FLAG_DUPLICATE_PROXY);
         self.management = None;
         self.forward = None;
         self.sending = None;
@@ -283,7 +291,18 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                 .clock
                 .saturating_add(u64::from(t.epr) * connection::WATCHDOG_MULTIPLIER);
             self.record_cooldown(t.mac, until);
-            if let Some(f) = &mut self.forward
+            let cancel_unsent = self
+                .forward
+                .as_ref()
+                .is_some_and(|f| f.slot == Some(slot) && !f.has_deadline)
+                && self.sending != Some(Sender::Server)
+                && self.down.engine().next_deadline().is_none()
+                && !self.is_local_active()
+                && !self.down.has_result();
+            if cancel_unsent {
+                self.forward = None;
+                self.down.engine_mut().reset();
+            } else if let Some(f) = &mut self.forward
                 && f.slot == Some(slot)
             {
                 f.slot = None;
@@ -294,10 +313,17 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     fn handle_open(
         &mut self,
         source: MacId,
+        first: u8,
         ids: u8,
         existing_slot: Option<usize>,
         out: &mut [u8; 8],
     ) -> Result<usize, (u8, u8)> {
+        if (first & 0x0F) > 4 {
+            return Err((
+                general_status::INVALID_PARAMETER,
+                additional_status::NONE,
+            ));
+        }
         let group = ids >> can_id::UCMM_GROUP_SHIFT;
         let source_id = ids & can_id::GROUP3_SOURCE_MASK;
         if group != ExplicitGroup::Three as u8 {
@@ -374,7 +400,9 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             .iter()
             .position(|t| t.as_ref().is_some_and(|t| t.mac == source));
         let result = match (service, args, slot) {
-            (service::UCMM_OPEN, [_, ids], slot) => self.handle_open(source, *ids, slot, &mut out),
+            (service::UCMM_OPEN, [first, ids], slot) => {
+                self.handle_open(source, *first, *ids, slot, &mut out)
+            }
             (service::UCMM_CLOSE, [1, 0], Some(i)) => {
                 if self.sending == Some(Sender::Tool(i)) {
                     return Err(ReceiveBusy);
@@ -820,6 +848,11 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
         let id = frame.id();
         if let Some(source) = can_id::parse_ucmm_request(id) {
             self.management(source, frame.data())?;
+        } else if id == can_id::ucmm_response_id(self.server) {
+            // Runtime duplicate-proxy / active-UCMM collision on `0x740 | server` (Vol. 3 §3-15.4).
+            self.retire_for_recovery();
+            self.flags |= FLAG_DUPLICATE_PROXY;
+            return Ok(());
         } else if id == Group2Message::ExplicitResponse.can_id(self.server) {
             self.server_frame(frame)?;
         } else if let Some(slot) = self.tools.iter().position(|s| {
@@ -1242,11 +1275,11 @@ mod tests {
         proxy
             .on_frame(&CanFrame::from_raw(0x60a, &[0x82, 0x00, 0x10, 4, 7, 3, 1, 2]).unwrap())
             .unwrap();
-        assert_eq!(send(&mut proxy).data(), &[10 | 0x80, 0xc0, 0]);
+        assert_eq!(send(&mut proxy).data(), &[0x0a | 0x80, 0xc0, 0]);
         proxy
             .on_frame(&CanFrame::from_raw(0x64b, &[0x82, 0x00, 0x10, 4, 8, 3, 1, 2]).unwrap())
             .unwrap();
-        assert_eq!(send(&mut proxy).data(), &[11 | 0x80, 0xc0, 0]);
+        assert_eq!(send(&mut proxy).data(), &[0x0b | 0x80, 0xc0, 0]);
 
         // Tool 0 completes its request (queues Tool 0 ACK + Server forward), and Tool 1 completes too.
         proxy
@@ -1288,5 +1321,61 @@ mod tests {
             saw_server && saw_tool0 && saw_tool1,
             "neither Management nor Server nor Tool0 may starve Tool1: server={saw_server}, t0={saw_tool0}, t1={saw_tool1}"
         );
+    }
+
+    #[test]
+    fn ucmm_close_cancels_unsent_forward_and_duplicate_proxy_on_0x740_retires_proxy() {
+        let local = MacId::new(1).unwrap();
+        let server = MacId::new(2).unwrap();
+        let mut proxy =
+            Group2Proxy::<2, 32>::new(local, server, MessageBodyFormat::EightEight).unwrap();
+
+        // Open Tool 0 (MAC 10) and Tool 1 (MAC 11).
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78a, &[2, 0x4b, 0, 0x30]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data()[1], 0xcb);
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78b, &[2, 0x4b, 0, 0x30]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data()[1], 0xcb);
+
+        // Pin sending = Some(Sender::Tool(1)) with a Connection Read on Tool 1.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60b, &[2, 0x0e, 5, 1, 7]).unwrap())
+            .unwrap();
+        assert_eq!(proxy.pending_tx().unwrap().frame.id().raw(), 0x702);
+
+        // Now Tool 0 queues a downstream request while Sender::Tool(1) owns TX,
+        // so Tool 0's forward is queued in self.forward without starting TX yet.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60a, &[2, 0x0e, 1, 1, 1]).unwrap())
+            .unwrap();
+        assert!(proxy.is_downstream_busy());
+
+        // Tool 0 closes via 0x4C [1, 0] -> unsent forward must be cancelled immediately.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78a, &[2, 0x4c, 1, 0]).unwrap())
+            .unwrap();
+        assert!(!proxy.is_downstream_busy());
+        assert_eq!(send(&mut proxy).data(), &[11, 0x8e, 32, 0]); // Tool 1 reply finishes
+        assert_eq!(send(&mut proxy).data(), &[10, 0xcc]); // Tool 0 Close reply
+        assert!(proxy.pending_tx().is_none()); // Cancelled request is never sent to server!
+
+        // Any external frame on `0x740 | server` (0x742) indicates duplicate proxy / UCMM collision.
+        assert!(!proxy.has_duplicate_proxy());
+        assert!(!proxy.is_retired());
+        proxy
+            .on_frame(&CanFrame::from_raw(0x742, &[11, 0xcb, 0, 4, 1, 0]).unwrap())
+            .unwrap();
+        assert!(proxy.has_duplicate_proxy());
+        assert!(proxy.is_retired());
+        assert!(proxy.pending_tx().is_none());
+
+        // Subsequent tool requests / opens are silently ignored once retired.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60b, &[2, 0x0e, 1, 1, 1]).unwrap())
+            .unwrap();
+        assert!(proxy.pending_tx().is_none());
     }
 }

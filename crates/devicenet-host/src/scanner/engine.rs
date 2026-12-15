@@ -410,6 +410,7 @@ impl<
 
     /// Notify CAN bus-off, withdrawing pending transmissions and taking the link offline.
     pub fn bus_off(&mut self) {
+        self.local_server.record_bus_off();
         if let Some(n) = &mut self.network {
             n.bus_off();
         }
