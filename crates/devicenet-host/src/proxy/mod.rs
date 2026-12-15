@@ -319,10 +319,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         out: &mut [u8; 8],
     ) -> Result<usize, (u8, u8)> {
         if (first & 0x0F) > 4 {
-            return Err((
-                general_status::INVALID_PARAMETER,
-                additional_status::NONE,
-            ));
+            return Err((general_status::INVALID_PARAMETER, additional_status::NONE));
         }
         let group = ids >> can_id::UCMM_GROUP_SHIFT;
         let source_id = ids & can_id::GROUP3_SOURCE_MASK;

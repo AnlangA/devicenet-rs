@@ -124,12 +124,12 @@ pub(super) fn has_multicast_dependents(
     })
 }
 
-pub(super) fn validate_and_insert_channel(
-    channels: &mut [Option<ConfiguredChannel>],
+pub(super) fn validate_channel_slot(
+    channels: &[Option<ConfiguredChannel>],
     local: MacId,
     io_cap: usize,
     cfg: IoChannelConfig,
-) -> Result<(), ScannerError> {
+) -> Result<usize, ScannerError> {
     if cfg.interval_ms > u32::from(u16::MAX)
         || cfg.inhibit_ms > u32::from(u16::MAX)
         || !cfg.is_valid_for_capacity(local, io_cap)
@@ -141,15 +141,10 @@ pub(super) fn validate_and_insert_channel(
             return Err(ScannerError::Duplicate);
         }
     }
-    let slot = channels
-        .iter_mut()
-        .find(|s| s.is_none())
-        .ok_or(ScannerError::Full)?;
-    *slot = Some(ConfiguredChannel {
-        config: cfg,
-        ack_sizes: AckSizes::EMPTY,
-    });
-    Ok(())
+    channels
+        .iter()
+        .position(Option::is_none)
+        .ok_or(ScannerError::Full)
 }
 
 #[derive(Clone, Copy)]
@@ -159,16 +154,19 @@ pub(super) struct AckSizeLimits {
     pub(super) ack_cap: usize,
 }
 
-pub(super) fn validate_and_set_ack_sizes(
-    channels: &mut [Option<ConfiguredChannel>],
+pub(super) fn validate_ack_sizes_slot(
+    channels: &[Option<ConfiguredChannel>],
     remote: MacId,
     kind: IoKind,
     req: AckSizeLimits,
-) -> Result<(), ScannerError> {
-    let entry = channels
-        .iter_mut()
-        .flatten()
-        .find(|c| c.config.remote == remote && c.config.mode.kind() == kind)
+) -> Result<usize, ScannerError> {
+    let (idx, entry) = channels
+        .iter()
+        .enumerate()
+        .find_map(|(i, slot)| {
+            slot.filter(|c| c.config.remote == remote && c.config.mode.kind() == kind)
+                .map(|c| (i, c))
+        })
         .ok_or(ScannerError::Unknown)?;
     if !entry.config.mode.is_acknowledged()
         || usize::from(req.sizes.produced) > req.ack_cap.min(req.io_cap)
@@ -176,8 +174,7 @@ pub(super) fn validate_and_set_ack_sizes(
     {
         return Err(ScannerError::Invalid);
     }
-    entry.ack_sizes = req.sizes;
-    Ok(())
+    Ok(idx)
 }
 
 pub(super) fn next_config_step(

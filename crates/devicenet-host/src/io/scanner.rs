@@ -243,6 +243,9 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         {
             return Err(IoError::InvalidSize);
         }
+        if self.transmitting_to(i) {
+            return Err(IoError::Busy);
+        }
         let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
             return Err(IoError::Unknown);
         };

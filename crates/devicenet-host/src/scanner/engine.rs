@@ -3,7 +3,7 @@
 use super::helpers::{
     AckSizeLimits, DYNAMIC_GROUP3_SOURCE_COUNT, DYNAMIC_SOURCE_ID_COUNT, allocation_choice,
     find_free_source, has_multicast_dependents, is_group_unavailable, next_config_step,
-    validate_and_insert_channel, validate_and_set_ack_sizes, validate_app_explicit,
+    validate_ack_sizes_slot, validate_app_explicit, validate_channel_slot,
 };
 use super::peer::{Control, ControlStep, Peer, PeerChannel, PeerFlags};
 use super::types::{ConfiguredChannel, PeerConfig, PeerStatus, ScannerError};
@@ -306,18 +306,21 @@ impl<
     /// [`ScannerError::Duplicate`] if `cfg` conflicts with an existing channel,
     /// or [`ScannerError::Full`] if all `C` channel slots are occupied.
     pub fn configure_io(&mut self, cfg: IoChannelConfig) -> Result<(), ScannerError> {
-        let i = self.index(cfg.remote)?;
-        let Some(peer) = self.peers.get(i).and_then(ZeroSlot::as_ref) else {
-            return Err(ScannerError::Unknown);
-        };
+        let status = self.status(cfg.remote).ok_or(ScannerError::Unknown)?;
         if !matches!(
-            peer.status,
+            status,
             PeerStatus::Offline | PeerStatus::Discovering | PeerStatus::Recovering
         ) {
             return Err(ScannerError::Busy);
         }
-        validate_and_insert_channel(&mut self.channels, self.local, IO_CAP, cfg)?;
+        let slot_idx = validate_channel_slot(&self.channels, self.local, IO_CAP, cfg)?;
         self.io.stage_channel(cfg)?;
+        if let Some(slot) = self.channels.get_mut(slot_idx) {
+            *slot = Some(ConfiguredChannel {
+                config: cfg,
+                ack_sizes: AckSizes::EMPTY,
+            });
+        }
         Ok(())
     }
 
@@ -410,22 +413,38 @@ impl<
 
     /// Notify CAN bus-off, withdrawing pending transmissions and taking the link offline.
     pub fn bus_off(&mut self) {
-        self.local_server.record_bus_off();
-        if let Some(n) = &mut self.network {
-            n.bus_off();
+        // Vol. 3 Ed. 1.16 §2-3.1 Table 2-3.1, §5-4.2.4: only actual CAN bus-off transitions
+        // from an active link/admission state increment 0x03/1/4.
+        let active = match &mut self.network {
+            Some(n) => {
+                if !matches!(n.state(), NetworkState::Checking | NetworkState::Online) {
+                    return;
+                }
+                n.bus_off();
+                true
+            }
+            None => self.link == LinkState::Online,
+        };
+        if !active {
+            return;
         }
-        self.wire = None;
-        self.wire_token = self.wire_token.next();
-        self.transition_link(LinkState::Offline);
+        self.local_server.record_bus_off();
+        self.withdraw_and_go_offline();
     }
 
     /// Resets the managed network-access state machine after a bus-off or Identity Reset.
     pub fn reset_network(&mut self) {
-        self.bus_off();
         if let Some(n) = &mut self.network {
             n.reset();
         }
+        self.withdraw_and_go_offline();
         self.select_wire();
+    }
+
+    fn withdraw_and_go_offline(&mut self) {
+        self.wire = None;
+        self.wire_token = self.wire_token.next();
+        self.transition_link(LinkState::Offline);
     }
 
     fn transition_link(&mut self, state: LinkState) {
@@ -536,8 +555,8 @@ impl<
         ) {
             return Err(ScannerError::Busy);
         }
-        validate_and_set_ack_sizes(
-            &mut self.channels,
+        let slot_idx = validate_ack_sizes_slot(
+            &self.channels,
             remote,
             kind,
             AckSizeLimits {
@@ -547,6 +566,9 @@ impl<
             },
         )?;
         self.io.configure_staged_ack_sizes(remote, kind, sizes)?;
+        if let Some(Some(entry)) = self.channels.get_mut(slot_idx) {
+            entry.ack_sizes = sizes;
+        }
         Ok(())
     }
 
@@ -681,10 +703,14 @@ impl<
                     self.io
                         .attach_established(cfg)
                         .map_err(|_err| ClientError::InvalidRequest)?;
-                    if !entry.ack_sizes.is_empty() {
-                        self.io
+                    if !entry.ack_sizes.is_empty()
+                        && self
+                            .io
                             .configure_ack_sizes(cfg.remote, cfg.mode.kind(), entry.ack_sizes)
-                            .map_err(|_err| ClientError::InvalidRequest)?;
+                            .is_err()
+                    {
+                        self.io.detach(cfg.remote, cfg.mode.kind()).ok();
+                        return Err(ClientError::InvalidRequest);
                     }
                 }
             }
@@ -1171,7 +1197,7 @@ impl<
             self.wire_token = self.wire_token.next();
         }
         self.progress();
-        TxCompletion::Applied
+        forwarded
     }
 }
 
@@ -1364,11 +1390,17 @@ mod tests {
             TxCompletion::Stale
         );
         scanner.bus_off();
+        assert_eq!(scanner.local_server.bus_off_counter(), 1);
         assert_eq!(
             scanner.complete_tx(t0, TxOutcome::Sent),
             TxCompletion::Stale
         );
         scanner.reset_network();
+        assert_eq!(
+            scanner.local_server.bus_off_counter(),
+            1,
+            "restarting admission must not count the same bus-off twice"
+        );
         let p1 = scanner.pending_tx().unwrap();
         let t1 = p1.token;
         assert_ne!(t1, t0);
@@ -1642,6 +1674,9 @@ mod tests {
             )
             .unwrap();
         scanner.set_link_state(LinkState::Online).unwrap();
+        scanner.bus_off();
+        assert_eq!(scanner.local_server.bus_off_counter(), 1);
+        scanner.set_link_state(LinkState::Online).unwrap();
 
         // Tool (MAC 10) opens local UCMM connection to scanner (MAC 1).
         scanner
@@ -1654,8 +1689,14 @@ mod tests {
             .on_frame(&CanFrame::from_raw(0x60a, &[1, 0x05, 1, 1, 0]).unwrap())
             .unwrap();
         assert!(!scanner.take_reset());
+        assert_eq!(scanner.local_server.bus_off_counter(), 1);
         let reply = send(&mut scanner);
         assert_eq!(reply.data(), &[10, 0x85]);
+        assert_eq!(
+            scanner.local_server.bus_off_counter(),
+            0,
+            "Identity Reset clears the counter after confirming the reply"
+        );
         assert!(
             scanner.take_reset(),
             "manual-mode scanner must latch CIP Reset"
@@ -2141,5 +2182,316 @@ mod tests {
             0,
         );
         assert_eq!(scanner.configure_io(invalid), Err(ScannerError::Invalid));
+    }
+
+    #[test]
+    fn bus_off_ignores_offline_manual_and_already_faulted_managed_states() {
+        // Vol. 3 Ed. 1.16 §2-3.1 Table 2-3.1, §5-4.2.4: only active-state transitions count.
+        let mut manual = Scanner::<1, 0, 32, 0, 1, 0>::new(mac(1));
+        manual.bus_off();
+        assert_eq!(
+            manual.local_server.bus_off_counter(),
+            0,
+            "manual offline bus_off must not increment 0x03/1/4"
+        );
+        manual.set_link_state(LinkState::Online).unwrap();
+        manual.bus_off();
+        assert_eq!(
+            manual.local_server.bus_off_counter(),
+            1,
+            "manual online bus_off must increment 0x03/1/4 once"
+        );
+        manual.bus_off();
+        assert_eq!(
+            manual.local_server.bus_off_counter(),
+            1,
+            "repeated manual bus_off while offline must not increment 0x03/1/4"
+        );
+
+        let mut managed = Scanner::<1, 0, 32, 0, 1, 0>::new(mac(2));
+        managed.start_network(0x1234, 0x0102_0304);
+        assert_eq!(
+            managed.network_state(),
+            Some(NetworkState::Checking),
+            "managed scanner starts in Checking"
+        );
+        managed.bus_off();
+        assert_eq!(
+            managed.network_state(),
+            Some(NetworkState::CommunicationFault),
+            "bus_off from Checking enters CommunicationFault"
+        );
+        assert_eq!(
+            managed.local_server.bus_off_counter(),
+            1,
+            "bus_off from Checking increments 0x03/1/4"
+        );
+        managed.bus_off();
+        assert_eq!(
+            managed.local_server.bus_off_counter(),
+            1,
+            "repeated bus_off while CommunicationFault must not increment 0x03/1/4"
+        );
+
+        managed.reset_network();
+        for ts in [1_000u64, 2_000] {
+            let _ = send(&mut managed);
+            managed.on_time(ts);
+        }
+        assert_eq!(
+            managed.network_state(),
+            Some(NetworkState::Online),
+            "managed scanner reaches Online after DupMAC checks"
+        );
+        managed.bus_off();
+        assert_eq!(
+            managed.network_state(),
+            Some(NetworkState::CommunicationFault),
+            "bus_off from Online enters CommunicationFault"
+        );
+        assert_eq!(
+            managed.local_server.bus_off_counter(),
+            2,
+            "bus_off from Online increments 0x03/1/4"
+        );
+        managed.bus_off();
+        assert_eq!(
+            managed.local_server.bus_off_counter(),
+            2,
+            "second bus_off while CommunicationFault must not increment 0x03/1/4"
+        );
+    }
+
+    #[test]
+    fn complete_tx_returns_stale_when_inner_producer_expires() {
+        let mut scanner = Scanner::<1, 1, 32, 8, 1, 0>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        scanner
+            .configure_io(IoChannelConfig::poll(mac(2), 2, 2, 50, 20))
+            .unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+
+        // Bring MAC 2 online via Group 2 Only fallback with Poll attached so a proxy is active.
+        let _ = send(&mut scanner);
+        scanner.on_time(1_000);
+        let _ = send(&mut scanner);
+        scanner.on_time(2_000);
+        let alloc = send(&mut scanner);
+        assert_eq!(alloc.id().raw(), 0x416, "Group 2 allocate request");
+        scanner
+            .on_frame(&CanFrame::from_raw(0x413, &[1, 0xcb, 0]).unwrap())
+            .unwrap();
+        for _ in 0..2 {
+            let set = send(&mut scanner);
+            scanner
+                .on_frame(&CanFrame::from_raw(0x413, &[set.data()[0], 0x90, 50, 0]).unwrap())
+                .unwrap();
+        }
+        assert_eq!(
+            scanner.status(mac(2)),
+            Some(PeerStatus::OnlineGroup2),
+            "peer must be OnlineGroup2"
+        );
+
+        // Transmit Poll #1 with no response so its I/O watchdog is armed.
+        let poll_cmd = send(&mut scanner);
+        assert_eq!(poll_cmd.id().raw(), 0x415, "initial Poll command");
+
+        // A third-party tool opens a Group 2 Proxy session -> `Producer::Proxy(0)` is staged
+        // in `self.wire`.
+        scanner
+            .on_frame(&CanFrame::from_raw(0x78a, &[2, 0x4b, 0, 0x30]).unwrap())
+            .unwrap();
+        let staged = scanner.pending_tx().unwrap();
+        let stale_tok = staged.token;
+        assert_eq!(staged.frame.data()[1], 0xcb, "proxy Open reply staged");
+
+        // Before `complete_tx` arrives, the Poll watchdog expires and triggers peer recovery,
+        // dropping `Producer::Proxy(0)` while `self.wire` still holds its stale entry.
+        scanner.on_time(2_500);
+        assert_eq!(
+            scanner.status(mac(2)),
+            Some(PeerStatus::Recovering),
+            "Poll timeout must move peer to Recovering and drop Group2Proxy"
+        );
+        assert_eq!(
+            scanner.complete_tx(stale_tok, TxOutcome::Sent),
+            TxCompletion::Stale,
+            "complete_tx must propagate Stale when inner Proxy producer was retired"
+        );
+
+        // Scanner must immediately advance to the teardown Group 2 Release frame on a fresh token.
+        let next = scanner.pending_tx().unwrap();
+        let next_tok = next.token;
+        assert_ne!(next_tok, stale_tok, "next frame must carry a new token");
+        assert_eq!(next.frame.id().raw(), 0x416, "teardown Release staged");
+        assert_eq!(
+            scanner.complete_tx(next_tok, TxOutcome::Sent),
+            TxCompletion::Applied,
+            "fresh teardown frame completion must apply"
+        );
+    }
+
+    #[test]
+    fn configure_io_rejects_removing_peer_and_stays_atomic_on_stage_failure() {
+        // Part A: Removing a peer in Discovering keeps raw peer.status == Discovering while
+        // status(remote) == Removing; configure_io must reject with Busy.
+        let mut scanner = Scanner::<2, 1, 32, 8, 1, 0>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+        let open = send(&mut scanner);
+        assert_eq!(open.id().raw(), 0x781, "UCMM Open sent for MAC 2");
+        scanner.remove(mac(2)).unwrap();
+        assert_eq!(
+            scanner.status(mac(2)),
+            Some(PeerStatus::Removing),
+            "peer must report Removing"
+        );
+        let removing_poll = IoChannelConfig::poll(mac(2), 2, 2, 50, 50);
+        assert_eq!(
+            scanner.configure_io(removing_poll),
+            Err(ScannerError::Busy),
+            "configure_io must reject a peer in Removing state"
+        );
+        assert!(
+            scanner.channels[0].is_none(),
+            "rejected configure_io must not mutate scanner.channels"
+        );
+
+        // Part B: If IoScanner::stage_channel fails (Full), scanner.channels must stay untouched.
+        let mut atomic = Scanner::<2, 1, 32, 8, 1, 0>::new(mac(1));
+        atomic.add(mac(2), PeerConfig::default()).unwrap();
+        atomic.add(mac(3), PeerConfig::default()).unwrap();
+        atomic
+            .io
+            .attach_established(IoChannelConfig::poll(mac(2), 2, 2, 50, 50))
+            .unwrap();
+        let overflow_poll = IoChannelConfig::poll(mac(3), 2, 2, 50, 50);
+        assert_eq!(
+            atomic.configure_io(overflow_poll),
+            Err(ScannerError::Io(IoError::Full)),
+            "stage_channel failure must propagate IoError::Full"
+        );
+        assert!(
+            atomic.channels[0].is_none(),
+            "failed stage_channel must leave scanner.channels untouched"
+        );
+    }
+
+    #[test]
+    fn configure_ack_sizes_rejects_in_flight_tx_and_preserves_channel_state() {
+        let mut scanner = Scanner::<1, 1, 32, 8, 1, 4>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        let cos = IoChannelConfig::change_of_state(
+            mac(2),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::Bidirectional,
+            2,
+            2,
+            100,
+        )
+        .with_reply_timeout_ms(50)
+        .with_input_watchdog_ms(10);
+        scanner.configure_io(cos).unwrap();
+        let initial_ack = AckSizes {
+            produced: 2,
+            consumed: 0,
+        };
+        scanner
+            .configure_ack_sizes(mac(2), IoKind::ChangeOfState, initial_ack)
+            .unwrap();
+        scanner.set_link_state(LinkState::Online).unwrap();
+
+        // Bring MAC 2 online via UCMM (explicit EPR + Poll/COS output EPR + COS input EPR = 3 steps).
+        let open = send(&mut scanner);
+        let src = u16::from(open.data()[3] & 0x0f);
+        let req_id = 0x600 | (src << 6) | 1;
+        scanner
+            .on_frame(&CanFrame::from_raw(0x742, &[1, 0xcb, 0, 4, 6, 0]).unwrap())
+            .unwrap();
+        let alloc = send(&mut scanner);
+        assert_eq!(alloc.id().raw(), req_id, "UCMM allocate request");
+        scanner
+            .on_frame(&CanFrame::from_raw(0x702, &[alloc.data()[0] & 0x40 | 1, 0xcb, 0]).unwrap())
+            .unwrap();
+        for _ in 0..3 {
+            let set = send(&mut scanner);
+            scanner
+                .on_frame(
+                    &CanFrame::from_raw(0x702, &[set.data()[0] & 0x40 | 1, 0x90, 100, 0]).unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            scanner.status(mac(2)),
+            Some(PeerStatus::OnlineUcmm),
+            "peer must be OnlineUcmm with COS attached"
+        );
+        // Initial COS production is in flight in IoScanner; expire input watchdog before TX completes.
+        assert!(
+            scanner.io.pending_tx().is_some(),
+            "COS production must be in flight"
+        );
+        scanner.on_time(10);
+        assert_eq!(
+            scanner.status(mac(2)),
+            Some(PeerStatus::Recovering),
+            "input watchdog moves peer to Recovering while TX remains in flight"
+        );
+
+        let updated_ack = AckSizes {
+            produced: 4,
+            consumed: 2,
+        };
+        assert_eq!(
+            scanner.configure_ack_sizes(mac(2), IoKind::ChangeOfState, updated_ack),
+            Err(ScannerError::Io(IoError::Busy)),
+            "configure_ack_sizes must fail with Busy while channel TX is in flight"
+        );
+        assert_eq!(
+            scanner.channels[0].unwrap().ack_sizes,
+            initial_ack,
+            "failed configure_ack_sizes must not mutate scanner.channels ack_sizes"
+        );
+        assert_eq!(
+            scanner.write_ack(mac(2), IoKind::ChangeOfState, &[1, 2, 3]),
+            Err(ScannerError::Io(IoError::InvalidSize)),
+            "IoScanner ack_output_size must remain 2 bytes"
+        );
+    }
+
+    #[test]
+    fn attach_single_channel_detaches_on_ack_sizes_failure() {
+        let mut scanner = Scanner::<1, 1, 32, 8, 1, 4>::new(mac(1));
+        let cos = IoChannelConfig::change_of_state(
+            mac(2),
+            AckPolicy::Acknowledged { retries: 0 },
+            TriggerDirection::Bidirectional,
+            2,
+            2,
+            100,
+        )
+        .with_reply_timeout_ms(50);
+        let bad_entry = ConfiguredChannel {
+            config: cos,
+            ack_sizes: AckSizes {
+                produced: 5,
+                consumed: 0,
+            },
+        };
+        assert_eq!(
+            scanner.attach_single_channel(bad_entry),
+            Err(ClientError::InvalidRequest),
+            "oversized ack_sizes must fail attach_single_channel"
+        );
+        assert_eq!(
+            scanner.io.status(mac(2), IoKind::ChangeOfState),
+            None,
+            "failed attach_single_channel must roll back attach_established"
+        );
+        assert!(
+            scanner.io.is_empty(),
+            "rolled-back IoScanner must not retain detached channel"
+        );
     }
 }
