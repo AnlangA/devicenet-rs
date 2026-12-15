@@ -20,6 +20,8 @@ typedef struct {
     uint8_t override_mode;
     unsigned real_reads;
     unsigned real_writes;
+    unsigned resets;
+    uint8_t fail_data_type_save;
     unsigned gas_cal_reads;
     uint16_t sensor_cal_id[3];
     unsigned cal_calls;
@@ -162,6 +164,7 @@ static dn_cip_status_t write_std(void *ctx, dn_standard_key_t key, const dn_stan
     if ((key.class_id == 0x31 || key.class_id == 0x32 || key.class_id == 0x33) &&
         key.instance_id >= 1 && key.instance_id <= 3 && key.attribute_id == 3 &&
         val->kind == DN_STANDARD_USINT) {
+        if (p->fail_data_type_save) return DN_CIP_STATUS_STORE_OPERATION_FAILURE;
         p->data_type = val->data.usint_val;
         return DN_CIP_STATUS_SUCCESS;
     }
@@ -175,6 +178,7 @@ static dn_cip_status_t write_std(void *ctx, dn_standard_key_t key, const dn_stan
 
 static void reset_app(void *ctx, dn_reset_type_t reset_type) {
     real_plant_t *p = ctx;
+    p->resets++;
     if (reset_type == DN_CIP_RESET_RESTORE_OUT_OF_BOX)
         p->data_type = 0xc3;
 }
@@ -310,9 +314,28 @@ static int test_mfc_real_and_lock(void) {
     CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK &&
           dn_device_tx_complete(&dev, tok, 1) == DN_OK);
     const dn_can_frame_t set_epr = {0x414, 7, {1, 0x10, 5, 2, 9, 100, 0}};
+    /* A profile storage failure must leave the Poll connection Configuring and the
+     * EPR unchanged (Vol. 1 Ed. 3.37 Table 3-4.23, Vol. 3 Ed. 1.16 §3-5.2).
+     * Check parity with the Rust MFC callback path for this backend error. */
+    plant.fail_data_type_save = 1;
     CHECK(dn_device_on_frame(&dev, &set_epr) == DN_OK);
-    CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK &&
-          dn_device_tx_complete(&dev, tok, 1) == DN_OK);
+    CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK);
+    CHECK(frame.len == 4 && frame.data[1] == 0x94 &&
+          frame.data[2] == DN_CIP_STATUS_STORE_OPERATION_FAILURE && frame.data[3] == 0xff);
+    CHECK(dn_device_tx_complete(&dev, tok, 1) == DN_OK);
+    const dn_request_t get_state = {5, 2, 1, 0x0e, 1};
+    const dn_request_t get_epr = {5, 2, 9, 0x0e, 1};
+    CHECK(dn_device_dispatch(&dev, &get_state, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 1 && buf[0] == 1);
+    CHECK(dn_device_dispatch(&dev, &get_epr, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 2 && buf[0] == 0 && buf[1] == 0);
+    plant.fail_data_type_save = 0;
+    CHECK(dn_device_on_frame(&dev, &set_epr) == DN_OK);
+    CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK);
+    CHECK(frame.len == 4 && frame.data[1] == 0x90 && frame.data[2] == 100 && frame.data[3] == 0);
+    CHECK(dn_device_tx_complete(&dev, tok, 1) == DN_OK);
+    CHECK(dn_device_dispatch(&dev, &get_state, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 1 && buf[0] == 3);
 
     /* Changing DataType to 0xC3 while REAL I/O connection is open must fail (0x0C) */
     const uint8_t c3 = 0xc3;
@@ -334,6 +357,17 @@ static int test_mfc_real_and_lock(void) {
     CHECK(dn_device_reset(&dev, DN_CIP_RESET_RESTORE_OUT_OF_BOX) == DN_OK);
     CHECK(dn_device_dispatch(&dev, &get_dt, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 1 && buf[0] == 0xc3);
+    CHECK(plant.resets == 2);
+
+    /* Both synchronous reset APIs must report backend errors and notify once. */
+    plant.fail_data_type_save = 1;
+    CHECK(dn_device_reset(&dev, DN_CIP_RESET_RESTORE_OUT_OF_BOX) == DN_CIP_STATUS_STORE_OPERATION_FAILURE);
+    CHECK(plant.resets == 3);
+    const dn_request_t reset = {1, 1, 0, 5, 0};
+    const uint8_t defaults = DN_CIP_RESET_RESTORE_OUT_OF_BOX;
+    CHECK(dn_device_dispatch(&dev, &reset, &defaults, 1, NULL, 0, &written) ==
+          DN_CIP_STATUS_STORE_OPERATION_FAILURE);
+    CHECK(plant.resets == 4 && written == 0);
 
     CHECK(dn_device_deinit(&dev) == DN_OK);
     return 0;
@@ -364,7 +398,8 @@ static int test_emfc_real(void) {
     uint8_t buf[64];
     size_t written = 0;
 
-    CHECK(dn_emfc_init(&dev, sizeof dev, &cfg, NULL, &hooks) == DN_OK);
+    const dn_device_hooks_t dev_hooks = {.ctx = &plant, .on_reset = reset_app};
+    CHECK(dn_emfc_init(&dev, sizeof dev, &cfg, &dev_hooks, &hooks) == DN_OK);
     const dn_request_t asm23 = {4, 23, 3, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &asm23, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 13 && plant.real_reads == 1);
@@ -392,6 +427,27 @@ static int test_emfc_real(void) {
     CHECK(plant.cal_calls == 1 && plant.last_cal.instance_id == 2 &&
           plant.last_cal.service == DN_SEMI_SENSOR_SVC_GAIN_ADJUST &&
           plant.last_cal.target_kind == DN_CAL_TARGET_REAL && plant.last_cal.real_val == 1.5f);
+
+    /* CIP Vol. 1 Ed. 3.37 §5A-2.4.1: acknowledge a network Reset before
+     * executing it. An error after the reply must not run the reset twice. */
+    dn_can_frame_t frame;
+    dn_tx_token_t tok;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK);
+        CHECK(dn_device_tx_complete(&dev, tok, 1) == DN_OK);
+        CHECK(dn_device_on_time(&dev, (uint64_t)(i + 1) * 1000u) == DN_OK);
+    }
+    const dn_can_frame_t alloc = {0x41e, 6, {1, 0x4b, 3, 1, 1, 1}};
+    CHECK(dn_device_on_frame(&dev, &alloc) == DN_OK);
+    CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK && frame.data[1] == 0xcb);
+    CHECK(dn_device_tx_complete(&dev, tok, 1) == DN_OK);
+    plant.fail_data_type_save = 1;
+    const dn_can_frame_t reset = {0x41c, 5, {1, 5, 1, 1, DN_CIP_RESET_RESTORE_OUT_OF_BOX}};
+    CHECK(dn_device_on_frame(&dev, &reset) == DN_OK);
+    CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK && frame.len == 2 && frame.data[1] == 0x85);
+    CHECK(dn_device_tx_complete(&dev, tok, 0) == DN_OK && plant.resets == 0);
+    CHECK(dn_device_tx_complete(&dev, tok, 1) == DN_OK && plant.resets == 1);
+    CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK && frame.id == 0x41f);
 
     CHECK(dn_device_deinit(&dev) == DN_OK);
     return 0;

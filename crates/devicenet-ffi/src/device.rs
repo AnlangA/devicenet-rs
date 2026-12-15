@@ -6,9 +6,14 @@ use crate::{
     DnStatus, OutputBuffer, read_input_slice, slot::FfiSlot, valid,
 };
 use core::{ffi::c_void, fmt, mem, ptr, slice, str};
-use devicenet_core::protocol::{IdentityStatus, identity_status};
 #[cfg(feature = "custom-objects")]
-use devicenet_core::protocol::{class_id, connection};
+use devicenet_core::protocol::class_id;
+#[cfg(all(
+    feature = "custom-objects",
+    any(feature = "group2-only", feature = "ucmm")
+))]
+use devicenet_core::protocol::connection;
+use devicenet_core::protocol::{IdentityStatus, identity_status};
 use devicenet_core::{
     BaudRate, CipError, ExplicitError, Identity, IoAssemblyMap, IoAssemblyPair, IoDirection,
     IoMapping, MacId, NetworkState, ObjectDictionary, ObjectPath, PredefinedConnection, Request,
@@ -408,7 +413,7 @@ fn parse_device_hooks(hooks: DnDeviceHooks) -> Result<ParsedDeviceHooks, DnStatu
 }
 
 #[cfg(all(feature = "custom-objects", any(feature = "mfc", feature = "emfc")))]
-fn profile_wildcard_instance(
+fn profile_custom_attr_instance(
     class: u16,
     instance: u16,
     sensors: u16,
@@ -419,8 +424,8 @@ fn profile_wildcard_instance(
         semi_class::SUPERVISOR | semi_class::CONTROLLER => instance == 1,
         semi_class::SENSOR => (1..=sensors).contains(&instance),
         semi_class::ACTUATOR => instance == 1 && caps.supports_actuator(),
-        semi_class::GAS_CALIBRATION => caps.supports_gas_calibration(),
-        _ => true,
+        semi_class::GAS_CALIBRATION => instance >= 1 && caps.supports_gas_calibration(),
+        _ => false,
     }
 }
 
@@ -500,16 +505,22 @@ pub(crate) struct FfiDictionary {
     product: ProductInfo,
     inner: ProfileDictionary,
     #[cfg(feature = "custom-objects")]
+    mode: DeviceMode,
+    #[cfg(feature = "custom-objects")]
     custom_classes: custom::CustomClasses,
     #[cfg(feature = "custom-objects")]
     custom_attrs: custom::CustomAttributes,
 }
 
 impl FfiDictionary {
-    pub(crate) const fn new(inner: ProfileDictionary) -> Self {
+    pub(crate) const fn new(inner: ProfileDictionary, mode: DeviceMode) -> Self {
+        #[cfg(not(feature = "custom-objects"))]
+        let _ = mode;
         Self {
             product: ProductInfo::empty(),
             inner,
+            #[cfg(feature = "custom-objects")]
+            mode,
             #[cfg(feature = "custom-objects")]
             custom_classes: custom::CustomClasses::empty(),
             #[cfg(feature = "custom-objects")]
@@ -518,20 +529,42 @@ impl FfiDictionary {
     }
 
     #[cfg(feature = "custom-objects")]
-    fn allows_wildcard_instance(&self, class: u16, instance: u16) -> bool {
+    const fn has_ack_handler(&self) -> bool {
+        !matches!(self.mode, DeviceMode::Local)
+            && cfg!(all(
+                any(feature = "group2-only", feature = "ucmm"),
+                any(feature = "cos", feature = "cyclic")
+            ))
+    }
+
+    #[cfg(all(
+        feature = "custom-objects",
+        any(feature = "group2-only", feature = "ucmm")
+    ))]
+    fn allows_connection_instance(&self, instance: u16) -> bool {
+        #[cfg(feature = "group2-only")]
+        if self.mode == DeviceMode::Group2Only {
+            return (connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL)
+                .contains(&instance);
+        }
+        #[cfg(feature = "ucmm")]
+        if self.mode == DeviceMode::Ucmm {
+            return (connection::INSTANCE_EXPLICIT..=devicenet_core::UCMM_INSTANCE)
+                .contains(&instance);
+        }
+        false
+    }
+
+    #[cfg(feature = "custom-objects")]
+    fn allows_custom_attr_instance(&self, class: u16, instance: u16) -> bool {
+        if instance == 0 {
+            return false;
+        }
         match class {
-            class_id::IDENTITY
-            | class_id::MESSAGE_ROUTER
-            | class_id::DEVICENET
-            | class_id::ACK_HANDLER => instance == 1,
-            #[cfg(feature = "ucmm")]
-            class_id::CONNECTION => {
-                (connection::INSTANCE_EXPLICIT..=devicenet_core::UCMM_INSTANCE).contains(&instance)
-            }
-            #[cfg(not(feature = "ucmm"))]
-            class_id::CONNECTION => (connection::INSTANCE_EXPLICIT
-                ..=connection::INSTANCE_MULTICAST_POLL)
-                .contains(&instance),
+            class_id::IDENTITY | class_id::MESSAGE_ROUTER | class_id::DEVICENET => instance == 1,
+            class_id::ACK_HANDLER => self.has_ack_handler() && instance == 1,
+            #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+            class_id::CONNECTION => self.allows_connection_instance(instance),
             class_id::ASSEMBLY => {
                 self.resolve_io_assembly_size(instance, IoDirection::Produced)
                     .is_ok()
@@ -539,24 +572,25 @@ impl FfiDictionary {
                         .resolve_io_assembly_size(instance, IoDirection::Consumed)
                         .is_ok()
             }
+            #[cfg(any(feature = "mfc", feature = "emfc"))]
             0x30..=0x34 => match &self.inner {
-                ProfileDictionary::Generic(_) => true,
+                ProfileDictionary::Generic(_) => false,
                 #[cfg(feature = "mfc")]
-                ProfileDictionary::Mfc(profile) => profile_wildcard_instance(
+                ProfileDictionary::Mfc(profile) => profile_custom_attr_instance(
                     class,
                     instance,
                     devicenet_mfc::SENSOR_INSTANCES,
                     profile.capabilities(),
                 ),
                 #[cfg(feature = "emfc")]
-                ProfileDictionary::Emfc(profile) => profile_wildcard_instance(
+                ProfileDictionary::Emfc(profile) => profile_custom_attr_instance(
                     class,
                     instance,
                     devicenet_emfc::SENSOR_INSTANCES,
                     profile.capabilities(),
                 ),
             },
-            _ => true,
+            _ => false,
         }
     }
 
@@ -567,7 +601,7 @@ impl FfiDictionary {
         req_service: u8,
     ) -> Option<custom::CustomAttrEntry> {
         let entry = self.custom_attrs.find_for_request(path, req_service)?;
-        if entry.is_wildcard() && !self.allows_wildcard_instance(path.class, path.instance) {
+        if !self.allows_custom_attr_instance(path.class, path.instance) {
             return None;
         }
         Some(entry)
@@ -631,6 +665,12 @@ impl ObjectDictionary for FfiDictionary {
         }
     }
 
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.inner
+            .objects_mut()
+            .map_or(Ok(()), |app| app.try_io_connection_opened(pair))
+    }
+
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
         if let Some(app) = self.inner.objects_mut() {
             app.io_connection_closed(pair);
@@ -657,10 +697,16 @@ impl ObjectDictionary for FfiDictionary {
     }
 
     fn reset_application(&mut self, kind: ResetKind) {
-        if let Some(app) = self.inner.objects_mut() {
-            app.reset_application(kind);
-        }
+        self.try_reset_application(kind).ok();
+    }
+
+    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        let res = self
+            .inner
+            .objects_mut()
+            .map_or(Ok(()), |app| app.try_reset_application(kind));
         self.product.notify_reset(kind);
+        res
     }
 
     #[cfg(any(feature = "custom-objects", feature = "mfc", feature = "emfc"))]
@@ -715,6 +761,25 @@ impl ObjectDictionary for FfiDictionary {
         let _ = (request, output);
         #[cfg(feature = "custom-objects")]
         if let Some(entry) = self.find_custom_attr(request.path, request.service) {
+            // Gas slots can change after registration. Probe only at dispatch so
+            // claims_extension stays free of application callbacks.
+            if request.path.class == 0x34 {
+                #[cfg(any(feature = "mfc", feature = "emfc"))]
+                use cip_semiconductor_objects::ensure_gas_calibration_instance;
+                match &self.inner {
+                    ProfileDictionary::Generic(_) => {
+                        return Err(CipError::PathDestinationUnknown.into());
+                    }
+                    #[cfg(feature = "mfc")]
+                    ProfileDictionary::Mfc(profile) => {
+                        ensure_gas_calibration_instance(profile.app(), request.path.instance)?;
+                    }
+                    #[cfg(feature = "emfc")]
+                    ProfileDictionary::Emfc(profile) => {
+                        ensure_gas_calibration_instance(profile.app(), request.path.instance)?;
+                    }
+                }
+            }
             return self.custom_attrs.dispatch(entry, request, output);
         }
         #[cfg(feature = "custom-objects")]
@@ -925,8 +990,6 @@ pub(crate) unsafe fn initialize(
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
-    #[cfg(not(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll")))]
-    let _ = mode;
     let mut initial_product_hooks = None;
     let mut initial_nv = None;
     if let Some(parsed) = parsed_hooks {
@@ -934,7 +997,7 @@ pub(crate) unsafe fn initialize(
         initial_nv = parsed.nv;
     }
     let init = |slot: &mut mem::MaybeUninit<FfiDevice>| -> Result<(), DnStatus> {
-        let mut dictionary = FfiDictionary::new(make_profile());
+        let mut dictionary = FfiDictionary::new(make_profile(), mode);
         if let Some(product_hooks) = initial_product_hooks {
             dictionary.product.hooks = product_hooks;
         }

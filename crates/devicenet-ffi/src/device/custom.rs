@@ -762,10 +762,6 @@ impl CustomAttrEntry {
         access: AttrAccess::ReadOnly,
     };
 
-    pub(crate) const fn is_wildcard(self) -> bool {
-        self.instance_id == 0
-    }
-
     const fn conflicts_with(self, other: Self) -> bool {
         self.class_id == other.class_id
             && self.attr_id == other.attr_id

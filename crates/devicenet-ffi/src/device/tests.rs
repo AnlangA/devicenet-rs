@@ -3235,5 +3235,803 @@ fn ucmm_only_build_ignores_group2_msg6_and_accepts_ucmm_open() {
     assert_eq!(tx.data[1], 0xCB, "UCMM Open reply service 0xCB");
 
     // SAFETY: `s` is live.
-    assert_eq!(unsafe { dn_device_deinit(s) }, DN_OK);
+    assert_eq!(unsafe { dn_device_deinit(s) }, DN_OK, "deinit");
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+#[derive(Default)]
+struct FailSavePlant {
+    fail_save: core::cell::Cell<bool>,
+    resets: core::cell::Cell<u32>,
+    last_reset: core::cell::Cell<Option<u8>>,
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_mfc_int(
+    _ctx: *mut c_void,
+    out: *mut mfc::DnMfcIntInputs,
+) -> DnCipStatus {
+    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    unsafe { out.write(mfc::DnMfcIntInputs::default()) };
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_emfc_int(
+    _ctx: *mut c_void,
+    out: *mut emfc::DnEmfcIntInputs,
+) -> DnCipStatus {
+    // SAFETY: `out` is a valid local struct pointer supplied by `EmfcReaders`.
+    unsafe { out.write(emfc::DnEmfcIntInputs::default()) };
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_mfc_real(
+    _ctx: *mut c_void,
+    out: *mut mfc::DnMfcRealInputs,
+) -> DnCipStatus {
+    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    unsafe { out.write(mfc::DnMfcRealInputs::default()) };
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_emfc_real(
+    _ctx: *mut c_void,
+    out: *mut emfc::DnEmfcRealInputs,
+) -> DnCipStatus {
+    // SAFETY: `out` is a valid local struct pointer supplied by `EmfcReaders`.
+    unsafe { out.write(emfc::DnEmfcRealInputs::default()) };
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_apply_int(
+    _ctx: *mut c_void,
+    _upd: *const profiles::DnIntOutputUpdate,
+) -> DnCipStatus {
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_apply_real(
+    _ctx: *mut c_void,
+    _upd: *const profiles::DnRealOutputUpdate,
+) -> DnCipStatus {
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_write_std(
+    ctx: *mut c_void,
+    key: profiles::DnStandardKey,
+    _val: *const profiles::DnStandardValue,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `FailSavePlant`.
+    let plant = unsafe { &*(ctx.cast::<FailSavePlant>()) };
+    if matches!(key.class_id, 0x31..=0x33) && key.attribute_id == 3 && plant.fail_save.get() {
+        return CipGeneralStatusAbi::StoreOperationFailure as u8;
+    }
+    0
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe extern "C" fn fail_save_on_reset(ctx: *mut c_void, kind: DnResetType) {
+    // SAFETY: Test binds `ctx` to stack-owned `FailSavePlant`.
+    let plant = unsafe { &*(ctx.cast::<FailSavePlant>()) };
+    plant.resets.set(plant.resets.get() + 1);
+    plant.last_reset.set(Some(kind));
+}
+
+/// Delivers a Group 2 frame and peeks the expected single pending reply frame.
+///
+/// # Safety
+/// `s` must point to a live, fixed-address `DnDeviceStorage`.
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe fn deliver_g2_and_peek_reply(
+    s: *mut DnDeviceStorage,
+    frame: DnCanFrame,
+) -> (DnCanFrame, u32) {
+    // SAFETY: Caller guarantees `s` is live and disjoint from stack-owned `frame`.
+    let rx_rc = unsafe { dn_device_on_frame(s, &raw const frame) };
+    assert_eq!(rx_rc, DN_OK, "delivering Group 2 frame must succeed");
+    let mut rsp = DnCanFrame::default();
+    let mut tok = 0u32;
+    // SAFETY: Caller guarantees `s` is live and disjoint from stack locals.
+    let tx_rc = unsafe { dn_device_pending_tx(s, &raw mut rsp, &raw mut tok) };
+    assert_eq!(tx_rc, DN_OK, "Group 2 reply frame must be pending");
+    (rsp, tok)
+}
+
+/// Allocates Explicit+Poll and verifies a `0x19` backend store failure keeps Poll Configuring.
+///
+/// # Safety
+/// `s` must point to a live, fixed-address `DnDeviceStorage` in `Online` `Group2Only` mode.
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+unsafe fn verify_poll_open_store_failure(s: *mut DnDeviceStorage, plant: &FailSavePlant, mac: u16) {
+    let alloc = DnCanFrame {
+        id: 0x400 | (mac << 3) | 6,
+        len: 6,
+        data: [1, 0x4b, 3, 1, 3, 1, 0, 0],
+    };
+    // SAFETY: Caller guarantees `s` is live.
+    let (alloc_rsp, alloc_tok) = unsafe { deliver_g2_and_peek_reply(s, alloc) };
+    assert_eq!(alloc_rsp.data[1], 0xcb, "allocate reply must succeed");
+    // SAFETY: Caller guarantees `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, alloc_tok, 1) };
+    assert_eq!(rc, DN_OK, "alloc tx complete");
+
+    let store_fail = CipGeneralStatusAbi::StoreOperationFailure as u8;
+    plant.fail_save.set(true);
+    let set_epr = DnCanFrame {
+        id: 0x400 | (mac << 3) | 4,
+        len: 7,
+        data: [1, 0x10, 5, 2, 9, 100, 0, 0],
+    };
+    // SAFETY: Caller guarantees `s` is live.
+    let (err_rsp, err_tok) = unsafe { deliver_g2_and_peek_reply(s, set_epr) };
+    assert_eq!(
+        (
+            err_rsp.len,
+            err_rsp.data[1],
+            err_rsp.data[2],
+            err_rsp.data[3]
+        ),
+        (4, 0x94, store_fail, 0xff),
+        "failed Data_Type NV sync on Poll open must return CIP 0x19"
+    );
+    // SAFETY: Caller guarantees `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, err_tok, 1) };
+    assert_eq!(rc, DN_OK, "error reply tx complete");
+
+    let mut buf = [0u8; 8];
+    // SAFETY: Caller guarantees `s` is live.
+    let state_res = unsafe { dispatch_raw(s, attr_req(0x0e, 5, 2, 1), &[], &mut buf) };
+    assert_eq!(
+        (state_res, buf[0]),
+        ((DN_OK, 1), 1),
+        "Poll connection must stay Configuring (1) after 0x19"
+    );
+    // SAFETY: Caller guarantees `s` is live.
+    let epr_res = unsafe { dispatch_raw(s, attr_req(0x0e, 5, 2, 9), &[], &mut buf) };
+    assert_eq!(
+        (epr_res, u16::from_le_bytes([buf[0], buf[1]])),
+        ((DN_OK, 2), 0),
+        "Poll EPR must stay 0 after 0x19"
+    );
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+#[test]
+fn mfc_propagates_io_open_and_reset_store_errors() {
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let plant = FailSavePlant::default();
+    let cfg = DnDeviceConfig {
+        mode: DN_MODE_GROUP2_ONLY,
+        ..base_config(2, 0)
+    };
+    let dev_hooks = DnDeviceHooks {
+        ctx: (&raw const plant).cast_mut().cast(),
+        on_reset: Some(fail_save_on_reset),
+        ..DnDeviceHooks::default()
+    };
+    let hooks = mfc::DnMfcHooks {
+        ctx: (&raw const plant).cast_mut().cast(),
+        capabilities: profiles::DN_PROFILE_CAP_ACTUATOR | profiles::DN_PROFILE_CAP_REAL,
+        read_int_inputs: Some(fail_save_mfc_int),
+        apply_int_outputs: Some(fail_save_apply_int),
+        read_real_inputs: Some(fail_save_mfc_real),
+        apply_real_outputs: Some(fail_save_apply_real),
+        write_standard: Some(fail_save_write_std),
+        ..mfc::DnMfcHooks::default()
+    };
+    // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
+    let rc = unsafe {
+        dn_mfc_init(
+            s,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            &raw const dev_hooks,
+            &raw const hooks,
+        )
+    };
+    assert_eq!(rc, DN_OK, "MFC init must succeed");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 18, 20) };
+    assert_eq!(rc, DN_OK, "selecting MFC REAL Poll pair (18, 20)");
+    // SAFETY: `s` is live.
+    unsafe { bring_online(s) };
+    // SAFETY: `s` is live and online.
+    unsafe { verify_poll_open_store_failure(s, &plant, 2) };
+
+    plant.fail_save.set(false);
+    let set_epr = DnCanFrame {
+        id: 0x414,
+        len: 7,
+        data: [1, 0x10, 5, 2, 9, 100, 0, 0],
+    };
+    // SAFETY: `s` is live.
+    let (ok_rsp, ok_tok) = unsafe { deliver_g2_and_peek_reply(s, set_epr) };
+    assert_eq!(ok_rsp.data[1], 0x90, "retry Set EPR must succeed");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, ok_tok, 1) };
+    assert_eq!(rc, DN_OK, "set EPR tx complete");
+
+    let mut buf = [0u8; 8];
+    // SAFETY: `s` is live.
+    let state_res = unsafe { dispatch_raw(s, attr_req(0x0e, 5, 2, 1), &[], &mut buf) };
+    assert_eq!(
+        (state_res, buf[0]),
+        ((DN_OK, 1), 3),
+        "Poll connection must become Established (3) once store succeeds"
+    );
+
+    let store_fail = i32::from(CipGeneralStatusAbi::StoreOperationFailure as u8);
+    plant.fail_save.set(true);
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_reset(s, IdentityResetType::RestoreOutOfBox as u8) };
+    assert_eq!(
+        (rc, plant.resets.get(), plant.last_reset.get()),
+        (store_fail, 1, Some(1)),
+        "dn_device_reset(1) must propagate 0x19 and still invoke on_reset once"
+    );
+    // SAFETY: `s` is live.
+    let (rc, written) = unsafe { dispatch_raw(s, svc_req(0x05, 1, 1), &[1], &mut buf) };
+    assert_eq!(
+        (rc, written, plant.resets.get()),
+        (store_fail, 0, 2),
+        "local dispatch Reset(1) must propagate 0x19 and invoke on_reset once"
+    );
+
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+#[test]
+fn emfc_propagates_io_open_error_and_single_on_reset_for_wire_reset() {
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let plant = FailSavePlant::default();
+    let cfg = DnDeviceConfig {
+        mode: DN_MODE_GROUP2_ONLY,
+        ..base_config(3, 0)
+    };
+    let dev_hooks = DnDeviceHooks {
+        ctx: (&raw const plant).cast_mut().cast(),
+        on_reset: Some(fail_save_on_reset),
+        ..DnDeviceHooks::default()
+    };
+    let hooks = emfc::DnEmfcHooks {
+        ctx: (&raw const plant).cast_mut().cast(),
+        capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT | profiles::DN_PROFILE_CAP_REAL,
+        read_int_inputs: Some(fail_save_emfc_int),
+        apply_int_outputs: Some(fail_save_apply_int),
+        read_real_inputs: Some(fail_save_emfc_real),
+        apply_real_outputs: Some(fail_save_apply_real),
+        write_standard: Some(fail_save_write_std),
+        ..emfc::DnEmfcHooks::default()
+    };
+    // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
+    let rc = unsafe {
+        dn_emfc_init(
+            s,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            &raw const dev_hooks,
+            &raw const hooks,
+        )
+    };
+    assert_eq!(rc, DN_OK, "EMFC init must succeed");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 23, 20) };
+    assert_eq!(rc, DN_OK, "selecting EMFC REAL Poll pair (23, 20)");
+    // SAFETY: `s` is live.
+    unsafe { bring_online(s) };
+    // SAFETY: `s` is live and online.
+    unsafe { verify_poll_open_store_failure(s, &plant, 3) };
+
+    // Wire Reset(1): reply confirms first; Retry must not fire reset, Sent must fire once.
+    let wire_reset = DnCanFrame {
+        id: 0x41c,
+        len: 5,
+        data: [1, 0x05, 1, 1, 1, 0, 0, 0],
+    };
+    // SAFETY: `s` is live.
+    let (rst_rsp, rst_tok) = unsafe { deliver_g2_and_peek_reply(s, wire_reset) };
+    assert_eq!(
+        (rst_rsp.len, rst_rsp.data[1]),
+        (2, 0x85),
+        "wire Reset(1) must reply with 0x85 before executing reset"
+    );
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, rst_tok, 0) };
+    assert_eq!(
+        (rc, plant.resets.get()),
+        (DN_OK, 0),
+        "cancelled TX completion must not execute wire reset"
+    );
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_tx_complete(s, rst_tok, 1) };
+    assert_eq!(
+        (rc, plant.resets.get(), plant.last_reset.get()),
+        (DN_OK, 1, Some(1)),
+        "confirmed wire Reset(1) must invoke on_reset once even on 0x19 backend error"
+    );
+
+    let mut next_frame = DnCanFrame::default();
+    let mut next_tok = 0u32;
+    // SAFETY: `s` is live and disjoint from locals.
+    let rc = unsafe { dn_device_pending_tx(s, &raw mut next_frame, &raw mut next_tok) };
+    assert_eq!(
+        (rc, next_frame.id),
+        (DN_OK, 0x41f),
+        "wire Reset(1) must restart Duplicate MAC admission for MAC 3"
+    );
+
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(feature = "custom-objects")]
+const fn ro_attr(class_id: u16, instance_id: u16, attr_id: u16) -> DnCustomAttrSpec {
+    DnCustomAttrSpec {
+        class_id,
+        instance_id,
+        attr_id,
+        access: DN_ATTR_ACCESS_RO,
+    }
+}
+
+#[cfg(feature = "custom-objects")]
+#[derive(Default)]
+struct CustomProbeCtx {
+    attr_reads: core::cell::Cell<u32>,
+    class_calls: core::cell::Cell<u32>,
+}
+
+#[cfg(feature = "custom-objects")]
+unsafe extern "C" fn probe_custom_attr_read(
+    ctx: *mut c_void,
+    class_id: u16,
+    instance_id: u16,
+    _attr_id: u16,
+    out_data: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomProbeCtx`.
+    let probe = unsafe { &*(ctx.cast::<CustomProbeCtx>()) };
+    probe.attr_reads.set(probe.attr_reads.get() + 1);
+    if out_cap < 2 || out_data.is_null() {
+        return CipGeneralStatusAbi::ReplyDataTooLarge as u8;
+    }
+    let payload = [class_id.to_le_bytes()[0], instance_id.to_le_bytes()[0]];
+    // SAFETY: `out_data` is valid for at least 2 writable bytes.
+    unsafe { ptr::copy_nonoverlapping(payload.as_ptr(), out_data, 2) };
+    // SAFETY: `out_len` is valid and writable.
+    unsafe { out_len.write(2) };
+    0
+}
+
+#[cfg(feature = "custom-objects")]
+unsafe extern "C" fn probe_custom_class_dispatch(
+    ctx: *mut c_void,
+    _req: *const DnRequest,
+    _in_data: *const u8,
+    _in_len: usize,
+    out_data: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    _out_additional: *mut u8,
+    _out_has_additional: *mut u8,
+) -> DnCipStatus {
+    // SAFETY: Test binds `ctx` to stack-owned `CustomProbeCtx`.
+    let probe = unsafe { &*(ctx.cast::<CustomProbeCtx>()) };
+    probe.class_calls.set(probe.class_calls.get() + 1);
+    if out_cap < 1 || out_data.is_null() {
+        return CipGeneralStatusAbi::ReplyDataTooLarge as u8;
+    }
+    // SAFETY: `out_data` is valid for at least 1 writable byte.
+    unsafe { out_data.write(0x77) };
+    // SAFETY: `out_len` is valid and writable.
+    unsafe { out_len.write(1) };
+    0
+}
+
+/// Registers Generic Assembly 100 and checks missing vs existing Assembly custom attrs.
+///
+/// # Safety
+/// `s` must point to a live, fixed-address `DnDeviceStorage` in generic offline mode.
+#[cfg(feature = "custom-objects")]
+unsafe fn verify_generic_assembly_custom_attrs(
+    s: *mut DnDeviceStorage,
+    probe: &CustomProbeCtx,
+    expected_reads: u32,
+) {
+    let mut asm_ctx = CustomTestCtx {
+        input_bytes: [1, 2, 3, 4],
+        ..CustomTestCtx::default()
+    };
+    let asm_spec = DnAssemblySpec {
+        instance_id: 100,
+        direction: DN_IO_DIR_INPUT,
+        byte_len: 4,
+    };
+    let asm_hooks = DnAssemblyHooks {
+        ctx: (&raw mut asm_ctx).cast(),
+        assemblies: &raw const asm_spec,
+        assembly_count: 1,
+        read_assembly: Some(generic_asm_read),
+        write_assembly: None,
+    };
+    // SAFETY: Stack-owned hooks and spec are valid.
+    let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
+    assert_eq!(rc, DN_OK, "registering generic assembly 100");
+
+    let not_exist = i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8);
+    let mut buf = [0u8; 8];
+    for attr in [100u16, 101] {
+        // SAFETY: Caller guarantees `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x04, 99, attr), &[], &mut buf) };
+        assert_eq!(
+            (rc, probe.attr_reads.get()),
+            (not_exist, expected_reads),
+            "missing assembly 0x04/99/{attr} must return 0x16 without invoking C"
+        );
+    }
+    // SAFETY: Caller guarantees `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x04, 100, 101), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, buf[0], buf[1], probe.attr_reads.get()),
+        (DN_OK, 2, 0x04, 100, expected_reads + 1),
+        "existing assembly 0x04/100/101 must dispatch to C"
+    );
+}
+
+#[cfg(feature = "custom-objects")]
+const GENERIC_PROBE_ATTRS: [DnCustomAttrSpec; 14] = [
+    ro_attr(0x01, 2, 100),
+    ro_attr(0x02, 2, 100),
+    ro_attr(0x03, 2, 100),
+    ro_attr(0x04, 99, 100),
+    ro_attr(0x04, 0, 101),
+    ro_attr(0x05, 1, 100),
+    ro_attr(0x05, 6, 100),
+    ro_attr(0x05, 99, 100),
+    ro_attr(0x2b, 1, 100),
+    ro_attr(0x2b, 2, 101),
+    ro_attr(0x30, 1, 100),
+    ro_attr(0x34, 1, 100),
+    ro_attr(0x77, 1, 100),
+    ro_attr(0x64, 1, 100),
+];
+
+#[cfg(feature = "custom-objects")]
+#[test]
+fn custom_attrs_reject_nonexistent_instances_and_classes_on_generic_device() {
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let cfg = base_config(6, 0);
+    let probe = CustomProbeCtx::default();
+
+    // SAFETY: Stack-owned storage and config are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "generic init must succeed");
+
+    let custom_cls = 0x64u16;
+    let cls_hooks = DnCustomClassHooks {
+        ctx: (&raw const probe).cast_mut().cast(),
+        dispatch: Some(probe_custom_class_dispatch),
+        class_ids: &raw const custom_cls,
+        class_count: 1,
+    };
+    // SAFETY: Stack-owned hooks and class ID are valid.
+    let rc = unsafe { dn_device_set_custom_classes(s, &raw const cls_hooks) };
+    assert_eq!(rc, DN_OK, "registering custom class 0x64");
+
+    let attr_hooks = DnCustomAttrHooks {
+        ctx: (&raw const probe).cast_mut().cast(),
+        attrs: GENERIC_PROBE_ATTRS.as_ptr(),
+        attr_count: GENERIC_PROBE_ATTRS.len(),
+        read_attr: Some(probe_custom_attr_read),
+        write_attr: None,
+    };
+    // SAFETY: Stack-owned hooks and static specs are valid.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
+    assert_eq!(rc, DN_OK, "registering explicit and wildcard custom attrs");
+
+    let not_exist = i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8);
+    let path_unknown = i32::from(CipGeneralStatusAbi::PathDestinationUnknown as u8);
+    let has_ack = cfg!(all(
+        any(feature = "group2-only", feature = "ucmm"),
+        any(feature = "cos", feature = "cyclic")
+    ));
+    let mut buf = [0u8; 8];
+
+    for (cls, inst, attr) in [
+        (0x01u16, 2u16, 100u16),
+        (0x02, 2, 100),
+        (0x03, 2, 100),
+        (0x05, 1, 100),
+        (0x05, 6, 100),
+        (0x05, 99, 100),
+    ] {
+        // SAFETY: `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, cls, inst, attr), &[], &mut buf) };
+        assert_eq!(
+            (rc, probe.attr_reads.get()),
+            (not_exist, 0),
+            "explicit 0x{cls:02x}/{inst}/{attr} must return 0x16 without invoking C"
+        );
+    }
+
+    for (cls, inst, attr) in [
+        (0x04u16, 99u16, 100u16),
+        (0x04, 100, 101),
+        (0x30, 1, 100),
+        (0x34, 1, 100),
+        (0x77, 1, 100),
+    ] {
+        // SAFETY: `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, cls, inst, attr), &[], &mut buf) };
+        assert_eq!(
+            (rc, probe.attr_reads.get()),
+            (path_unknown, 0),
+            "non-existent class 0x{cls:02x}/{inst}/{attr} must return 0x05 without invoking C"
+        );
+    }
+
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x2b, 2, 101), &[], &mut buf) };
+    assert_eq!(
+        (rc, probe.attr_reads.get()),
+        (if has_ack { not_exist } else { path_unknown }, 0),
+        "0x2B/2/101 must never invoke C"
+    );
+    // SAFETY: `s` is live.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x2b, 1, 100), &[], &mut buf) };
+    let expected_reads = u32::from(has_ack);
+    assert_eq!(
+        (rc, probe.attr_reads.get()),
+        (if has_ack { DN_OK } else { path_unknown }, expected_reads),
+        "0x2B/1/100 must dispatch only when Ack Handler exists"
+    );
+
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x64, 1, 100), &[], &mut buf) };
+    assert_eq!(
+        (
+            rc,
+            len,
+            buf[0],
+            probe.class_calls.get(),
+            probe.attr_reads.get()
+        ),
+        (DN_OK, 1, 0x77, 1, expected_reads),
+        "0x64/1/100 must route to custom_classes.dispatch instead of custom_attrs"
+    );
+
+    // SAFETY: `s` is live and offline.
+    unsafe { verify_generic_assembly_custom_attrs(s, &probe, expected_reads) };
+
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(all(feature = "custom-objects", feature = "mfc", feature = "emfc"))]
+#[test]
+fn mfc_custom_attrs_reject_disabled_classes_and_missing_instances() {
+    let not_exist = i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8);
+    let mut buf = [0u8; 8];
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let cfg = base_config(4, 0);
+    let mut ctx = ProfileAppCtx::default();
+    let hooks = mfc::DnMfcHooks {
+        ctx: (&raw mut ctx).cast(),
+        capabilities: 0,
+        read_int_inputs: Some(read_mfc_int),
+        apply_int_outputs: Some(apply_profile_int),
+        ..mfc::DnMfcHooks::default()
+    };
+    // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
+    let rc = unsafe {
+        dn_mfc_init(
+            s,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            ptr::null(),
+            &raw const hooks,
+        )
+    };
+    assert_eq!(rc, DN_OK, "MFC init without actuator/gas_cal");
+
+    let probe = CustomProbeCtx::default();
+    let specs = [
+        ro_attr(0x30, 2, 100),
+        ro_attr(0x31, 1, 100),
+        ro_attr(0x31, 2, 101),
+        ro_attr(0x32, 1, 100),
+        ro_attr(0x32, 0, 102),
+        ro_attr(0x33, 2, 100),
+        ro_attr(0x34, 1, 100),
+        ro_attr(0x34, 0, 102),
+    ];
+    let attr_hooks = DnCustomAttrHooks {
+        ctx: (&raw const probe).cast_mut().cast(),
+        attrs: specs.as_ptr(),
+        attr_count: specs.len(),
+        read_attr: Some(probe_custom_attr_read),
+        write_attr: None,
+    };
+    // SAFETY: Stack-owned hooks and specs are valid.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
+    assert_eq!(rc, DN_OK, "registering MFC custom attrs");
+
+    for (cls, inst, attr) in [
+        (0x30u16, 2u16, 100u16),
+        (0x31, 2, 101),
+        (0x32, 1, 100),
+        (0x32, 1, 102),
+        (0x33, 2, 100),
+        (0x34, 1, 100),
+        (0x34, 1, 102),
+    ] {
+        // SAFETY: `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, cls, inst, attr), &[], &mut buf) };
+        assert_eq!(
+            (rc, probe.attr_reads.get()),
+            (not_exist, 0),
+            "MFC disabled/non-existent 0x{cls:02x}/{inst}/{attr} must return 0x16 without calling C"
+        );
+    }
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x31, 1, 100), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, buf[0], buf[1], probe.attr_reads.get()),
+        (DN_OK, 2, 0x31, 1, 1),
+        "MFC valid 0x31/1/100 must dispatch to C"
+    );
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "MFC deinit");
+}
+
+#[cfg(all(feature = "custom-objects", feature = "mfc", feature = "emfc"))]
+#[test]
+fn emfc_custom_attrs_reject_missing_gas_slots_and_sensors() {
+    let not_exist = i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8);
+    let mut buf = [0u8; 8];
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let cfg = base_config(5, 0);
+    let mut plant = CalPlant::default();
+    let hooks = cal_hooks(&mut plant);
+    // SAFETY: Stack-owned storage, config, and hooks are valid and disjoint.
+    let rc = unsafe {
+        dn_emfc_init(
+            s,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            ptr::null(),
+            &raw const hooks,
+        )
+    };
+    assert_eq!(rc, DN_OK, "EMFC init with 12 gas slots");
+
+    let probe = CustomProbeCtx::default();
+    let specs = [
+        ro_attr(0x31, 4, 100),
+        ro_attr(0x34, 1, 100),
+        ro_attr(0x34, 99, 101),
+        ro_attr(0x34, 0, 102),
+    ];
+    let attr_hooks = DnCustomAttrHooks {
+        ctx: (&raw const probe).cast_mut().cast(),
+        attrs: specs.as_ptr(),
+        attr_count: specs.len(),
+        read_attr: Some(probe_custom_attr_read),
+        write_attr: None,
+    };
+    // SAFETY: Stack-owned hooks and specs are valid.
+    let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
+    assert_eq!(rc, DN_OK, "registering EMFC custom attrs");
+
+    for (cls, inst, attr) in [(0x31u16, 4u16, 100u16), (0x34, 99, 101), (0x34, 99, 102)] {
+        // SAFETY: `s` is live.
+        let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, cls, inst, attr), &[], &mut buf) };
+        assert_eq!(
+            (rc, probe.attr_reads.get()),
+            (not_exist, 0),
+            "EMFC non-existent 0x{cls:02x}/{inst}/{attr} must return 0x16 without calling C"
+        );
+    }
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x34, 1, 100), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, buf[0], buf[1], probe.attr_reads.get()),
+        (DN_OK, 2, 0x34, 1, 1),
+        "EMFC explicit valid gas slot 0x34/1/100 must dispatch to C"
+    );
+    // SAFETY: `s` is live.
+    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x34, 12, 102), &[], &mut buf) };
+    assert_eq!(
+        (rc, len, buf[0], buf[1], probe.attr_reads.get()),
+        (DN_OK, 2, 0x34, 12, 2),
+        "EMFC wildcard valid gas slot 0x34/12/102 must dispatch to C"
+    );
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "EMFC deinit");
 }
