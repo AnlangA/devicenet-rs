@@ -181,22 +181,27 @@ impl DeviceCapabilities {
     const VALID_MASK: u8 =
         Self::ACTUATOR.0 | Self::REAL.0 | Self::GAS_CALIBRATION.0 | Self::EXTENDED_EXCEPTION.0;
 
-    /// Standard MFC (Device Type `0x1A`) baseline capabilities (no actuator, INT-only).
+    /// Standard MFC (Device Type `0x1A`) baseline capabilities (supports `INT` and `REAL`, no actuator).
     #[must_use]
     pub const fn mfc() -> Self {
-        Self::EMPTY
+        Self::REAL
     }
 
-    /// Standard MFC (Device Type `0x1A`) capabilities with S-Analog Actuator (`0x32`).
+    /// Standard MFC (Device Type `0x1A`) capabilities with S-Analog Actuator (`0x32`) and `REAL`.
     #[must_use]
     pub const fn mfc_with_actuator() -> Self {
-        Self::ACTUATOR
+        Self(Self::ACTUATOR.0 | Self::REAL.0)
     }
 
-    /// Standard EMFC (Device Type `0x27`) baseline capabilities.
+    /// Standard EMFC (Device Type `0x27`) baseline capabilities (actuator, `REAL`, gas cal, extended exception).
     #[must_use]
     pub const fn emfc() -> Self {
-        Self(Self::ACTUATOR.0 | Self::GAS_CALIBRATION.0 | Self::EXTENDED_EXCEPTION.0)
+        Self(
+            Self::ACTUATOR.0
+                | Self::REAL.0
+                | Self::GAS_CALIBRATION.0
+                | Self::EXTENDED_EXCEPTION.0,
+        )
     }
 
     /// Wraps raw capability bits, clearing any unknown reserved bits.

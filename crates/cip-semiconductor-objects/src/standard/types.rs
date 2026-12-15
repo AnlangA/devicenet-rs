@@ -303,7 +303,7 @@ impl ExceptionDetail {
 pub struct GasFullScale {
     /// Finite full-scale flow magnitude (`REAL`).
     pub amount: f32,
-    /// CIP engineering unit code (`ENGUNIT`, e.g. `0x1401` sccm).
+    /// CIP engineering unit code (`ENGUNIT`, e.g. `0x1401` SLM).
     pub units: u16,
 }
 
@@ -318,7 +318,14 @@ impl GasFullScale {
         }
     }
 
-    /// Constructs a [`GasFullScale`] using default flow units (`0x1401`, sccm),
+    /// Constructs a [`GasFullScale`] using default flow units (`0x1401`, SLM),
+    /// normalizing `-0.0` to `+0.0`.
+    #[must_use]
+    pub const fn slm(amount: f32) -> Self {
+        Self::new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+    }
+
+    /// Alias for [`GasFullScale::slm`] using default flow units (`0x1401`, SLM),
     /// normalizing `-0.0` to `+0.0`.
     #[must_use]
     pub const fn sccm(amount: f32) -> Self {
@@ -338,7 +345,17 @@ impl GasFullScale {
         Ok(Self::new(amount, units))
     }
 
-    /// Validates and constructs a [`GasFullScale`] using default flow units (`0x1401`, sccm),
+    /// Validates and constructs a [`GasFullScale`] using default flow units (`0x1401`, SLM),
+    /// rejecting `NaN` and infinite values and normalizing `-0.0` to `+0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if `amount` is `NaN` or infinite.
+    pub const fn try_slm(amount: f32) -> Result<Self, CipError> {
+        Self::try_new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+    }
+
+    /// Alias for [`GasFullScale::try_slm`] using default flow units (`0x1401`, SLM),
     /// rejecting `NaN` and infinite values and normalizing `-0.0` to `+0.0`.
     ///
     /// # Errors
@@ -1117,6 +1134,11 @@ mod tests {
 
         let fs = GasFullScale::try_new(-0.0, 0x1401).unwrap();
         assert_eq!(fs.amount.to_bits(), 0.0f32.to_bits());
+        let fs_zero_units = GasFullScale::try_new(0.0, 0).unwrap();
+        assert_eq!((fs_zero_units.amount.to_bits(), fs_zero_units.units), (0, 0));
+        let fs_slm = GasFullScale::try_slm(-0.0).unwrap();
+        assert_eq!(fs_slm.amount.to_bits(), 0.0f32.to_bits());
+        assert_eq!(fs_slm.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);
         let fs_sccm = GasFullScale::try_sccm(-0.0).unwrap();
         assert_eq!(fs_sccm.amount.to_bits(), 0.0f32.to_bits());
         assert_eq!(fs_sccm.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);

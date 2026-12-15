@@ -1001,7 +1001,7 @@ mod tests {
             Ok(3)
         );
         assert_eq!(&out[..3], &[0x01, 0xE8, 0x03]);
-        // Input 6: [status, flow, sp, valve, override]
+        // Input 6: [status, flow, sp, override, valve]
         assert_eq!(
             emfc.dispatch(Request::get_attribute(0x04, 6, 3), &mut out),
             Ok(8)
@@ -1014,9 +1014,9 @@ mod tests {
                 0x03,
                 0xD0,
                 0x07,
+                ValveOverride::Normal.as_u8(),
                 0x2C,
                 0x01,
-                ValveOverride::Normal.as_u8(),
             ]
         );
         // Input 21: [status, flow, pressure, temperature]
@@ -1032,15 +1032,15 @@ mod tests {
         );
         assert_eq!(out[0], 0x05);
         assert_eq!(&out[1..5], &1.25f32.to_le_bytes());
-        // Input 18: [status, flow, sp, valve, override]
+        // Input 18: [status, flow, sp, override, valve]
         assert_eq!(
             emfc.dispatch(Request::get_attribute(0x04, 18, 3), &mut out),
             Ok(14)
         );
         assert_eq!(&out[1..5], &1.25f32.to_le_bytes());
         assert_eq!(&out[5..9], &(-2.5f32).to_le_bytes());
-        assert_eq!(&out[9..13], &0.125f32.to_le_bytes());
-        assert_eq!(out[13], ValveOverride::Normal.as_u8());
+        assert_eq!(out[9], ValveOverride::Normal.as_u8());
+        assert_eq!(&out[10..14], &0.125f32.to_le_bytes());
         // Input 23: [status, flow, pressure, temperature]
         assert_eq!(
             emfc.dispatch(Request::get_attribute(0x04, 23, 3), &mut out),
@@ -1146,25 +1146,43 @@ mod tests {
             );
         }
 
-        // Minimal EMFC (no actuator, no real): {2, 7, 21} => max=21, count=3
+        // Minimal EMFC (no actuator, with REAL): {2, 7, 14, 19, 21, 23} => max=23, count=6
         let minimal_caps = DeviceCapabilities::emfc().without_actuator();
         let mut minimal = Emfc::with_capabilities(TestEmfc::new(minimal_caps), minimal_caps);
         assert_eq!(
             minimal.dispatch(Request::get_attribute(0x04, 0, 2), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 21);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 23);
         assert_eq!(
             minimal.dispatch(Request::get_attribute(0x04, 0, 3), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 3);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 6);
         assert_eq!(
             minimal.dispatch(Request::get_attribute(0x04, 6, 4), &mut out),
             Err(ExplicitError::from(CipError::ObjectDoesNotExist))
         );
         assert_eq!(
             minimal.dispatch(Request::get_attribute(0x04, 23, 4), &mut out),
+            Ok(2)
+        );
+
+        // Minimal INT-only EMFC (no actuator, no REAL): {2, 7, 21} => max=21, count=3
+        let int_only_caps = DeviceCapabilities::emfc().without_actuator().without_real();
+        let mut int_only = Emfc::with_capabilities(TestEmfc::new(int_only_caps), int_only_caps);
+        assert_eq!(
+            int_only.dispatch(Request::get_attribute(0x04, 0, 2), &mut out),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 21);
+        assert_eq!(
+            int_only.dispatch(Request::get_attribute(0x04, 0, 3), &mut out),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 3);
+        assert_eq!(
+            int_only.dispatch(Request::get_attribute(0x04, 23, 4), &mut out),
             Err(ExplicitError::from(CipError::ObjectDoesNotExist))
         );
         assert_eq!(
@@ -1245,7 +1263,7 @@ mod tests {
                 Request::set_attribute(0x31, 2, 35, &1u16.to_le_bytes()),
                 &mut [],
             ),
-            Err(ExplicitError::from(CipError::ObjectStateConflict))
+            Err(ExplicitError::from(CipError::InvalidAttributeValue))
         );
         assert_eq!(
             emfc.dispatch(

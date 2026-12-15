@@ -27,11 +27,11 @@ use crate::{IntUpstream, RealUpstream};
 pub enum AssemblyLayout {
     /// Input Assembly `2` (`3` bytes, `INT`): `[status: u8, flow: i16]`.
     Input2,
-    /// Input Assembly `6` (`8` bytes, `INT`): `[status: u8, flow: i16, setpoint: i16, valve: i16, override: u8]`.
+    /// Input Assembly `6` (`8` bytes, `INT`): `[status: u8, flow: i16, setpoint: i16, override: u8, valve: i16]`.
     Input6,
     /// Input Assembly `14` (`5` bytes, `REAL`): `[status: u8, flow: f32]`.
     Input14,
-    /// Input Assembly `18` (`14` bytes, `REAL`): `[status: u8, flow: f32, setpoint: f32, valve: f32, override: u8]`.
+    /// Input Assembly `18` (`14` bytes, `REAL`): `[status: u8, flow: f32, setpoint: f32, override: u8, valve: f32]`.
     Input18,
     /// EMFC Input Assembly `21` (`7` bytes, `INT`): `[status: u8, flow: i16, pressure: i16, temperature: i16]`.
     Input21,
@@ -454,9 +454,9 @@ pub(crate) fn encode_int_input_assembly(
                     f1,
                     s0,
                     s1,
+                    inputs.override_mode.as_u8(),
                     v0,
                     v1,
-                    inputs.override_mode.as_u8(),
                 ],
             )
         }
@@ -524,11 +524,11 @@ pub(crate) fn encode_real_input_assembly(
                     s1,
                     s2,
                     s3,
+                    inputs.override_mode.as_u8(),
                     v0,
                     v1,
                     v2,
                     v3,
-                    inputs.override_mode.as_u8(),
                 ],
             )
         }
@@ -643,7 +643,7 @@ pub fn decode_int_input_assembly(
             })
         }
         AssemblyLayout::Input6 => {
-            let [status, f0, f1, s0, s1, v0, v1, mode] = decode_array::<8>(data)?;
+            let [status, f0, f1, s0, s1, mode, v0, v1] = decode_array::<8>(data)?;
             Ok(IntInputs {
                 status: ExceptionStatus::from_bits(status),
                 flow: i16::from_le_bytes([f0, f1]),
@@ -724,7 +724,7 @@ pub fn decode_real_input_assembly(
             })
         }
         AssemblyLayout::Input18 => {
-            let [status, f0, f1, f2, f3, s0, s1, s2, s3, v0, v1, v2, v3, mode] =
+            let [status, f0, f1, f2, f3, s0, s1, s2, s3, mode, v0, v1, v2, v3] =
                 decode_array::<14>(data)?;
             Ok(RealInputs {
                 status: ExceptionStatus::from_bits(status),

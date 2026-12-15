@@ -246,9 +246,19 @@ fn supervisor_routes_all_service_states_and_keeps_failed_commands_atomic() {
         Err(ExplicitError::from(CipError::InvalidParameter))
     );
     assert_eq!(
-        profile.dispatch(Request::service(0x4e, 0x30, 1, &[127]), &mut []),
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[63]), &mut []),
         Err(ExplicitError::from(CipError::InvalidParameter))
     );
+    assert_eq!(
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[64]), &mut []),
+        Ok(0)
+    );
+    assert_eq!(profile.device().last_diag, Some(64));
+    assert_eq!(
+        profile.dispatch(Request::service(0x4e, 0x30, 1, &[127]), &mut []),
+        Ok(0)
+    );
+    assert_eq!(profile.device().last_diag, Some(127));
     assert_eq!(
         profile.dispatch(Request::service(0x4e, 0x30, 1, &[]), &mut []),
         Err(ExplicitError::from(CipError::NotEnoughData))
@@ -414,7 +424,7 @@ fn sensor_units_and_gas_calibration_cross_validation_follow_profile_rules() {
             Request::set_attribute(0x31, 2, 35, &1u16.to_le_bytes()),
             &mut out
         ),
-        Err(ExplicitError::from(CipError::ObjectStateConflict))
+        Err(ExplicitError::from(CipError::InvalidAttributeValue))
     );
     assert_eq!(
         emfc.dispatch(

@@ -225,8 +225,8 @@ fn tier1_f08_assembly_class_and_int_real_mandatory_mappings() {
     assert_eq!(in6[0], 0);
     assert_eq!(i16::from_le_bytes([in6[1], in6[2]]), 1000);
     assert_eq!(i16::from_le_bytes([in6[3], in6[4]]), 1000);
-    assert_eq!(i16::from_le_bytes([in6[5], in6[6]]), 500);
-    assert_eq!(in6[7], 0);
+    assert_eq!(in6[5], 0);
+    assert_eq!(i16::from_le_bytes([in6[6], in6[7]]), 500);
     let in21 = bus.get_attr(0x04, 21, 3).unwrap();
     assert_eq!(in21.len(), 7);
     assert_eq!(in21[0], 0);
@@ -250,8 +250,8 @@ fn tier1_f08_assembly_class_and_int_real_mandatory_mappings() {
     assert_eq!(in18[0], 0);
     assert_eq!(&in18[1..5], &12.5f32.to_le_bytes());
     assert_eq!(&in18[5..9], &12.5f32.to_le_bytes());
-    assert_eq!(&in18[9..13], &6.25f32.to_le_bytes());
-    assert_eq!(in18[13], 0);
+    assert_eq!(in18[9], 0);
+    assert_eq!(&in18[10..14], &6.25f32.to_le_bytes());
     let in14 = bus.get_attr(0x04, 14, 3).unwrap();
     assert_eq!(in14.len(), 5);
     assert_eq!(in14[0], 0);

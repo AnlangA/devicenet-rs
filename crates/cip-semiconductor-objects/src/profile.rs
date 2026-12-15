@@ -369,9 +369,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     /// Closes an active I/O connection, releasing the INT/REAL lock when the last standard
     /// connection closes.
     pub fn on_io_close(&mut self, pair: IoAssemblyPair) {
+        let was_open = self.numeric.has_io();
         let format = self.resolve_binding(pair).ok().and_then(|b| b.format);
         self.numeric.on_io_close(format);
-        self.device.supervisor_event(SupervisorEvent::IoClosed);
+        if was_open && !self.numeric.has_io() {
+            self.device.supervisor_event(SupervisorEvent::IoClosed);
+        }
     }
 
     fn read_vendor_image(
@@ -907,8 +910,20 @@ mod tests {
         basic
             .dispatch(Request::get_attribute(0x04, 0, 2), &mut out)
             .unwrap();
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 7);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 19);
         basic
+            .dispatch(Request::get_attribute(0x04, 0, 3), &mut out)
+            .unwrap();
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 4);
+
+        let int_only = DeviceCapabilities::mfc().without_real();
+        let mut basic_int =
+            FlowControllerProfile::<_, 1>::new(DummyController::new(int_only), int_only);
+        basic_int
+            .dispatch(Request::get_attribute(0x04, 0, 2), &mut out)
+            .unwrap();
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 7);
+        basic_int
             .dispatch(Request::get_attribute(0x04, 0, 3), &mut out)
             .unwrap();
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
@@ -1462,7 +1477,8 @@ mod tests {
         assert_eq!(n1, 14);
         assert_eq!(&neg_img[1..5], &0.0f32.to_le_bytes());
         assert_eq!(&neg_img[5..9], &0.0f32.to_le_bytes());
-        assert_eq!(&neg_img[9..13], &0.0f32.to_le_bytes());
+        assert_eq!(neg_img[9], ValveOverride::Normal.as_u8());
+        assert_eq!(&neg_img[10..14], &0.0f32.to_le_bytes());
 
         let n2 = profile
             .dispatch(Request::get_attribute(0x04, 23, 3), &mut pos_img)
@@ -1483,5 +1499,26 @@ mod tests {
             .unwrap();
         assert_eq!(n3, 4);
         assert_eq!(&neg_img[..4], &0.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn on_io_close_emits_io_closed_only_when_last_io_connection_closes() {
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut emfc = FlowControllerProfile::<_, 3>::new(DummyController::new(caps), caps);
+        let pair1 = IoAssemblyPair::new(Some(14), Some(19));
+        let pair2 = IoAssemblyPair::new(Some(18), None);
+
+        emfc.io_connection_opened(pair1);
+        emfc.io_connection_opened(pair2);
+        assert_eq!(emfc.device().event_count, 2);
+
+        // Closing the first I/O connection leaves pair2 active -> no IoClosed event yet.
+        emfc.io_connection_closed(pair1);
+        assert_eq!(emfc.device().event_count, 2);
+
+        // Closing the final I/O connection transitions has_io() to false -> emits IoClosed.
+        emfc.io_connection_closed(pair2);
+        assert_eq!(emfc.device().event_count, 3);
+        assert_eq!(emfc.device().events[2], Some(SupervisorEvent::IoClosed));
     }
 }

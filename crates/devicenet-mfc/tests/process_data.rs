@@ -147,7 +147,7 @@ fn invalid_requests_do_not_call_the_application_or_partially_write_responses() {
     );
     assert_eq!(out, [0xaa]);
 
-    // Assembly Class 0 (Revision=2, Max=7, Count=2 for basic MFC) & Attr 4 Size
+    // Assembly Class 0 (Revision=2, Max=19, Count=4 for default MFC with REAL) & Attr 4 Size
     let mut size_buf = [0u8; 2];
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 0, 1), &mut size_buf),
@@ -158,12 +158,12 @@ fn invalid_requests_do_not_call_the_application_or_partially_write_responses() {
         mfc.dispatch(Request::get_attribute(4, 0, 2), &mut size_buf),
         Ok(2)
     );
-    assert_eq!(u16::from_le_bytes(size_buf), 7);
+    assert_eq!(u16::from_le_bytes(size_buf), 19);
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 0, 3), &mut size_buf),
         Ok(2)
     );
-    assert_eq!(u16::from_le_bytes(size_buf), 2);
+    assert_eq!(u16::from_le_bytes(size_buf), 4);
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 2, 4), &mut size_buf),
         Ok(2)

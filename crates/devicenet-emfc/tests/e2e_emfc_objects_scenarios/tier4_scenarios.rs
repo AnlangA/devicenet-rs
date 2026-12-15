@@ -31,8 +31,8 @@ fn tier4_s01_etch_chamber_cold_boot_to_closed_loop_flow_control() {
         assert_eq!(resp.len(), 8);
         assert_eq!(i16::from_le_bytes([resp[1], resp[2]]), sp);
         assert_eq!(i16::from_le_bytes([resp[3], resp[4]]), sp);
-        assert_eq!(i16::from_le_bytes([resp[5], resp[6]]), sp / 2);
-        assert_eq!(resp[7], ValveOverride::Normal as u8);
+        assert_eq!(resp[5], ValveOverride::Normal as u8);
+        assert_eq!(i16::from_le_bytes([resp[6], resp[7]]), sp / 2);
     }
 }
 
@@ -53,8 +53,8 @@ fn tier4_s02_real_multivariable_control_and_fragmented_poll() {
     assert_eq!(in18.len(), 14);
     assert_eq!(&in18[1..5], &75.5f32.to_le_bytes());
     assert_eq!(&in18[5..9], &75.5f32.to_le_bytes());
-    assert_eq!(&in18[9..13], &37.75f32.to_le_bytes());
-    assert_eq!(in18[13], ValveOverride::Normal as u8);
+    assert_eq!(in18[9], ValveOverride::Normal as u8);
+    assert_eq!(&in18[10..14], &37.75f32.to_le_bytes());
 
     // Reconfigure Poll to multivariable Assembly 23 (13B) / 19 (4B) after release.
     bus.release_group2();

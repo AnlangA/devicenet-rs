@@ -150,10 +150,10 @@ fn all_required_assemblies_have_the_specified_sizes_and_real_byte_layouts() {
         profile.dispatch(Request::get_attribute(4, 18, 3), &mut out),
         Ok(14)
     );
-    // [status, flow(4), setpoint(4), valve(4), override(1)]
+    // [status, flow(4), setpoint(4), override(1), valve(4)]
     assert_eq!(
         out,
-        [5, 0, 0, 0xa0, 0x3f, 0, 0, 0x20, 0xc0, 0, 0, 0, 0x3e, 3]
+        [5, 0, 0, 0xa0, 0x3f, 0, 0, 0x20, 0xc0, 3, 0, 0, 0, 0x3e]
     );
     assert_eq!(profile.app().real_reads.get(), 1);
     assert_eq!(
@@ -400,7 +400,8 @@ fn real_cos_negative_zero_oscillation_produces_no_spurious_cos_frames() {
     assert_eq!(initial.len(), 14);
     assert_eq!(&initial[1..5], &0.0f32.to_le_bytes());
     assert_eq!(&initial[5..9], &0.0f32.to_le_bytes());
-    assert_eq!(&initial[9..13], &0.0f32.to_le_bytes());
+    assert_eq!(initial[9], ValveOverride::Normal.as_u8());
+    assert_eq!(&initial[10..14], &0.0f32.to_le_bytes());
     assert!(dut.pending_frame().is_none());
 
     // Oscillate all REAL inputs between -0.0f32 and +0.0f32 across 10 sample periods (before 1000ms EPR).

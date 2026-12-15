@@ -7,7 +7,7 @@ use devicenet_core::{CipError, ObjectPath, Request};
 use crate::SemiconductorDevice;
 use crate::assembly::check_exact_len;
 use crate::numeric::decode_f32;
-use crate::protocol::{GasCalSubclass, attr, class_id};
+use crate::protocol::{attr, class_id};
 
 use super::types::{
     GasFullScale, GasListLookup, ProfileKind, ShortText, StandardValue,
@@ -72,13 +72,6 @@ fn dispatch_gas_calibration_get<D: SemiconductorDevice + ?Sized>(
                 Err(err) => Err(err),
             }
         }
-        attr::gas_calibration::SUBCLASS => match device.read_standard(request.path) {
-            Ok(val) => val.encode(profile, output),
-            Err(CipError::AttributeNotSupported) => {
-                write_value(output, &GasCalSubclass::StdTp.as_u16().to_le_bytes())
-            }
-            Err(err) => Err(err),
-        },
         _ => device.read_standard(request.path)?.encode(profile, output),
     }
 }
@@ -93,8 +86,11 @@ fn dispatch_gas_calibration_set<D: SemiconductorDevice + ?Sized>(
         .ok_or(CipError::PathDestinationUnknown)?;
     match attr_id {
         attr::gas_calibration::GAS_STD_NUMBER
-        | attr::gas_calibration::VALID_SENSOR_INSTANCE
-        | attr::gas_calibration::SUBCLASS => Err(CipError::AttributeNotSettable),
+        | attr::gas_calibration::VALID_SENSOR_INSTANCE => Err(CipError::AttributeNotSettable),
+        attr::gas_calibration::SUBCLASS => {
+            let _ = device.read_standard(request.path)?;
+            Err(CipError::AttributeNotSettable)
+        }
         attr::gas_calibration::CALIBRATION_DATE
         | attr::gas_calibration::CALIBRATION_GAS_NUMBER
         | attr::gas_calibration::GAS_CORRECTION_FACTOR

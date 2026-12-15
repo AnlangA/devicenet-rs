@@ -155,8 +155,28 @@ fn dispatch_class0<D: SemiconductorDevice + ?Sized>(
         return dispatch_gas_calibration_list(device, output);
     }
 
+    if request.path.class == class_id::GAS_CALIBRATION
+        && request.service == service::SET_ATTRIBUTE_SINGLE
+    {
+        let attr_id = request
+            .path
+            .attribute
+            .ok_or(CipError::PathDestinationUnknown)?;
+        let supported = matches!(
+            attr_id,
+            core_attr::CLASS_REVISION
+                | core_attr::CLASS_MAX_INSTANCE
+                | core_attr::CLASS_NUM_INSTANCES
+        ) || device.read_standard(request.path).is_ok();
+        return Err(if supported {
+            CipError::AttributeNotSettable
+        } else {
+            CipError::AttributeNotSupported
+        });
+    }
+
     if request.service != service::GET_ATTRIBUTE_SINGLE {
-        // CIP PCTS §4.0.1 / §4.33..4.37: Class 0 SET and other services return ServiceNotSupported.
+        // CIP PCTS §4.0.1 / §4.33..4.36: Class 0 SET and other services return ServiceNotSupported.
         return Err(CipError::ServiceNotSupported);
     }
 
@@ -250,6 +270,16 @@ pub(crate) fn decode_bool(data: &[u8]) -> Result<bool, CipError> {
 
 pub(crate) fn decode_uint(data: &[u8]) -> Result<u16, CipError> {
     Ok(u16::from_le_bytes(decode_array::<2>(data)?))
+}
+
+pub(super) fn ensure_supervisor_idle<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+) -> Result<(), CipError> {
+    match device.supervisor_state() {
+        Ok(SupervisorState::Idle) | Err(CipError::AttributeNotSupported) => Ok(()),
+        Ok(_) => Err(CipError::ObjectStateConflict),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn write_standard_or_ro<D: SemiconductorDevice + ?Sized>(
@@ -450,7 +480,20 @@ mod tests {
                 &mut out,
             )
             .unwrap_err();
-            assert_eq!(set_err, CipError::ServiceNotSupported);
+            if class == class_id::GAS_CALIBRATION {
+                assert_eq!(set_err, CipError::AttributeNotSettable);
+                let unsupported_err = dispatch_standard(
+                    &mut dev,
+                    caps,
+                    ProfileKind::Emfc,
+                    Request::set_attribute(class, 0, 200, &[1, 0]),
+                    &mut out,
+                )
+                .unwrap_err();
+                assert_eq!(unsupported_err, CipError::AttributeNotSupported);
+            } else {
+                assert_eq!(set_err, CipError::ServiceNotSupported);
+            }
         }
         let sub1 = get_attr(&mut dev, caps, 0x31, 1, 99, ProfileKind::Emfc).unwrap();
         assert_eq!(&sub1[..2], &1u16.to_le_bytes());
@@ -467,7 +510,7 @@ mod tests {
         let caps = DeviceCapabilities::emfc();
         let mut dev = TestDevice::default();
         let mut out = [0u8; 8];
-        for invalid in [1u8, 2, 64, 127] {
+        for invalid in [1u8, 2, 63] {
             let err = dispatch_standard(
                 &mut dev,
                 caps,
@@ -478,7 +521,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, CipError::InvalidParameter);
         }
-        for valid in [0u8, 128, 200, 255] {
+        for valid in [0u8, 64, 127, 128, 200, 255] {
             let len = dispatch_standard(
                 &mut dev,
                 caps,
@@ -632,7 +675,7 @@ mod tests {
                 &mut out,
             )
             .unwrap_err(),
-            CipError::ObjectStateConflict
+            CipError::InvalidAttributeValue
         );
         dispatch_standard(
             &mut dev,
@@ -1015,6 +1058,77 @@ mod tests {
                 &mut out,
             ),
             Err(CipError::TooMuchData)
+        );
+    }
+
+    #[test]
+    fn actuator_and_controller_data_units_set_require_idle_and_gas_cal_subclass_unimplemented() {
+        struct UnimplementedSubclassDevice {
+            state: SupervisorState,
+        }
+
+        impl SemiconductorDevice for UnimplementedSubclassDevice {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs::default())
+            }
+
+            fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+
+            fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
+                Ok(self.state)
+            }
+
+            fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+                if matches!((path.class, path.instance, path.attribute), (0x34, 1, Some(3))) {
+                    return Ok(StandardValue::Uint(1));
+                }
+                Err(CipError::AttributeNotSupported)
+            }
+        }
+
+        let caps = DeviceCapabilities::emfc();
+        let mut dev = UnimplementedSubclassDevice {
+            state: SupervisorState::Executing,
+        };
+        let mut out = [0u8; 8];
+        let sccm = 0x1400u16.to_le_bytes();
+
+        // 0x32/1/4 and 0x33/1/4 Data_Units SET must return ObjectStateConflict (0x0C) when not Idle.
+        for class in [0x32u16, 0x33] {
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    caps,
+                    ProfileKind::Emfc,
+                    Request::set_attribute(class, 1, 4, &sccm),
+                    &mut out,
+                ),
+                Err(CipError::ObjectStateConflict)
+            );
+        }
+
+        // 0x34/<inst>/99 Subclass returns AttributeNotSupported (0x14) when unimplemented.
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                caps,
+                ProfileKind::Emfc,
+                Request::get_attribute(0x34, 1, 99),
+                &mut out,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                caps,
+                ProfileKind::Emfc,
+                Request::set_attribute(0x34, 1, 99, &1u16.to_le_bytes()),
+                &mut out,
+            ),
+            Err(CipError::AttributeNotSupported)
         );
     }
 }

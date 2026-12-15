@@ -234,7 +234,7 @@ fn tier1_f11_exception_status_and_details_coherence() {
     assert_eq!(bus.get_attr(0x32, 1, 7), Ok(vec![1]));
     let poll_after_abort = bus.poll_once(&[]);
     assert_eq!(poll_after_abort[0] & 0x82, 0x82);
-    assert_eq!(poll_after_abort[7], ValveOverride::Safe as u8);
+    assert_eq!(poll_after_abort[5], ValveOverride::Safe as u8);
 }
 
 #[test]

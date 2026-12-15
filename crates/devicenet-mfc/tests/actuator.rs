@@ -189,13 +189,13 @@ fn assembly_six_encodes_one_sample_in_little_endian_field_order() {
         device.dispatch(Request::get_attribute(4, 6, 3), &mut bytes),
         Ok(8)
     );
-    // [status, flow_lo, flow_hi, sp_lo, sp_hi, valve_lo, valve_hi, override]
-    assert_eq!(bytes, [1, 0xcc, 0xed, 0x34, 0x12, 0xd4, 0xfe, 2, 0xee]);
+    // [status, flow_lo, flow_hi, sp_lo, sp_hi, override, valve_lo, valve_hi]
+    assert_eq!(bytes, [1, 0xcc, 0xed, 0x34, 0x12, 2, 0xd4, 0xfe, 0xee]);
     assert_eq!(device.app().samples.get(), 1);
 
     for (class, attribute, expected) in [
-        (0x32, 6, &bytes[5..7]),
-        (0x32, 5, &bytes[7..8]),
+        (0x32, 6, &bytes[6..8]),
+        (0x32, 5, &bytes[5..6]),
         (0x33, 6, &bytes[3..5]),
     ] {
         let mut explicit = [0; 2];

@@ -912,8 +912,14 @@ mod tests {
             minimal.poll_mapping(pair(6, 8)),
             Err(CipError::InvalidAttributeValue)
         );
+        assert!(minimal.poll_mapping(pair(14, 19)).is_ok());
+
+        let int_only = Mfc::with_capabilities(
+            TestMfcApp::new(DeviceCapabilities::mfc().without_real()),
+            DeviceCapabilities::mfc().without_real(),
+        );
         assert_eq!(
-            minimal.poll_mapping(pair(14, 19)),
+            int_only.poll_mapping(pair(14, 19)),
             Err(CipError::InvalidAttributeValue)
         );
     }
@@ -931,12 +937,12 @@ mod tests {
         );
         assert_eq!(&out[..3], &[0x03, 0xd4, 0xfe]);
 
-        // Assembly 6 (INT Status + Flow + Setpoint + Valve + Override, 8B)
+        // Assembly 6 (INT Status + Flow + Setpoint + Override + Valve, 8B)
         assert_eq!(
             mfc.dispatch(Request::get_attribute(4, 6, 3), &mut out),
             Ok(8)
         );
-        assert_eq!(&out[..8], &[0x03, 0xd4, 0xfe, 0x34, 0x12, 0xc2, 0x01, 0]);
+        assert_eq!(&out[..8], &[0x03, 0xd4, 0xfe, 0x34, 0x12, 0, 0xc2, 0x01]);
 
         // Assembly 7 (INT Setpoint output, 2B)
         assert_eq!(
@@ -1002,7 +1008,7 @@ mod tests {
         );
         assert_eq!(&out[..5], &a20);
 
-        // Assembly 18 (REAL Status + Flow + Setpoint + Valve + Override, 14B)
+        // Assembly 18 (REAL Status + Flow + Setpoint + Override + Valve, 14B)
         assert_eq!(
             mfc.dispatch(Request::get_attribute(4, 18, 3), &mut out),
             Ok(14)
@@ -1010,8 +1016,8 @@ mod tests {
         assert_eq!(out[0], 0x05);
         assert_eq!(&out[1..5], &12.5f32.to_le_bytes());
         assert_eq!(&out[5..9], &77.25f32.to_le_bytes());
-        assert_eq!(&out[9..13], &60.0f32.to_le_bytes());
-        assert_eq!(out[13], ValveOverride::Hold.as_u8());
+        assert_eq!(out[9], ValveOverride::Hold.as_u8());
+        assert_eq!(&out[10..14], &60.0f32.to_le_bytes());
 
         // EMFC assemblies 21 and 23 do not exist on MFC.
         for emfc_inst in [21, 23] {
@@ -1021,11 +1027,19 @@ mod tests {
             );
         }
 
-        // Minimal MFC without actuator or REAL hides {6, 8, 14, 18, 19, 20}.
+        // Minimal MFC without actuator hides {6, 8, 18, 20}; without actuator or REAL hides {6, 8, 14, 18, 19, 20}.
         let mut minimal = Mfc::new(TestMfcApp::default());
-        for hidden in [6, 8, 14, 18, 19, 20] {
+        for hidden in [6, 8, 18, 20] {
             assert_eq!(
                 minimal.dispatch(Request::get_attribute(4, hidden, 3), &mut out),
+                Err(ExplicitError::from(CipError::ObjectDoesNotExist))
+            );
+        }
+        let int_only_caps = DeviceCapabilities::mfc().without_real();
+        let mut int_only = Mfc::with_capabilities(TestMfcApp::new(int_only_caps), int_only_caps);
+        for hidden in [6, 8, 14, 18, 19, 20] {
+            assert_eq!(
+                int_only.dispatch(Request::get_attribute(4, hidden, 3), &mut out),
                 Err(ExplicitError::from(CipError::ObjectDoesNotExist))
             );
         }
@@ -1035,7 +1049,7 @@ mod tests {
     fn assembly_class0_and_attribute4_size_match_capabilities() {
         let mut out = [0u8; 8];
 
-        // 1) Basic MFC {2, 7} -> max=7, count=2
+        // 1) Basic MFC (REAL enabled by default) {2, 7, 14, 19} -> max=19, count=4
         let mut basic = Mfc::new(TestMfcApp::default());
         assert_eq!(
             basic.dispatch(Request::get_attribute(4, 0, 1), &mut out),
@@ -1046,30 +1060,44 @@ mod tests {
             basic.dispatch(Request::get_attribute(4, 0, 2), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 7);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 19);
         assert_eq!(
             basic.dispatch(Request::get_attribute(4, 0, 3), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 4);
         assert_eq!(
             basic.dispatch(Request::set_attribute(4, 0, 2, &[8, 0]), &mut out),
             Err(ExplicitError::from(CipError::ServiceNotSupported))
         );
 
-        // 2) Actuator INT MFC {2, 6, 7, 8} -> max=8, count=4
+        // 1b) Basic INT-only MFC {2, 7} -> max=7, count=2
+        let int_caps = DeviceCapabilities::mfc().without_real();
+        let mut int_mfc = Mfc::with_capabilities(TestMfcApp::new(int_caps), int_caps);
+        assert_eq!(
+            int_mfc.dispatch(Request::get_attribute(4, 0, 2), &mut out),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 7);
+        assert_eq!(
+            int_mfc.dispatch(Request::get_attribute(4, 0, 3), &mut out),
+            Ok(2)
+        );
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
+
+        // 2) Actuator MFC (REAL enabled by default) {2, 6, 7, 8, 14, 18, 19, 20} -> max=20, count=8
         let act_caps = DeviceCapabilities::mfc_with_actuator();
         let mut act = Mfc::with_capabilities(TestMfcApp::new(act_caps), act_caps);
         assert_eq!(
             act.dispatch(Request::get_attribute(4, 0, 2), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 8);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 20);
         assert_eq!(
             act.dispatch(Request::get_attribute(4, 0, 3), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 4);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 8);
 
         // 3) Actuator + REAL MFC {2, 6, 7, 8, 14, 18, 19, 20} -> max=20, count=8
         let full_caps = DeviceCapabilities::mfc_with_actuator().with_real();

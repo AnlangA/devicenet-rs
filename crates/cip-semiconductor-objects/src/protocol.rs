@@ -1325,11 +1325,11 @@ pub mod assembly {
 
     /// Input Assembly `2`: `INT` Exception Status + Flow (`3` bytes).
     pub const INPUT_2: u16 = 2;
-    /// Input Assembly `6`: `INT` Extended (Status, Flow, Setpoint, Valve, Override; `8` bytes).
+    /// Input Assembly `6`: `INT` Extended (Status, Flow, Setpoint, Override, Valve; `8` bytes).
     pub const INPUT_6: u16 = 6;
     /// Input Assembly `14`: `REAL` Exception Status + Flow (`5` bytes).
     pub const INPUT_14: u16 = 14;
-    /// Input Assembly `18`: `REAL` Extended (Status, Flow, Setpoint, Valve, Override; `14` bytes).
+    /// Input Assembly `18`: `REAL` Extended (Status, Flow, Setpoint, Override, Valve; `14` bytes).
     pub const INPUT_18: u16 = 18;
     /// EMFC Input Assembly `21`: `INT` Status, Flow, Pressure, and Temperature (`7` bytes).
     pub const INPUT_21: u16 = 21;
@@ -1476,23 +1476,27 @@ pub mod limits {
     //!
     //! Wire type codes, size limits, and validation bounds shared across S-series handlers.
 
-    use super::SEMI_DIAG_TEST_MFG_MIN;
+    use super::SEMI_DIAG_TEST_DEVICE_MIN;
 
     /// CIP elementary data type code for `INT` (`0xC3`, signed 16-bit integer).
     pub const DATA_TYPE_INT: u8 = 0xC3;
     /// CIP elementary data type code for `REAL` (`0xCA`, IEEE-754 single-precision float).
     pub const DATA_TYPE_REAL: u8 = 0xCA;
-    /// Default `Full_Scale` engineering units: CIP Vol. 1 Appendix D §D-1.2 Flow group (`0x14`),
-    /// code `0x1401` (sccm, standard cm³/min).
+    /// Default `Full_Scale` engineering units: CIP Vol. 1 Appendix D §D-2.7 Flow group (`0x14`),
+    /// code `0x1401` (`SLM`, standard liters/min).
     pub const GAS_FULL_SCALE_DEFAULT_UNITS: u16 = 0x1401;
+    /// Default `Calibration_Pressure` for S-Gas Calibration (`0x34`) `StdTp` subclass (`101.32` kPa, CIP Vol. 1 Table 5A-39.6).
+    pub const GAS_CAL_DEFAULT_PRESSURE_KPA: f32 = 101.32;
+    /// Default `Calibration_Temperature` for S-Gas Calibration (`0x34`) `StdTp` subclass (`0.0` °C, CIP Vol. 1 Table 5A-39.6).
+    pub const GAS_CAL_DEFAULT_TEMPERATURE_C: f32 = 0.0;
     /// Encoded byte length (`6`) of S-Gas Calibration `Full_Scale` (`REAL` + `ENGUNIT`).
     pub const GAS_FULL_SCALE_BYTES: usize = super::SEMI_GAS_CAL_FULL_SCALE_BYTES;
     /// Encoded byte length (`6`) of one S-Gas Calibration `Get_All_Instances` list entry.
     pub const GAS_LIST_ENTRY_BYTES: usize = super::SEMI_GAS_CAL_LIST_ENTRY_BYTES;
-    /// Lowest disallowed `Perform_Diagnostics` (`0x4E`) test ID (`1`, inclusive).
+    /// Lowest disallowed `Perform_Diagnostics` (`0x4E`) reserved test ID (`1`, inclusive).
     pub const DIAG_INVALID_ID_START: u8 = 1;
-    /// Upper bound of disallowed `Perform_Diagnostics` (`0x4E`) test IDs (`128`, exclusive).
-    pub const DIAG_INVALID_ID_END_EXCL: u8 = SEMI_DIAG_TEST_MFG_MIN;
+    /// Upper bound of disallowed `Perform_Diagnostics` (`0x4E`) reserved test IDs (`64`, exclusive; `64..=127` are device-specific per CIP Vol. 1 Table 5A-35.10).
+    pub const DIAG_INVALID_ID_END_EXCL: u8 = SEMI_DIAG_TEST_DEVICE_MIN;
     /// Maximum encoded byte length (`8`) of an EMFC `Exception_Detail` record.
     pub const EXCEPTION_DETAIL_MAX_LEN: usize = 8;
 }

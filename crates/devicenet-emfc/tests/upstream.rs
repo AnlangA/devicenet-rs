@@ -123,8 +123,8 @@ fn enhanced_controller_exposes_int_valve_assemblies_and_upstream_channels_togeth
         device.dispatch(Request::get_attribute(4, 6, 3), &mut out),
         Ok(8)
     );
-    // [status, flow(2), setpoint(2), valve(2), override(1)]
-    assert_eq!(out, [1, 0xe8, 3, 0x23, 0x81, 0x21, 0x43, 4]);
+    // [status, flow(2), setpoint(2), override(1), valve(2)]
+    assert_eq!(out, [1, 0xe8, 3, 0x23, 0x81, 4, 0x21, 0x43]);
     assert_eq!(
         device.dispatch(Request::get_attribute(0x32, 1, 5), &mut out),
         Ok(1)

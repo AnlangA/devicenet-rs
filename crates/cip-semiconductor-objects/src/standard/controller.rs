@@ -7,7 +7,10 @@ use crate::protocol::{ControllerControlMode, ControllerSafeState, attr};
 use crate::{SemiconductorDevice, unsupported_instance};
 
 use super::types::{ProfileKind, StandardValue};
-use super::{decode_bool, decode_uint, decode_usint, ensure_empty, write_standard_or_ro};
+use super::{
+    decode_bool, decode_uint, decode_usint, ensure_empty, ensure_supervisor_idle,
+    write_standard_or_ro,
+};
 
 pub(super) fn dispatch_controller<D: SemiconductorDevice + ?Sized>(
     device: &mut D,
@@ -54,6 +57,7 @@ pub(super) fn dispatch_controller<D: SemiconductorDevice + ?Sized>(
                 }
                 attr::controller::DATA_UNITS => {
                     let units = decode_uint(request.data)?;
+                    ensure_supervisor_idle(device)?;
                     write_standard_or_ro(device, request.path, StandardValue::Uint(units))
                 }
                 attr::controller::CONTROL_MODE => {

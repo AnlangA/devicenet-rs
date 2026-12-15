@@ -2288,8 +2288,9 @@ fn ct31_5_xprt_04_fragmented_io_prod_cons_snapshot_idle_and_overflow() {
     assert!(reasm.receive(&f0, &mut snap).is_none());
     let done = reasm.receive(&f1, &mut snap).expect("assembled 14B");
     assert_eq!(&done[1..5], &77.25f32.to_le_bytes());
+    assert_eq!(done[9], ValveOverride::Normal as u8);
     assert_eq!(
-        &done[9..13],
+        &done[10..14],
         &38.625f32.to_le_bytes(),
         "multi-fragment Poll response frag 1 must stay coherent to single snapshot"
     );
@@ -3041,7 +3042,7 @@ fn ct31_5_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
     }
 
     // Runtime hardware switch movement latches Attrs 6/7=1, sets 0x01/1/5 Bit 8 (0x0100),
-    // clears Bit 8 immediately on dial-back, and Baud -> PGM (3) is ignored at runtime.
+    // clears Bit 8 immediately on dial-back, and Baud -> PGM (3) latches Attr 7=1 without setting Bit 8.
     let mut hw_bus = CatalogBus::with_config(
         DeviceConfig::new(mac(2), default_emfc_identity())
             .with_mode(DeviceMode::Group2Only)
@@ -3052,7 +3053,7 @@ fn ct31_5_dn_03_attrs_6_to_9_switches_oob_fault_and_pgm() {
     hw_bus.bring_online();
     let mut client = harness::connect_client(&mut hw_bus, MASTER_MAC);
     hw_bus.dut.update_hardware_switches(2, 3);
-    assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 7), Ok(vec![0]));
+    assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 7), Ok(vec![1]));
     assert_eq!(hw_bus.get_attr(&mut client, 0x03, 1, 9), Ok(vec![3]));
     let st_pgm = hw_bus.get_attr(&mut client, 0x01, 1, 5).expect("0x01/1/5");
     assert_eq!(u16::from_le_bytes([st_pgm[0], st_pgm[1]]) & 0x0100, 0);
@@ -3821,16 +3822,26 @@ fn verify_sds_02_reset_diag_and_details(bus: &mut CatalogBus, client: &mut Group
         "Reset [0, 1] must fail with TooMuchData (0x15)"
     );
 
-    // Perform_Diagnostics (0x4E): 1..=127 -> 0x20, 0/128 -> 0xCE
+    // Perform_Diagnostics (0x4E): 1..=63 -> 0x20, 0/64..=127/128 -> 0xCE
     assert_eq!(
         bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[1]),
         Err((0x20, 0xff)),
         "Perform_Diagnostics(1) must fail with 0x20"
     );
     assert_eq!(
-        bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[127]),
+        bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[63]),
         Err((0x20, 0xff)),
-        "Perform_Diagnostics(127) must fail with 0x20"
+        "Perform_Diagnostics(63) must fail with 0x20"
+    );
+    assert_eq!(
+        bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[64]),
+        Ok((0xce, vec![])),
+        "Perform_Diagnostics(64) must succeed"
+    );
+    assert_eq!(
+        bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[127]),
+        Ok((0xce, vec![])),
+        "Perform_Diagnostics(127) must succeed"
     );
     assert_eq!(
         bus.explicit_with_client(client, 0x4e, 0x30, 1, None, &[0]),
@@ -3963,7 +3974,7 @@ fn ct31_5_sas_01_three_instances_subclass01_units_and_attr35() {
     );
     assert_eq!(
         bus.set_attr(&mut client, 0x31, 2, 35, &1u16.to_le_bytes()),
-        Err((0x0c, 0xff))
+        Err((0x09, 0xff))
     );
 
     bus.plant.borrow_mut().raw_corrupt_gas_cal = Some(999);

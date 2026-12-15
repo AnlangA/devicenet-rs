@@ -98,7 +98,7 @@ pub enum SupervisorCommand {
     Stop,
     /// `Abort` (`0x4B`): immediately abort execution and enter [`SupervisorState::Abort`].
     Abort,
-    /// `Perform_Diagnostics` (`0x4E`): run standard (`0`) or vendor (`128..=255`) diagnostic test ID.
+    /// `Perform_Diagnostics` (`0x4E`): run standard (`0`), device-specific (`64..=127`), or vendor (`128..=255`) diagnostic test ID.
     PerformDiagnostics(u8),
     /// `Recover` (`0x4C`): recover from `Abort`, `SelfTesting`, or `SelfTestException` to `Idle`.
     Recover,

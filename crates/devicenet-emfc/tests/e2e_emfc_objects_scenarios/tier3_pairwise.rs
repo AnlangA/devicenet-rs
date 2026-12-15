@@ -48,7 +48,7 @@ fn tier3_f09_f08_supervisor_abort_recover_actuator_override_asm6() {
 
     let asm6 = bus.get_attr(0x04, 6, 3).unwrap();
     assert_eq!(asm6[0] & 0x82, 0x82);
-    assert_eq!(asm6[7], ValveOverride::Safe as u8);
+    assert_eq!(asm6[5], ValveOverride::Safe as u8);
 
     assert_eq!(bus.explicit(0x4c, 0x30, 1, None, &[]), Ok((0xcc, vec![])));
     assert_eq!(

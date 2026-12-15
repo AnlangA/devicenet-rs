@@ -12,28 +12,15 @@ use crate::{
 };
 
 use super::types::{GasListLookup, ProfileKind, StandardValue, lookup_gas_calibration_sensor};
-use super::{decode_bool, decode_uint, decode_usint, ensure_empty, write_standard_or_ro};
-
-#[derive(Clone, Copy)]
-enum SensorCalMismatchError {
-    Conflict,
-    InvalidValue,
-}
-
-impl SensorCalMismatchError {
-    const fn into_cip(self) -> CipError {
-        match self {
-            Self::Conflict => CipError::ObjectStateConflict,
-            Self::InvalidValue => CipError::InvalidAttributeValue,
-        }
-    }
-}
+use super::{
+    decode_bool, decode_uint, decode_usint, ensure_empty, ensure_supervisor_idle,
+    write_standard_or_ro,
+};
 
 fn validate_gas_cal_instance<D: SemiconductorDevice + ?Sized>(
     device: &D,
     sensor_inst: u16,
     cal_id: u16,
-    mismatch: SensorCalMismatchError,
 ) -> Result<(), CipError> {
     if cal_id == 0 {
         return Ok(());
@@ -47,22 +34,23 @@ fn validate_gas_cal_instance<D: SemiconductorDevice + ?Sized>(
             if s == sensor_inst {
                 Ok(())
             } else {
-                Err(mismatch.into_cip())
+                Err(CipError::InvalidAttributeValue)
             }
         }
         Ok(StandardValue::Usint(s)) => {
             if u16::from(s) == sensor_inst {
                 Ok(())
             } else {
-                Err(mismatch.into_cip())
+                Err(CipError::InvalidAttributeValue)
             }
         }
         Ok(_) | Err(CipError::ObjectDoesNotExist) => Err(CipError::InvalidAttributeValue),
         Err(CipError::AttributeNotSupported) => {
             match lookup_gas_calibration_sensor(device, cal_id)? {
                 GasListLookup::FoundSensor(s) if s == sensor_inst => Ok(()),
-                GasListLookup::FoundSensor(_) => Err(mismatch.into_cip()),
-                GasListLookup::NotFound => Err(CipError::InvalidAttributeValue),
+                GasListLookup::FoundSensor(_) | GasListLookup::NotFound => {
+                    Err(CipError::InvalidAttributeValue)
+                }
                 GasListLookup::NotProvided => {
                     if cal_id == 1 {
                         Ok(())
@@ -131,12 +119,7 @@ fn dispatch_sensor_get<D: SemiconductorDevice + ?Sized>(
                 Err(CipError::AttributeNotSupported) => 0,
                 Err(err) => return Err(err),
             };
-            validate_gas_cal_instance(
-                device,
-                request.path.instance,
-                id,
-                SensorCalMismatchError::InvalidValue,
-            )?;
+            validate_gas_cal_instance(device, request.path.instance, id)?;
             write_value(output, &id.to_le_bytes())
         }
         attr::sensor::SUBCLASS => {
@@ -172,12 +155,7 @@ fn dispatch_sensor_set<D: SemiconductorDevice + ?Sized>(
                 return Err(CipError::AttributeNotSupported);
             }
             let id = decode_uint(request.data)?;
-            validate_gas_cal_instance(
-                device,
-                request.path.instance,
-                id,
-                SensorCalMismatchError::Conflict,
-            )?;
+            validate_gas_cal_instance(device, request.path.instance, id)?;
             device.write_standard(request.path, StandardValue::Uint(id))?;
             Ok(0)
         }
@@ -190,6 +168,7 @@ fn dispatch_sensor_set<D: SemiconductorDevice + ?Sized>(
         }
         attr::sensor::DATA_UNITS => {
             let units = decode_uint(request.data)?;
+            ensure_supervisor_idle(device)?;
             write_standard_or_ro(device, request.path, StandardValue::Uint(units))
         }
         attr::sensor::ALARM_ENABLE | attr::sensor::WARNING_ENABLE => {
