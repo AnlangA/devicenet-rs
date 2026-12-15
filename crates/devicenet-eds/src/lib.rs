@@ -92,11 +92,25 @@ pub const MIN_EXPLICIT_CAPACITY: u16 = 7;
 /// Maximum product name byte length (`32` bytes, CIP Vol. 1 §5A-2.3.7).
 pub const MAX_PRODUCT_NAME_LEN: usize = identity_status::MAX_PRODUCT_NAME_LEN;
 
-/// Lowest CIP vendor-specific object Class ID (`0x64` = `100`, CIP Vol. 1 §4-3 Table 4-3.1).
+/// Lowest CIP vendor-specific object Class ID in the 8-bit range (`0x64` = `100`, CIP Vol. 1 Table 4-10.4).
 pub const VENDOR_CLASS_MIN: u16 = 0x64;
 
-/// Highest CIP vendor-specific object Class ID (`0xC7` = `199`, CIP Vol. 1 §4-3 Table 4-3.1).
+/// Highest CIP vendor-specific object Class ID in the 8-bit range (`0xC7` = `199`, CIP Vol. 1 Table 4-10.4).
 pub const VENDOR_CLASS_MAX: u16 = 0xC7;
+
+/// Lowest CIP vendor-specific object Class ID in the extended 16-bit range (`0x300` = `768`, CIP Vol. 1 Table 4-10.4).
+pub const VENDOR_CLASS_EXT_MIN: u16 = 0x300;
+
+/// Highest CIP vendor-specific object Class ID in the extended 16-bit range (`0x4FF` = `1279`, CIP Vol. 1 Table 4-10.4).
+pub const VENDOR_CLASS_EXT_MAX: u16 = 0x4FF;
+
+/// Returns `true` when `class_id` lies in a CIP vendor-specific Class ID range
+/// (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4).
+#[must_use]
+pub const fn is_valid_vendor_class(class_id: u16) -> bool {
+    (class_id >= VENDOR_CLASS_MIN && class_id <= VENDOR_CLASS_MAX)
+        || (class_id >= VENDOR_CLASS_EXT_MIN && class_id <= VENDOR_CLASS_EXT_MAX)
+}
 
 /// Maximum EDS parameter name byte length (`32` bytes, CIP Vol. 1 §7-3.6.6).
 pub const MAX_PARAM_NAME_LEN: usize = 32;
@@ -202,7 +216,8 @@ pub enum Error {
     /// `gas_calibration_slots` is inconsistent with the `GAS_CALIBRATION` capability
     /// (zero when enabled, or non-zero when disabled).
     InvalidGasCalibrationSlots(u16),
-    /// A vendor-specific CIP Class ID was outside `0x64..=0xC7` (CIP Vol. 1 §4-3 Table 4-3.1).
+    /// A vendor-specific CIP Class ID was outside `0x64..=0xC7` and `0x300..=0x4FF`
+    /// (CIP Vol. 1 Table 4-10.4).
     InvalidVendorClass(u16),
     /// Two vendor-specific CIP Class IDs had the same value.
     DuplicateVendorClass(u16),
@@ -304,7 +319,7 @@ impl fmt::Display for Error {
             ),
             Self::InvalidVendorClass(class_id) => write!(
                 f,
-                "vendor CIP class 0x{class_id:04X} outside 0x{VENDOR_CLASS_MIN:02X}..=0x{VENDOR_CLASS_MAX:02X}"
+                "vendor CIP class 0x{class_id:04X} outside 0x{VENDOR_CLASS_MIN:02X}..=0x{VENDOR_CLASS_MAX:02X} or 0x{VENDOR_CLASS_EXT_MIN:03X}..=0x{VENDOR_CLASS_EXT_MAX:03X}"
             ),
             Self::DuplicateVendorClass(class_id) => {
                 write!(f, "duplicate vendor CIP class 0x{class_id:04X}")
@@ -587,7 +602,7 @@ pub struct VendorParam<'a> {
     pub name: &'a str,
     /// Optional human-readable help string (printable ASCII, no `'|'` or `'"'`).
     pub help: &'a str,
-    /// Target CIP object `(class, instance, attribute)` encoded as an EDS padded EPATH.
+    /// Target CIP object `(class, instance, attribute)` encoded as an EDS packed EPATH.
     pub path: (u16, u16, u16),
     /// CIP elementary data type code (e.g. `0xC1` `BOOL`, `0xC6` `USINT`, `0xC7` `UINT`, `0xCA` `REAL`).
     pub cip_data_type: u8,
@@ -854,8 +869,8 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Declares vendor-specific CIP object Class IDs (`0x64..=0xC7`, CIP Vol. 1 §4-3) exposed
-    /// via Message Router (`0x02/1/1`) `Object_list` and EDS vendor class sections.
+    /// Declares vendor-specific CIP object Class IDs (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4)
+    /// exposed via Message Router (`0x02/1/1`) `Object_list` and EDS vendor class sections.
     #[must_use]
     pub const fn with_vendor_classes(mut self, class_ids: &'a [u16]) -> Self {
         self.vendor_classes = class_ids;
@@ -1029,7 +1044,7 @@ impl<'a> DeviceDescriptor<'a> {
         self.vendor_assemblies
     }
 
-    /// Returns the declared vendor-specific CIP Class IDs (`0x64..=0xC7`).
+    /// Returns the declared vendor-specific CIP Class IDs (`0x64..=0xC7` or `0x300..=0x4FF`).
     #[must_use]
     pub const fn vendor_classes(&self) -> &'a [u16] {
         self.vendor_classes
@@ -1267,7 +1282,7 @@ impl<'a> DeviceDescriptor<'a> {
 
     fn validate_vendor_extensions(&self) -> Result<(), Error> {
         for (i, &class_id) in self.vendor_classes.iter().enumerate() {
-            if !(VENDOR_CLASS_MIN..=VENDOR_CLASS_MAX).contains(&class_id) {
+            if !is_valid_vendor_class(class_id) {
                 return Err(Error::InvalidVendorClass(class_id));
             }
             if self
@@ -1295,7 +1310,7 @@ impl<'a> DeviceDescriptor<'a> {
         Ok(())
     }
 
-    /// Visits declared vendor CIP Class IDs (`0x64..=0xC7`) in ascending order without allocation.
+    /// Visits declared vendor CIP Class IDs (`0x64..=0xC7` or `0x300..=0x4FF`) in ascending order without allocation.
     pub(crate) fn for_each_vendor_class(&self, mut visit: impl FnMut(u16)) {
         let mut prev_min: Option<u16> = None;
         loop {

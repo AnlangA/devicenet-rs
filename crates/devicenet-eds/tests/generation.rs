@@ -336,13 +336,27 @@ fn emfc_full_profile_stc_matches_ct31_5_rules_and_dpo_profile_039() {
         "7,8,19,20"
     );
 
-    // [<51a>] (0x33) Attr 8 (idx 7) and Attr 9 (idx 8) strictly blank (Vol. 1 §6-39.9.5).
+    // [<51a>] (0x33): Attrs 3..=7, 10..=16, 19 gettable; Attrs 3..=6, 11..=16, 19 settable;
+    // Attrs 8..=9 (CV Data Type / Control Variable) and 17..=18 (Safe_State / Safe_Value) blank.
     let ctrl_get = stc_block_fields(&stc, "51a", "IAG").expect("[<51a>] IAG");
     let ctrl_set = stc_block_fields(&stc, "51a", "IAS").expect("[<51a>] IAS");
-    assert_eq!(ctrl_get[7], "", "0x33 Attr 8 must be blank in IAG");
-    assert_eq!(ctrl_get[8], "", "0x33 Attr 9 must be blank in IAG");
-    assert_eq!(ctrl_set[7], "", "0x33 Attr 8 must be blank in IAS");
-    assert_eq!(ctrl_set[8], "", "0x33 Attr 9 must be blank in IAS");
+    assert_eq!(ctrl_get.len(), 20, "[<51a>] IAG must have 20 columns");
+    assert_eq!(ctrl_set.len(), 20, "[<51a>] IAS must have 20 columns");
+    for attr in 1usize..=20 {
+        let idx = attr - 1;
+        let expect_get = if matches!(attr, 3..=7 | 10..=16 | 19) {
+            "X"
+        } else {
+            ""
+        };
+        let expect_set = if matches!(attr, 3..=6 | 11..=16 | 19) {
+            "X"
+        } else {
+            ""
+        };
+        assert_eq!(ctrl_get[idx], expect_get, "0x33 Attr {attr} IAG mismatch");
+        assert_eq!(ctrl_set[idx], expect_set, "0x33 Attr {attr} IAS mismatch");
+    }
 
     // [<49b>] Subclass 01 =(1), gas slots =(1,2,3,4,5), [<49a>] 2,3, [<52b>] 1,2,3,4,5.
     let flow_sensor_ial = stc_block_fields(&stc, "49b", "IAL").expect("[<49b>] IAL");
@@ -366,7 +380,7 @@ fn mfc_baseline_omits_optional_actuator_real_gas_and_switch_attrs() {
         mfc_identity(),
         "GT-1000-D",
         "Blue Dynamics",
-        DeviceCapabilities::mfc(),
+        DeviceCapabilities::EMPTY,
     )
     .with_mac_setting(SettingMechanism::SoftwareOnly)
     .with_baud_setting(SettingMechanism::SoftwareOnly)
@@ -854,8 +868,8 @@ fn alloc_convenience_helpers_match_streaming_writers_byte_for_byte() {
 
 #[test]
 fn vendor_classes_params_and_assemblies_integrate_cleanly_in_eds_and_stc() {
-    // CIP Vol. 1 §4-3 Table 4-3.1 (vendor classes 0x64..=0xC7) & §7-3.6.6 ([Params]).
-    let vendor_classes = [0x65u16, 0x64];
+    // CIP Vol. 1 Table 4-10.4 (vendor classes 0x64..=0xC7 and 0x300..=0x4FF) & §7-3.6.6 ([Params]).
+    let vendor_classes = [0x0300u16, 0x65u16, 0x64];
     let vendor_assemblies = [
         VendorAssemblySpec::try_new(100, IoDirection::Produced, 8).expect("vendor in"),
         VendorAssemblySpec::try_new(152, IoDirection::Consumed, 4).expect("vendor out"),
@@ -879,43 +893,45 @@ fn vendor_classes_params_and_assemblies_integrate_cleanly_in_eds_and_stc() {
             access: ParamAccess::ReadOnly,
             default_decimal: "1.0",
         },
+        VendorParam {
+            name: "Ext Vendor Class",
+            help: "16-bit vendor class 0x0300 attr 1",
+            path: (0x0300, 1, 1),
+            cip_data_type: 0xC7,
+            byte_len: 2,
+            access: ParamAccess::ReadWrite,
+            default_decimal: "42",
+        },
     ];
-
     let desc = full_emfc_descriptor()
         .with_vendor_classes(&vendor_classes)
         .with_vendor_assemblies(&vendor_assemblies)
         .with_vendor_params(&vendor_params);
-
     let eds = render_eds(&desc).expect("EDS with vendor extensions");
     let stc = render_stc(&desc).expect("STC with vendor extensions");
 
-    // EDS declares sorted vendor object class sections.
     let pos_100 = eds
-        .find("[1813_VendorClass_100]")
-        .expect("VendorClass 100 section");
+        .find("[Class100_Vendor1813]")
+        .expect("Class100_Vendor1813 section");
     let pos_101 = eds
-        .find("[1813_VendorClass_101]")
-        .expect("VendorClass 101 section");
-    assert!(pos_100 < pos_101, "vendor classes must be sorted ascending");
-    assert!(eds.contains("Object_Class_Code = 0x64;"), "class 0x64 code");
-    assert!(eds.contains("Object_Class_Code = 0x65;"), "class 0x65 code");
-
-    // EDS appends VendorParam entries at the end of [Params] with exact EPATH lengths.
+        .find("[Class101_Vendor1813]")
+        .expect("Class101_Vendor1813 section");
+    let pos_768 = eds
+        .find("[Class768_Vendor1813]")
+        .expect("Class768_Vendor1813 section");
     assert!(
-        eds.contains("6, \"20 64 24 01 30 01\""),
-        "8-bit EPATH for class 0x64"
+        pos_100 < pos_101 && pos_101 < pos_768,
+        "vendor classes must be sorted ascending"
     );
-    assert!(
-        eds.contains("8, \"20 65 24 01 31 00 02 01\""),
-        "16-bit attribute EPATH for class 0x65 attr 0x0102"
-    );
-    assert!(eds.contains("\"Vendor Mode\""), "Vendor Mode param name");
-    assert!(eds.contains("\"Vendor Gain\""), "Vendor Gain param name");
-    assert!(eds.contains(",, 1.0,"), "Vendor Gain default literal");
-
-    // Vendor assemblies still appear in EDS [Assembly] and STC [<04a>]/[<04b>].
-    assert!(eds.contains("Assem100 ="), "Vendor Assem100");
-    assert!(eds.contains("Assem152 ="), "Vendor Assem152");
+    assert!(eds.contains("Object_Class_Code = 0x64;"));
+    assert!(eds.contains("Object_Class_Code = 0x65;"));
+    assert!(eds.contains("Object_Class_Code = 0x300;"));
+    assert!(eds.contains("6, \"20 64 24 01 30 01\""));
+    assert!(eds.contains("7, \"20 65 24 01 31 02 01\""));
+    assert!(eds.contains("7, \"21 00 03 24 01 30 01\""));
+    assert!(eds.contains("\"Vendor Mode\"") && eds.contains("\"Vendor Gain\""));
+    assert!(eds.contains("\"Ext Vendor Class\"") && eds.contains(",, 1.0,"));
+    assert!(eds.contains("Assem100 =") && eds.contains("Assem152 ="));
     assert_eq!(
         stc_block_fields(&stc, "04a", "OPT").expect("[<04a>] OPT")[0],
         "2,6,14,18,21,23,100"
@@ -924,16 +940,21 @@ fn vendor_classes_params_and_assemblies_integrate_cleanly_in_eds_and_stc() {
         stc_block_fields(&stc, "04b", "OPT").expect("[<04b>] OPT")[0],
         "7,8,19,20,152"
     );
-
-    // STC DevProfile and [<02>] Message Router Object_list include sorted vendor classes 100,101.
     assert!(
-        stc.contains(",246,100,101|"),
-        "DevProfile appends sorted vendor class IDs"
+        !stc.contains(",241,")
+            && !stc.contains(",242,")
+            && !stc.contains(",245,")
+            && !stc.contains(",246,"),
+        "DevProfile must omit unused 241,242,245,246 tokens"
+    );
+    assert!(
+        stc.contains(",243,244,100,101,768|"),
+        "DevProfile appends sorted vendor class IDs after 243,244"
     );
     let mr_ial = stc_block_fields(&stc, "02", "IAL").expect("[<02>] IAL");
     assert_eq!(
-        mr_ial[0], "=(1,2,3,4,5,48,49,50,51,52,100,101)",
-        "0x02/1/1 Object_list includes vendor classes 100,101"
+        mr_ial[0], "=(1,2,3,4,5,48,49,50,51,52,100,101,768)",
+        "0x02/1/1 Object_list includes vendor classes 100,101,768"
     );
 }
 
@@ -941,14 +962,22 @@ fn vendor_classes_params_and_assemblies_integrate_cleanly_in_eds_and_stc() {
 fn validates_vendor_classes_and_vendor_params() {
     let base = full_emfc_descriptor();
 
-    assert_eq!(
-        base.with_vendor_classes(&[0x63]).validate(),
-        Err(Error::InvalidVendorClass(0x63))
-    );
-    assert_eq!(
-        base.with_vendor_classes(&[0xC8]).validate(),
-        Err(Error::InvalidVendorClass(0xC8))
-    );
+    for accepted in [0x64u16, 0xC7, 0x300, 0x4FF] {
+        assert_eq!(
+            base.with_vendor_classes(&[accepted]).validate(),
+            Ok(()),
+            "vendor class 0x{accepted:04X} must be accepted"
+        );
+    }
+    for rejected in [
+        0x00u16, 0x01, 0x30, 0x63, 0xC8, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0x2FF, 0x500, 0xFFFF,
+    ] {
+        assert_eq!(
+            base.with_vendor_classes(&[rejected]).validate(),
+            Err(Error::InvalidVendorClass(rejected)),
+            "non-vendor class 0x{rejected:04X} must be rejected"
+        );
+    }
     assert_eq!(
         base.with_vendor_classes(&[0x64, 0x64]).validate(),
         Err(Error::DuplicateVendorClass(0x64))
@@ -1476,5 +1505,113 @@ fn device_descriptor_getters_expose_configured_properties() {
     assert_eq!(
         desc.multiple_service_packet(),
         MultipleServiceSupport::Unsupported
+    );
+}
+
+#[test]
+fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
+    let multi_no_ack = full_emfc_descriptor().with_io_connections(
+        AllocationChoice::EXPLICIT
+            | AllocationChoice::POLL
+            | AllocationChoice::BIT_STROBE
+            | AllocationChoice::MULTICAST_POLL
+            | AllocationChoice::COS
+            | AllocationChoice::CYCLIC,
+    );
+    let eds_multi = render_eds(&multi_no_ack).expect("multi IO EDS");
+    for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
+        assert!(
+            eds_multi.contains(&format!("{key}\n                0x0013,")),
+            "{key} must mask out COS|CYCLIC without ACK_SUPPRESS"
+        );
+    }
+
+    let single_cos_suppressed = full_emfc_descriptor().with_io_connections(
+        AllocationChoice::EXPLICIT
+            | AllocationChoice::POLL
+            | AllocationChoice::BIT_STROBE
+            | AllocationChoice::MULTICAST_POLL
+            | AllocationChoice::COS
+            | AllocationChoice::ACK_SUPPRESS,
+    );
+    let eds_cos_sup = render_eds(&single_cos_suppressed).expect("COS+ACK_SUPPRESS EDS");
+    let stc_cos_sup = render_stc(&single_cos_suppressed).expect("COS+ACK_SUPPRESS STC");
+    for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
+        assert!(
+            eds_cos_sup.contains(&format!("{key}\n                0x0017,")),
+            "{key} must allow single COS trigger when ACK_SUPPRESS is set"
+        );
+    }
+    assert!(
+        !stc_cos_sup.contains("[<43>]"),
+        "ACK_SUPPRESS omits [<43>] Ack Handler"
+    );
+    assert_eq!(
+        stc_block_fields(&stc_cos_sup, "02", "IAL").expect("[<02>] IAL")[0],
+        "=(1,2,3,4,5,48,49,50,51,52)",
+        "ACK_SUPPRESS omits 43 from 0x02/1/1 Object_list"
+    );
+
+    let both_events_suppressed = full_emfc_descriptor().with_io_connections(
+        AllocationChoice::EXPLICIT
+            | AllocationChoice::POLL
+            | AllocationChoice::BIT_STROBE
+            | AllocationChoice::MULTICAST_POLL
+            | AllocationChoice::COS
+            | AllocationChoice::CYCLIC
+            | AllocationChoice::ACK_SUPPRESS,
+    );
+    let eds_both_sup = render_eds(&both_events_suppressed).expect("both events + ACK_SUPPRESS EDS");
+    for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
+        assert!(
+            eds_both_sup.contains(&format!("{key}\n                0x0013,")),
+            "{key} must still mask mutually exclusive COS|CYCLIC when both are enabled"
+        );
+    }
+}
+
+#[test]
+fn mixed_switch_setting_mechanisms_and_rs01_assemblies() {
+    let mixed_switches = full_emfc_descriptor()
+        .with_mac_setting(SettingMechanism::SoftwareOnly)
+        .with_baud_setting(SettingMechanism::HardwareSwitchOnly);
+    let eds_mixed = render_eds(&mixed_switches).expect("mixed switch EDS");
+    let stc_mixed = render_stc(&mixed_switches).expect("mixed switch STC");
+    assert!(mixed_switches.exposes_switch_attributes());
+    assert!(eds_mixed.contains("Instance_Attributes = 1, 2, 3, 4, 5, 6, 7, 8, 9;"));
+    assert!(stc_mixed.contains("MAC Set    | |X| |63|"));
+    assert!(stc_mixed.contains("CRate Set  |X| | |"));
+    let mixed_get = stc_block_fields(&stc_mixed, "03", "IAG").expect("[<03>] IAG");
+    assert!(mixed_get.iter().skip(5).take(4).all(|&cell| cell == "X"));
+    let mixed_set = stc_block_fields(&stc_mixed, "03", "IAS").expect("[<03>] IAS");
+    assert_eq!((mixed_set[0], mixed_set[1]), ("X", ""));
+
+    // RS-01: Assembly 6 and Assembly 18 order Override (0x32/1/5) before Valve (0x32/1/6).
+    let assem6_start = eds_mixed.find("Assem6 =").expect("Assem6 present");
+    let assem6_block =
+        &eds_mixed[assem6_start..eds_mixed.find("Assem7 =").expect("Assem7 after 6")];
+    let pos6_ovr = assem6_block
+        .find("8, \"20 32 24 01 30 05\"")
+        .expect("Assem6 Override");
+    let pos6_val = assem6_block
+        .find("16, \"20 32 24 01 30 06\"")
+        .expect("Assem6 Valve");
+    assert!(
+        pos6_ovr < pos6_val,
+        "Assem6 must encode Override before Valve"
+    );
+
+    let assem18_start = eds_mixed.find("Assem18 =").expect("Assem18 present");
+    let assem18_block =
+        &eds_mixed[assem18_start..eds_mixed.find("Assem19 =").expect("Assem19 after 18")];
+    let pos18_ovr = assem18_block
+        .find("8, \"20 32 24 01 30 05\"")
+        .expect("Assem18 Override");
+    let pos18_val = assem18_block
+        .find("32, \"20 32 24 01 30 06\"")
+        .expect("Assem18 Valve");
+    assert!(
+        pos18_ovr < pos18_val,
+        "Assem18 must encode Override before Valve"
     );
 }

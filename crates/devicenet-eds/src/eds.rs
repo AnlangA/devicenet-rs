@@ -160,6 +160,21 @@ fn resolve_default_io_indices(desc: &DeviceDescriptor<'_>) -> DefaultIoIndices {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EventAckMode {
+    Acknowledged,
+    Suppressed,
+}
+
+fn non_event_compatible_io_mask(mask: u16, ack_mode: EventAckMode) -> u16 {
+    let mut compat = mask & (EDS_IO_POLL | EDS_IO_STROBE | EDS_IO_MULTICAST_POLL);
+    let event = mask & (EDS_IO_COS | EDS_IO_CYCLIC);
+    if matches!(ack_mode, EventAckMode::Suppressed) && event.count_ones() <= 1 {
+        compat |= event;
+    }
+    compat
+}
+
 fn write_io_mode_headers<W: fmt::Write>(
     desc: &DeviceDescriptor<'_>,
     mask: u16,
@@ -168,31 +183,33 @@ fn write_io_mode_headers<W: fmt::Write>(
 ) -> Result<(), Error> {
     let default_mask = default_io_mask(mask);
     let ack_suppressed = desc.io_connections.contains(AllocationChoice::ACK_SUPPRESS);
+    let ack_mode = if ack_suppressed {
+        EventAckMode::Suppressed
+    } else {
+        EventAckMode::Acknowledged
+    };
+    let non_event_compat = non_event_compatible_io_mask(mask, ack_mode);
 
     writeln!(out, "[IO_Info]")?;
     writeln!(out, "        Default = 0x{default_mask:04X};")?;
 
     if mask & EDS_IO_POLL != 0 {
-        let mut compat = mask & (EDS_IO_POLL | EDS_IO_STROBE | EDS_IO_MULTICAST_POLL);
-        if ack_suppressed {
-            compat |= mask & (EDS_IO_COS | EDS_IO_CYCLIC);
-        }
         writeln!(out, "        PollInfo =")?;
-        writeln!(out, "                0x{compat:04X},")?;
+        writeln!(out, "                0x{non_event_compat:04X},")?;
         writeln!(out, "                {},", idx.poll_in)?;
         writeln!(out, "                {};", idx.poll_out)?;
     }
 
     if mask & EDS_IO_STROBE != 0 {
         writeln!(out, "        StrobeInfo =")?;
-        writeln!(out, "                0x{mask:04X},")?;
+        writeln!(out, "                0x{non_event_compat:04X},")?;
         writeln!(out, "                {},", idx.strobe_in)?;
         writeln!(out, "                {};", idx.strobe_out)?;
     }
 
     if mask & EDS_IO_MULTICAST_POLL != 0 {
         writeln!(out, "        MulticastPollInfo =")?;
-        writeln!(out, "                0x{mask:04X},")?;
+        writeln!(out, "                0x{non_event_compat:04X},")?;
         writeln!(out, "                {},", idx.effective_in)?;
         writeln!(out, "                {};", idx.effective_out)?;
     }
@@ -354,7 +371,7 @@ fn write_vendor_class_sections<W: fmt::Write>(
         }
         let res = (|| -> Result<(), Error> {
             // CIP Vol. 1 Ed. 3.37 §7-3.6.1.2 Vendor Specific Object Class Section.
-            writeln!(out, "[{}_VendorClass_{class_id}]", desc.identity.vendor_id)?;
+            writeln!(out, "[Class{class_id}_Vendor{}]", desc.identity.vendor_id)?;
             writeln!(out, "        Revision = 1;")?;
             writeln!(out, "        MaxInst = 1;")?;
             writeln!(out, "        Number_Of_Static_Instances = 1;")?;
@@ -449,7 +466,7 @@ fn write_vendor_param<W: fmt::Write>(
 }
 
 const fn epath_segment_len(value: u16) -> u8 {
-    if value <= 0xFF { 2 } else { 4 }
+    if value <= 0xFF { 2 } else { 3 }
 }
 
 fn write_epath_segment<W: fmt::Write>(
@@ -462,7 +479,7 @@ fn write_epath_segment<W: fmt::Write>(
         write!(out, "{seg_8:02X} {byte:02X}")?;
     } else {
         let [lo, hi] = value.to_le_bytes();
-        write!(out, "{seg_16:02X} 00 {lo:02X} {hi:02X}")?;
+        write!(out, "{seg_16:02X} {lo:02X} {hi:02X}")?;
     }
     Ok(())
 }
@@ -831,8 +848,8 @@ fn write_assembly_entry<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> 
             writeln!(out, "                8, \"20 30 24 01 30 0C\",")?;
             writeln!(out, "                16, \"20 31 24 01 30 06\",")?;
             writeln!(out, "                16, \"20 33 24 01 30 06\",")?;
-            writeln!(out, "                16, \"20 32 24 01 30 06\",")?;
-            writeln!(out, "                8, \"20 32 24 01 30 05\";")?;
+            writeln!(out, "                8, \"20 32 24 01 30 05\",")?;
+            writeln!(out, "                16, \"20 32 24 01 30 06\";")?;
         }
         Some(AssemblyLayout::Input14) => {
             writeln!(out, "                8, \"20 30 24 01 30 0C\",")?;
@@ -842,8 +859,8 @@ fn write_assembly_entry<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> 
             writeln!(out, "                8, \"20 30 24 01 30 0C\",")?;
             writeln!(out, "                32, \"20 31 24 01 30 06\",")?;
             writeln!(out, "                32, \"20 33 24 01 30 06\",")?;
-            writeln!(out, "                32, \"20 32 24 01 30 06\",")?;
-            writeln!(out, "                8, \"20 32 24 01 30 05\";")?;
+            writeln!(out, "                8, \"20 32 24 01 30 05\",")?;
+            writeln!(out, "                32, \"20 32 24 01 30 06\";")?;
         }
         Some(AssemblyLayout::Input21) => {
             writeln!(out, "                8, \"20 30 24 01 30 0C\",")?;
@@ -984,9 +1001,9 @@ fn write_baud_enum<W: fmt::Write>(
 fn write_assembly_name<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> Result<(), Error> {
     match asm.standard {
         Some(AssemblyLayout::Input2) => out.write_str("Status + Flow")?,
-        Some(AssemblyLayout::Input6) => out.write_str("Status+Flow+SP+Valve+Override")?,
+        Some(AssemblyLayout::Input6) => out.write_str("Status+Flow+SP+Override+Valve")?,
         Some(AssemblyLayout::Input14) => out.write_str("Status + FP-Flow")?,
-        Some(AssemblyLayout::Input18) => out.write_str("Status+FPFlow+FPSP+FPValv+Ovr")?,
+        Some(AssemblyLayout::Input18) => out.write_str("Status+FPFlow+FPSP+Ovr+FPValv")?,
         Some(AssemblyLayout::Input21) => out.write_str("Status+Flow+Pressure+Temp")?,
         Some(AssemblyLayout::Input23) => out.write_str("Status+FPFlow+FPPress+FPTemp")?,
         Some(AssemblyLayout::Output7) => out.write_str("Setpoint")?,
@@ -1005,11 +1022,11 @@ fn write_assembly_help<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> R
     match asm.standard {
         Some(AssemblyLayout::Input2) => out.write_str("Asm 2: Status(1B) + INT Flow(2B)")?,
         Some(AssemblyLayout::Input6) => {
-            out.write_str("Asm 6: Status(1B) + INT Flow/SP/Valve + Override")?;
+            out.write_str("Asm 6: Status(1B) + INT Flow/SP + Override + Valve")?;
         }
         Some(AssemblyLayout::Input14) => out.write_str("Asm 14: Status(1B) + REAL Flow(4B)")?,
         Some(AssemblyLayout::Input18) => {
-            out.write_str("Asm 18: Status(1B) + REAL Flow/SP/Valve + Override")?;
+            out.write_str("Asm 18: Status(1B) + REAL Flow/SP + Override + Valve")?;
         }
         Some(AssemblyLayout::Input21) => {
             out.write_str("Asm 21: Status(1B) + INT Flow/Pressure/Temp")?;

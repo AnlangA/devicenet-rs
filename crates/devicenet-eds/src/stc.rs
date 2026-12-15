@@ -85,7 +85,7 @@ fn write_header_block<W: fmt::Write>(
     };
     write!(
         out,
-        "  DevProfile |{profile_code}|{profile_name}|,04,05,06,15,16,43,48,49,50,51,52,55,241,242,243,244,245,246"
+        "  DevProfile |{profile_code}|{profile_name}|,04,05,06,15,16,43,48,49,50,51,52,55,243,244"
     )?;
     let mut write_err: Option<Error> = None;
     desc.for_each_vendor_class(|class_id| {
@@ -577,14 +577,16 @@ fn write_controller_block<W: fmt::Write>(
     writeln!(out, "  CS         |X|")?;
     writeln!(out, "  CSP        | |")?;
     // Vol. 1 §6-39.9.5 Table 6-39.14 / CT31.5 0x3ba6d8:
-    // Attr 8 (CV Data Type, index 7) and Attr 9 (Control Variable, index 8) MUST remain blank.
+    // Attr 8 (CV Data Type, index 7), Attr 9 (Control Variable, index 8),
+    // Attr 17 (Safe State, index 16), and Attr 18 (Safe Value, index 17) remain blank;
+    // Attrs 13..=16 (tracking alarm/warning) and Attr 19 (Ramp_Rate) are gettable/settable.
     writeln!(
         out,
-        "  IAG        | | |X|X|X|X|X| | |X|X|X| | | | |X| | | |"
+        "  IAG        | | |X|X|X|X|X| | |X|X|X|X|X|X|X| | |X| |"
     )?;
     writeln!(
         out,
-        "  IAS        | | |X|X|X|X| | | | |X|X| | | | |X| | | |"
+        "  IAS        | | |X|X|X|X| | | | |X|X|X|X|X|X| | |X| |"
     )?;
     writeln!(
         out,
