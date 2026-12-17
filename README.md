@@ -40,7 +40,7 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 
 ## CIP Class 架构
 
-从站、本地主站和半导体 Profile 各自声明静态 [`class_set!`](crates/devicenet-core/src/classes.rs)。同一个注册表决定显式服务的路由、实例查询和 Message Router 的 `Object_list`。编译器在常量求值时检查重复 Class ID。类服务处理实例 0，实例服务处理非零实例。缺失实例、停用类和未注册类有不同的路由结果，服务失败后不会再尝试其他处理器。
+从站、本地主站和半导体 Profile 各自声明静态 [`class_set!`](crates/devicenet-core/src/classes/registry.rs)。同一个注册表决定显式服务的路由、实例查询和 Message Router 的 `Object_list`。编译器在绑定上下文时检查重复 Class ID。类服务处理实例 0，实例服务处理非零实例。缺失实例、停用类和未注册类有不同的路由结果，服务失败后不会再尝试其他处理器。
 
 | 实现位置 | 职责 |
 | --- | --- |
@@ -49,6 +49,9 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 | [Assembly](crates/devicenet-core/src/classes/assembly.rs) | `AssemblyClass<B>` 通过 `B: AssemblyBackend<C>` 访问已解析的实例。通用 C 从站和 MFC/EMFC 共用一套服务。 |
 | [S 系列](crates/cip-semiconductor-objects/src/standard/mod.rs) | 每个类定义服务、实例和属性访问规则。Profile 持有应用与 `NumericState`，统一管理数值类型、I/O 互斥和 NV 回滚。 |
 | [对象字典](crates/devicenet-core/src/dictionary.rs) | `ExtendedDictionary` 组合应用和扩展，保留标准服务优先级与动态查询错误。 |
+| [I/O 映射](crates/devicenet-core/src/io.rs) | `IoAssemblyPair::try_resolve` 仅查询已选择的端点。`PredefinedConnection::resolve_mapping` 统一检查显式连接和 Bit-Strobe 长度。 |
+| [主站通道](crates/devicenet-host/src/io/scanner.rs) | `IoScanner` 保存通道配置、输出和 ACK 长度，`Scanner` 直接使用这些配置分配连接并处理重连。 |
+| [C 接口字典](crates/devicenet-ffi/src/device/dictionary.rs) | 枚举保存当前 Profile，按编译特性静态分发，C 调用方继续使用原有的定容存储和函数签名。 |
 
 接入多个共享应用状态的显式服务时，为每类实现 `ClassServer<C>`，对使用公共单属性服务的类实现 `AttributeServer<C>`。用 `type Objects = class_set!(Sensor, Diagnostic);` 声明类型，再把 `Objects::bind(context)` 作为 `Device::new` 的字典参数。需要处理 I/O 生命周期时，可直接实现 `ObjectDictionary` 并调用 `Objects::route`。独立持有状态的旧式 `CipClass` 仍可通过 `StaticDictionary::with` 注册。可编译示例见 [class_servers.rs](crates/devicenet-core/tests/class_servers.rs)。
 
@@ -61,6 +64,20 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 - **流控对象** 按表 6-29.13、6-39.14 限制 Controller 的 Process Variable（`0x33/1/7`），MFC 禁止网络访问，EMFC 支持只读。Supervisor 的 Endpoint（`0x30/1/24`）只读，Recipe（属性 25）可写。S-Gas Calibration 的稀疏表决定实例、枚举和属性 3、4，没有提供表时使用默认实例 1。显式空表表示没有实例，完整 EMFC 至少需要一个气体实例（表 6-39.1）。
 - **连接路径** 按 §§3-4.5.13–16 和 §5A-5.3，Connection 属性 14、16 返回 Packed EPATH。16 位 Assembly 实例的完整属性路径由 8 字节缩为 7 字节，长度属性同步更新。写入仍接受原完整填充路径。MSP 使用 Padded EPATH。两者都识别 Assembly Connection Point 和实例 Data 属性的等价路径。
 - **配置生成** 按 Vol. 3 §3-13，`ACK_SUPPRESS` 可随分配请求选择。只要声明支持 COS 或 Cyclic，STC 仍列出 Ack Handler。请让 EDS 的连接能力和固件构建、映射保持一致。仅提供 ID 的厂商类在 STC 中按修订号 1、单个静态实例描述。
+- **非易失存储** 实现 [`NonvolatileStore::load`](crates/devicenet-device/src/persistence.rs) 时，用 `Ok(None)` 表示键不存在，用 `Err` 表示读取失败。本地 `reset_with` 会报告读取错误，硬件拨码同步不会覆盖读失败的键。线上复位在应答确认后执行，此时无法修改已经发出的应答。
+- **断链恢复** 主站保留通道配置、普通输出映像和 ACK 数据。链路整体中断会清空共享 Bit-Strobe 位图，恢复后调用 `write_bit_strobe` 才会再次发送有效位图。
+
+### 阅读与验证 Rustdoc
+
+用 `cargo doc --workspace --no-deps --all-features --locked` 生成完整 API 文档。打开 `target/doc/devicenet_core/index.html` 后，可以从侧栏切换到其他 crate。各类文档中的示例也会随 `cargo test --workspace --doc --all-features --locked` 执行。
+
+| 接入任务 | 推荐阅读顺序 |
+| --- | --- |
+| 实现自定义类 | `devicenet_core::ClassServer` → `AttributeServer` → `class_set!` → `ClassDictionary::new` |
+| 接入硬件 I/O | `devicenet_core::classes::AssemblyBackend` → `IoAssemblyMap` → `devicenet_device::Device::init_in_place` |
+| 构建流控设备 | `cip_semiconductor_objects::SemiconductorDevice` → `devicenet_mfc::Mfc` 或 `devicenet_emfc::Emfc` → `devicenet_eds::DeviceDescriptor` |
+| 调度主站收发 | `devicenet_host::scanner::Scanner` → `configure_io` → `devicenet_core::Node` |
+| 从 C 调用 | `devicenet_ffi` 的存储与回调契约 → 对应入口的 `Safety` 段落 → [C 示例](crates/devicenet-ffi/examples) |
 
 ## Rust 接入指南
 
@@ -153,24 +170,24 @@ llvm-size -A app.elf
 
 ### 2. 实测裸机链接裁剪矩阵（`llvm-size`，单位：字节）
 
-以下数值来自同一工具链下对 `c612865` 和本次重构的两轮构建。最后一列为 `text` 相对 `c612865` 的字节差，12 种配置的 `data` 和 `bss` 均未变化。表中静态 RAM 不包含运行时栈。
+以下数值来自同一工具链下对第一轮 Class 重构（`4adf3a1`）和本轮优化的两次构建。最后一列为 `text` 相对 `4adf3a1` 的字节差，12 种配置的 `data` 和 `bss` 均未变化。表中静态 RAM 不包含运行时栈。
 
 全部配置均由 `pwsh -File scripts/test-ffi.ps1 -CortexM0` 自动构建裸机 ELF，并通过 `llvm-nm --defined-only -C` 强制校验：**零堆分配符号**、**零 `core::slice::sort` 排序膨胀符号**、**零未启用特性残留符号**（如关闭 `ucmm` / `cos` / `bit-strobe` / `multicast-poll` / `mfc` / `emfc` / `host` / `diagnostics` / `multiple-service-packet` / `custom-objects` 时对应符号物理不可见）。
 
 | Target | Profile | Cargo Features | `text` (Flash) | `data` (RAM) | `bss` (RAM) | Total | Flash 变化 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 20,442 | 0 | 4,100 | 24,542 | -700 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 40,408 | 0 | 4,100 | 44,508 | +884 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 40,420 | 0 | 4,100 | 44,520 | -180 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 49,594 | 0 | 4,100 | 53,694 | +244 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 52,300 | 0 | 10,244 | 62,544 | +88 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 124,216 | 0 | 18,440 | 142,656 | +3,001 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `minimal` | `group2-only,poll` | 21,254 | 0 | 4,100 | 25,354 | -44 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 41,932 | 0 | 4,100 | 46,032 | +148 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 42,640 | 0 | 4,100 | 46,740 | +656 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 52,502 | 0 | 4,100 | 56,602 | +1,766 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 56,590 | 0 | 10,244 | 66,834 | +56 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 132,312 | 0 | 18,440 | 150,752 | +4,161 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 19,392 | 0 | 4,100 | 23,492 | -1,050 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 39,740 | 0 | 4,100 | 43,840 | -668 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 39,682 | 0 | 4,100 | 43,782 | -738 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 48,738 | 0 | 4,100 | 52,838 | -856 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 50,518 | 0 | 10,244 | 60,762 | -1,782 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 119,054 | 0 | 18,440 | 137,494 | -5,162 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `minimal` | `group2-only,poll` | 20,038 | 0 | 4,100 | 24,138 | -1,216 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 41,248 | 0 | 4,100 | 45,348 | -684 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 41,782 | 0 | 4,100 | 45,882 | -858 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 51,562 | 0 | 4,100 | 55,662 | -940 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 54,656 | 0 | 10,244 | 64,900 | -1,934 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 127,208 | 0 | 18,440 | 145,648 | -5,104 |
 
 ---
 
@@ -180,12 +197,15 @@ llvm-size -A app.elf
 # 1. 代码格式、Clippy（全特性 & 零特性）与零告警 Rustdoc
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo clippy --workspace --no-default-features --locked -- -D warnings
-$env:RUSTDOCFLAGS = "-D warnings"; cargo doc --workspace --no-deps --all-features
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+$env:RUSTDOCFLAGS = "-D warnings -D missing-docs -D rustdoc::all"
+cargo doc --workspace --no-deps --no-default-features --locked
+cargo doc --workspace --no-deps --all-features --locked
 
 # 2. Rust 全量单元测试、集成测试与文档测试
 cargo test --workspace --all-features --locked
 cargo test --workspace --locked
+cargo test --workspace --no-default-features --locked
 cargo test --workspace --doc --all-features --locked
 
 # 3. 裸机 no_std 与裁剪交叉编译检查（Cortex-M4F）
