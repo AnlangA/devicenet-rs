@@ -3,8 +3,27 @@
 //! A server type describes one class. The context is borrowed for one request,
 //! so related classes can use one connection table or application state without
 //! sharing mutable references between entries. See CIP Vol. 1 Ed. 3.37 §§4-3..4-7.
+//!
+//! # Implementing a server
+//!
+//! 1. Implement [`ClassServer`] on a marker type. The default metadata describes
+//!    one instance, numbered 1. For sparse or dynamic IDs, keep
+//!    [`ClassServer::check_instance`] and [`ClassServer::instance_stats`] consistent.
+//! 2. Handle class-specific services, then use [`AttributeServer`] for single
+//!    attribute reads and writes. Static Assembly servers can implement
+//!    [`AssemblyBackend`] instead and register [`AssemblyClass`].
+//! 3. List the markers in [`crate::class_set!`]. [`ClassSet::visit`] reports the
+//!    enabled classes for [`write_object_list`]. [`ClassSet::registered`] also
+//!    includes reserved classes disabled in this configuration.
+//!
+//! An [`ObjectPath`] with instance zero addresses the class itself. Each
+//! server owns the decision to allow a service at class or instance level.
+//! Keep node timers, transaction completion and persistence in the context.
 
 mod assembly;
+mod registry;
+
+pub use registry::{ClassDictionary, ClassSet};
 
 pub use assembly::{AssemblyBackend, AssemblyClass};
 
@@ -66,6 +85,17 @@ pub const fn is_valid_vendor_class(id: u16) -> bool {
 }
 
 /// Vendor attribute IDs extending an open class (Vol. 1 Tables 4-10.5 and 4-10.6).
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::classes::{is_valid_vendor_class, is_vendor_attribute};
+///
+/// assert!(is_vendor_attribute(100));
+/// assert!(!is_vendor_attribute(200));
+/// assert!(is_vendor_attribute(0x900));
+/// assert!(!is_valid_vendor_class(0x900));
+/// ```
 #[must_use]
 pub const fn is_vendor_attribute(id: u16) -> bool {
     matches!(id, 0x64..=0xc7 | 0x300..=0x4ff | 0x900..=0xcff)
@@ -110,6 +140,20 @@ impl InstanceStats {
 /// Use the narrowest context bound the implementation needs. A class can provide
 /// different implementations for a scanner and an adapter. Calls through
 /// [`ClassSet`] select only an enabled class matching the request path.
+///
+/// # Service contract
+///
+/// [`Self::class_service`] receives instance zero. [`Self::instance_service`]
+/// receives a nonzero ID, which can still be missing. Validate the ID before
+/// application access. A backend that resolves a row for an operation may
+/// reuse that row instead of performing a second lookup.
+///
+/// Write only the response service data. On success, return the number of
+/// bytes initialized in the caller's buffer, including zero for an empty
+/// reply. Check capacity before committing a mutation that requires a reply.
+/// Preserve additional status bytes in [`ExplicitError`] on failure.
+///
+/// See [`AttributeServer`] for a complete read/write example.
 pub trait ClassServer<C: ?Sized> {
     /// Class code and public object revision.
     const CLASS: ClassDescriptor;
@@ -145,7 +189,8 @@ pub trait ClassServer<C: ?Sized> {
     }
 
     /// Reserves standard operations, including those currently unsupported.
-    /// Only extensions of an existing object may claim other operations.
+    /// A vendor class owns every operation by default. An open class allows
+    /// [vendor operations](is_vendor_operation) on existing objects.
     fn owns(_ctx: &C, path: ObjectPath, service: u8) -> bool {
         is_valid_vendor_class(Self::CLASS.id) || !is_vendor_operation(path, service)
     }
@@ -200,6 +245,62 @@ pub trait ClassServer<C: ?Sized> {
 /// The class checks its instance and handles specialized services before
 /// invoking [`Self::attribute_service`]. A Get handler sees no request data,
 /// and a Set handler can return response data, e.g. an accepted packet rate.
+///
+/// # Examples
+///
+/// A writable USINT on a vendor class. The context is updated only after
+/// validating the complete Set payload.
+///
+/// ```
+/// use devicenet_core::{
+///     AttributeServer, CipError, ClassDescriptor, ClassServer, ClassSet,
+///     ExplicitError, ObjectDictionary, Request, class_set, objects::write_value,
+/// };
+///
+/// struct Threshold;
+///
+/// impl ClassServer<u8> for Threshold {
+///     const CLASS: ClassDescriptor = ClassDescriptor::new(0x64, 1);
+///
+///     fn instance_service(ctx: &mut u8, req: Request<'_>, out: &mut [u8])
+///         -> Result<usize, ExplicitError>
+///     {
+///         Self::check_instance(ctx, req.path.instance)?;
+///         Self::attribute_service(ctx, req, out)
+///     }
+/// }
+///
+/// impl AttributeServer<u8> for Threshold {
+///     fn supports_attribute(_: &u8, _: u16, id: u16) -> bool { id == 1 }
+///
+///     fn get_attribute(ctx: &mut u8, _: u16, _: u16, out: &mut [u8])
+///         -> Result<usize, ExplicitError>
+///     {
+///         Ok(write_value(out, &[*ctx])?)
+///     }
+///
+///     fn set_attribute(ctx: &mut u8, _: u16, _: u16, data: &[u8], _: &mut [u8])
+///         -> Result<usize, ExplicitError>
+///     {
+///         *ctx = match data {
+///             [value] => *value,
+///             [] => return Err(CipError::NotEnoughData.into()),
+///             _ => return Err(CipError::TooMuchData.into()),
+///         };
+///         Ok(0)
+///     }
+/// }
+///
+/// type Classes = class_set!(Threshold);
+/// let mut dictionary = Classes::bind(0);
+/// let set = Request::set_attribute(0x64, 1, 1, &[42]);
+/// assert_eq!(dictionary.dispatch(set, &mut []), Ok(0));
+/// let bad = Request::set_attribute(0x64, 1, 1, &[1, 2]);
+/// assert_eq!(dictionary.dispatch(bad, &mut []), Err(CipError::TooMuchData.into()));
+/// let mut out = [0];
+/// assert_eq!(dictionary.dispatch(Request::get_attribute(0x64, 1, 1), &mut out), Ok(1));
+/// assert_eq!(out, [42]);
+/// ```
 pub trait AttributeServer<C: ?Sized>: ClassServer<C> {
     /// Status for a Single request with no Attribute ID in the decoded path.
     const MISSING_ATTRIBUTE: CipError = CipError::AttributeNotSupported;
@@ -236,6 +337,10 @@ pub trait AttributeServer<C: ?Sized>: ClassServer<C> {
 
     /// Decodes the common service and passes the validated attribute ID to the handler.
     ///
+    /// Use this after the class checks its instance and service set. A class
+    /// supporting only Get can reject Set before attribute lookup to retain
+    /// service-level error precedence.
+    ///
     /// # Errors
     /// Preserves unsupported service, unknown attribute and payload errors in that order.
     fn attribute_service(
@@ -264,243 +369,6 @@ pub trait AttributeServer<C: ?Sized>: ClassServer<C> {
     }
 }
 
-/// Defines a type-level list of [`ClassServer`] implementations sharing a context.
-///
-/// ```
-/// use devicenet_core::{class_set, ClassDescriptor, ClassServer, ClassSet, ObjectDictionary,
-///                      CipError, ExplicitError, Request};
-/// struct Meter;
-/// impl ClassServer<u32> for Meter {
-///     const CLASS: ClassDescriptor = ClassDescriptor::new(0x64, 1);
-///     fn instance_service(value: &mut u32, req: Request<'_>, out: &mut [u8])
-///         -> Result<usize, ExplicitError>
-///     {
-///         Self::check_instance(value, req.path.instance)?;
-///         if req.path.attribute != Some(1) {
-///             return Err(CipError::AttributeNotSupported.into());
-///         }
-///         devicenet_core::objects::read_only(req)?;
-///         Ok(devicenet_core::objects::write_value(out, &value.to_le_bytes())?)
-///     }
-/// }
-/// type Objects = class_set!(Meter);
-/// let mut out = [0; 4];
-/// let req = Request::get_attribute(0x64, 1, 1);
-/// let mut dictionary = Objects::bind(42);
-/// assert_eq!(dictionary.dispatch(req, &mut out), Ok(4));
-/// assert_eq!(u32::from_le_bytes(out), 42);
-/// ```
-///
-/// Class codes are unique (Vol. 1 §4-3). Even a non-adjacent duplicate
-/// fails during constant evaluation, before any requests are handled.
-///
-/// ```compile_fail,E0080
-/// use devicenet_core::{class_set, ClassDescriptor, ClassServer, ClassSet, ExplicitError, Request};
-/// struct Vendor<const ID: u16>;
-/// impl<const ID: u16> ClassServer<()> for Vendor<ID> {
-///     const CLASS: ClassDescriptor = ClassDescriptor::new(ID, 1);
-///     fn instance_service(_: &mut (), _: Request<'_>, _: &mut [u8])
-///         -> Result<usize, ExplicitError> { Ok(0) }
-/// }
-/// type Bad = class_set!(Vendor<100>, Vendor<101>, Vendor<100>);
-/// const _: usize = <Bad as ClassSet<()>>::LEN;
-/// ```
-#[macro_export]
-macro_rules! class_set {
-    () => { () };
-    ($first:ty $(, $rest:ty)* $(,)?) => {
-        ($first, $crate::class_set!($($rest),*))
-    };
-}
-
-// The linked list exists only during constant evaluation. The service path
-// compares immediate class IDs, with no heap, lookup table or function pointers.
-mod schema {
-    use super::{ClassDescriptor, ClassServer};
-
-    #[derive(Debug)]
-    pub struct Entry {
-        class: ClassDescriptor,
-        next: Option<&'static Self>,
-        len: usize,
-    }
-
-    impl Entry {
-        const fn prepend(class: ClassDescriptor, next: Option<&'static Self>) -> Self {
-            let mut cursor = next;
-            let mut len = 1;
-            while let Some(other) = cursor {
-                assert!(other.class.id != class.id, "duplicate CIP class code");
-                len += 1;
-                cursor = other.next;
-            }
-            Self { class, next, len }
-        }
-    }
-
-    pub trait Schema<C: ?Sized> {
-        const ENTRIES: Option<&'static Entry>;
-        const COUNT: usize = match Self::ENTRIES {
-            Some(head) => head.len,
-            None => 0,
-        };
-        const FIRST: ClassDescriptor = Self::ENTRIES.expect("nonempty class set").class;
-    }
-
-    impl<C: ?Sized> Schema<C> for () {
-        const ENTRIES: Option<&'static Entry> = None;
-    }
-    impl<C: ?Sized, S: ClassServer<C>, Tail: Schema<C>> Schema<C> for (S, Tail) {
-        const ENTRIES: Option<&'static Entry> = Some(&Entry::prepend(S::CLASS, Tail::ENTRIES));
-    }
-}
-
-/// Statically routed classes with a shared, borrowed context.
-///
-/// An unregistered class yields `None`. A disabled class is reserved and
-/// returns `PathDestinationUnknown` (Vol. 1 Table B-1.1). A class that handled
-/// the operation always returns `Some`, including when a service failed.
-/// This prevents a second handler from retrying a failed write.
-pub trait ClassSet<C: ?Sized>: schema::Schema<C> {
-    /// Upper bound on enabled classes, usable for fixed-capacity storage.
-    const LEN: usize = Self::COUNT;
-    /// Binds explicit-message servers to one context for use as an
-    /// [`ObjectDictionary`](crate::ObjectDictionary) or extension dictionary.
-    fn bind(context: C) -> crate::ClassDictionary<C, Self>
-    where
-        C: Sized,
-        Self: Sized,
-    {
-        crate::ClassDictionary {
-            context,
-            servers: core::marker::PhantomData,
-        }
-    }
-    /// Whether the registry reserves this code, even for a disabled class.
-    fn registered(ctx: &C, class: u16) -> bool;
-    /// Enumerates the public definitions, including optional classes.
-    fn descriptors(visit: &mut dyn FnMut(ClassDescriptor));
-    /// Enumerates enabled classes, in registration order.
-    fn visit(ctx: &C, visit: &mut dyn FnMut(u16));
-    /// Reserves standard operations and prevents extensions from making a
-    /// disabled class or a missing instance visible. Unregistered IDs pass through.
-    ///
-    /// # Errors
-    /// Returns the instance lookup error on an otherwise extensible path.
-    fn try_owns(ctx: &C, path: ObjectPath, service: u8) -> Result<bool, CipError>;
-    /// Looks up a class (instance zero) or validates an instance.
-    ///
-    /// # Errors
-    /// Returns the lookup error if the class or instance is unavailable.
-    fn check_instance(ctx: &C, class: u16, instance: u16) -> Result<(), CipError>;
-    /// Whether a class or instance exists at this instant.
-    fn contains_instance(ctx: &C, class: u16, instance: u16) -> bool {
-        Self::check_instance(ctx, class, instance).is_ok()
-    }
-    /// Routes a service to the class selected by the request path.
-    fn route(
-        ctx: &mut C,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Option<Result<usize, ExplicitError>> {
-        Self::route_or_extend(ctx, request, output, |_, _, _| false)
-    }
-    /// Also yields `None` for a declared extension on an existing object.
-    /// The matcher is evaluated only for operations the class allows extending.
-    fn route_or_extend(
-        ctx: &mut C,
-        request: Request<'_>,
-        output: &mut [u8],
-        claims: impl FnOnce(&C, ObjectPath, u8) -> bool,
-    ) -> Option<Result<usize, ExplicitError>>;
-}
-
-impl<C: ?Sized> ClassSet<C> for () {
-    fn registered(_: &C, _: u16) -> bool {
-        false
-    }
-    fn descriptors(_: &mut dyn FnMut(ClassDescriptor)) {}
-    fn visit(_: &C, _: &mut dyn FnMut(u16)) {}
-    fn try_owns(_: &C, _: ObjectPath, _: u8) -> Result<bool, CipError> {
-        Ok(false)
-    }
-    fn check_instance(_: &C, _: u16, _: u16) -> Result<(), CipError> {
-        Err(CipError::PathDestinationUnknown)
-    }
-    fn route_or_extend(
-        _: &mut C,
-        _: Request<'_>,
-        _: &mut [u8],
-        _: impl FnOnce(&C, ObjectPath, u8) -> bool,
-    ) -> Option<Result<usize, ExplicitError>> {
-        None
-    }
-}
-
-impl<C: ?Sized, S: ClassServer<C>, Tail: ClassSet<C>> ClassSet<C> for (S, Tail) {
-    fn registered(ctx: &C, class: u16) -> bool {
-        <Self as schema::Schema<C>>::FIRST.id == class || Tail::registered(ctx, class)
-    }
-    fn descriptors(visit: &mut dyn FnMut(ClassDescriptor)) {
-        visit(<Self as schema::Schema<C>>::FIRST);
-        Tail::descriptors(visit);
-    }
-    fn visit(ctx: &C, visit: &mut dyn FnMut(u16)) {
-        if S::enabled(ctx) {
-            visit(<Self as schema::Schema<C>>::FIRST.id);
-        }
-        Tail::visit(ctx, visit);
-    }
-    fn try_owns(ctx: &C, path: ObjectPath, service: u8) -> Result<bool, CipError> {
-        if path.class != <Self as schema::Schema<C>>::FIRST.id {
-            return Tail::try_owns(ctx, path, service);
-        }
-        if !S::enabled(ctx) || S::owns(ctx, path, service) {
-            return Ok(true);
-        }
-        if path.instance != 0 {
-            S::check_instance(ctx, path.instance)?;
-        }
-        Ok(false)
-    }
-    fn check_instance(ctx: &C, class: u16, instance: u16) -> Result<(), CipError> {
-        if class != <Self as schema::Schema<C>>::FIRST.id {
-            return Tail::check_instance(ctx, class, instance);
-        }
-        if !S::enabled(ctx) {
-            return Err(CipError::PathDestinationUnknown);
-        }
-        if instance == 0 {
-            Ok(())
-        } else {
-            S::check_instance(ctx, instance)
-        }
-    }
-    fn route_or_extend(
-        ctx: &mut C,
-        req: Request<'_>,
-        output: &mut [u8],
-        claims: impl FnOnce(&C, ObjectPath, u8) -> bool,
-    ) -> Option<Result<usize, ExplicitError>> {
-        let path = req.path;
-        if path.class != <Self as schema::Schema<C>>::FIRST.id {
-            return Tail::route_or_extend(ctx, req, output, claims);
-        }
-        if !S::enabled(ctx) {
-            return Some(Err(CipError::PathDestinationUnknown.into()));
-        }
-        if !S::owns(ctx, path, req.service) && claims(ctx, path, req.service) {
-            if path.instance != 0
-                && let Err(err) = S::check_instance(ctx, path.instance)
-            {
-                return Some(Err(err.into()));
-            }
-            return None;
-        }
-        Some(S::dispatch(ctx, req, output))
-    }
-}
-
 /// Writes Message Router `Object_list` (Vol. 1 Table 5A-3.2) as a UINT count
 /// followed by unique, ascending class IDs. A 64-class limit bounds stack use.
 ///
@@ -517,8 +385,24 @@ pub fn write_object_list(
 /// Encodes [`write_object_list`] with a caller-supplied bound on distinct classes.
 /// For a closed set of servers, [`ClassSet::LEN`] suffices.
 ///
+/// The temporary array takes `2 * N` bytes. The encoded list also needs two
+/// bytes for the count. Duplicate IDs consume no additional capacity.
+///
 /// # Errors
-/// Returns [`CipError::ReplyDataTooLarge`] on capacity overflow.
+/// Returns [`CipError::ReplyDataTooLarge`] on capacity overflow. The caller's
+/// output remains unchanged on failure.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::classes::write_object_list_bounded;
+/// let mut bytes = [0; 6];
+/// let size = write_object_list_bounded::<2>(&mut bytes, |visit| {
+///     for id in [0x300, 1, 1] { visit(id); }
+/// });
+/// assert_eq!(size, Ok(6));
+/// assert_eq!(bytes, [2, 0, 1, 0, 0, 3]);
+/// ```
 pub fn write_object_list_bounded<const N: usize>(
     output: &mut [u8],
     enumerate: impl FnOnce(&mut dyn FnMut(u16)),

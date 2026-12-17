@@ -1,5 +1,15 @@
 //! `DeviceNet` 11-bit CAN identifier layout, codecs, and Duplicate MAC check constants
 //! (Vol. 3 Ed. 1.16 §§2-2, 2-3).
+//!
+//! # Examples
+//!
+//! ```
+//! use devicenet_core::{MacId, protocol::can_id::{Group2Message, parse_group2}};
+//! let mac = MacId::new(2).unwrap();
+//! let id = Group2Message::ExplicitRequest.can_id(mac);
+//! assert_eq!(id.raw(), 0x414);
+//! assert_eq!(parse_group2(id), Some((mac, Group2Message::ExplicitRequest)));
+//! ```
 
 use crate::{CanId, MacId};
 use core::error::Error;

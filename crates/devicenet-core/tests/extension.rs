@@ -422,6 +422,45 @@ impl RoutedDictionary for ExtIo {
 }
 
 #[test]
+fn an_attribute_extension_preserves_base_rejection_of_empty_explicit_mapping() {
+    use devicenet_core::{IoAssemblyMap, IoAssemblyPair, IoMapping, PredefinedConnection};
+    struct NoExplicit;
+    impl ObjectDictionary for NoExplicit {
+        fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
+            Err(CipError::PathDestinationUnknown.into())
+        }
+    }
+    impl RoutedDictionary for NoExplicit {}
+    impl IoAssemblyMap for NoExplicit {
+        fn poll_mapping(&self, _: IoAssemblyPair) -> Result<IoMapping, CipError> {
+            Ok(IoMapping::EMPTY)
+        }
+        fn predefined_mapping(
+            &self,
+            kind: PredefinedConnection,
+            pair: IoAssemblyPair,
+        ) -> Result<IoMapping, CipError> {
+            if kind == PredefinedConnection::Explicit {
+                return Err(CipError::ServiceNotSupported);
+            }
+            self.poll_mapping(pair)
+        }
+    }
+    let dictionary = ExtendedDictionary::new(NoExplicit, Extra { calls: 0 });
+    assert_eq!(
+        dictionary.predefined_mapping(PredefinedConnection::Explicit, IoAssemblyPair::EMPTY),
+        Err(CipError::ServiceNotSupported)
+    );
+    assert_eq!(
+        dictionary.predefined_mapping(
+            PredefinedConnection::Explicit,
+            IoAssemblyPair::new(Some(6), None)
+        ),
+        Err(CipError::InvalidParameter)
+    );
+}
+
+#[test]
 fn extended_dictionary_resolves_io_assembly_map_for_base_extension_and_mixed_pairs() {
     use devicenet_core::{
         AssemblyEndpoint, IoAssemblyMap, IoAssemblyPair, IoMapping, PredefinedConnection, ResetKind,

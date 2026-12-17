@@ -28,9 +28,22 @@ pub struct Identity {
 
 /// Copies service data into a bounded reply and returns the number of bytes written.
 ///
+/// Leaves bytes after the returned prefix unchanged. If the value does not
+/// fit, the whole buffer remains unchanged.
+///
 /// # Errors
 ///
 /// Returns [`CipError::ReplyDataTooLarge`] if `output` is shorter than `value`.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CipError, objects::write_value};
+/// let mut out = [0xaa; 3];
+/// assert_eq!(write_value(&mut out, &0x1234u16.to_le_bytes()), Ok(2));
+/// assert_eq!(write_value(&mut out, &[0; 4]), Err(CipError::ReplyDataTooLarge));
+/// assert_eq!(out, [0x34, 0x12, 0xaa]);
+/// ```
 pub fn write_value(output: &mut [u8], value: &[u8]) -> Result<usize, CipError> {
     let dest = output
         .get_mut(..value.len())
@@ -194,11 +207,26 @@ pub fn read_explicit_connection_attr(
 ///
 /// For Attribute `9` (`Expected_Packet_Rate`), echoes the 2-byte value into `output`
 /// before returning so callers never commit a write when `output` is too small.
+/// The caller selects a live explicit connection before calling this parser.
+/// Apply the returned change to that connection only after success.
 ///
 /// # Errors
 ///
 /// Returns a [`CipError`] if the service, attribute, payload length, attribute
 /// value, or `output` buffer capacity is invalid.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{CipError, Request};
+/// use devicenet_core::objects::{ExplicitConnectionWrite, parse_explicit_connection_set};
+/// let req = Request::set_attribute(5, 1, 9, &[100, 0]);
+/// assert_eq!(parse_explicit_connection_set(req, &mut []), Err(CipError::ReplyDataTooLarge));
+/// let mut reply = [0; 2];
+/// assert_eq!(parse_explicit_connection_set(req, &mut reply),
+///            Ok((2, ExplicitConnectionWrite::ExpectedPacketRate(100))));
+/// assert_eq!(reply, [100, 0]);
+/// ```
 pub fn parse_explicit_connection_set(
     request: Request<'_>,
     output: &mut [u8],

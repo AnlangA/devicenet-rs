@@ -310,7 +310,11 @@ pub enum TxOutcome {
     Retry,
 }
 
-/// Monotonic transmit generation token pairing a [`PendingTx`] frame with its completion callback.
+/// Opaque generation token pairing a [`PendingTx`] frame with its completion callback.
+///
+/// Return the captured token to the same [`Node`] that issued it. Compare tokens
+/// for equality only. The counter wraps at [`u32::MAX`] and independent nodes
+/// can issue the same value.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct TxToken(u32);
@@ -328,7 +332,7 @@ impl TxToken {
         self.0
     }
 
-    /// Returns the next monotonic generation token (wrapping on overflow).
+    /// Advances the generation, wrapping to zero after [`u32::MAX`].
     #[must_use]
     pub const fn next(self) -> Self {
         Self(self.0.wrapping_add(1))
@@ -347,10 +351,13 @@ impl From<TxToken> for u32 {
     }
 }
 
-/// Pending outgoing CAN frame paired with its monotonic [`TxToken`].
+/// Borrowed outgoing CAN frame paired with its [`TxToken`].
+///
+/// For asynchronous I/O, copy the [`CanFrame`] into the driver's mailbox and
+/// store the token alongside it. See [`Node`] for the completion sequence.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PendingTx<'a> {
-    /// Generation token identifying this transmission attempt.
+    /// Generation token identifying this queued frame across retries.
     pub token: TxToken,
     /// CAN frame queued for hardware transmission.
     pub frame: &'a CanFrame,
@@ -360,7 +367,8 @@ pub struct PendingTx<'a> {
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TxCompletion {
-    /// The token matched the active pending transmission and `outcome` was applied.
+    /// The token matched and the node applied the outcome. This includes
+    /// [`TxOutcome::Retry`], which leaves the frame pending.
     Applied,
     /// The token was stale (invalidated by reset, bus-off, or prior completion) or no frame was pending.
     Stale,
@@ -380,10 +388,32 @@ impl TxCompletion {
     }
 }
 
-/// Single-frame transmit mailbox paired with a monotonic [`TxToken`] generation counter.
+/// Single-frame transmit mailbox paired with a wrapping [`TxToken`] generation counter.
 ///
 /// Useful for implementing [`Node`] in drivers and protocol state machines without
 /// duplicating generation-bumping logic.
+///
+/// # Examples
+///
+/// A retry preserves the frame and token. Replacing the frame invalidates
+/// the previous generation even when the replacement has identical bytes.
+///
+/// ```
+/// use devicenet_core::{CanFrame, CanId, TxCompletion, TxOutcome, TxSlot};
+///
+/// let frame = CanFrame::from_array(CanId::MAX, [1, 2]);
+/// let mut slot = TxSlot::new();
+/// slot.queue(frame);
+/// let first = slot.token();
+/// assert_eq!(slot.complete(first, TxOutcome::Retry), (TxCompletion::Applied, None));
+/// assert_eq!(slot.token(), first);
+///
+/// slot.queue(frame);
+/// let second = slot.token();
+/// assert_eq!(slot.complete(first, TxOutcome::Sent), (TxCompletion::Stale, None));
+/// assert_eq!(slot.complete(second, TxOutcome::Sent), (TxCompletion::Applied, Some(frame)));
+/// assert!(slot.pending().is_none());
+/// ```
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TxSlot {
     frame: Option<CanFrame>,
@@ -446,7 +476,7 @@ impl TxSlot {
         self.token = self.token.next();
     }
 
-    /// Clears any queued frame and advances the generation token.
+    /// Clears any queued frame and advances the generation token even when empty.
     pub fn clear(&mut self) {
         self.frame = None;
         self.token = self.token.next();
@@ -454,8 +484,10 @@ impl TxSlot {
 
     /// Completes the pending transmission when `token` matches the active generation.
     ///
-    /// On [`TxOutcome::Sent`], removes and returns the transmitted frame and bumps the token.
-    /// On [`TxOutcome::Retry`], retains the frame and returns `(TxCompletion::Applied, None)`.
+    /// A matching [`TxOutcome::Sent`] removes and returns the frame, advancing the
+    /// generation. [`TxOutcome::Retry`] retains both the frame and the token.
+    /// An empty slot or mismatched token returns `(TxCompletion::Stale, None)`
+    /// without changing the slot.
     pub fn complete(
         &mut self,
         token: TxToken,
@@ -546,24 +578,7 @@ impl CanFrame {
         if data.len() > MAX_DLC {
             return Err(FrameError::DataTooLong { len: data.len() });
         }
-        let mut bytes = [0u8; MAX_DLC];
-        let mut i = 0;
-        while i < data.len() {
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "i < data.len() <= MAX_DLC is guaranteed by loop bound and check above"
-            )]
-            {
-                bytes[i] = data[i];
-            }
-            i += 1;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "data.len() <= MAX_DLC (8), which always fits in u8"
-        )]
-        let len = data.len() as u8;
-        Ok(Self { id, len, bytes })
+        Ok(Self::from_payload(id, data))
     }
 
     /// Constructs a classic CAN frame from a raw 11-bit CAN identifier and up to 8 payload bytes.
@@ -581,29 +596,32 @@ impl CanFrame {
 
     /// Infallibly constructs a classic CAN frame from a validated [`CanId`] and a fixed-size array (`N <= 8`).
     ///
-    /// Fails to compile if `N > 8`.
+    /// A length above eight fails during constant evaluation. For a length
+    /// known only at runtime, use [`Self::new`].
+    ///
+    /// ```compile_fail,E0080
+    /// use devicenet_core::{CanFrame, CanId};
+    /// const FRAME: CanFrame = CanFrame::from_array(CanId::MAX, [0; 9]);
+    /// ```
     #[must_use]
     pub const fn from_array<const N: usize>(id: CanId, data: [u8; N]) -> Self {
         const {
             assert!(N <= MAX_DLC, "CAN frame payload array exceeds 8 bytes");
         }
+        Self::from_payload(id, &data)
+    }
+
+    // Both public constructors validate the length before copying. Zero the
+    // unused suffix so Eq and Hash agree for frames built by either path.
+    const fn from_payload(id: CanId, data: &[u8]) -> Self {
         let mut bytes = [0u8; MAX_DLC];
-        let mut i = 0;
-        while i < N {
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "i < N <= MAX_DLC is guaranteed by loop bound and compile-time assert"
-            )]
-            {
-                bytes[i] = data[i];
-            }
-            i += 1;
-        }
+        let (payload, _) = bytes.split_at_mut(data.len());
+        payload.copy_from_slice(data);
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "compile-time assertion guarantees N <= MAX_DLC (8)"
+            reason = "the validated payload length is at most MAX_DLC (8)"
         )]
-        let len = N as u8;
+        let len = data.len() as u8;
         Self { id, len, bytes }
     }
 
@@ -682,6 +700,31 @@ impl Error for ReceiveBusy {}
 /// completions after a reset, bus-off, or prior completion return
 /// [`TxCompletion::Stale`] and are ignored. See `DeviceNet` Vol. 3 Ed. 1.16
 /// §2-3.3 for duplicate MAC check timing.
+///
+/// # Examples
+///
+/// An interrupt-driven adapter can copy the frame and token before releasing
+/// its borrow of the node. A reset can invalidate that token while the
+/// controller still has an outstanding completion.
+///
+/// ```
+/// use devicenet_core::{CanFrame, MacId, NetworkAccess, Node, TxCompletion, TxOutcome, TxToken};
+///
+/// fn submit(node: &impl Node) -> Option<(TxToken, CanFrame)> {
+///     let pending = node.pending_tx()?;
+///     Some((pending.token, *pending.frame))
+/// }
+///
+/// let mut node = NetworkAccess::new(MacId::MIN, Some((5, 123)));
+/// let (token, _frame) = submit(&node).expect("first probe");
+/// node.reset();
+/// node.on_time(20);
+/// assert_eq!(node.complete_tx(token, TxOutcome::Sent), TxCompletion::Stale);
+/// let (current, _) = submit(&node).expect("replacement probe");
+/// node.on_time(25);
+/// assert_eq!(node.complete_tx(current, TxOutcome::Sent), TxCompletion::Applied);
+/// assert_eq!(node.next_deadline(), Some(1_025));
+/// ```
 pub trait Node {
     /// Processes an incoming CAN frame.
     ///
@@ -703,10 +746,16 @@ pub trait Node {
     fn next_deadline(&self) -> Option<u64>;
 
     /// Returns the active transmission token and pending CAN frame, if any.
+    ///
+    /// Polling leaves the frame queued. Avoid submitting it again while the
+    /// hardware still owns a copy awaiting completion.
     #[must_use]
     fn pending_tx(&self) -> Option<PendingTx<'_>>;
 
     /// Completes a pending transmission only if `token` matches the current generation.
+    ///
+    /// Supply the completion timestamp to [`Self::on_time`] first. Report
+    /// [`TxOutcome::Sent`] only after transmission on CAN is confirmed.
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion;
 
     /// Convenience accessor returning only the next CAN frame queued for transmission.

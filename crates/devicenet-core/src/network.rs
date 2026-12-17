@@ -44,7 +44,8 @@ impl fmt::Display for NetworkState {
 #[must_use]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DuplicateFrame {
-    /// Frame matched this node's Duplicate MAC ID CAN identifier and was processed.
+    /// The CAN identifier matched this port. A malformed length still matches
+    /// the port but leaves the state unchanged.
     Matched,
     /// Frame carried an unrelated CAN identifier and was ignored.
     Ignored,
@@ -75,10 +76,14 @@ enum Access {
 ///
 /// Drivers must exclude the local CAN controller's transmit echo from frames
 /// passed to [`Self::receive_duplicate`] or [`Node::on_frame`].
+/// Each probe starts a one-second wait on successful CAN completion. A
+/// [`TxOutcome::Retry`] keeps the same probe pending without arming a timer.
+/// Once online, a duplicate check request queues a defense response. A
+/// duplicate response places the node in [`NetworkState::CommunicationFault`].
 ///
 /// # Examples
 ///
-/// Complete the two 1 000 ms Duplicate MAC ID checks to bring a node online:
+/// Drive admission using hardware completion timestamps and absolute deadlines.
 ///
 /// ```
 /// use devicenet_core::{InvalidMacId, MacId, NetworkAccess, NetworkState, TxOutcome};
@@ -86,14 +91,13 @@ enum Access {
 /// # fn main() -> Result<(), InvalidMacId> {
 /// let mut access = NetworkAccess::new(MacId::try_from(10)?, Some((0x0005, 0x0102_0304)));
 /// assert_eq!(access.state(), NetworkState::Checking);
-/// assert!(access.pending_tx().is_some());
-///
-/// access.tx_result(TxOutcome::Sent);
-/// access.on_time(1_000);
-/// assert!(access.pending_tx().is_some());
-///
-/// access.tx_result(TxOutcome::Sent);
-/// access.on_time(2_000);
+/// for sent_at in [20, 1_040] {
+///     let probe = access.pending_tx().expect("probe queued");
+///     assert!(access.next_deadline().is_none());
+///     assert!(access.complete_tx_at(probe.token, TxOutcome::Sent, sent_at).is_applied());
+///     assert_eq!(access.next_deadline(), Some(sent_at + 1_000));
+///     access.on_time(sent_at + 1_000);
+/// }
 /// assert_eq!(access.state(), NetworkState::Online);
 /// # Ok(())
 /// # }
@@ -109,15 +113,11 @@ pub struct NetworkAccess {
 
 impl NetworkAccess {
     /// Constructs an offline attachment awaiting identity for static initialization.
+    /// Supply the vendor ID and serial number with [`Self::set_identity`] to
+    /// start admission.
     #[must_use]
     pub const fn awaiting_identity(mac: MacId) -> Self {
-        Self {
-            mac,
-            identity: None,
-            access: Access::AwaitingIdentity,
-            now: 0,
-            tx: TxSlot::new(),
-        }
+        Self::awaiting_identity_at(mac, 0)
     }
 
     /// Constructs an offline attachment awaiting identity at `boot_ms` milliseconds.
@@ -180,12 +180,18 @@ impl NetworkAccess {
     }
 
     /// Returns the current transmit generation token.
+    ///
+    /// A token exists even when the slot is empty. Use [`Self::pending_tx`]
+    /// to obtain the matching frame and token together.
     #[must_use]
     pub const fn tx_token(&self) -> TxToken {
         self.tx.token()
     }
 
-    /// Restarts the duplicate-MAC state machine and increments the TX generation token.
+    /// Invalidates pending transmissions and restarts admission at the current time.
+    ///
+    /// A configured identity queues the first probe immediately. Otherwise
+    /// the attachment remains in [`NetworkState::AwaitingIdentity`].
     pub fn reset(&mut self) {
         self.tx.clear();
         if self.identity.is_some() {
@@ -213,6 +219,9 @@ impl NetworkAccess {
     }
 
     /// Advances the duplicate-MAC wait timer to `now` milliseconds.
+    ///
+    /// Older timestamps cannot move this clock backwards. A late call can
+    /// queue the second probe, but the next wait still starts when it is sent.
     pub fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
         if let Access::Waiting { stage, deadline } = self.access
@@ -225,7 +234,8 @@ impl NetworkAccess {
         }
     }
 
-    /// Returns the next duplicate-MAC wait deadline in milliseconds, if waiting.
+    /// Returns the absolute monotonic deadline in milliseconds for the current wait.
+    /// A queued probe has no deadline until [`TxOutcome::Sent`] is reported.
     #[must_use]
     pub const fn next_deadline(&self) -> Option<u64> {
         match self.access {
@@ -247,6 +257,9 @@ impl NetworkAccess {
     }
 
     /// Reports a token-checked CAN transmission result for the pending duplicate-MAC frame.
+    ///
+    /// Uses the current clock value. Call [`Self::on_time`] first or use
+    /// [`Self::complete_tx_at`] when a hardware timestamp is available.
     pub fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
         let (completion, sent) = self.tx.complete(token, outcome);
         if sent.is_some()
@@ -261,6 +274,9 @@ impl NetworkAccess {
     }
 
     /// Reports a token-checked CAN transmission result at monotonic time `now_ms` milliseconds.
+    ///
+    /// This advances the clock even for a stale token. Service expired
+    /// deadlines separately with [`Self::on_time`].
     pub fn complete_tx_at(
         &mut self,
         token: TxToken,
@@ -272,17 +288,15 @@ impl NetworkAccess {
     }
 
     /// Reports the CAN transmission result for the currently pending duplicate-MAC frame.
+    ///
+    /// This synchronous shortcut binds to the frame pending at call time.
+    /// For asynchronous completions, use [`Self::complete_tx`] with the saved token.
     pub fn tx_result(&mut self, outcome: TxOutcome) {
-        if let Some(pending) = self.tx.pending() {
-            let completion = self.complete_tx(pending.token, outcome);
-            debug_assert!(
-                completion.is_applied(),
-                "token from pending_tx must be accepted by complete_tx"
-            );
-        }
+        Node::tx_result(self, outcome);
     }
 
     /// Reports the CAN transmission result for the pending duplicate-MAC frame at `now_ms` milliseconds.
+    /// Use [`Self::complete_tx_at`] if the mailbox can outlive a reset.
     pub fn tx_result_at(&mut self, outcome: TxOutcome, now_ms: u64) {
         self.now = self.now.max(now_ms);
         self.tx_result(outcome);

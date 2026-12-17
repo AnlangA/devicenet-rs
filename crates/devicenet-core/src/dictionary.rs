@@ -1,14 +1,23 @@
 //! Composable CIP [`ObjectDictionary`] adapters and inline [`StaticDictionary`].
 
-use crate::protocol::{IdentityStatus, attr, can_id, class_id, service};
+use crate::protocol::{IdentityStatus, attr, class_id, service};
 use crate::{
-    AssemblyEndpoint, CipClass, CipError, ClassSet, ExplicitError, IoAssemblyMap, IoAssemblyPair,
-    IoDirection, IoMapping, ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
+    CipClass, CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
+    ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
 };
 use core::error::Error;
 use core::fmt;
 
-/// Dictionary that declares which CIP operations it handles without executing them.
+/// Dictionary that can select a CIP operation before executing it.
+///
+/// A declaration establishes ownership, even for an operation that will fail
+/// validation. For example, a read-only attribute must reserve both Get and
+/// Set. [`ExtendedDictionary`] then returns the base error without executing
+/// an extension's write handler.
+///
+/// Use [`Self::try_declares`] for a fallible lookup (for example, a sparse
+/// calibration table). An I/O endpoint's owner must remain stable from
+/// validation until the matching close notification.
 pub trait RoutedDictionary: ObjectDictionary {
     /// Reserves a class code for this dictionary even if configuration disables
     /// the class. Extensions may add operations but cannot advertise that code.
@@ -35,9 +44,9 @@ pub trait RoutedDictionary: ObjectDictionary {
         Ok(self.declares(path, service))
     }
 
-    /// Routes one operation if declared. An error consumes the request just as
-    /// a successful response does. Composite dictionaries descend once per
-    /// branch so they do not re-probe a dynamic instance before handling it.
+    /// Returns `None` only if another dictionary may try this operation.
+    /// Both `Some(Ok(_))` and `Some(Err(_))` finish the request. On `None`,
+    /// leave `output` and the application state unchanged.
     fn dispatch_if_declared(
         &mut self,
         request: Request<'_>,
@@ -49,52 +58,44 @@ pub trait RoutedDictionary: ObjectDictionary {
             Err(err) => Some(Err(err.into())),
         }
     }
-}
 
-/// A [`ClassSet`] bound to application state via [`ClassSet::bind`].
-///
-/// Suitable for explicit-only classes. Profiles with I/O or identity hooks
-/// implement [`ObjectDictionary`] directly and call [`ClassSet::route`].
-#[derive(Debug)]
-pub struct ClassDictionary<C, Servers> {
-    /// Application state shared by all classes.
-    pub context: C,
-    pub(crate) servers: core::marker::PhantomData<fn() -> Servers>,
-}
-
-impl<C, Servers: ClassSet<C>> ObjectDictionary for ClassDictionary<C, Servers> {
-    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
-        Servers::visit(&self.context, visit);
-    }
-
-    fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        self.try_declares(path, service).unwrap_or(true)
-    }
-
-    fn dispatch(
+    /// Handles a request after all routing candidates have declined it.
+    ///
+    /// A leaf uses its ordinary handler to produce the correct class-specific
+    /// error. A composite forwards directly to its base without trying any
+    /// extension matchers again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the base handler's [`ExplicitError`] unchanged.
+    fn dispatch_unclaimed(
         &mut self,
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        Servers::route(&mut self.context, request, output)
-            .ok_or(CipError::PathDestinationUnknown)?
-    }
-}
-
-impl<C, Servers: ClassSet<C>> RoutedDictionary for ClassDictionary<C, Servers> {
-    fn reserves_class(&self, id: u16) -> bool {
-        Servers::registered(&self.context, id)
-    }
-
-    fn try_declares(&self, path: ObjectPath, service: u8) -> Result<bool, CipError> {
-        Servers::try_owns(&self.context, path, service)
+        self.dispatch(request, output)
     }
 }
 
 /// Wrapper that supplies route metadata for an existing [`ObjectDictionary`].
 ///
 /// The matcher inspects only `(path, service)` and must not trigger application
-/// side effects.
+/// side effects. It controls selection by a parent router. A direct call to
+/// [`ObjectDictionary::dispatch`] still invokes the wrapped dictionary.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::{DeclaredDictionary, ObjectPath, RoutedDictionary, StaticDictionary};
+/// use devicenet_core::protocol::{class_id, service};
+///
+/// let field = ObjectPath::attribute(class_id::IDENTITY, 1, 100);
+/// let extension = DeclaredDictionary::new(StaticDictionary::new(), move |path, code| {
+///     path == field && code == service::GET_ATTRIBUTE_SINGLE
+/// });
+/// assert!(extension.declares(field, service::GET_ATTRIBUTE_SINGLE));
+/// assert!(!extension.declares(field, service::SET_ATTRIBUTE_SINGLE));
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DeclaredDictionary<D, M> {
     dictionary: D,
@@ -213,6 +214,12 @@ impl<D: IoAssemblyMap, M: Fn(ObjectPath, u8) -> bool> IoAssemblyMap for Declared
 /// undeclared requests so its precise [`CipError`] codes are preserved. Both
 /// dictionaries are stored inline and may be wrapped in another
 /// [`ExtendedDictionary`].
+///
+/// Each I/O direction follows the owner of Assembly Data (attribute 3).
+/// Validation and open/close notifications see only that owner's endpoints.
+/// When the extension fails to open, an already opened base is closed once.
+/// The base supplies the product name. Both status words contribute to
+/// Identity and both reset hooks run even if the first returns an error.
 ///
 /// # Examples
 ///
@@ -411,8 +418,26 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
+        // Only preflight a potential vendor override of an existing class.
+        // With no interested extension, the ordinary instance handler can
+        // use its first (possibly fallible) lookup to read the value too.
+        let path = request.path;
+        if crate::classes::is_vendor_operation(path, request.service)
+            && self.base.reserves_class(path.class)
+        {
+            let candidate = self.extension.try_declares(path, request.service);
+            if matches!(candidate, Ok(false)) {
+                return self.base.dispatch(request, output);
+            }
+            if let Some(result) = self.base.dispatch_if_declared(request, output) {
+                return result;
+            }
+            // A base rejection takes precedence over an extension lookup error.
+            candidate?;
+            return self.extension.dispatch(request, output);
+        }
         self.dispatch_if_declared(request, output)
-            .unwrap_or_else(|| self.base.dispatch(request, output))
+            .unwrap_or_else(|| self.dispatch_unclaimed(request, output))
     }
 }
 
@@ -436,51 +461,41 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
             .dispatch_if_declared(request, output)
             .or_else(|| self.extension.dispatch_if_declared(request, output))
     }
+
+    fn dispatch_unclaimed(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        self.base.dispatch_unclaimed(request, output)
+    }
 }
 
-fn resolve_extension_mapping<E: RoutedDictionary>(
-    extension: &E,
-    ext_pair: IoAssemblyPair,
-) -> Result<IoMapping, CipError> {
-    extension.validate_io_assemblies(ext_pair)?;
-    let produced = match ext_pair.produced {
-        Some(id) => {
-            let size = extension.resolve_io_assembly_size(id, IoDirection::Produced)?;
-            let Ok(size) = u16::try_from(size) else {
-                return Err(CipError::InvalidAttributeValue);
-            };
-            Some(AssemblyEndpoint::new(id, size).ok_or(CipError::InvalidAttributeValue)?)
+impl<B: IoAssemblyMap + RoutedDictionary, E: RoutedDictionary> ExtendedDictionary<B, E> {
+    // The base may implement connection-specific layouts. An extension needs
+    // only the size lookup in ObjectDictionary, so a vendor attribute provider
+    // need not implement IoAssemblyMap just to coexist with the base profile.
+    fn resolve_mapping(
+        &self,
+        pair: IoAssemblyPair,
+        resolve_base: impl FnOnce(&B, IoAssemblyPair) -> Result<IoMapping, CipError>,
+    ) -> Result<IoMapping, CipError> {
+        let (base, extension) = self.io_owners(pair);
+        if extension.is_empty() {
+            return resolve_base(&self.base, pair);
         }
-        None => None,
-    };
-    let consumed = match ext_pair.consumed {
-        Some(id) => {
-            let size = extension.resolve_io_assembly_size(id, IoDirection::Consumed)?;
-            let Ok(size) = u16::try_from(size) else {
-                return Err(CipError::InvalidAttributeValue);
-            };
-            Some(AssemblyEndpoint::new(id, size).ok_or(CipError::InvalidAttributeValue)?)
-        }
-        None => None,
-    };
-    Ok(IoMapping::new(produced, consumed))
-}
-
-fn validate_predefined_constraints(
-    kind: PredefinedConnection,
-    mapping: IoMapping,
-) -> Result<(), CipError> {
-    match kind {
-        PredefinedConnection::Explicit if !mapping.is_empty() => Err(CipError::InvalidParameter),
-        PredefinedConnection::BitStrobe
-            if mapping
-                .produced
-                .is_some_and(|ep| usize::from(ep.size()) > can_id::MAX_DLC)
-                || mapping.consumed.is_some_and(|ep| ep.size() > 1) =>
-        {
-            Err(CipError::InvalidParameter)
-        }
-        _ => Ok(()),
+        let primary = if base.is_empty() {
+            IoMapping::EMPTY
+        } else {
+            resolve_base(&self.base, base)?
+        };
+        self.extension.validate_io_assemblies(extension)?;
+        let extra = extension
+            .try_resolve(|id, direction| self.extension.resolve_io_assembly_size(id, direction))?;
+        Ok(IoMapping::new(
+            primary.produced.or(extra.produced),
+            primary.consumed.or(extra.consumed),
+        ))
     }
 }
 
@@ -488,20 +503,7 @@ impl<B: IoAssemblyMap + RoutedDictionary, E: RoutedDictionary> IoAssemblyMap
     for ExtendedDictionary<B, E>
 {
     fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        let (base_pair, ext_pair) = self.io_owners(pair);
-        if ext_pair.is_empty() {
-            return self.base.poll_mapping(pair);
-        }
-        let base_map = if base_pair.is_empty() {
-            IoMapping::EMPTY
-        } else {
-            self.base.poll_mapping(base_pair)?
-        };
-        let ext_map = resolve_extension_mapping(&self.extension, ext_pair)?;
-        Ok(IoMapping::new(
-            base_map.produced.or(ext_map.produced),
-            base_map.consumed.or(ext_map.consumed),
-        ))
+        self.resolve_mapping(pair, B::poll_mapping)
     }
 
     fn predefined_mapping(
@@ -509,25 +511,16 @@ impl<B: IoAssemblyMap + RoutedDictionary, E: RoutedDictionary> IoAssemblyMap
         kind: PredefinedConnection,
         pair: IoAssemblyPair,
     ) -> Result<IoMapping, CipError> {
-        let (base_pair, ext_pair) = self.io_owners(pair);
-        if ext_pair.is_empty() {
+        // An empty pair has no extension endpoints. Preserve a base that
+        // explicitly rejects a connection kind, including explicit messaging.
+        if pair.is_empty() {
             return self.base.predefined_mapping(kind, pair);
         }
-        if kind == PredefinedConnection::Explicit {
-            return Err(CipError::InvalidParameter);
-        }
-        let base_map = if base_pair.is_empty() {
-            IoMapping::EMPTY
-        } else {
-            self.base.predefined_mapping(kind, base_pair)?
-        };
-        let ext_map = resolve_extension_mapping(&self.extension, ext_pair)?;
-        let combined = IoMapping::new(
-            base_map.produced.or(ext_map.produced),
-            base_map.consumed.or(ext_map.consumed),
-        );
-        validate_predefined_constraints(kind, combined)?;
-        Ok(combined)
+        kind.resolve_mapping(pair, |pair| {
+            self.resolve_mapping(pair, |base, endpoints| {
+                base.predefined_mapping(kind, endpoints)
+            })
+        })
     }
 }
 

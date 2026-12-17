@@ -49,8 +49,32 @@ pub enum IoFragmentRx<'a> {
 
 /// Unacknowledged I/O fragment reassembly state for one connection (Vol. 3 §2-9.2).
 ///
-/// The caller supplies the same receive buffer (sized to
-/// `consumed_connection_size`) across every frame of a series.
+/// Use this receiver for a fragmented connection direction (negotiated size
+/// greater than eight bytes). Filter incoming frames by the connection's
+/// CAN ID first. The receiver only inspects the payload and tracks an offset
+/// and a fragment count.
+///
+/// Supply the same receive buffer, sized to `consumed_connection_size`, across
+/// the series. Keep it intact until [`IoFragmentRx::Complete`] or a reset.
+/// Only the returned slice belongs to the completed image. The remaining
+/// bytes may still contain data from an earlier series.
+///
+/// # Examples
+///
+/// An empty production on a fragmented connection has a single control
+/// byte. An empty CAN frame on that connection has no control byte.
+///
+/// ```
+/// use devicenet_core::{CanFrame, CanId, IoFragmentRx, IoReassembly};
+///
+/// let id = CanId::try_new(0x20a).unwrap();
+/// let mut rx = IoReassembly::new();
+/// let mut storage = [0; 12];
+/// let missing = CanFrame::from_array(id, []);
+/// let empty = CanFrame::from_array(id, [0x3f]);
+/// assert_eq!(rx.receive_checked(&missing, &mut storage), IoFragmentRx::Error);
+/// assert_eq!(rx.receive_checked(&empty, &mut storage), IoFragmentRx::Complete(&[]));
+/// ```
 #[derive(Debug, Default)]
 pub struct IoReassembly {
     used: u16,
@@ -77,6 +101,8 @@ impl IoReassembly {
     /// A new first fragment starts a fresh series even if the previous series
     /// was incomplete (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-9.3). Out-of-sequence
     /// or oversized fragments reset reassembly and return `None`.
+    /// Valid partial images also return `None`. Use [`Self::receive_checked`]
+    /// when the caller needs to distinguish these outcomes.
     #[must_use]
     pub fn receive<'a>(&mut self, frame: &CanFrame, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
         match self.receive_checked(frame, buffer) {
@@ -87,6 +113,10 @@ impl IoReassembly {
 
     /// Feeds one I/O fragment frame into `buffer`, distinguishing valid multi-frame progress
     /// from malformed, out-of-sequence, or overflowing fragments (`DeviceNet` Vol. 3 §2-9.2).
+    ///
+    /// [`IoFragmentRx::Complete`] borrows the caller's buffer. Validate the
+    /// resulting length against the selected Assembly before applying outputs.
+    /// Both completion and error reset the receiver for the next series.
     pub fn receive_checked<'a>(
         &mut self,
         frame: &CanFrame,
@@ -142,7 +172,9 @@ impl IoReassembly {
 ///
 /// The caller retains each returned [`CanFrame`] until transmitted on the bus
 /// and passes the same unchanged snapshot slice to every [`Self::next_frame`]
-/// call.
+/// call. Advancing the cursor consumes a fragment. If the transmit mailbox is
+/// busy, retry the saved frame before asking for another. Start each new
+/// production with a fresh cursor.
 ///
 /// # Examples
 ///

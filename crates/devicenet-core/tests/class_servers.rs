@@ -11,7 +11,7 @@ use devicenet_core::{
     ObjectDictionary, ObjectPath, Request, StaticDictionary, class_set,
 };
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Plant {
     sample: u8,
     lookups: Cell<u8>,
@@ -157,6 +157,29 @@ impl ObjectDictionary for Extension {
     fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
         Ok(0)
     }
+}
+
+#[test]
+fn unclaimed_operation_falls_back_once_without_repeating_matchers() {
+    // A composed base should not re-enter its routing tree on a miss.
+    let probes = Cell::new(0);
+    let decline = |_: ObjectPath, _: u8| {
+        probes.set(probes.get() + 1);
+        false
+    };
+    let dict = Servers::bind(Plant::default());
+    // Only the context implements Debug. Class marker traits are immaterial.
+    assert!(format!("{dict:?}").contains("sample"));
+    let mut nested = ExtendedDictionary::new(
+        ExtendedDictionary::new(dict, DeclaredDictionary::new(Extension, decline)),
+        DeclaredDictionary::new(Extension, decline),
+    );
+    let req = Request::get_attribute(0x80, 1, 1);
+    assert_eq!(
+        nested.dispatch(req, &mut []),
+        Err(CipError::PathDestinationUnknown.into())
+    );
+    assert_eq!(probes.get(), 2);
 }
 
 #[test]

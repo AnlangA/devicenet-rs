@@ -10,7 +10,7 @@
 //! - **Network Admission**: [`NetworkAccess`], [`NetworkState`], and [`DuplicateFrame`]
 //!   implement the `DeviceNet` Vol. 3 Ed. 1.16 §2-3 Duplicate MAC ID check and online
 //!   address defense.
-//! - **CIP Object Model**: [`ObjectPath`] (with padded EPATH encode/decode), [`Request`],
+//! - **CIP Object Model**: [`ObjectPath`] (packed and padded EPATH), [`Request`],
 //!   [`CipError`], [`ExplicitError`], shared I/O assembly mapping contracts
 //!   ([`AssemblyEndpoint`], [`IoAssemblyPair`], [`IoMapping`], [`IoAssemblyMap`],
 //!   [`PredefinedConnection`]), [`ClassServer`] and [`AttributeServer`] with shared
@@ -70,6 +70,7 @@ mod cip;
 pub mod classes;
 mod dictionary;
 mod explicit_fragment;
+mod io;
 mod io_fragment;
 mod message_group;
 mod network;
@@ -82,19 +83,23 @@ pub use can::{
     Node, PendingTx, ReceiveBusy, TxCompletion, TxOutcome, TxSlot, TxToken,
 };
 pub use cip::{
-    AssemblyEndpoint, CipClass, CipError, ExplicitError, InvalidPredefinedConnection,
-    InvalidResetKind, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping, ObjectDictionary,
-    ObjectPath, PredefinedConnection, Request, ResetKind, UnmappedCipStatus,
+    CipClass, CipError, ExplicitError, InvalidResetKind, ObjectDictionary, ObjectPath, Request,
+    ResetKind, UnmappedCipStatus,
 };
-pub use classes::{AttributeServer, ClassDescriptor, ClassServer, ClassSet, InstanceStats};
+pub use classes::{
+    AttributeServer, ClassDescriptor, ClassDictionary, ClassServer, ClassSet, InstanceStats,
+};
 #[doc(hidden)]
 pub use dictionary::ClassList;
 pub use dictionary::{
-    ClassDictionary, DeclaredDictionary, DuplicateClass, ExtendedDictionary, RoutedDictionary,
-    StaticDictionary,
+    DeclaredDictionary, DuplicateClass, ExtendedDictionary, RoutedDictionary, StaticDictionary,
 };
 pub use explicit_fragment::{
     ExplicitFragmentEngine, ExplicitRoute, FragmentRx, FragmentTimerEvent,
+};
+pub use io::{
+    AssemblyEndpoint, InvalidPredefinedConnection, IoAssemblyMap, IoAssemblyPair, IoDirection,
+    IoMapping, PredefinedConnection,
 };
 pub use io_fragment::{IoFragmentError, IoFragmentRx, IoFragmenter, IoReassembly};
 pub use message_group::{

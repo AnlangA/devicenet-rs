@@ -24,9 +24,10 @@ pub const UCMM_INSTANCE: u16 = 6;
 const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
 const BODY_FORMAT_MASK: u8 = 0x0F;
 const GROUP_SOURCE_ID_MASK: u8 = 0x0F;
-const SCANNER_FIRST_ID: u8 = 4;
-const SOURCE_ID_COUNT: usize = 5;
-const SOURCE_ID_COUNT_U8: u8 = 5;
+// The device reserves the same five producer slots for Groups 1 and 3.
+// A scanner offers only the last Group 3 slot to its local server.
+const LAST_SERVER_ID: u8 = can_id::GROUP3_MAX_MSG_ID;
+const SOURCE_ID_COUNT: usize = LAST_SERVER_ID as usize + 1;
 
 /// Error returned when converting a raw bitmask into [`UcmmBodyFormats`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -266,75 +267,68 @@ impl Cooldowns {
         }
     }
 
-    fn record(&mut self, group: ExplicitGroup, server_id: u8, deadline: u64) {
-        match group {
-            ExplicitGroup::One => {
-                if let Some(slot) = self.group1.get_mut(usize::from(server_id)) {
-                    *slot = deadline;
-                }
-            }
-            ExplicitGroup::Two => self.group2 = deadline,
-            ExplicitGroup::Three => {
-                if let Some(slot) = self.group3.get_mut(usize::from(server_id)) {
-                    *slot = deadline;
-                }
-            }
+    fn record(&mut self, ids: MessageIds, deadline: u64) {
+        let server = usize::from(ids.server);
+        let slot = match ids.group {
+            ExplicitGroup::One => self.group1.get_mut(server),
+            ExplicitGroup::Two => Some(&mut self.group2),
+            ExplicitGroup::Three => self.group3.get_mut(server),
+        };
+        if let Some(slot) = slot {
+            *slot = deadline;
         }
     }
 
-    const fn group2_available(&self, now: u64) -> bool {
-        self.group2 <= now
-    }
-
-    fn next_available(&self, group: ExplicitGroup, first_id: u8, now: u64) -> Option<u8> {
+    fn select(
+        &self,
+        group: ExplicitGroup,
+        requested: u8,
+        role: ResponderRole,
+        now: u64,
+    ) -> Option<MessageIds> {
         let slots = match group {
             ExplicitGroup::One => &self.group1,
             ExplicitGroup::Three => &self.group3,
-            ExplicitGroup::Two => return None,
+            // The predefined ports reserve 2..=7. The remaining two IDs
+            // form one bidirectional link, independent of the requested ID.
+            ExplicitGroup::Two => {
+                return (self.group2 <= now).then_some(MessageIds {
+                    group,
+                    client: 1,
+                    server: 0,
+                });
+            }
         };
-        (first_id..SOURCE_ID_COUNT_U8).find(|&id| {
+        let first = match role {
+            ResponderRole::Device => 0,
+            ResponderRole::Scanner => LAST_SERVER_ID,
+        };
+        let server = (first..=LAST_SERVER_ID).find(|&id| {
             slots
                 .get(usize::from(id))
                 .is_some_and(|&deadline| deadline <= now)
+        })?;
+        Some(MessageIds {
+            group,
+            client: requested,
+            server,
         })
     }
 }
 
-/// Validated `(group, message_id)` pair whose CAN ID construction is infallible.
+/// Both directions of a dynamic connection always use the negotiated group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct GroupSourceId {
+struct MessageIds {
     group: ExplicitGroup,
-    id: u8,
+    client: u8,
+    server: u8,
 }
 
-impl GroupSourceId {
-    const fn new(group: ExplicitGroup, id: u8) -> Option<Self> {
-        if id <= group.max_id() {
-            Some(Self { group, id })
-        } else {
-            None
-        }
-    }
-
-    const fn raw(self) -> u8 {
-        self.id
-    }
-
-    const fn can_id(self, producer: MacId, server: MacId) -> CanId {
+impl MessageIds {
+    const fn open_reply(self) -> u8 {
         match self.group {
-            ExplicitGroup::One => CanId::from_masked(
-                ((self.id as u16) << can_id::GROUP3_MSG_SHIFT) | (producer.get() as u16),
-            ),
-            ExplicitGroup::Two => CanId::from_masked(
-                can_id::GROUP2_BASE
-                    | ((server.get() as u16) << can_id::MAC_SHIFT)
-                    | (self.id as u16),
-            ),
-            ExplicitGroup::Three => CanId::from_masked(
-                can_id::GROUP3_BASE
-                    | ((self.id as u16) << can_id::GROUP3_MSG_SHIFT)
-                    | (producer.get() as u16),
-            ),
+            ExplicitGroup::Two => (self.client << can_id::UCMM_GROUP_SHIFT) | self.server,
+            ExplicitGroup::One | ExplicitGroup::Three => self.server,
         }
     }
 }
@@ -342,9 +336,7 @@ impl GroupSourceId {
 #[derive(Debug)]
 struct Connection {
     client: MacId,
-    group: ExplicitGroup,
-    client_id: GroupSourceId,
-    server_id: GroupSourceId,
+    ids: MessageIds,
     format: MessageBodyFormat,
     state: ConnectionState,
     epr: u16,
@@ -353,10 +345,13 @@ struct Connection {
 }
 
 impl Connection {
-    const fn port_ids(&self, local: MacId) -> (CanId, CanId) {
-        let produced = self.server_id.can_id(local, local);
-        let consumed = self.client_id.can_id(self.client, local);
-        (produced, consumed)
+    fn port_ids(&self, local: MacId) -> Option<(CanId, CanId)> {
+        let produced = self.ids.group.identifier(local, local, self.ids.server)?;
+        let consumed = self
+            .ids
+            .group
+            .identifier(self.client, local, self.ids.client)?;
+        Some((produced, consumed))
     }
 
     fn touch(&mut self, now: u64) {
@@ -367,6 +362,46 @@ impl Connection {
 }
 
 /// Server-side dynamic explicit connection and per-group source identifier cooldowns.
+///
+/// A responder holds one connection at [`UCMM_INSTANCE`]. Use [`Self::new`]
+/// on an adapter or [`Self::for_scanner`] on a scanner that also handles
+/// incoming explicit traffic. Pass monotonic milliseconds from the same clock
+/// to management, watchdog and close operations.
+///
+/// After the open, route connected frames with [`Self::connected_route`] and
+/// decode the body with the negotiated [`ConnectedRoute::format`]. Refresh
+/// the watchdog with [`Self::touch`] for valid connection traffic.
+///
+/// # Examples
+///
+/// Negotiate a short format, address the active Connection object, then
+/// close it using the instance ID returned by the Open response.
+///
+/// ```
+/// use devicenet_core::{MacId, MessageBodyFormat, Request, UcmmBodyFormats, UcmmResponder};
+/// use devicenet_core::protocol::{attr, class_id, service};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let local = MacId::try_from(7)?;
+/// let peer = MacId::try_from(3)?;
+/// let mut server = UcmmResponder::with_body_formats(UcmmBodyFormats::EIGHT_SIXTEEN);
+/// let mut reply = [0; 4];
+/// // Request 8/8 and Group 3, source message ID 2.
+/// let n = server.management_for(local, peer, service::UCMM_OPEN, &[0, 0x32], &mut reply, 100)?;
+/// assert_eq!(n, 4);
+/// assert_eq!(server.body_format(), Some(MessageBodyFormat::EightSixteen));
+/// let instance = u16::from_le_bytes([reply[2], reply[3]]);
+/// assert_eq!(server.instance_stats().max, instance);
+///
+/// let read = Request::get_attribute(class_id::CONNECTION, instance, attr::connection::PRODUCED_CONN_SIZE);
+/// let mut value = [0; 2];
+/// assert_eq!(server.object(local, 64, read, &mut value, 101)?, 2);
+/// assert_eq!(u16::from_le_bytes(value), 64);
+/// server.management_for(local, peer, service::UCMM_CLOSE, &instance.to_le_bytes(), &mut [], 102)?;
+/// assert!(!server.is_open());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct UcmmResponder {
     role: ResponderRole,
@@ -385,12 +420,7 @@ impl UcmmResponder {
     /// Creates a device UCMM responder supporting Groups 1, 2, and 3 with `formats`.
     #[must_use]
     pub const fn with_body_formats(formats: UcmmBodyFormats) -> Self {
-        Self {
-            role: ResponderRole::Device,
-            active: None,
-            cooldowns: Cooldowns::new(),
-            formats,
-        }
+        Self::with_role(ResponderRole::Device, formats)
     }
 
     /// Creates a scanner UCMM responder reserving Group 3 producer ID `4` for local explicit traffic.
@@ -400,17 +430,23 @@ impl UcmmResponder {
     }
 
     /// Creates a scanner UCMM responder reserving Group 3 producer ID `4` with `formats`.
+    /// This role rejects requests for other message groups.
     #[must_use]
     pub const fn for_scanner_with_body_formats(formats: UcmmBodyFormats) -> Self {
+        Self::with_role(ResponderRole::Scanner, formats)
+    }
+
+    const fn with_role(role: ResponderRole, formats: UcmmBodyFormats) -> Self {
         Self {
-            role: ResponderRole::Scanner,
+            role,
             active: None,
             cooldowns: Cooldowns::new(),
             formats,
         }
     }
 
-    /// Returns `true` if a dynamic UCMM explicit connection is currently open.
+    /// Returns `true` while the responder owns a dynamic connection, including
+    /// [`ConnectionState::DeferredDelete`]. Use [`Self::state`] for the exact state.
     #[must_use]
     pub const fn is_open(&self) -> bool {
         self.active.is_some()
@@ -453,21 +489,27 @@ impl UcmmResponder {
     pub fn dynamic_group2_in_use(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|link| link.group == ExplicitGroup::Two)
+            .is_some_and(|link| link.ids.group == ExplicitGroup::Two)
     }
 
     /// Closes the active dynamic connection and starts the identifier reuse cooldown.
+    ///
+    /// The cooldown lasts one watchdog interval for this group's produced
+    /// identifier. The slot can immediately accept another Open if the
+    /// requested group has a different identifier available.
     pub fn close(&mut self, now: u64) {
         if let Some(link) = self.active.take() {
             // Delay reuse of this produced identifier by one watchdog interval (§3-3).
             let deadline =
                 now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(link.epr));
-            self.cooldowns
-                .record(link.group, link.server_id.raw(), deadline);
+            self.cooldowns.record(link.ids, deadline);
         }
     }
 
     /// Expires the active dynamic connection if its watchdog deadline has elapsed.
+    ///
+    /// Assumes there are no child I/O connections. Use [`Self::on_time_with_children`]
+    /// instead when the explicit connection owns predefined I/O.
     pub fn on_time(&mut self, now: u64) {
         self.on_time_with_children(now, ChildConnections::None);
     }
@@ -504,7 +546,10 @@ impl UcmmResponder {
         }
     }
 
-    /// Returns the watchdog expiration deadline in milliseconds, if armed.
+    /// Returns the absolute watchdog expiration deadline in milliseconds.
+    ///
+    /// `None` can mean closed, deferred deletion, or an expected packet rate
+    /// of zero. Identifier reuse cooldowns do not produce deadlines here.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         self.active.as_ref().and_then(|link| link.deadline)
@@ -512,6 +557,9 @@ impl UcmmResponder {
 
     /// Processes a UCMM Open (`0x4B`) or Close (`0x4C`) management request addressed
     /// to `local`, rejecting requests whose source `peer` equals `local` (Vol. 3 §2-7.2.1).
+    ///
+    /// Use this entry point after validating the incoming CAN port and
+    /// direction. [`Self::management`] describes the request and reply buffers.
     ///
     /// # Errors
     ///
@@ -534,9 +582,17 @@ impl UcmmResponder {
 
     /// Processes a UCMM Open (`0x4B`) or Close (`0x4C`) management request payload.
     ///
-    /// The caller validates the incoming CAN port, direction, destination MAC, and
-    /// transmit capacity before calling. On success, writes reply bytes into `out`
-    /// and returns the byte count written.
+    /// The caller validates the incoming CAN port, direction, destination MAC,
+    /// peer and transmit capacity. Pass the two service data bytes in `args`,
+    /// excluding the header and service code. The return value counts only
+    /// service data bytes written to `out`.
+    ///
+    /// * Open takes a preferred body format and a group/source selector. The
+    ///   four-byte reply contains the selected format, assigned message IDs
+    ///   and a little-endian instance ID. An unsupported valid preference
+    ///   falls back to [`UcmmBodyFormats::lowest`].
+    /// * Close takes the little-endian instance ID and returns zero bytes.
+    ///   This operation selects the connection by instance ID alone.
     ///
     /// # Errors
     ///
@@ -599,8 +655,8 @@ impl UcmmResponder {
         if let Some(existing) = &self.active {
             if group != ExplicitGroup::Two
                 && existing.client == peer
-                && existing.group == group
-                && existing.client_id.raw() == requested_id
+                && existing.ids.group == group
+                && existing.ids.client == requested_id
             {
                 return Err(
                     CipError::ResourceUnavailable.with_additional(ucmm_status::DUPLICATE_OPEN)
@@ -610,47 +666,22 @@ impl UcmmResponder {
                 CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS)
             );
         }
-        // Reserve Group 2 identifiers 2..7 for the predefined ports. The two
-        // remaining identifiers form one dynamic bidirectional link.
-        let (server_raw, client_raw) = if group == ExplicitGroup::Two {
-            if !self.cooldowns.group2_available(now) {
-                return Err(
-                    CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS)
-                );
-            }
-            (0, 1)
-        } else {
-            let first_id = match self.role {
-                ResponderRole::Scanner => SCANNER_FIRST_ID,
-                ResponderRole::Device => 0,
-            };
-            let available = self.cooldowns.next_available(group, first_id, now).ok_or(
+        let ids = self
+            .cooldowns
+            .select(group, requested_id, self.role, now)
+            .ok_or(
                 CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS),
             )?;
-            (available, requested_id)
-        };
-        let server_id = GroupSourceId::new(group, server_raw).ok_or(
-            CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS),
-        )?;
-        let client_id = GroupSourceId::new(group, client_raw)
-            .ok_or(CipError::InvalidParameter.with_additional(ucmm_status::INVALID_SOURCE_ID))?;
         // Vol. 3 Table 2-7.4. Accept a supported preference, or offer the lowest
         // supported short format, including when the client requests a CIP path.
         let format = MessageBodyFormat::decode_nibble(first)
             .filter(|&fmt| self.formats.contains(fmt))
             .unwrap_or_else(|| self.formats.lowest());
         let [lo, hi] = UCMM_INSTANCE.to_le_bytes();
-        let ids = if group == ExplicitGroup::Two {
-            (client_id.raw() << can_id::UCMM_GROUP_SHIFT) | server_id.raw()
-        } else {
-            server_id.raw()
-        };
-        write_value(out, &[format.as_u8(), ids, lo, hi])?;
+        write_value(out, &[format.as_u8(), ids.open_reply(), lo, hi])?;
         self.active = Some(Connection {
             client: peer,
-            group,
-            client_id,
-            server_id,
+            ids,
             format,
             state: ConnectionState::Established,
             epr: DEFAULT_EPR_MS,
@@ -667,6 +698,10 @@ impl UcmmResponder {
     /// Returns [`ConnectedRoute`] containing the return [`ExplicitRoute`] and
     /// negotiated [`MessageBodyFormat`] when `frame` and `header` belong to the
     /// open connection.
+    ///
+    /// Supply `frame.data()[0]` as `header` after checking that the payload
+    /// is nonempty. Matching only checks the CAN identifier and MAC bits.
+    /// It does not parse the request or refresh the watchdog.
     #[must_use]
     pub fn connected_route(
         &self,
@@ -675,10 +710,10 @@ impl UcmmResponder {
         header: u8,
     ) -> Option<ConnectedRoute> {
         let link = self.active.as_ref()?;
-        let (produced, consumed) = link.port_ids(local);
+        let (produced, consumed) = link.port_ids(local)?;
         let client = link.client;
         if frame.id() != consumed
-            || (header & can_id::MAC_MASK) != link.group.request_mac(client, local).get()
+            || (header & can_id::MAC_MASK) != link.ids.group.request_mac(client, local).get()
         {
             return None;
         }
@@ -692,6 +727,10 @@ impl UcmmResponder {
     }
 
     /// Refreshes the open dynamic connection's inactivity watchdog timer.
+    ///
+    /// Restores [`ConnectionState::Established`] even from deferred deletion.
+    /// For fragmented traffic use [`crate::FragmentRx::refreshes_watchdog`]
+    /// to decide whether a received frame qualifies.
     pub fn touch(&mut self, now: u64) {
         if let Some(link) = &mut self.active {
             link.touch(now);
@@ -773,12 +812,13 @@ impl UcmmResponder {
         let link = self.active.as_mut().ok_or(CipError::ObjectDoesNotExist)?;
         match req.service {
             service::GET_ATTRIBUTE_SINGLE => {
-                let (produced_id, consumed_id) = link.port_ids(local);
+                let (produced_id, consumed_id) =
+                    link.port_ids(local).ok_or(CipError::ResourceUnavailable)?;
                 let view = ExplicitConnectionView {
                     state: link.state,
                     produced_id,
                     consumed_id,
-                    initial_comm_char: match link.group {
+                    initial_comm_char: match link.ids.group {
                         ExplicitGroup::One => connection::INIT_COMM_GROUP1,
                         ExplicitGroup::Two => connection::INIT_COMM_GROUP2,
                         ExplicitGroup::Three => connection::INIT_COMM_GROUP3,
@@ -822,6 +862,34 @@ impl Default for UcmmResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_identifiers_match_connection_attributes_and_connected_routes() {
+        // Vol. 3 Ed. 1.16 §§2-2, 2-7.2.1 and 2-7.2.2. Groups 1 and 3
+        // preserve the requested client ID. Group 2 assigns both IDs.
+        let local = MacId::new(7).unwrap();
+        let peer = MacId::new(3).unwrap();
+        for (selector, assigned, consumed, produced, header) in [
+            (0x0f, 0x00, 0x3c3u16, 0x007u16, 7),
+            (0x1f, 0x10, 0x439, 0x438, 3),
+            (0x34, 0x00, 0x703, 0x607, 7),
+        ] {
+            let mut server = UcmmResponder::new();
+            let mut out = [0; 4];
+            server
+                .management_for(local, peer, service::UCMM_OPEN, &[0, selector], &mut out, 0)
+                .unwrap();
+            assert_eq!(out, [0, assigned, 6, 0]);
+            for (attr, id) in [(4, produced), (5, consumed)] {
+                let get = Request::get_attribute(class_id::CONNECTION, UCMM_INSTANCE, attr);
+                assert_eq!(server.object(local, 64, get, &mut out, 1), Ok(2));
+                assert_eq!(&out[..2], &id.to_le_bytes());
+            }
+            let incoming = CanFrame::from_raw(consumed, &[header, 0x0e, 1, 1, 1]).unwrap();
+            let route = server.connected_route(local, &incoming, header).unwrap();
+            assert_eq!(route.route.id().raw(), produced);
+        }
+    }
 
     #[test]
     fn instance_zero_tracks_ucmm_connection_open_and_close() {

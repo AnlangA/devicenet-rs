@@ -13,6 +13,46 @@ use crate::{CipError, ExplicitError, IoDirection, Request};
 /// with the other classes sharing `C`. The entry is resolved once per request so
 /// the layout and data access always refer to the same instance. Entries are
 /// owned by the request and need not borrow the mutable application context.
+///
+/// Keep [`Self::stats`] in sync with [`Self::resolve`]. The server asks for
+/// statistics only when reading the maximum instance ID or instance count.
+/// Instance IDs can have gaps. [`Self::size`] must agree with the byte length
+/// returned by [`Self::read`] and accepted by [`Self::write`].
+///
+/// # Examples
+///
+/// A two-byte produced image at instance 100. The server answers metadata
+/// requests without reading the sample and rejects writes to the input.
+///
+/// ```
+/// use devicenet_core::{
+///     CipError, ClassSet, ExplicitError, InstanceStats, IoDirection,
+///     ObjectDictionary, Request, class_set, objects::write_value,
+///     classes::{AssemblyBackend, AssemblyClass},
+/// };
+/// struct Input;
+/// impl AssemblyBackend<u16> for Input {
+///     type Entry = ();
+///     fn stats(_: &u16) -> InstanceStats { InstanceStats { max: 100, count: 1 } }
+///     fn resolve(_: &u16, id: u16) -> Option<()> { (id == 100).then_some(()) }
+///     fn direction(_: &()) -> IoDirection { IoDirection::Produced }
+///     fn size(_: &()) -> u16 { 2 }
+///     fn read(sample: &u16, (): (), out: &mut [u8]) -> Result<usize, ExplicitError> {
+///         Ok(write_value(out, &sample.to_le_bytes())?)
+///     }
+///     fn write(_: &mut u16, (): (), _: &[u8]) -> Result<(), ExplicitError> {
+///         Err(CipError::ServiceNotSupported.into())
+///     }
+/// }
+///
+/// type Classes = class_set!(AssemblyClass<Input>);
+/// let mut objects = Classes::bind(0x1234);
+/// let mut out = [0; 2];
+/// assert_eq!(objects.dispatch(Request::get_attribute(4, 100, 3), &mut out), Ok(2));
+/// assert_eq!(out, [0x34, 0x12]);
+/// assert_eq!(objects.dispatch(Request::get_attribute(4, 0, 2), &mut out), Ok(2));
+/// assert_eq!(out, [100, 0]);
+/// ```
 pub trait AssemblyBackend<C: ?Sized> {
     /// A resolved standard layout or vendor descriptor.
     type Entry;
@@ -35,12 +75,15 @@ pub trait AssemblyBackend<C: ?Sized> {
     fn size(entry: &Self::Entry) -> u16;
 
     /// Encodes one coherent snapshot of the Data attribute.
+    /// For a consumed image, return the current output state.
     ///
     /// # Errors
     /// Returns a buffer or application error if the image cannot be produced.
     fn read(ctx: &C, entry: Self::Entry, output: &mut [u8]) -> Result<usize, ExplicitError>;
 
     /// Validates length and contents before applying an output image.
+    /// Called only on a consumed endpoint. Check the full payload before
+    /// changing any output to avoid partially applying an invalid command.
     ///
     /// # Errors
     /// Returns a size, state or application error if the image cannot be applied.

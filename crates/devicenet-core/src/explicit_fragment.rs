@@ -57,7 +57,8 @@ impl ExplicitRoute {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FragmentRx<'a> {
-    /// Final fragment arrived and completed reassembly; carries the full explicit message body.
+    /// Final fragment completed reassembly. The body includes the service byte,
+    /// and the final ACK is already queued.
     Completed(&'a [u8]),
     /// A valid non-final fragment or duplicate fragment was accepted and acknowledged.
     Progress,
@@ -179,6 +180,12 @@ impl Transmission {
 /// reassembled requests and outgoing response bodies (including the CIP service
 /// byte). `N` must lie in `7..=65535`.
 ///
+/// Use one engine per port. Filter by CAN identifier and peer before calling
+/// [`Self::receive_fragment`]. Dispatch a request once on [`FragmentRx::Completed`].
+/// The response can be prepared immediately because [`Self::pending`] yields
+/// its final ACK first. Report one [`Self::tx_result`] per hardware completion.
+/// While [`Self::transmitting`] is true, retain the response bytes for retries.
+///
 /// # Examples
 ///
 /// ```
@@ -199,6 +206,17 @@ impl Transmission {
 /// let rx = engine.receive_fragment(&last, route)?;
 /// assert_eq!(rx.completed(), Some(&[0x10, 0x04, 0x02, 0x03, 0x11, 0x22, 0x33, 0x44][..]));
 /// assert!(rx.refreshes_watchdog());
+///
+/// // Build the response in place while the final ACK is pending.
+/// engine.send_response(route, |input, out| {
+///     out[0] = input[0] | 0x80;
+///     1
+/// });
+/// assert_eq!(engine.pending().unwrap().data(), &[0x81, 0xC1, 0x00]);
+/// engine.tx_result(TxOutcome::Sent, 11);
+/// assert_eq!(engine.pending().unwrap().data(), &[0x01, 0x90]);
+/// engine.tx_result(TxOutcome::Sent, 12);
+/// assert!(!engine.transmitting());
 /// # Ok(())
 /// # }
 /// ```
@@ -228,7 +246,10 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Creates an engine with a custom fragment acknowledgment timeout in milliseconds.
     ///
-    /// Fails to compile if `N < 7` or `N > u16::MAX`.
+    /// The timer starts on [`TxOutcome::Sent`]. A zero timeout makes the next
+    /// timer check immediately eligible to retry or abort. An engine with
+    /// `N == 7` rejects fragmented reception with [`FragmentRx::OverflowNackQueued`].
+    /// Construction fails at compile time if `N < 7` or `N > u16::MAX`.
     #[must_use]
     pub const fn with_ack_timeout(ack_timeout_ms: u64) -> Self {
         const {
@@ -254,7 +275,10 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
         N
     }
 
-    /// Clears all in-flight reception, transmission, and queued frames.
+    /// Discards all in-flight transfers, queued frames and ACK deadlines.
+    ///
+    /// The buffers are reused without erasing their bytes. Retire pending
+    /// driver completions before reusing this engine.
     pub fn reset(&mut self) {
         self.reception = None;
         self.transmission = None;
@@ -278,7 +302,10 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
             .is_some_and(|rx| rx.control >> fragment::KIND_SHIFT != fragment::KIND_LAST)
     }
 
-    /// Returns the next CAN frame queued for transmission, prioritizing final ACKs.
+    /// Returns the next CAN frame queued for transmission, prioritizing ACKs.
+    ///
+    /// While waiting for an ACK from the peer this may return `None` even
+    /// though [`Self::transmitting`] is true. Keep servicing [`Self::next_deadline`].
     #[must_use]
     pub fn pending(&self) -> Option<&CanFrame> {
         // A completed request has two outputs. Its final ACK must be sent first.
@@ -286,6 +313,9 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     }
 
     /// Records the completion status of the frame returned by [`Self::pending`].
+    ///
+    /// `now` is the monotonic completion time in milliseconds. [`TxOutcome::Retry`]
+    /// leaves the frame pending and does not consume the protocol retry.
     pub fn tx_result(&mut self, outcome: TxOutcome, now: u64) {
         if outcome != TxOutcome::Sent {
             return;
@@ -313,6 +343,31 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Advances the fragment acknowledgment retry timer to `now` milliseconds and reports
     /// whether a retransmission was queued or the transfer aborted after exhausting retries.
+    ///
+    /// # Examples
+    ///
+    /// Each fragment gets one protocol retry. The second interval starts
+    /// at transmission of the retry (Vol. 3 Ed. 1.16 Table 2-9.5).
+    ///
+    /// ```
+    /// use devicenet_core::{CanId, ExplicitFragmentEngine, ExplicitRoute, FragmentTimerEvent, TxOutcome};
+    ///
+    /// let mut port = ExplicitFragmentEngine::<8>::with_ack_timeout(25);
+    /// let route = ExplicitRoute::new(CanId::try_new(0x413).unwrap(), 1);
+    /// port.send_response(route, |_, out| {
+    ///     out.copy_from_slice(&[0x8e, 1, 2, 3, 4, 5, 6, 7]);
+    ///     out.len()
+    /// });
+    /// let first = port.pending().copied();
+    /// port.tx_result(TxOutcome::Sent, 10);
+    /// assert_eq!(port.next_deadline(), Some(35));
+    /// assert_eq!(port.on_time_checked(35), FragmentTimerEvent::Retried);
+    /// assert_eq!(port.pending().copied(), first);
+    /// assert_eq!(port.next_deadline(), None);
+    /// port.tx_result(TxOutcome::Sent, 40);
+    /// assert_eq!(port.on_time_checked(65), FragmentTimerEvent::Aborted);
+    /// assert!(!port.transmitting());
+    /// ```
     pub fn on_time_checked(&mut self, now: u64) -> FragmentTimerEvent {
         self.advance_timer(now)
     }
@@ -352,6 +407,9 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Cancels any partial fragment state before dispatching an unfragmented request.
     ///
+    /// This includes a transmission waiting for a peer ACK. The caller
+    /// processes the unfragmented body directly from its CAN frame.
+    ///
     /// # Errors
     ///
     /// Returns [`ReceiveBusy`] if a queued ACK or outgoing response frame has
@@ -365,6 +423,9 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     }
 
     /// Returns the currently reassembled input slice (empty when no reception is recorded).
+    ///
+    /// It can be a partial message. Use [`FragmentRx::completed`] to detect
+    /// a newly completed body without dispatching duplicate final fragments.
     #[must_use]
     pub fn input_data(&self) -> &[u8] {
         let len = self.reception.map_or(0, |rx| usize::from(rx.len));
@@ -372,6 +433,10 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     }
 
     /// Returns mutable access to the outgoing response body buffer.
+    ///
+    /// Write a complete body including its service byte, then commit its
+    /// length with [`Self::finish_response`]. Modifying this buffer during a
+    /// transfer can change subsequent fragments and retransmissions.
     #[must_use]
     pub fn response_buffer(&mut self) -> &mut [u8] {
         &mut self.output
@@ -386,6 +451,7 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Starts sending the first `len` bytes of [`Self::response_buffer`] on `route`.
     ///
+    /// This replaces any in-flight response and preserves a queued fragment ACK.
     /// If `len` is zero or exceeds the compile-time buffer capacity `N`, the
     /// engine substitutes a 3-byte `ReplyDataTooLarge` (`0x11`) error response
     /// instead of indexing out of bounds.
@@ -419,6 +485,8 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
     /// Populates the outgoing response buffer from the current input slice and starts sending on `route`.
     ///
     /// Convenience wrapper over [`Self::buffers`] and [`Self::finish_response`].
+    /// `build` receives the current request body and an `N`-byte output buffer.
+    /// Return the number of initialized bytes including the response service.
     pub fn send_response(
         &mut self,
         route: ExplicitRoute,
@@ -433,7 +501,14 @@ impl<const N: usize> ExplicitFragmentEngine<N> {
 
     /// Processes one fragmented explicit frame or fragment ACK addressed to `route`.
     ///
-    /// Returns [`FragmentRx::Completed`] once a final fragment completes reassembly.
+    /// Pass the entire CAN payload, including the explicit header and
+    /// fragmentation control byte. `route` identifies the return port and XID.
+    /// The engine checks the fragment flag and XID. The caller verifies the
+    /// incoming CAN ID and MAC, e.g. with [`crate::UcmmResponder::connected_route`].
+    ///
+    /// A final fragment yields [`FragmentRx::Completed`]. A retransmission
+    /// matching the saved final receipt queues another ACK and yields
+    /// [`FragmentRx::Progress`] without redelivering the request.
     ///
     /// # Errors
     ///

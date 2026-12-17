@@ -90,6 +90,23 @@ impl MessageBodyFormat {
 
     /// Encodes the service byte, short explicit path, and service arguments into `out`.
     ///
+    /// Returns the message body length, excluding the CAN explicit header and
+    /// any fragmentation control bytes. The attribute ID on Single services
+    /// occupies one byte even when both class and instance occupy two.
+    /// All validation precedes the write, so an error leaves `out` untouched.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use devicenet_core::{CipError, MessageBodyFormat, Request};
+    ///
+    /// let format = MessageBodyFormat::SixteenSixteen;
+    /// let mut bytes = [0xaa; 8];
+    /// let req = Request::get_attribute(0x300, 0x123, 0x900);
+    /// assert_eq!(format.encode_request(req, &mut bytes), Err(CipError::PathSegmentError));
+    /// assert_eq!(bytes, [0xaa; 8]);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`CipError::InvalidParameter`] for reply service codes, missing
@@ -156,6 +173,10 @@ impl MessageBodyFormat {
     }
 
     /// Decodes `(class, instance, rest)` from a short explicit body after its service byte.
+    ///
+    /// Returns `None` for a truncated path. `rest` starts with the attribute
+    /// byte for Get/Set Single. Use [`Self::decode_request`] to extract it
+    /// from a body that still includes the service byte.
     #[must_use]
     pub const fn decode_path(self, body: &[u8]) -> Option<(u16, u16, &[u8])> {
         match (self, body) {
@@ -276,6 +297,22 @@ impl fmt::Display for InvalidExplicitGroup {
 impl Error for InvalidExplicitGroup {}
 
 /// UCMM Open message group selector (`DeviceNet` Vol. 3, Tables 2-7.5 through 2-7.7).
+///
+/// # Examples
+///
+/// Group 2 puts the server MAC in the CAN identifier and the client MAC
+/// in the header. Group 3 uses the opposite arrangement for requests.
+///
+/// ```
+/// use devicenet_core::{ExplicitGroup, MacId};
+///
+/// let client = MacId::try_new(3).unwrap();
+/// let server = MacId::try_new(7).unwrap();
+/// assert_eq!(ExplicitGroup::Two.identifier(client, server, 1).unwrap().raw(), 0x439);
+/// assert_eq!(ExplicitGroup::Two.request_mac(client, server), client);
+/// assert_eq!(ExplicitGroup::Three.identifier(client, server, 2).unwrap().raw(), 0x683);
+/// assert_eq!(ExplicitGroup::Three.request_mac(client, server), server);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum ExplicitGroup {
