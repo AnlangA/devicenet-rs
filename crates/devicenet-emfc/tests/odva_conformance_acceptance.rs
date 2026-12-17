@@ -335,6 +335,7 @@ impl SemiconductorDevice for AcceptanceApp {
 
     fn write_standard(&mut self, path: ObjectPath, value: StandardValue) -> Result<(), CipError> {
         match (path.class, path.instance, path.attribute, value) {
+            // Deliberately permissive so the supervisor test detects a forwarded SET.
             (0x30, 1, Some(24), StandardValue::Bytes(raw)) => {
                 let &[b] = raw.as_slice() else {
                     return Err(if raw.is_empty() {
@@ -439,7 +440,7 @@ impl NonvolatileStore for MemoryStore {
 // ============================================================================
 
 #[test]
-fn preserved_ramp_rate_0x33_1_19_is_udint_ms_and_0x30_endpoint_recipe_delegate() {
+fn preserved_ramp_rate_0x33_1_19_is_udint_ms() {
     let mut dev: EmfcDevice<AcceptanceApp> = new_device(
         DeviceConfig::new(mac(DUT_MAC), test_identity()).with_mode(DeviceMode::Local),
         AcceptanceApp::default(),
@@ -483,8 +484,18 @@ fn preserved_ramp_rate_0x33_1_19_is_udint_ms_and_0x30_endpoint_recipe_delegate()
         Err(ExplicitError::from(CipError::NotEnoughData)),
         "2-byte write to UDINT Ramp_Rate must fail with NotEnoughData"
     );
+}
 
-    // 0x30/1 Attr 24 (Endpoint, BOOL) and Attr 25 (Recipe, UINT) delegation.
+#[test]
+fn supervisor_endpoint_is_read_only_and_recipe_is_writable() {
+    // CIP Vol. 1 Ed. 3.37 Table 5A-35.2 and §§5A-35.3.16–17.
+    let mut dev: EmfcDevice<AcceptanceApp> = new_device(
+        DeviceConfig::new(mac(DUT_MAC), test_identity()).with_mode(DeviceMode::Local),
+        AcceptanceApp::default(),
+        DeviceCapabilities::emfc(),
+    );
+    let mut out = [0u8; 2];
+
     assert_eq!(
         dev.dispatch(Request::get_attribute(0x30, 1, 24), &mut out),
         Ok(1),
@@ -493,15 +504,15 @@ fn preserved_ramp_rate_0x33_1_19_is_udint_ms_and_0x30_endpoint_recipe_delegate()
     assert_eq!(out.first(), Some(&0u8), "initial Endpoint must be false");
     assert_eq!(
         dev.dispatch(Request::set_attribute(0x30, 1, 24, &[1]), &mut out),
-        Ok(0),
-        "0x30/1/24 Endpoint SET(1) must succeed"
+        Err(ExplicitError::from(CipError::AttributeNotSettable)),
+        "0x30/1/24 Endpoint SET must return 0x0E even when the backend allows writes"
     );
     assert_eq!(
         dev.dispatch(Request::get_attribute(0x30, 1, 24), &mut out),
         Ok(1),
-        "0x30/1/24 Endpoint GET after SET must return 1 byte"
+        "0x30/1/24 Endpoint GET after rejected SET must return 1 byte"
     );
-    assert_eq!(out.first(), Some(&1u8), "Endpoint must reflect true");
+    assert_eq!(out.first(), Some(&0u8), "Endpoint must remain false");
 
     assert_eq!(
         dev.dispatch(Request::get_attribute(0x30, 1, 25), &mut out),

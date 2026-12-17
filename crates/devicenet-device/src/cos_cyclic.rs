@@ -2,8 +2,8 @@
 //! Controller output uses connection 2. See `DeviceNet` Vol. 3 Ed. 1.16 §3-13.
 
 use crate::poll::IoRunState;
-use devicenet_core::objects::{dispatch_class_object, write_value};
-use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment, service};
+use devicenet_core::objects::write_value;
+use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment};
 use devicenet_core::{
     AssemblyEndpoint, CanFrame, CanId, CipError, IoFragmentRx, IoFragmenter, IoMapping,
     IoReassembly, MacId, ObjectDictionary, ObjectPath, PredefinedConnection, Request, TxOutcome,
@@ -467,35 +467,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     }
 
     /// Vol. 1 Ed. 3.37 §5A-31.3; `DeviceNet` §3-13 fixes the producing instance at 4.
-    pub(crate) fn ack_object(
-        &mut self,
-        req: Request<'_>,
-        out: &mut [u8],
-    ) -> Result<usize, CipError> {
-        if req.path.instance > 1 {
-            return Err(CipError::ObjectDoesNotExist);
-        }
-        if req.path.instance == 0 {
-            return dispatch_class_object(1, 1, 1, req, out);
-        }
-        if !matches!(
-            req.service,
-            service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
-        ) {
-            return Err(CipError::ServiceNotSupported);
-        }
-        let attr = req.path.attribute.ok_or(CipError::NotEnoughData)?;
-        if req.service == service::GET_ATTRIBUTE_SINGLE {
-            self.get_ack_attr(req.data, attr, out)
-        } else {
-            self.set_ack_attr(req.data, attr, out)
-        }
-    }
-
-    fn get_ack_attr(&self, data: &[u8], attr: u16, out: &mut [u8]) -> Result<usize, CipError> {
-        if !data.is_empty() {
-            return Err(CipError::TooMuchData);
-        }
+    pub(crate) fn get_ack_attr(&self, attr: u16, out: &mut [u8]) -> Result<usize, CipError> {
         match attr {
             attr::ack_handler::ACK_TIMER => write_value(out, &self.ack_ms.to_le_bytes()),
             attr::ack_handler::RETRY_LIMIT => write_value(out, &[self.retry_limit]),
@@ -508,7 +480,12 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         }
     }
 
-    fn set_ack_attr(&mut self, data: &[u8], attr: u16, out: &mut [u8]) -> Result<usize, CipError> {
+    pub(crate) fn set_ack_attr(
+        &mut self,
+        attr: u16,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CipError> {
         match attr {
             attr::ack_handler::ACK_TIMER => {
                 let [lo, hi] = *data else {
@@ -579,7 +556,7 @@ fn deadline(start: u64, interval: u16) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devicenet_core::ExplicitError;
+    use devicenet_core::{ExplicitError, protocol::service};
 
     struct Source {
         bytes: [u8; 16],
@@ -820,54 +797,35 @@ mod tests {
     }
 
     #[test]
-    fn ack_handler_instance_zero_and_validates_writes() {
+    fn ack_handler_validates_writes() {
         // Vol. 1 Ed. 3.37 table 5A-31.3; CIP PCTS PUB00166R27 pp. 233–234.
         let mut producer = CosCyclic::<16>::new();
         let mut out = [0; 2];
-        for attr in 1..=3 {
-            let req = Request::get_attribute(0x2b, 0, attr);
-            assert_eq!(producer.ack_object(req, &mut out), Ok(2));
-            assert_eq!(out, [1, 0]);
-        }
-
-        let mut req = Request::set_attribute(0x2b, 1, 1, &[10, 0]);
         assert_eq!(
-            producer.ack_object(req, &mut []),
+            producer.set_ack_attr(1, &[10, 0], &mut []),
             Err(CipError::ReplyDataTooLarge)
         );
-        req.service = service::GET_ATTRIBUTE_SINGLE;
-        req.data = &[];
-        assert_eq!(producer.ack_object(req, &mut out), Ok(2));
+        assert_eq!(producer.get_ack_attr(1, &mut out), Ok(2));
         assert_eq!(out, [16, 0]);
-        req.service = service::SET_ATTRIBUTE_SINGLE;
-        req.data = &[0, 0];
         assert_eq!(
-            producer.ack_object(req, &mut out),
+            producer.set_ack_attr(1, &[0, 0], &mut out),
             Err(CipError::InvalidAttributeValue)
         );
-        req.data = &[10, 0];
-        assert_eq!(producer.ack_object(req, &mut out), Ok(2));
+        assert_eq!(producer.set_ack_attr(1, &[10, 0], &mut out), Ok(2));
         assert_eq!(out, [10, 0]);
-        req.path.attribute = Some(2);
-        req.data = &[0];
-        assert_eq!(producer.ack_object(req, &mut out), Ok(0));
-        req.path.attribute = Some(3);
-        req.data = &[4, 0];
+        assert_eq!(producer.set_ack_attr(2, &[0], &mut out), Ok(0));
         assert_eq!(
-            producer.ack_object(req, &mut out),
+            producer.set_ack_attr(3, &[4, 0], &mut out),
             Err(CipError::AttributeNotSettable)
         );
-        req.service = service::GET_ATTRIBUTE_SINGLE;
-        req.path.attribute = Some(7);
-        req.data = &[];
         let mut paths = [0; 12];
-        assert_eq!(producer.ack_object(req, &mut paths), Ok(1));
+        assert_eq!(producer.get_ack_attr(7, &mut paths), Ok(1));
         producer.configure_ack(Some(IoMapping::new(
             AssemblyEndpoint::new(7, 2),
             AssemblyEndpoint::new(0x1234, 4),
         )));
         producer.reset();
-        assert_eq!(producer.ack_object(req, &mut paths), Ok(12));
+        assert_eq!(producer.get_ack_attr(7, &mut paths), Ok(12));
         assert_eq!(paths, [1, 4, 0, 4, 0x20, 4, 0x25, 0, 0x34, 0x12, 0x30, 3]);
     }
 }

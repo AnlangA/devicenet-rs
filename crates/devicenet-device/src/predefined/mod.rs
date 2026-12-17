@@ -27,6 +27,8 @@ use crate::poll::{IoRunState, PollRxOutcome};
     feature = "cyclic"
 ))]
 use devicenet_core::CanId;
+#[cfg(any(feature = "cos", feature = "cyclic"))]
+use devicenet_core::TxOutcome;
 #[cfg(any(
     feature = "poll",
     feature = "bit-strobe",
@@ -43,8 +45,6 @@ use devicenet_core::{
     AssemblyEndpoint, CanFrame, CipError, IoDirection, IoMapping, MacId, ObjectDictionary,
     PredefinedConnection as Kind, ReceiveBusy,
 };
-#[cfg(any(feature = "cos", feature = "cyclic"))]
-use devicenet_core::{Request, TxOutcome};
 #[cfg(any(feature = "cos", feature = "cyclic"))]
 use endpoint::AckSuppression;
 use endpoint::{DEFAULT_EPR_MS, Endpoint, Instance2Owner, IoEndpoint, IoSlot, WatchdogArm};
@@ -217,18 +217,6 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             connection::INSTANCE_MULTICAST_POLL => self.multicast.is_present(),
             _ => false,
         }
-    }
-
-    pub(crate) fn instance_stats(&self) -> (u16, u16) {
-        let mut max_id = 0u16;
-        let mut count = 0u16;
-        for id in connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL {
-            if self.instance_present(id) {
-                max_id = id;
-                count += 1;
-            }
-        }
-        (max_id, count)
     }
 
     pub(crate) fn allocation(&self) -> AllocationChoice {
@@ -457,12 +445,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     }
 
     #[cfg(any(feature = "cos", feature = "cyclic"))]
-    pub(crate) fn ack_object_dispatch(
-        &mut self,
-        req: Request<'_>,
-        out: &mut [u8],
-    ) -> Result<usize, CipError> {
-        self.producer.ack_object(req, out)
+    pub(crate) fn ack_handler(&mut self) -> &mut crate::cos_cyclic::CosCyclic<IO_CAP> {
+        &mut self.producer
     }
 
     #[cfg(any(feature = "cos", feature = "cyclic"))]

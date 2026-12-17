@@ -1,67 +1,154 @@
-//! S-Analog Actuator (`0x32`, CIP Vol. 1 Ed. 3.37 §5A-37) non-numeric explicit dispatch.
+//! S-Analog Actuator (`0x32`, CIP Vol. 1 Ed. 3.37 §5A-37) instance services.
 
-use devicenet_core::protocol::service;
-use devicenet_core::{CipError, Request};
+use devicenet_core::objects::write_value;
+use devicenet_core::{
+    AttributeServer, CipError, ClassDescriptor, ClassServer, ExplicitError, ObjectPath, Request,
+};
 
-use crate::protocol::{ActuatorSafeState, attr};
-use crate::{SemiconductorDevice, unsupported_instance};
+use crate::SemiconductorDevice;
+use crate::numeric::{DataType, decode_f32, decode_i16, encode_f32};
+use crate::protocol::{ActuatorSafeState, attr, class_id};
+use crate::{DeviceCapabilities, IntOutputCommand, RealOutputCommand, ValveOverride};
 
-use super::types::{ProfileKind, StandardValue};
+use super::types::StandardValue;
 use super::{
-    decode_bool, decode_uint, decode_usint, ensure_empty, ensure_supervisor_idle,
+    decode_bool, decode_uint, decode_usint, ensure_actuator_writable, ensure_supervisor_idle,
     write_standard_or_ro,
 };
 
-pub(super) fn dispatch_actuator<D: SemiconductorDevice + ?Sized>(
-    device: &mut D,
-    request: Request<'_>,
-    output: &mut [u8],
-    profile: ProfileKind,
-) -> Result<usize, CipError> {
-    if request.path.instance != 1 {
-        return Err(unsupported_instance(request.path.instance));
+pub(crate) struct Actuator;
+
+impl Actuator {
+    pub(super) const DESCRIPTOR: ClassDescriptor =
+        ClassDescriptor::new(class_id::ACTUATOR, attr::DEFAULT_CLASS_REVISION);
+    pub(super) const fn supported(caps: DeviceCapabilities) -> bool {
+        caps.supports_actuator()
     }
-    match request.service {
-        service::GET_ATTRIBUTE_SINGLE => {
-            ensure_empty(request.data)?;
-            let attr_id = request
-                .path
-                .attribute
-                .ok_or(CipError::PathDestinationUnknown)?;
-            if attr_id == attr::SUBCLASS {
-                return Err(CipError::AttributeNotSupported);
+}
+
+impl<C: super::Context> ClassServer<C> for Actuator {
+    const CLASS: ClassDescriptor = Self::DESCRIPTOR;
+
+    fn enabled(ctx: &C) -> bool {
+        Self::supported(ctx.capabilities())
+    }
+
+    fn class_service(
+        ctx: &mut C,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        super::read_class::<C, Self>(ctx, request, output)
+    }
+
+    fn instance_service(
+        ctx: &mut C,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        Self::check_instance(ctx, request.path.instance)?;
+        Self::attribute_service(ctx, request, output)
+    }
+}
+
+impl<C: super::Context> AttributeServer<C> for Actuator {
+    const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
+
+    fn get_attribute(
+        ctx: &mut C,
+        instance: u16,
+        attr_id: u16,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        let path = ObjectPath::attribute(Self::DESCRIPTOR.id, instance, attr_id);
+        let capabilities = ctx.capabilities();
+        let profile = ctx.profile();
+        let (device, numeric) = ctx.split();
+        match attr_id {
+            attr::actuator::DATA_TYPE => numeric.read_data_type(device, capabilities, path, output),
+            attr::actuator::OVERRIDE => {
+                let mode = match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
+                    DataType::Int => device.int_inputs()?.override_mode,
+                    DataType::Real => device.real_inputs()?.override_mode,
+                };
+                write_value(output, &[mode.as_u8()])
             }
-            device.read_standard(request.path)?.encode(profile, output)
-        }
-        service::SET_ATTRIBUTE_SINGLE => {
-            let attr_id = request
-                .path
-                .attribute
-                .ok_or(CipError::PathDestinationUnknown)?;
-            match attr_id {
-                attr::actuator::STATUS => Err(CipError::AttributeNotSettable),
-                attr::SUBCLASS => Err(CipError::AttributeNotSupported),
-                attr::actuator::DATA_UNITS => {
-                    let units = decode_uint(request.data)?;
-                    ensure_supervisor_idle(device)?;
-                    write_standard_or_ro(device, request.path, StandardValue::Uint(units))
-                }
-                attr::actuator::ALARM_ENABLE | attr::actuator::WARNING_ENABLE => {
-                    let _ = device.read_standard(request.path)?;
-                    let val = decode_bool(request.data)?;
-                    write_standard_or_ro(device, request.path, StandardValue::Bool(val))
-                }
-                attr::actuator::SAFE_STATE => {
-                    let _ = device.read_standard(request.path)?;
-                    let state = ActuatorSafeState::try_from(decode_usint(request.data)?)?;
-                    write_standard_or_ro(device, request.path, StandardValue::Usint(state.as_u8()))
-                }
-                _ => {
-                    let val = StandardValue::bytes(request.data)?;
-                    write_standard_or_ro(device, request.path, val)
+            attr::actuator::VALUE => {
+                match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
+                    DataType::Int => write_value(output, &device.int_inputs()?.valve.to_le_bytes()),
+                    DataType::Real => encode_f32(device.real_inputs()?.valve, output),
                 }
             }
+            attr::SUBCLASS => Err(CipError::AttributeNotSupported),
+            _ => device.read_standard(path)?.encode(profile, output),
         }
-        _ => Err(CipError::ServiceNotSupported),
+        .map_err(Into::into)
+    }
+
+    fn set_attribute(
+        ctx: &mut C,
+        instance: u16,
+        attr_id: u16,
+        data: &[u8],
+        _output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        let path = ObjectPath::attribute(Self::DESCRIPTOR.id, instance, attr_id);
+        let capabilities = ctx.capabilities();
+        let (device, numeric) = ctx.split();
+        match attr_id {
+            attr::actuator::DATA_TYPE => numeric.write_data_type(device, capabilities, path, data),
+            attr::actuator::OVERRIDE => {
+                let mode = ValveOverride::try_from(decode_usint(data)?)?;
+                ensure_actuator_writable(device)?;
+                match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
+                    DataType::Int => {
+                        device.apply_int_outputs(IntOutputCommand::Override(mode))?;
+                    }
+                    DataType::Real => {
+                        device.apply_real_outputs(RealOutputCommand::Override(mode))?;
+                    }
+                }
+                Ok(0)
+            }
+            attr::actuator::VALUE => {
+                match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
+                    DataType::Int => {
+                        let valve = decode_i16(data)?;
+                        ensure_actuator_writable(device)?;
+                        device.apply_int_outputs(IntOutputCommand::Valve(valve))?;
+                    }
+                    DataType::Real => {
+                        let valve = decode_f32(data)?;
+                        ensure_actuator_writable(device)?;
+                        device.apply_real_outputs(RealOutputCommand::Valve(valve))?;
+                    }
+                }
+                Ok(0)
+            }
+            // Table 5A-37.2. Attribute list, gain data type and unity gain are Get.
+            1 | 2 | 12 | 14 => super::optional_read_only(device, path),
+            attr::actuator::STATUS => Err(CipError::AttributeNotSettable),
+            attr::SUBCLASS => Err(CipError::AttributeNotSupported),
+            attr::actuator::DATA_UNITS => {
+                let units = decode_uint(data)?;
+                ensure_supervisor_idle(device)?;
+                write_standard_or_ro(device, path, StandardValue::Uint(units))
+            }
+            attr::actuator::ALARM_ENABLE | attr::actuator::WARNING_ENABLE => {
+                let _ = device.read_standard(path)?;
+                let val = decode_bool(data)?;
+                write_standard_or_ro(device, path, StandardValue::Bool(val))
+            }
+            attr::actuator::SAFE_STATE => {
+                let _ = device.read_standard(path)?;
+                let state = ActuatorSafeState::try_from(decode_usint(data)?)?;
+                write_standard_or_ro(device, path, StandardValue::Usint(state.as_u8()))
+            }
+            _ => {
+                let val = StandardValue::bytes(data)?;
+                write_standard_or_ro(device, path, val)
+            }
+        }
+        .map_err(Into::into)
     }
 }

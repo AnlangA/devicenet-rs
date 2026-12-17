@@ -8,7 +8,6 @@ use core::str::FromStr;
 use devicenet_core::objects::write_value;
 use devicenet_core::{CipError, ObjectPath};
 
-use crate::SemiconductorDevice;
 use crate::numeric::{canonical_real, decode_f32, encode_f32};
 use crate::protocol::{EMFC_SENSOR_INSTANCES, GasCalSubclass, MFC_SENSOR_INSTANCES, attr, limits};
 
@@ -24,6 +23,22 @@ pub enum ProfileKind {
 }
 
 impl ProfileKind {
+    /// Default capabilities for the corresponding controller in Tables 6-29.1 and 6-39.1.
+    #[must_use]
+    pub const fn default_capabilities(self) -> crate::DeviceCapabilities {
+        match self {
+            Self::Mfc => crate::DeviceCapabilities::mfc(),
+            Self::Emfc => crate::DeviceCapabilities::emfc(),
+        }
+    }
+
+    /// Whether the controller may expose Process Variable over the network
+    /// (CIP Vol. 1 Ed. 3.37 Tables 6-29.13 and 6-39.14).
+    #[must_use]
+    pub const fn supports_process_variable(self) -> bool {
+        matches!(self, Self::Emfc)
+    }
+
     /// Returns the number of S-Analog Sensor (`0x31`) instances for this profile.
     #[must_use]
     pub const fn sensors(self) -> u16 {
@@ -501,8 +516,8 @@ impl TryFrom<&[u8]> for StandardBytes {
     }
 }
 
-/// Typed CIP attribute value exchanged with [`SemiconductorDevice::read_standard`] and
-/// [`SemiconductorDevice::write_standard`].
+/// Typed CIP attribute value exchanged with [`crate::SemiconductorDevice::read_standard`] and
+/// [`crate::SemiconductorDevice::write_standard`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum StandardValue {
@@ -588,6 +603,15 @@ pub struct GasCalibrationEntry {
     pub valid_sensor_instance: u16,
 }
 
+impl GasCalibrationEntry {
+    pub(super) const fn to_le_bytes(self) -> [u8; limits::GAS_LIST_ENTRY_BYTES] {
+        let [i0, i1] = self.instance.to_le_bytes();
+        let [g0, g1] = self.gas_standard_number.to_le_bytes();
+        let [s0, s1] = self.valid_sensor_instance.to_le_bytes();
+        [i0, i1, g0, g1, s0, s1]
+    }
+}
+
 /// Zero-heap S-Gas Calibration (`0x34`) instance record for multi-instance devices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GasCalibrationSlot {
@@ -659,12 +683,12 @@ impl GasCalibrationSlot {
     }
 }
 
-/// Visits every [`GasCalibrationSlot`] in `slots` for [`SemiconductorDevice::visit_gas_calibrations`].
+/// Visits every [`GasCalibrationSlot`] in `slots` for [`crate::SemiconductorDevice::visit_gas_calibrations`].
 ///
 /// # Errors
 ///
 /// Currently infallible; returns `Ok(true)` so implementations can forward directly from
-/// [`SemiconductorDevice::visit_gas_calibrations`].
+/// [`crate::SemiconductorDevice::visit_gas_calibrations`].
 pub fn visit_gas_slots(
     slots: &[GasCalibrationSlot],
     visit: &mut dyn FnMut(GasCalibrationEntry),
@@ -702,10 +726,7 @@ pub fn encode_gas_calibration_list(
     head.copy_from_slice(&count.to_le_bytes());
     let (chunks, _) = entries.as_chunks_mut::<{ limits::GAS_LIST_ENTRY_BYTES }>();
     for (slot, chunk) in slots.iter().zip(chunks) {
-        let [i0, i1] = slot.instance.to_le_bytes();
-        let [g0, g1] = slot.gas_standard_number.to_le_bytes();
-        let [s0, s1] = slot.valid_sensor_instance.to_le_bytes();
-        *chunk = [i0, i1, g0, g1, s0, s1];
+        *chunk = slot.entry().to_le_bytes();
     }
     Ok(total)
 }
@@ -873,47 +894,6 @@ pub fn write_gas_slot_attribute(
         ) => Err(CipError::InvalidAttributeValue),
         _ => Err(CipError::AttributeNotSupported),
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum GasListLookup {
-    NotProvided,
-    NotFound,
-    FoundSensor(u16),
-}
-
-pub(super) fn lookup_gas_calibration_sensor<D: SemiconductorDevice + ?Sized>(
-    device: &D,
-    cal_id: u16,
-) -> Result<GasListLookup, CipError> {
-    let mut found = None;
-    let provided = device.visit_gas_calibrations(&mut |entry| {
-        if found.is_none() && entry.instance == cal_id {
-            found = Some(entry.valid_sensor_instance);
-        }
-    })?;
-    if !provided {
-        return Ok(GasListLookup::NotProvided);
-    }
-    Ok(match found {
-        Some(sensor) => GasListLookup::FoundSensor(sensor),
-        None => GasListLookup::NotFound,
-    })
-}
-
-pub(super) fn gas_list_stats<D: SemiconductorDevice + ?Sized>(
-    device: &D,
-) -> Result<Option<(u16, u16)>, CipError> {
-    let mut max_inst = 0u16;
-    let mut count = 0u16;
-    let provided = device.visit_gas_calibrations(&mut |entry| {
-        max_inst = max_inst.max(entry.instance);
-        count = count.saturating_add(1);
-    })?;
-    if !provided {
-        return Ok(None);
-    }
-    Ok(Some((max_inst, count)))
 }
 
 #[cfg(test)]

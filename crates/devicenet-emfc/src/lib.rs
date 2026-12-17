@@ -92,12 +92,7 @@ pub use cip_semiconductor_objects::{
     IntInputs, IntOutputCommand, RealInputs, RealOutputCommand, decode_int_input_assembly,
     decode_real_input_assembly, encode_int_output_assembly, encode_real_output_assembly,
 };
-use devicenet_core::protocol::IdentityStatus;
 pub use devicenet_core::{CipError, Identity, IoAssemblyPair, IoMapping, PredefinedConnection};
-use devicenet_core::{
-    ExplicitError, IoAssemblyMap, IoDirection, ObjectDictionary, ObjectPath, Request, ResetKind,
-    RoutedDictionary,
-};
 pub use devicenet_device::{Device, DeviceConfig, NoStorage};
 
 /// CIP Device Type for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 Ed. 3.37 §6-39).
@@ -380,247 +375,11 @@ pub fn init_device_in_place<
     Device::init_in_place(slot, config, Emfc::with_capabilities(app, capabilities))
 }
 
-/// Enhanced Mass Flow Controller CIP profile dictionary (`0x04` + `0x30..=0x34`, `3` sensors).
+/// Enhanced Mass Flow Controller dictionary with `3` S-Analog Sensor instances.
 ///
-/// Thin facade over [`FlowControllerProfile`] with `SENSORS = 3`, forwarding Assembly
-/// routing, Class `0` attributes, `Data_Type` persistence, [`IoAssemblyMap`], and
-/// `INT`/`REAL` mutual exclusion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Emfc<A> {
-    profile: FlowControllerProfile<A, SENSOR_INSTANCES>,
-}
-
-impl<A> Emfc<A> {
-    /// Wraps an already-constructed three-sensor [`FlowControllerProfile`].
-    #[must_use]
-    pub const fn from_profile(profile: FlowControllerProfile<A, SENSOR_INSTANCES>) -> Self {
-        Self { profile }
-    }
-
-    /// Borrows the underlying shared [`FlowControllerProfile`].
-    #[must_use]
-    pub const fn profile(&self) -> &FlowControllerProfile<A, SENSOR_INSTANCES> {
-        &self.profile
-    }
-
-    /// Mutably borrows the underlying shared [`FlowControllerProfile`].
-    #[must_use]
-    pub fn profile_mut(&mut self) -> &mut FlowControllerProfile<A, SENSOR_INSTANCES> {
-        &mut self.profile
-    }
-
-    /// Unwraps and returns the underlying shared [`FlowControllerProfile`].
-    #[must_use]
-    pub fn into_profile(self) -> FlowControllerProfile<A, SENSOR_INSTANCES> {
-        self.profile
-    }
-}
-
-impl<A: SemiconductorDevice> Emfc<A> {
-    /// Wraps `app` with default mandatory EMFC capabilities ([`DeviceCapabilities::emfc`]).
-    #[inline]
-    #[must_use]
-    pub const fn new(app: A) -> Self {
-        Self::with_capabilities(app, DeviceCapabilities::emfc())
-    }
-
-    /// Wraps `app` as an EMFC (`SENSORS = 3`) profile with explicit locked `capabilities`.
-    #[inline]
-    #[must_use]
-    pub const fn with_capabilities(app: A, capabilities: DeviceCapabilities) -> Self {
-        Self {
-            profile: FlowControllerProfile::new(app, capabilities),
-        }
-    }
-
-    /// Initializes an [`Emfc`] profile directly in caller-owned [`MaybeUninit`] storage.
-    #[inline]
-    #[must_use]
-    pub fn init_in_place(
-        slot: &mut MaybeUninit<Self>,
-        app: A,
-        capabilities: DeviceCapabilities,
-    ) -> &mut Self {
-        slot.write(Self::with_capabilities(app, capabilities))
-    }
-
-    /// Borrows the underlying application device.
-    #[must_use]
-    pub const fn app(&self) -> &A {
-        self.profile.device()
-    }
-
-    /// Mutably borrows the underlying application device.
-    #[must_use]
-    pub fn app_mut(&mut self) -> &mut A {
-        self.profile.device_mut()
-    }
-
-    /// Unwraps and returns the underlying application device.
-    #[must_use]
-    pub fn into_app(self) -> A {
-        self.profile.into_device()
-    }
-
-    /// Returns the immutable capability flags locked at construction.
-    #[must_use]
-    pub const fn capabilities(&self) -> DeviceCapabilities {
-        self.profile.capabilities()
-    }
-
-    /// Computes the device-wide coherent numeric representation (`INT` vs `REAL`).
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error encountered while probing per-instance `Data_Type` slots.
-    pub fn active_representation(&mut self) -> Result<DataType, CipError> {
-        self.profile.active_representation()
-    }
-
-    /// Resolves and validates a Poll `(produced, consumed)` assembly pair supported by this device.
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`CipError::InvalidAttributeValue`] if either assembly is missing, unsupported,
-    ///   has the wrong direction, or mixes `INT` and `REAL`.
-    /// - Returns [`CipError::InvalidParameter`] if either byte length exceeds `u8::MAX`.
-    pub fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        self.profile.poll_mapping(pair)
-    }
-
-    /// Resolves and validates a predefined I/O `(produced, consumed)` assembly pair.
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`CipError::InvalidParameter`] if `kind` is [`PredefinedConnection::Explicit`]
-    ///   with a non-empty `pair`, or if sizes violate `kind` limits (e.g., Bit-Strobe `> 8`
-    ///   produced bytes or `> 1` consumed byte).
-    /// - Returns [`CipError::InvalidAttributeValue`] if either present assembly is unsupported,
-    ///   has the wrong direction, or mixes `INT` and `REAL`.
-    pub fn predefined_mapping(
-        &self,
-        kind: PredefinedConnection,
-        pair: IoAssemblyPair,
-    ) -> Result<IoMapping, CipError> {
-        self.profile.predefined_mapping(kind, pair)
-    }
-}
-
-impl<A: SemiconductorDevice + Default> Default for Emfc<A> {
-    fn default() -> Self {
-        Self::new(A::default())
-    }
-}
-
-impl<A> From<FlowControllerProfile<A, SENSOR_INSTANCES>> for Emfc<A> {
-    fn from(profile: FlowControllerProfile<A, SENSOR_INSTANCES>) -> Self {
-        Self::from_profile(profile)
-    }
-}
-
-impl<A> From<Emfc<A>> for FlowControllerProfile<A, SENSOR_INSTANCES> {
-    fn from(emfc: Emfc<A>) -> Self {
-        emfc.into_profile()
-    }
-}
-
-impl<A> AsRef<FlowControllerProfile<A, SENSOR_INSTANCES>> for Emfc<A> {
-    fn as_ref(&self) -> &FlowControllerProfile<A, SENSOR_INSTANCES> {
-        self.profile()
-    }
-}
-
-impl<A> AsMut<FlowControllerProfile<A, SENSOR_INSTANCES>> for Emfc<A> {
-    fn as_mut(&mut self) -> &mut FlowControllerProfile<A, SENSOR_INSTANCES> {
-        self.profile_mut()
-    }
-}
-
-impl<A: SemiconductorDevice> IoAssemblyMap for Emfc<A> {
-    fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        self.profile.poll_mapping(pair)
-    }
-
-    fn predefined_mapping(
-        &self,
-        kind: PredefinedConnection,
-        pair: IoAssemblyPair,
-    ) -> Result<IoMapping, CipError> {
-        self.profile.predefined_mapping(kind, pair)
-    }
-}
-
-impl<A: SemiconductorDevice> ObjectDictionary for Emfc<A> {
-    fn supports_io_path_config(&self) -> bool {
-        self.profile.supports_io_path_config()
-    }
-
-    fn resolve_io_assembly_size(
-        &self,
-        instance: u16,
-        direction: IoDirection,
-    ) -> Result<usize, CipError> {
-        self.profile.resolve_io_assembly_size(instance, direction)
-    }
-
-    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
-        self.profile.validate_io_assemblies(pair)
-    }
-
-    fn io_data_received(&mut self) {
-        self.profile.io_data_received();
-    }
-
-    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
-        self.profile.io_connection_opened(pair);
-    }
-
-    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
-        self.profile.try_io_connection_opened(pair)
-    }
-
-    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
-        self.profile.io_connection_closed(pair);
-    }
-
-    fn product_name(&self) -> &str {
-        self.profile.product_name()
-    }
-
-    fn identity_status(&self) -> IdentityStatus {
-        self.profile.identity_status()
-    }
-
-    fn reset_application(&mut self, kind: ResetKind) {
-        self.profile.reset_application(kind);
-    }
-
-    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        self.profile.try_reset_application(kind)
-    }
-
-    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
-        self.profile.for_each_class_id(visit);
-    }
-
-    fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        self.profile.claims_extension(path, service)
-    }
-
-    fn dispatch(
-        &mut self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        self.profile.dispatch(request, output)
-    }
-}
-
-impl<A: SemiconductorDevice> RoutedDictionary for Emfc<A> {
-    fn declares(&self, path: ObjectPath, service: u8) -> bool {
-        self.profile.declares(path, service)
-    }
-}
+/// The [`FlowControllerProfile`] owns the shared application state and class
+/// registry (CIP Vol. 1 Ed. 3.37 Table 6-39.1).
+pub type Emfc<A> = cip_semiconductor_objects::FlowController<A, SENSOR_INSTANCES>;
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -638,7 +397,10 @@ mod tests {
         ExceptionStatus, GasCalibrationEntry, IntInputs, IntOutputCommand, IntUpstream, RealInputs,
         RealOutputCommand, RealUpstream, ShortText, StandardValue, SupervisorState, ValveOverride,
     };
-    use devicenet_core::{AssemblyEndpoint, MacId, NetworkState, TxOutcome};
+    use devicenet_core::{
+        AssemblyEndpoint, ExplicitError, MacId, NetworkState, ObjectDictionary, ObjectPath,
+        Request, ResetKind, RoutedDictionary, TxOutcome,
+    };
 
     struct TestEmfc {
         caps: DeviceCapabilities,
@@ -1103,7 +865,8 @@ mod tests {
             full.dispatch(Request::get_attribute(0x04, 0, 1), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
+        // Assembly revision, CIP Vol. 1 Ed. 3.37 Table 5A-5.3.
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 3);
         assert_eq!(
             full.dispatch(Request::get_attribute(0x04, 0, 2), &mut out),
             Ok(2)

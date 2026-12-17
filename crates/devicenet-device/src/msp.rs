@@ -3,10 +3,8 @@
 
 use crate::builtin_objects::{DispatchOrigin, MspStage};
 use crate::device::DeviceCore;
-#[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use crate::device::PortReplyAction;
 use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
-use devicenet_core::protocol::{class_id, service};
+use devicenet_core::protocol::service;
 use devicenet_core::{CipError, ExplicitError, ObjectDictionary, ObjectPath, Request};
 
 const MSP_MIN_EMBEDDED_REPLY_BYTES: usize = 4;
@@ -76,25 +74,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             }
         }
 
-        match origin {
-            #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-            DispatchOrigin::Wire(port_origin) => {
-                self.pending_reply_actions.merge_from(
-                    port_origin,
-                    PortReplyAction {
-                        reset: stage.reset,
-                        pending_mac: committed_mac,
-                    },
-                );
-            }
-            DispatchOrigin::Local => {
-                if let Some(kind) = stage.reset {
-                    self.reset_with_core_and_mac(kind, committed_mac)?;
-                } else if let Some(new_mac) = committed_mac {
-                    self.apply_mac_change_core(new_mac);
-                }
-            }
-        }
+        self.apply_reply_actions(origin, stage.reset, committed_mac)?;
 
         if any_failed {
             Err(CipError::EmbeddedServiceError.into())
@@ -220,32 +200,6 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::NotEnoughData.into());
         };
         let path = ObjectPath::decode_padded_epath(path_bytes)?;
-        if path.class == class_id::DEVICENET
-            && path.instance == 1
-            && matches!(
-                sub_svc,
-                service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
-            )
-        {
-            if path.attribute.is_some() {
-                return Err(CipError::PathSegmentError.into());
-            }
-            match origin {
-                #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-                DispatchOrigin::Wire(port_origin) => {
-                    let port = self.explicit_port_for_origin(port_origin);
-                    let before = self.io_bindings();
-                    let result = self.allocation_service(port, sub_svc, sub_data, sub_output);
-                    self.bindings_changed(before);
-                    #[cfg(feature = "ucmm")]
-                    self.reconcile_ucmm_children();
-                    #[cfg(any(feature = "cos", feature = "cyclic"))]
-                    self.synchronize_io();
-                    return result;
-                }
-                DispatchOrigin::Local => return Err(CipError::ServiceNotSupported.into()),
-            }
-        }
         let sub_request = Request {
             service: sub_svc,
             path,

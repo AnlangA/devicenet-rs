@@ -345,7 +345,10 @@ fn application_can_reject_an_entire_update_and_hide_actuator_when_unsupported() 
         (ValveOverride::Open, 0x1234)
     );
 
-    let mut minimal = Mfc::new(MinimalNoActuator);
+    let mut minimal = Mfc::with_capabilities(
+        MinimalNoActuator,
+        DeviceCapabilities::mfc().without_actuator(),
+    );
     let mut out = [0xaa; 8];
     for req in [
         Request::get_attribute(4, 6, 3),
@@ -354,10 +357,14 @@ fn application_can_reject_an_entire_update_and_hide_actuator_when_unsupported() 
         Request::set_attribute(4, 8, 3, &[0, 0, 0]),
         Request::set_attribute(0x32, 1, 5, &[0]),
     ] {
-        assert_eq!(
-            minimal.dispatch(req, &mut out),
-            Err(ExplicitError::from(CipError::ObjectDoesNotExist))
-        );
+        // Vol. 1 Ed. 3.37 Table B-1.1. The whole actuator class is disabled,
+        // while the Assembly class exists with only a subset of instances.
+        let expected = if req.path.class == 0x32 {
+            CipError::PathDestinationUnknown
+        } else {
+            CipError::ObjectDoesNotExist
+        };
+        assert_eq!(minimal.dispatch(req, &mut out), Err(expected.into()));
         assert_eq!(out, [0xaa; 8]);
     }
 }

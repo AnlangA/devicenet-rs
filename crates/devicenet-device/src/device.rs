@@ -45,16 +45,6 @@ pub(crate) struct PortReplyAction {
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 impl PortReplyAction {
-    pub(crate) fn merge_reset(&mut self, kind: devicenet_core::ResetKind) {
-        self.reset = Some(match (self.reset, kind) {
-            (Some(devicenet_core::ResetKind::RestoreDefaults), _)
-            | (_, devicenet_core::ResetKind::RestoreDefaults) => {
-                devicenet_core::ResetKind::RestoreDefaults
-            }
-            _ => devicenet_core::ResetKind::PowerCycle,
-        });
-    }
-
     pub(crate) fn merge_mac(&mut self, mac: MacId) {
         self.pending_mac = Some(mac);
     }
@@ -109,7 +99,7 @@ impl PendingReplyActions {
         let slot = self.slot_mut(origin);
         let entry = slot.get_or_insert_with(PortReplyAction::default);
         if let Some(kind) = staged.reset {
-            entry.merge_reset(kind);
+            crate::builtin_objects::merge_reset(&mut entry.reset, kind);
         }
         if let Some(mac) = staged.pending_mac {
             entry.merge_mac(mac);
@@ -163,14 +153,6 @@ impl<D, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
         self.network.state()
     }
 
-    pub(crate) const fn has_ack_handler(&self) -> bool {
-        !matches!(self.mode(), DeviceMode::Local)
-            && cfg!(all(
-                any(feature = "group2-only", feature = "ucmm"),
-                any(feature = "cos", feature = "cyclic")
-            ))
-    }
-
     pub(crate) fn supported_choices(&self) -> AllocationChoice {
         self.transport.supported_choices()
     }
@@ -185,22 +167,6 @@ impl<D, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
 
     pub(crate) const fn predefined_instance_present(&self, instance: u16) -> bool {
         self.transport.predefined_instance_present(instance)
-    }
-
-    #[cfg(feature = "ucmm")]
-    pub(crate) const fn ucmm_is_open(&self) -> bool {
-        if let CoreTransport::Ucmm(u) = &self.transport {
-            return u.ucmm.is_open();
-        }
-        false
-    }
-
-    pub(crate) fn connection_max_instance(&self) -> u16 {
-        self.transport.connection_instance_stats().0
-    }
-
-    pub(crate) fn connection_instance_count(&self) -> u16 {
-        self.transport.connection_instance_stats().1
     }
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]

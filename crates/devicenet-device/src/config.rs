@@ -19,6 +19,17 @@ pub enum DeviceMode {
     Ucmm,
 }
 
+impl DeviceMode {
+    /// Whether this mode exposes the Acknowledge Handler class (0x2B).
+    ///
+    /// A network transport with COS or cyclic I/O provides the handler, even before allocation
+    /// (CIP Vol. 1 Ed. 3.37 §5A-31, `DeviceNet` Vol. 3 Ed. 1.16 §3-13).
+    #[must_use]
+    pub const fn has_ack_handler(self) -> bool {
+        !matches!(self, Self::Local) && cfg!(any(feature = "cos", feature = "cyclic"))
+    }
+}
+
 /// Hardware vs. software (PGM) MAC ID switch configuration at power-up or reset
 /// (`DeviceNet` Vol. 3 Ed. 1.16 §5-4.2.1).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

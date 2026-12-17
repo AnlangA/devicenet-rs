@@ -127,9 +127,25 @@ fn invalid_requests_do_not_call_the_application_or_partially_write_responses() {
             Request::get_attribute(0x31, 0, 90),
             CipError::AttributeNotSupported,
         ),
+        // CIP Vol. 1 Ed. 3.37 Table 6-29.13 excludes Process Variable
+        // from network access on an MFC, even when its sensor is readable.
+        (
+            Request::get_attribute(0x33, 1, 7),
+            CipError::AttributeNotSupported,
+        ),
+        (
+            Request::set_attribute(0x33, 1, 7, &[0, 0]),
+            CipError::AttributeNotSupported,
+        ),
+        // Table B-1.1. Gas Calibration is optional (Table 6-29.1), so a
+        // default MFC has no such class, just like an unknown class ID.
+        (
+            Request::get_attribute(0x34, 1, 3),
+            CipError::PathDestinationUnknown,
+        ),
         (
             Request::get_attribute(0x4321, 1, 6),
-            CipError::ObjectDoesNotExist,
+            CipError::PathDestinationUnknown,
         ),
         (
             Request::new(0x60, ObjectPath::attribute(0x31, 1, 6), &[]),
@@ -147,23 +163,24 @@ fn invalid_requests_do_not_call_the_application_or_partially_write_responses() {
     );
     assert_eq!(out, [0xaa]);
 
-    // Assembly Class 0 (Revision=2, Max=19, Count=4 for default MFC with REAL) & Attr 4 Size
+    // CIP Vol. 1 Ed. 3.37 Tables 5A-5.3 and 6-29.1. The controller exposes
+    // both INT and REAL assemblies, including those requiring the actuator.
     let mut size_buf = [0u8; 2];
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 0, 1), &mut size_buf),
         Ok(2)
     );
-    assert_eq!(u16::from_le_bytes(size_buf), 2);
+    assert_eq!(u16::from_le_bytes(size_buf), 3);
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 0, 2), &mut size_buf),
         Ok(2)
     );
-    assert_eq!(u16::from_le_bytes(size_buf), 19);
+    assert_eq!(u16::from_le_bytes(size_buf), 20);
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 0, 3), &mut size_buf),
         Ok(2)
     );
-    assert_eq!(u16::from_le_bytes(size_buf), 4);
+    assert_eq!(u16::from_le_bytes(size_buf), 8);
     assert_eq!(
         mfc.dispatch(Request::get_attribute(4, 2, 4), &mut size_buf),
         Ok(2)

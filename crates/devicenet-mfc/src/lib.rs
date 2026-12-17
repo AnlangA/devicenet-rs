@@ -1,7 +1,7 @@
 //! Mass Flow Controller (Device Type `0x1A` / `26`) profile for `DeviceNet`, CIP Vol. 1 §6-29.
 //!
 //! Lean, zero-heap, `#![no_std]` facade over [`FlowControllerProfile`] configured with
-//! `SENSORS = 1` (flow sensor `0x31/1`), S-Device Supervisor (`0x30`), optional S-Analog
+//! `SENSORS = 1` (flow sensor `0x31/1`), S-Device Supervisor (`0x30`), S-Analog
 //! Actuator (`0x32`), S-Single-Stage Controller (`0x33`), and optional S-Gas Calibration
 //! (`0x34`). Supports `INT` Assemblies `{2, 6, 7, 8}` and optional `REAL` Assemblies
 //! `{14, 18, 19, 20}`, defaulting to Poll input Assembly `2` and output Assembly `7`
@@ -89,12 +89,7 @@ pub use cip_semiconductor_objects::{
     IntInputs, IntOutputCommand, RealInputs, RealOutputCommand, decode_int_input_assembly,
     decode_real_input_assembly, encode_int_output_assembly, encode_real_output_assembly,
 };
-use devicenet_core::protocol::IdentityStatus;
 pub use devicenet_core::{CipError, Identity, IoAssemblyPair, IoMapping, PredefinedConnection};
-use devicenet_core::{
-    ExplicitError, IoAssemblyMap, IoDirection, ObjectDictionary, ObjectPath, Request, ResetKind,
-    RoutedDictionary,
-};
 pub use devicenet_device::{Device, DeviceConfig, NoStorage};
 
 /// CIP Device Type for Mass Flow Controller (`0x1A` = `26`, CIP Vol. 1 Ed. 3.37 §6-29).
@@ -295,7 +290,7 @@ pub const fn identity(product: ProductIdentity) -> Identity {
 
 /// [`Device`] specialized for an [`Mfc`] profile application.
 ///
-/// Defaults `IO_CAP` to `32` bytes (covering all standard MFC assemblies up to `15` bytes and
+/// Defaults `IO_CAP` to `32` bytes (covering all standard MFC assemblies up to `14` bytes and
 /// common vendor assemblies). Applications with larger vendor assemblies can specify a higher
 /// `IO_CAP` explicitly (for example, `255`).
 pub type MfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 32> =
@@ -329,247 +324,11 @@ pub fn init_device_in_place<
     Device::init_in_place(slot, config, Mfc::with_capabilities(app, capabilities))
 }
 
-/// Mass Flow Controller CIP profile dictionary (`0x04` + `0x30..=0x34`, `1` sensor).
+/// Mass Flow Controller dictionary with `1` S-Analog Sensor instance.
 ///
-/// Thin facade over [`FlowControllerProfile`] with `SENSORS = 1`, forwarding Assembly
-/// routing, Class `0` attributes, `Data_Type` persistence, [`IoAssemblyMap`], and
-/// `INT`/`REAL` mutual exclusion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mfc<A> {
-    profile: FlowControllerProfile<A, SENSOR_INSTANCES>,
-}
-
-impl<A> Mfc<A> {
-    /// Wraps an already-constructed single-sensor [`FlowControllerProfile`].
-    #[must_use]
-    pub const fn from_profile(profile: FlowControllerProfile<A, SENSOR_INSTANCES>) -> Self {
-        Self { profile }
-    }
-
-    /// Borrows the underlying shared [`FlowControllerProfile`].
-    #[must_use]
-    pub const fn profile(&self) -> &FlowControllerProfile<A, SENSOR_INSTANCES> {
-        &self.profile
-    }
-
-    /// Mutably borrows the underlying shared [`FlowControllerProfile`].
-    #[must_use]
-    pub fn profile_mut(&mut self) -> &mut FlowControllerProfile<A, SENSOR_INSTANCES> {
-        &mut self.profile
-    }
-
-    /// Unwraps and returns the underlying shared [`FlowControllerProfile`].
-    #[must_use]
-    pub fn into_profile(self) -> FlowControllerProfile<A, SENSOR_INSTANCES> {
-        self.profile
-    }
-}
-
-impl<A: SemiconductorDevice> Mfc<A> {
-    /// Wraps `app` with default mandatory MFC capabilities ([`DeviceCapabilities::mfc`]).
-    #[inline]
-    #[must_use]
-    pub const fn new(app: A) -> Self {
-        Self::with_capabilities(app, DeviceCapabilities::mfc())
-    }
-
-    /// Wraps `app` as an MFC (`SENSORS = 1`) profile with explicit locked `capabilities`.
-    #[inline]
-    #[must_use]
-    pub const fn with_capabilities(app: A, capabilities: DeviceCapabilities) -> Self {
-        Self {
-            profile: FlowControllerProfile::new(app, capabilities),
-        }
-    }
-
-    /// Initializes an [`Mfc`] profile directly in caller-owned [`MaybeUninit`] storage.
-    #[inline]
-    #[must_use]
-    pub fn init_in_place(
-        slot: &mut MaybeUninit<Self>,
-        app: A,
-        capabilities: DeviceCapabilities,
-    ) -> &mut Self {
-        slot.write(Self::with_capabilities(app, capabilities))
-    }
-
-    /// Borrows the underlying application device.
-    #[must_use]
-    pub const fn app(&self) -> &A {
-        self.profile.device()
-    }
-
-    /// Mutably borrows the underlying application device.
-    #[must_use]
-    pub fn app_mut(&mut self) -> &mut A {
-        self.profile.device_mut()
-    }
-
-    /// Unwraps and returns the underlying application device.
-    #[must_use]
-    pub fn into_app(self) -> A {
-        self.profile.into_device()
-    }
-
-    /// Returns the immutable capability flags locked at construction.
-    #[must_use]
-    pub const fn capabilities(&self) -> DeviceCapabilities {
-        self.profile.capabilities()
-    }
-
-    /// Computes the device-wide coherent numeric representation (`INT` vs `REAL`).
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error encountered while probing per-instance `Data_Type` slots.
-    pub fn active_representation(&mut self) -> Result<DataType, CipError> {
-        self.profile.active_representation()
-    }
-
-    /// Resolves and validates a Poll `(produced, consumed)` assembly pair supported by this device.
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`CipError::InvalidAttributeValue`] if either assembly is missing, unsupported,
-    ///   has the wrong direction, or mixes `INT` and `REAL`.
-    /// - Returns [`CipError::InvalidParameter`] if either byte length exceeds `u8::MAX`.
-    pub fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        self.profile.poll_mapping(pair)
-    }
-
-    /// Resolves and validates a predefined I/O `(produced, consumed)` assembly pair.
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`CipError::InvalidParameter`] if `kind` is [`PredefinedConnection::Explicit`]
-    ///   with a non-empty `pair`, or if sizes violate `kind` limits (e.g., Bit-Strobe `> 8`
-    ///   produced bytes or `> 1` consumed byte).
-    /// - Returns [`CipError::InvalidAttributeValue`] if either present assembly is unsupported,
-    ///   has the wrong direction, or mixes `INT` and `REAL`.
-    pub fn predefined_mapping(
-        &self,
-        kind: PredefinedConnection,
-        pair: IoAssemblyPair,
-    ) -> Result<IoMapping, CipError> {
-        self.profile.predefined_mapping(kind, pair)
-    }
-}
-
-impl<A: SemiconductorDevice + Default> Default for Mfc<A> {
-    fn default() -> Self {
-        Self::new(A::default())
-    }
-}
-
-impl<A> From<FlowControllerProfile<A, SENSOR_INSTANCES>> for Mfc<A> {
-    fn from(profile: FlowControllerProfile<A, SENSOR_INSTANCES>) -> Self {
-        Self::from_profile(profile)
-    }
-}
-
-impl<A> From<Mfc<A>> for FlowControllerProfile<A, SENSOR_INSTANCES> {
-    fn from(mfc: Mfc<A>) -> Self {
-        mfc.into_profile()
-    }
-}
-
-impl<A> AsRef<FlowControllerProfile<A, SENSOR_INSTANCES>> for Mfc<A> {
-    fn as_ref(&self) -> &FlowControllerProfile<A, SENSOR_INSTANCES> {
-        self.profile()
-    }
-}
-
-impl<A> AsMut<FlowControllerProfile<A, SENSOR_INSTANCES>> for Mfc<A> {
-    fn as_mut(&mut self) -> &mut FlowControllerProfile<A, SENSOR_INSTANCES> {
-        self.profile_mut()
-    }
-}
-
-impl<A: SemiconductorDevice> IoAssemblyMap for Mfc<A> {
-    fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        self.profile.poll_mapping(pair)
-    }
-
-    fn predefined_mapping(
-        &self,
-        kind: PredefinedConnection,
-        pair: IoAssemblyPair,
-    ) -> Result<IoMapping, CipError> {
-        self.profile.predefined_mapping(kind, pair)
-    }
-}
-
-impl<A: SemiconductorDevice> ObjectDictionary for Mfc<A> {
-    fn supports_io_path_config(&self) -> bool {
-        self.profile.supports_io_path_config()
-    }
-
-    fn resolve_io_assembly_size(
-        &self,
-        instance: u16,
-        direction: IoDirection,
-    ) -> Result<usize, CipError> {
-        self.profile.resolve_io_assembly_size(instance, direction)
-    }
-
-    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
-        self.profile.validate_io_assemblies(pair)
-    }
-
-    fn io_data_received(&mut self) {
-        self.profile.io_data_received();
-    }
-
-    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
-        self.profile.io_connection_opened(pair);
-    }
-
-    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
-        self.profile.try_io_connection_opened(pair)
-    }
-
-    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
-        self.profile.io_connection_closed(pair);
-    }
-
-    fn product_name(&self) -> &str {
-        self.profile.product_name()
-    }
-
-    fn identity_status(&self) -> IdentityStatus {
-        self.profile.identity_status()
-    }
-
-    fn reset_application(&mut self, kind: ResetKind) {
-        self.profile.reset_application(kind);
-    }
-
-    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        self.profile.try_reset_application(kind)
-    }
-
-    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
-        self.profile.for_each_class_id(visit);
-    }
-
-    fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        self.profile.claims_extension(path, service)
-    }
-
-    fn dispatch(
-        &mut self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        self.profile.dispatch(request, output)
-    }
-}
-
-impl<A: SemiconductorDevice> RoutedDictionary for Mfc<A> {
-    fn declares(&self, path: ObjectPath, service: u8) -> bool {
-        self.profile.declares(path, service)
-    }
-}
+/// The [`FlowControllerProfile`] owns the shared application state and class
+/// registry (CIP Vol. 1 Ed. 3.37 Table 6-29.1).
+pub type Mfc<A> = cip_semiconductor_objects::FlowController<A, SENSOR_INSTANCES>;
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -586,7 +345,10 @@ mod tests {
         ExceptionStatus, IntInputs, IntOutputCommand, RealInputs, RealOutputCommand, StandardValue,
         SupervisorEvent, SupervisorState, ValveOverride,
     };
-    use devicenet_core::{AssemblyEndpoint, ExtendedDictionary, MacId};
+    use devicenet_core::{
+        AssemblyEndpoint, ExplicitError, ExtendedDictionary, IoAssemblyMap, MacId,
+        ObjectDictionary, ObjectPath, Request, ResetKind, RoutedDictionary,
+    };
     use devicenet_device::NonvolatileStore;
 
     #[derive(Clone)]
@@ -906,8 +668,12 @@ mod tests {
             Err(CipError::InvalidParameter)
         );
 
-        let minimal = Mfc::<TestMfcApp>::default();
-        assert_eq!(minimal.capabilities(), DeviceCapabilities::mfc());
+        // CIP Vol. 1 Ed. 3.37 Table 6-29.1 requires both valve and controller.
+        let standard = Mfc::<TestMfcApp>::default();
+        assert_eq!(standard.capabilities(), DeviceCapabilities::mfc());
+        assert!(standard.poll_mapping(pair(6, 8)).is_ok());
+        let reduced = DeviceCapabilities::mfc().without_actuator();
+        let minimal = Mfc::with_capabilities(TestMfcApp::new(reduced), reduced);
         assert_eq!(
             minimal.poll_mapping(pair(6, 8)),
             Err(CipError::InvalidAttributeValue)
@@ -1028,14 +794,15 @@ mod tests {
         }
 
         // Minimal MFC without actuator hides {6, 8, 18, 20}; without actuator or REAL hides {6, 8, 14, 18, 19, 20}.
-        let mut minimal = Mfc::new(TestMfcApp::default());
+        let reduced = DeviceCapabilities::mfc().without_actuator();
+        let mut minimal = Mfc::with_capabilities(TestMfcApp::new(reduced), reduced);
         for hidden in [6, 8, 18, 20] {
             assert_eq!(
                 minimal.dispatch(Request::get_attribute(4, hidden, 3), &mut out),
                 Err(ExplicitError::from(CipError::ObjectDoesNotExist))
             );
         }
-        let int_only_caps = DeviceCapabilities::mfc().without_real();
+        let int_only_caps = reduced.without_real();
         let mut int_only = Mfc::with_capabilities(TestMfcApp::new(int_only_caps), int_only_caps);
         for hidden in [6, 8, 14, 18, 19, 20] {
             assert_eq!(
@@ -1049,13 +816,15 @@ mod tests {
     fn assembly_class0_and_attribute4_size_match_capabilities() {
         let mut out = [0u8; 8];
 
-        // 1) Basic MFC (REAL enabled by default) {2, 7, 14, 19} -> max=19, count=4
-        let mut basic = Mfc::new(TestMfcApp::default());
+        // 1) Reduced configuration {2, 7, 14, 19} -> max=19, count=4
+        let reduced = DeviceCapabilities::mfc().without_actuator();
+        let mut basic = Mfc::with_capabilities(TestMfcApp::new(reduced), reduced);
         assert_eq!(
             basic.dispatch(Request::get_attribute(4, 0, 1), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
+        // Assembly revision, CIP Vol. 1 Ed. 3.37 Table 5A-5.3.
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 3);
         assert_eq!(
             basic.dispatch(Request::get_attribute(4, 0, 2), &mut out),
             Ok(2)
@@ -1072,7 +841,7 @@ mod tests {
         );
 
         // 1b) Basic INT-only MFC {2, 7} -> max=7, count=2
-        let int_caps = DeviceCapabilities::mfc().without_real();
+        let int_caps = reduced.without_real();
         let mut int_mfc = Mfc::with_capabilities(TestMfcApp::new(int_caps), int_caps);
         assert_eq!(
             int_mfc.dispatch(Request::get_attribute(4, 0, 2), &mut out),
@@ -1086,8 +855,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
 
         // 2) Actuator MFC (REAL enabled by default) {2, 6, 7, 8, 14, 18, 19, 20} -> max=20, count=8
-        let act_caps = DeviceCapabilities::mfc_with_actuator();
-        let mut act = Mfc::with_capabilities(TestMfcApp::new(act_caps), act_caps);
+        let mut act = Mfc::new(TestMfcApp::default());
         assert_eq!(
             act.dispatch(Request::get_attribute(4, 0, 2), &mut out),
             Ok(2)
@@ -1373,6 +1141,9 @@ mod tests {
     }
     impl ObjectDictionary for VendorClass {
         fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+            // A vendor extension must not advertise the disabled Gas Calibration
+            // class as its own (Vol. 1 Ed. 3.37 §§4-10.2.1, 6-29.1).
+            visit(0x34);
             visit(0x70);
         }
 
@@ -1407,7 +1178,7 @@ mod tests {
             Ok(DEFAULT_POLL_MAPPING)
         );
         let (ids, count) = collect_classes(&ext);
-        assert_eq!(&ids[..count], &[0x04, 0x30, 0x31, 0x33, 0x70]);
+        assert_eq!(&ids[..count], &[0x04, 0x30, 0x31, 0x32, 0x33, 0x70]);
 
         // MfcDeviceException bitflags compose cleanly.
         let mut flags = MfcDeviceException::FLOW_LOW | MfcDeviceException::VALVE_HIGH;

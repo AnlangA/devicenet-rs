@@ -190,7 +190,8 @@ fn tier1_f08_assembly_class_and_int_real_mandatory_mappings() {
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
-    assert_eq!(bus.get_attr(0x04, 0, 1), Ok(2u16.to_le_bytes().to_vec()));
+    // Assembly revision, CIP Vol. 1 Ed. 3.37 Table 5A-5.3.
+    assert_eq!(bus.get_attr(0x04, 0, 1), Ok(3u16.to_le_bytes().to_vec()));
     assert_eq!(bus.get_attr(0x04, 0, 2), Ok(23u16.to_le_bytes().to_vec()));
     assert_eq!(bus.get_attr(0x04, 0, 3), Ok(10u16.to_le_bytes().to_vec()));
 
@@ -368,8 +369,8 @@ fn tier2_f08_message_router_errors_and_gt7f_silent_drop() {
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
 
-    // Absent class -> 0x16, unsupported service <= 0x7F -> 0x08, absent attr -> 0x14, absent inst -> 0x16
-    assert_eq!(bus.get_attr(0x66, 1, 1), Err((0x16, 0xff)));
+    // Vol. 1 Ed. 3.37 Table B-1.1: unknown class 0x05, missing instance 0x16.
+    assert_eq!(bus.get_attr(0x66, 1, 1), Err((0x05, 0xff)));
     assert_eq!(bus.explicit(0x35, 0x01, 1, None, &[]), Err((0x08, 0xff)));
     assert_eq!(bus.get_attr(0x02, 1, 99), Err((0x14, 0xff)));
     assert_eq!(bus.get_attr(0x02, 2, 1), Err((0x16, 0xff)));

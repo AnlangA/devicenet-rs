@@ -3,13 +3,14 @@
 use core::fmt;
 
 use devicenet_core::objects::write_value;
-use devicenet_core::protocol::service;
-use devicenet_core::{CipError, Request};
+use devicenet_core::{
+    AttributeServer, CipError, ClassDescriptor, ClassServer, ExplicitError, ObjectPath, Request,
+};
 
-use crate::protocol::{attr, limits, s_service};
-use crate::{DeviceCapabilities, SemiconductorDevice, unsupported_instance};
+use crate::protocol::{attr, class_id, limits, s_service};
+use crate::{DeviceCapabilities, SemiconductorDevice};
 
-use super::types::{ExceptionDetail, ProfileKind, StandardValue};
+use super::types::{ExceptionDetail, StandardValue};
 use super::{decode_bool, decode_usint, ensure_empty, write_standard_or_ro};
 
 /// S-Device Supervisor (`0x30/1/11`) state machine states (CIP Vol. 1 §5A-35.3.6 Table 5A-35.3).
@@ -200,142 +201,159 @@ fn validate_supervisor_transition<D: SemiconductorDevice + ?Sized>(
     }
 }
 
-fn dispatch_supervisor_get<D: SemiconductorDevice + ?Sized>(
-    device: &D,
-    request: Request<'_>,
-    output: &mut [u8],
-    capabilities: DeviceCapabilities,
-    profile: ProfileKind,
-) -> Result<usize, CipError> {
-    ensure_empty(request.data)?;
-    let attr_id = request
-        .path
-        .attribute
-        .ok_or(CipError::PathDestinationUnknown)?;
-    match attr_id {
-        attr::supervisor::DEVICE_STATUS => {
-            let state = match device.supervisor_state() {
-                Ok(s) => s,
-                Err(CipError::ResourceUnavailable) => match device.read_standard(request.path) {
-                    Ok(StandardValue::Usint(v)) => SupervisorState::try_from(v)?,
-                    Ok(_) => return Err(CipError::InvalidAttributeValue),
-                    Err(CipError::AttributeNotSupported) => SupervisorState::Idle,
-                    Err(err) => return Err(err),
-                },
-                Err(err) => return Err(err),
-            };
-            write_value(output, &[state.as_u8()])
-        }
-        attr::supervisor::EXCEPTION_DETAIL_ALARM | attr::supervisor::EXCEPTION_DETAIL_WARNING => {
-            if !capabilities.supports_extended_exception() {
-                return Err(CipError::AttributeNotSupported);
-            }
-            match device.read_standard(request.path) {
-                Ok(val) => val.encode(profile, output),
-                Err(CipError::AttributeNotSupported) => {
-                    ExceptionDetail::default().encode(profile, output)
+pub(crate) struct Supervisor;
+
+impl Supervisor {
+    pub(super) const DESCRIPTOR: ClassDescriptor =
+        ClassDescriptor::new(class_id::SUPERVISOR, attr::SUPERVISOR_CLASS_REVISION);
+    pub(super) const fn supported(_: DeviceCapabilities) -> bool {
+        true
+    }
+}
+
+impl<C: super::Context> ClassServer<C> for Supervisor {
+    const CLASS: ClassDescriptor = Self::DESCRIPTOR;
+
+    fn enabled(ctx: &C) -> bool {
+        Self::supported(ctx.capabilities())
+    }
+
+    fn class_service(
+        ctx: &mut C,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        super::read_class::<C, Self>(ctx, request, output)
+    }
+
+    fn instance_service(
+        ctx: &mut C,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        Self::check_instance(ctx, request.path.instance)?;
+        let command = match request.service {
+            s_service::SUPERVISOR_RESET => {
+                match request.data {
+                    [] | [0] => {}
+                    [_] => return Err(CipError::InvalidParameter.into()),
+                    _ => return Err(CipError::TooMuchData.into()),
                 }
-                Err(err) => Err(err),
+                SupervisorCommand::Reset
             }
-        }
-        _ => device.read_standard(request.path)?.encode(profile, output),
+            s_service::SUPERVISOR_PERFORM_DIAGNOSTICS => {
+                let id = decode_usint(request.data)?;
+                // Vol. 1 Ed. 3.37 Table 5A-35.10 reserves 1..=63. Neither
+                // §6-29 nor §6-39 assigns a profile-specific ID in 64..=127.
+                if (limits::DIAG_INVALID_ID_START..limits::DIAG_INVALID_ID_END_EXCL).contains(&id) {
+                    return Err(CipError::InvalidParameter.into());
+                }
+                SupervisorCommand::PerformDiagnostics(id)
+            }
+            code => {
+                let command = match code {
+                    s_service::SUPERVISOR_START => SupervisorCommand::Start,
+                    s_service::SUPERVISOR_STOP => SupervisorCommand::Stop,
+                    s_service::SUPERVISOR_ABORT => SupervisorCommand::Abort,
+                    s_service::SUPERVISOR_RECOVER => SupervisorCommand::Recover,
+                    _ => return Self::attribute_service(ctx, request, output),
+                };
+                ensure_empty(request.data)?;
+                command
+            }
+        };
+        let (device, _) = ctx.split();
+        validate_supervisor_transition(device, command)?;
+        device.supervisor_command(command)?;
+        Ok(0)
     }
 }
 
-fn dispatch_supervisor_set<D: SemiconductorDevice + ?Sized>(
-    device: &mut D,
-    request: Request<'_>,
-    capabilities: DeviceCapabilities,
-) -> Result<usize, CipError> {
-    let attr_id = request
-        .path
-        .attribute
-        .ok_or(CipError::PathDestinationUnknown)?;
-    match attr_id {
-        attr::supervisor::DEVICE_STATUS | attr::supervisor::EXCEPTION_STATUS => {
-            Err(CipError::AttributeNotSettable)
+impl<C: super::Context> AttributeServer<C> for Supervisor {
+    const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
+
+    fn get_attribute(
+        ctx: &mut C,
+        instance: u16,
+        attr_id: u16,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        let path = ObjectPath::attribute(Self::DESCRIPTOR.id, instance, attr_id);
+        let capabilities = ctx.capabilities();
+        let profile = ctx.profile();
+        let (device, numeric) = ctx.split();
+        match attr_id {
+            attr::supervisor::EXCEPTION_STATUS => {
+                numeric.read_exception_status(device, capabilities, profile, output)
+            }
+            attr::supervisor::DEVICE_STATUS => {
+                let state = match device.supervisor_state() {
+                    Ok(s) => s,
+                    Err(CipError::ResourceUnavailable) => match device.read_standard(path) {
+                        Ok(StandardValue::Usint(v)) => SupervisorState::try_from(v)?,
+                        Ok(_) => return Err(CipError::InvalidAttributeValue.into()),
+                        Err(CipError::AttributeNotSupported) => SupervisorState::Idle,
+                        Err(err) => return Err(err.into()),
+                    },
+                    Err(err) => return Err(err.into()),
+                };
+                write_value(output, &[state.as_u8()])
+            }
+            attr::supervisor::EXCEPTION_DETAIL_ALARM
+            | attr::supervisor::EXCEPTION_DETAIL_WARNING => {
+                if !capabilities.supports_extended_exception() {
+                    return Err(CipError::AttributeNotSupported.into());
+                }
+                match device.read_standard(path) {
+                    Ok(val) => val.encode(profile, output),
+                    Err(CipError::AttributeNotSupported) => {
+                        ExceptionDetail::default().encode(profile, output)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            _ => device.read_standard(path)?.encode(profile, output),
         }
-        attr::supervisor::EXCEPTION_DETAIL_ALARM | attr::supervisor::EXCEPTION_DETAIL_WARNING => {
-            if capabilities.supports_extended_exception() {
+        .map_err(Into::into)
+    }
+
+    fn set_attribute(
+        ctx: &mut C,
+        instance: u16,
+        attr_id: u16,
+        data: &[u8],
+        _output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        let path = ObjectPath::attribute(Self::DESCRIPTOR.id, instance, attr_id);
+        let capabilities = ctx.capabilities();
+        let (device, _) = ctx.split();
+        match attr_id {
+            // Table 5A-35.2. Identity text (3..=8) and status are required Get.
+            3..=8 | attr::supervisor::DEVICE_STATUS | attr::supervisor::EXCEPTION_STATUS => {
                 Err(CipError::AttributeNotSettable)
-            } else {
-                Err(CipError::AttributeNotSupported)
+            }
+            1 | 2 | 9 | 10 | 18..=21 | 23 | 24 | attr::SUBCLASS => {
+                super::optional_read_only(device, path)
+            }
+            attr::supervisor::EXCEPTION_DETAIL_ALARM
+            | attr::supervisor::EXCEPTION_DETAIL_WARNING => {
+                if capabilities.supports_extended_exception() {
+                    Err(CipError::AttributeNotSettable)
+                } else {
+                    Err(CipError::AttributeNotSupported)
+                }
+            }
+            attr::supervisor::ALARM_ENABLE | attr::supervisor::WARNING_ENABLE => {
+                let _ = device.read_standard(path)?;
+                let val = decode_bool(data)?;
+                write_standard_or_ro(device, path, StandardValue::Bool(val))
+            }
+            _ => {
+                let val = StandardValue::bytes(data)?;
+                write_standard_or_ro(device, path, val)
             }
         }
-        attr::supervisor::ALARM_ENABLE | attr::supervisor::WARNING_ENABLE => {
-            let _ = device.read_standard(request.path)?;
-            let val = decode_bool(request.data)?;
-            write_standard_or_ro(device, request.path, StandardValue::Bool(val))
-        }
-        _ => {
-            let val = StandardValue::bytes(request.data)?;
-            write_standard_or_ro(device, request.path, val)
-        }
-    }
-}
-
-pub(super) fn dispatch_supervisor<D: SemiconductorDevice + ?Sized>(
-    device: &mut D,
-    request: Request<'_>,
-    output: &mut [u8],
-    capabilities: DeviceCapabilities,
-    profile: ProfileKind,
-) -> Result<usize, CipError> {
-    if request.path.instance != 1 {
-        return Err(unsupported_instance(request.path.instance));
-    }
-
-    match request.service {
-        s_service::SUPERVISOR_RESET => {
-            match request.data {
-                [] | [0] => {}
-                [_] => return Err(CipError::InvalidParameter),
-                _ => return Err(CipError::TooMuchData),
-            }
-            validate_supervisor_transition(device, SupervisorCommand::Reset)?;
-            device.supervisor_command(SupervisorCommand::Reset)?;
-            Ok(0)
-        }
-        s_service::SUPERVISOR_START => {
-            ensure_empty(request.data)?;
-            validate_supervisor_transition(device, SupervisorCommand::Start)?;
-            device.supervisor_command(SupervisorCommand::Start)?;
-            Ok(0)
-        }
-        s_service::SUPERVISOR_STOP => {
-            ensure_empty(request.data)?;
-            validate_supervisor_transition(device, SupervisorCommand::Stop)?;
-            device.supervisor_command(SupervisorCommand::Stop)?;
-            Ok(0)
-        }
-        s_service::SUPERVISOR_ABORT => {
-            ensure_empty(request.data)?;
-            validate_supervisor_transition(device, SupervisorCommand::Abort)?;
-            device.supervisor_command(SupervisorCommand::Abort)?;
-            Ok(0)
-        }
-        s_service::SUPERVISOR_RECOVER => {
-            ensure_empty(request.data)?;
-            validate_supervisor_transition(device, SupervisorCommand::Recover)?;
-            device.supervisor_command(SupervisorCommand::Recover)?;
-            Ok(0)
-        }
-        s_service::SUPERVISOR_PERFORM_DIAGNOSTICS => {
-            let id = decode_usint(request.data)?;
-            // CIP Vol. 1 §5A-35.4.5 / CIP PCTS §4.33: IDs 1..=127 are invalid.
-            if (limits::DIAG_INVALID_ID_START..limits::DIAG_INVALID_ID_END_EXCL).contains(&id) {
-                return Err(CipError::InvalidParameter);
-            }
-            let cmd = SupervisorCommand::PerformDiagnostics(id);
-            validate_supervisor_transition(device, cmd)?;
-            device.supervisor_command(cmd)?;
-            Ok(0)
-        }
-        service::GET_ATTRIBUTE_SINGLE => {
-            dispatch_supervisor_get(device, request, output, capabilities, profile)
-        }
-        service::SET_ATTRIBUTE_SINGLE => dispatch_supervisor_set(device, request, capabilities),
-        _ => Err(CipError::ServiceNotSupported),
+        .map_err(Into::into)
     }
 }
 

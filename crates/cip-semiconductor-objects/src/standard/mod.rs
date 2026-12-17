@@ -12,15 +12,18 @@ mod sensor;
 mod supervisor;
 mod types;
 
-use devicenet_core::objects::write_value;
 use devicenet_core::protocol::{attr as core_attr, service};
-use devicenet_core::{CipError, ObjectPath, Request};
+use devicenet_core::{CipError, ClassServer, ExplicitError, ObjectPath, Request};
 
-use crate::protocol::{attr, class_id, limits, s_service};
+use crate::numeric::NumericState;
+
+#[cfg(test)]
+use crate::protocol::class_id;
 use crate::{DeviceCapabilities, SemiconductorDevice};
+#[cfg(test)]
+use devicenet_core::ClassSet;
 
 pub use gas_cal::ensure_gas_calibration_instance;
-pub(crate) use sensor::dispatch_sensor_calibration;
 pub use supervisor::{SupervisorCommand, SupervisorEvent, SupervisorState};
 pub(crate) use supervisor::{ensure_actuator_writable, ensure_output_writable};
 pub use types::{
@@ -29,194 +32,105 @@ pub use types::{
     visit_gas_slots, write_gas_slot_attribute,
 };
 
-use actuator::dispatch_actuator;
-use controller::dispatch_controller;
-use gas_cal::dispatch_gas_calibration;
-use sensor::dispatch_sensor;
-use supervisor::dispatch_supervisor;
-use types::gas_list_stats;
-
-const SINGLE_INSTANCE_COUNT: u16 = 1;
-
-/// First vendor-specific CIP attribute identifier (CIP Vol. 1 Ed. 3.37 Table 4-4.1).
-///
-/// Attributes `< 100` (including Class `0` attributes `1..=3` and standard S-series
-/// attributes up to Subclass `99`) are strictly owned by the profile. Attributes `>= 100`
-/// are left undeclared on existing instances of `0x04` and enabled `0x30..=0x34` classes
-/// so composed extensions (`ExtendedDictionary`) can implement vendor attributes without
-/// shadowing mandatory attributes or spoofing non-existent instances.
-pub(crate) const VENDOR_ATTR_START: u16 = 100;
-
-pub(crate) fn dispatch_standard<D: SemiconductorDevice + ?Sized>(
-    device: &mut D,
-    capabilities: DeviceCapabilities,
-    profile: ProfileKind,
-    request: Request<'_>,
-    output: &mut [u8],
-) -> Result<usize, CipError> {
-    if !class_supported(request.path.class, capabilities) {
-        return Err(CipError::ObjectDoesNotExist);
-    }
-
-    if request.path.instance == 0 {
-        return dispatch_class0(device, request, output, profile);
-    }
-
-    match request.path.class {
-        class_id::SUPERVISOR => dispatch_supervisor(device, request, output, capabilities, profile),
-        class_id::SENSOR => dispatch_sensor(device, request, output, capabilities, profile),
-        class_id::ACTUATOR => dispatch_actuator(device, request, output, profile),
-        class_id::CONTROLLER => dispatch_controller(device, request, output, profile),
-        class_id::GAS_CALIBRATION => dispatch_gas_calibration(device, request, output, profile),
-        _ => Err(CipError::ObjectDoesNotExist),
-    }
+/// Restricted view of the shared profile state used by the five S classes.
+/// Instance handlers can borrow the application and format state together.
+/// No service owns a second copy of either.
+pub(crate) trait Context {
+    type Device: SemiconductorDevice + ?Sized;
+    fn capabilities(&self) -> DeviceCapabilities;
+    fn profile(&self) -> ProfileKind;
+    fn device(&self) -> &Self::Device;
+    fn split(&mut self) -> (&mut Self::Device, &mut NumericState);
 }
 
-const fn class_supported(class: u16, capabilities: DeviceCapabilities) -> bool {
-    match class {
-        class_id::SUPERVISOR | class_id::SENSOR | class_id::CONTROLLER => true,
-        class_id::ACTUATOR => capabilities.supports_actuator(),
-        class_id::GAS_CALIBRATION => capabilities.supports_gas_calibration(),
-        _ => false,
-    }
-}
+// One registration list for runtime dispatch and offline descriptor generation.
+// The latter only needs the enabled predicate and does not instantiate a device.
+macro_rules! register_classes {
+    ($($class:ty),+ $(,)?) => {
+        pub(crate) type Classes = devicenet_core::class_set!($($class),+);
 
-fn dispatch_gas_calibration_list<D: SemiconductorDevice + ?Sized>(
-    device: &D,
-    output: &mut [u8],
-) -> Result<usize, CipError> {
-    if output.len() < 2 {
-        return Err(CipError::ReplyDataTooLarge);
-    }
-    let mut count = 0u16;
-    let mut pos = 2usize;
-    let mut overflow = false;
-    let provided = device.visit_gas_calibrations(&mut |entry| {
-        if overflow {
-            return;
+        pub(crate) fn visit_classes(caps: DeviceCapabilities, visit: &mut dyn FnMut(u16)) {
+            $(if <$class>::supported(caps) {
+                visit(<$class>::DESCRIPTOR.id);
+            })+
         }
-        let Some(next_count) = count.checked_add(1) else {
-            overflow = true;
-            return;
-        };
-        let Some(end) = pos.checked_add(limits::GAS_LIST_ENTRY_BYTES) else {
-            overflow = true;
-            return;
-        };
-        let Some(dst) = output.get_mut(pos..end) else {
-            overflow = true;
-            return;
-        };
-        let [i0, i1] = entry.instance.to_le_bytes();
-        let [g0, g1] = entry.gas_standard_number.to_le_bytes();
-        let [s0, s1] = entry.valid_sensor_instance.to_le_bytes();
-        dst.copy_from_slice(&[i0, i1, g0, g1, s0, s1]);
-        count = next_count;
-        pos = end;
-    })?;
-    if overflow {
-        return Err(CipError::ReplyDataTooLarge);
-    }
-    if !provided {
-        return write_value(output, &0u16.to_le_bytes());
-    }
-    let head = output.get_mut(..2).ok_or(CipError::ReplyDataTooLarge)?;
-    head.copy_from_slice(&count.to_le_bytes());
-    Ok(pos)
+    };
 }
 
-fn dispatch_class0<D: SemiconductorDevice + ?Sized>(
-    device: &D,
+register_classes!(
+    supervisor::Supervisor,
+    sensor::Sensor,
+    actuator::Actuator,
+    controller::Controller,
+    gas_cal::GasCalibration,
+);
+
+// Tables 5A-35.7, 5A-36.6, 5A-37.6 and 5A-38.6 define only
+// Get_Attribute_Single at the class level. Gas adds two services in §5A-39.
+fn read_class<C: Context, S: ClassServer<C>>(
+    ctx: &C,
     request: Request<'_>,
     output: &mut [u8],
-    profile: ProfileKind,
-) -> Result<usize, CipError> {
-    if request.path.class == class_id::GAS_CALIBRATION
-        && request.service == s_service::GAS_CAL_GET_ALL_INSTANCES
-    {
-        ensure_empty(request.data)?;
-        return dispatch_gas_calibration_list(device, output);
-    }
-
-    if request.path.class == class_id::GAS_CALIBRATION
-        && request.service == service::SET_ATTRIBUTE_SINGLE
-    {
-        let attr_id = request
-            .path
-            .attribute
-            .ok_or(CipError::PathDestinationUnknown)?;
-        let supported = matches!(
-            attr_id,
-            core_attr::CLASS_REVISION
-                | core_attr::CLASS_MAX_INSTANCE
-                | core_attr::CLASS_NUM_INSTANCES
-        ) || device.read_standard(request.path).is_ok();
-        return Err(if supported {
-            CipError::AttributeNotSettable
-        } else {
-            CipError::AttributeNotSupported
-        });
-    }
-
+) -> Result<usize, ExplicitError> {
     if request.service != service::GET_ATTRIBUTE_SINGLE {
-        // CIP PCTS §4.0.1 / §4.33..4.36: Class 0 SET and other services return ServiceNotSupported.
-        return Err(CipError::ServiceNotSupported);
+        return Err(CipError::ServiceNotSupported.into());
     }
-
     ensure_empty(request.data)?;
     let attr_id = request
         .path
         .attribute
         .ok_or(CipError::PathDestinationUnknown)?;
-    let value = match (request.path.class, attr_id) {
-        (class_id::SUPERVISOR, core_attr::CLASS_REVISION) => {
-            StandardValue::Uint(attr::SUPERVISOR_CLASS_REVISION)
-        }
-        (class_id::SENSOR..=class_id::GAS_CALIBRATION, core_attr::CLASS_REVISION) => {
-            StandardValue::Uint(attr::DEFAULT_CLASS_REVISION)
-        }
-        (class_id::SENSOR, core_attr::CLASS_MAX_INSTANCE | core_attr::CLASS_NUM_INSTANCES) => {
-            StandardValue::Uint(profile.sensors())
-        }
-        (
-            class_id::GAS_CALIBRATION,
-            core_attr::CLASS_MAX_INSTANCE | core_attr::CLASS_NUM_INSTANCES,
-        ) => read_gas_class0_instance_stat(device, request.path, attr_id)?,
-        (
-            class_id::SUPERVISOR | class_id::ACTUATOR | class_id::CONTROLLER,
-            core_attr::CLASS_MAX_INSTANCE | core_attr::CLASS_NUM_INSTANCES,
-        ) => StandardValue::Uint(SINGLE_INSTANCE_COUNT),
-        // Class Attribute 99 (Subclass) is optional and must not be fabricated unless
-        // explicitly backed by `device.read_standard` (CIP Vol. 1 §5A-35..39 / CIP PCTS §4.33..4.37).
-        _ => match device.read_standard(request.path) {
+    let value = match attr_id {
+        core_attr::CLASS_REVISION => StandardValue::Uint(S::CLASS.revision),
+        core_attr::CLASS_MAX_INSTANCE => StandardValue::Uint(S::instance_stats(ctx)?.max),
+        core_attr::CLASS_NUM_INSTANCES => StandardValue::Uint(S::instance_stats(ctx)?.count),
+        // Optional class attributes, including Subclass (99), require a backend.
+        _ => match ctx.device().read_standard(request.path) {
             Ok(val) => val,
-            Err(CipError::ObjectDoesNotExist) => {
-                return Err(CipError::AttributeNotSupported);
-            }
-            Err(err) => return Err(err),
+            Err(CipError::ObjectDoesNotExist) => return Err(CipError::AttributeNotSupported.into()),
+            Err(err) => return Err(err.into()),
         },
     };
-    value.encode(profile, output)
+    Ok(value.encode(ctx.profile(), output)?)
 }
 
-fn read_gas_class0_instance_stat<D: SemiconductorDevice + ?Sized>(
-    device: &D,
-    path: ObjectPath,
-    attr_id: u16,
-) -> Result<StandardValue, CipError> {
-    match device.read_standard(path) {
-        Ok(val) => Ok(val),
-        Err(CipError::AttributeNotSupported | CipError::ObjectDoesNotExist) => {
-            let stats = gas_list_stats(device)?;
-            let value = match (attr_id, stats) {
-                (core_attr::CLASS_MAX_INSTANCE, Some((max_inst, _))) => max_inst,
-                (core_attr::CLASS_NUM_INSTANCES, Some((_, count))) => count,
-                _ => SINGLE_INSTANCE_COUNT,
-            };
-            Ok(StandardValue::Uint(value))
+#[cfg(test)]
+pub(crate) fn dispatch_for_test<D: SemiconductorDevice + ?Sized>(
+    device: &mut D,
+    numeric: &mut NumericState,
+    capabilities: DeviceCapabilities,
+    profile: ProfileKind,
+    request: Request<'_>,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    struct Borrowed<'a, D: ?Sized>(
+        &'a mut D,
+        &'a mut NumericState,
+        DeviceCapabilities,
+        ProfileKind,
+    );
+    impl<D: SemiconductorDevice + ?Sized> Context for Borrowed<'_, D> {
+        type Device = D;
+        fn capabilities(&self) -> DeviceCapabilities {
+            self.2
         }
-        Err(err) => Err(err),
+        fn profile(&self) -> ProfileKind {
+            self.3
+        }
+        fn device(&self) -> &D {
+            self.0
+        }
+        fn split(&mut self) -> (&mut D, &mut NumericState) {
+            (self.0, self.1)
+        }
     }
+    let mut ctx = Borrowed(device, numeric, capabilities, profile);
+    Classes::route(&mut ctx, request, output)
+        .ok_or(CipError::PathDestinationUnknown)?
+        .map_err(|err| {
+            err.cip_error()
+                .expect("S-series classes return CIP statuses")
+        })
 }
 
 pub(crate) fn decode_array<const N: usize>(data: &[u8]) -> Result<[u8; N], CipError> {
@@ -265,6 +179,16 @@ pub(super) fn ensure_supervisor_idle<D: SemiconductorDevice + ?Sized>(
     }
 }
 
+// Reject writes to present read-only optional attributes before calling a
+// possibly permissive backend. Absent attributes retain their read status.
+fn optional_read_only<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    path: ObjectPath,
+) -> Result<usize, CipError> {
+    let _ = device.read_standard(path)?;
+    Err(CipError::AttributeNotSettable)
+}
+
 pub(crate) fn write_standard_or_ro<D: SemiconductorDevice + ?Sized>(
     device: &mut D,
     path: ObjectPath,
@@ -287,6 +211,23 @@ pub(crate) fn write_standard_or_ro<D: SemiconductorDevice + ?Sized>(
 mod tests {
     use super::*;
     use crate::{IntInputs, IntOutputCommand};
+
+    fn dispatch_standard<D: SemiconductorDevice + ?Sized>(
+        device: &mut D,
+        capabilities: DeviceCapabilities,
+        profile: ProfileKind,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, CipError> {
+        dispatch_for_test(
+            device,
+            &mut NumericState::new(),
+            capabilities,
+            profile,
+            request,
+            output,
+        )
+    }
 
     struct TestDevice {
         state: Option<SupervisorState>,
@@ -857,7 +798,20 @@ mod tests {
             ),
             Err(CipError::AttributeNotSettable)
         );
-        for unsupported in [8u16, 99] {
+        // Hardware revision is required and read-only (Table 5A-35.2).
+        for required in 3..=8 {
+            assert_eq!(
+                dispatch_standard(
+                    &mut dev,
+                    caps,
+                    ProfileKind::Emfc,
+                    Request::set_attribute(0x30, 1, required, &[0]),
+                    &mut out
+                ),
+                Err(CipError::AttributeNotSettable)
+            );
+        }
+        for unsupported in [9u16, 10, 99] {
             assert_eq!(
                 dispatch_standard(
                     &mut dev,

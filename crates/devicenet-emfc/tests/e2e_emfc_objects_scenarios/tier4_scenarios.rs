@@ -301,7 +301,7 @@ fn tier4_s08_ct31_4_conformance_discovery_and_profile_audit_gauntlet() {
         (0x01u16, 1u16),
         (0x02, 1),
         (0x03, 2),
-        (0x04, 2),
+        (0x04, 3), // CIP Vol. 1 Ed. 3.37 Table 5A-5.3.
         (0x05, 1),
         (0x2b, 1),
         (0x30, 2),

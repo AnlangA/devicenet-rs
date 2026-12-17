@@ -391,6 +391,15 @@ static int test_generic_slave_extensions_msp_and_diagnostics(void) {
     };
     CHECK(dn_device_set_custom_attributes(&g_dev, &bad_low_hooks) == DN_INVALID);
 
+    /* CIP Vol. 1 Ed. 3.37 Table 4-10.6 reserves the gap after 199. */
+    dn_custom_attr_spec_t boundary_attr = bad_low[0];
+    dn_custom_attr_hooks_t boundary_attrs = bad_low_hooks;
+    boundary_attrs.attrs = &boundary_attr;
+    boundary_attr.attr_id = 200u;
+    CHECK(dn_device_set_custom_attributes(&g_dev, &boundary_attrs) == DN_INVALID);
+    boundary_attr.attr_id = 0x900u;
+    CHECK(dn_device_set_custom_attributes(&g_dev, &boundary_attrs) == DN_OK);
+
     const dn_custom_attr_spec_t bad_zero_cls[1] = {
         {.class_id = 0u, .instance_id = 1u, .attr_id = 100u, .access = DN_ATTR_ACCESS_RO},
     };
@@ -464,6 +473,15 @@ static int test_generic_slave_extensions_msp_and_diagnostics(void) {
     const dn_request_t set_id100 = {DN_CIP_CLASS_IDENTITY, 1u, 100u, DN_CIP_SVC_SET_ATTRIBUTE_SINGLE, 1u};
     const dn_request_t get_id2_101 = {DN_CIP_CLASS_IDENTITY, 2u, 101u, DN_CIP_SVC_GET_ATTRIBUTE_SINGLE, 1u};
     const uint8_t two_bytes[2] = {0x34u, 0x12u};
+    /* Static Assembly class revision and class-level services (Tables 5A-5.3 and 5A-5.5). */
+    const dn_request_t get_rev = {DN_CIP_CLASS_ASSEMBLY, 0u, DN_CIP_CLASS_ATTR_REVISION,
+                                  DN_CIP_SVC_GET_ATTRIBUTE_SINGLE, 1u};
+    const dn_request_t set_rev = {DN_CIP_CLASS_ASSEMBLY, 0u, DN_CIP_CLASS_ATTR_REVISION,
+                                  DN_CIP_SVC_SET_ATTRIBUTE_SINGLE, 1u};
+    CHECK(dn_device_dispatch(&g_dev, &get_rev, NULL, 0u, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 2u && buf[0] == 3u && buf[1] == 0u);
+    CHECK(dn_device_dispatch(&g_dev, &set_rev, two_bytes, 2u, NULL, 0u, &written) ==
+          DN_CIP_STATUS_SERVICE_NOT_SUPPORTED);
     CHECK(dn_device_dispatch(&g_dev, &get_id100, NULL, 0u, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 2u && buf[0] == 0xEFu && buf[1] == 0xBEu);
     CHECK(dn_device_dispatch(&g_dev, &set_id100, two_bytes, 2u, NULL, 0u, &written) ==

@@ -58,9 +58,8 @@ pub const fn read_only(request: Request<'_>) -> Result<(), CipError> {
 /// Handles standard CIP Instance `0` class attributes `1..=3` (CIP Vol. 1 Ed. 3.37 §4-4.1).
 ///
 /// Supports `Get_Attribute_Single` (`0x0E`) on Revision (`1`), Max Instance (`2`),
-/// and Number of Instances (`3`), returning [`CipError::AttributeNotSettable`] on
-/// `Set_Attribute_Single` (`0x10`) for those attributes, [`CipError::AttributeNotSupported`]
-/// for other attributes, and [`CipError::ServiceNotSupported`] for other services.
+/// and Number of Instances (`3`). Only Get is defined here. A class defining
+/// Set at class level, e.g. S-Gas Calibration, handles that service separately.
 ///
 /// # Errors
 ///
@@ -72,19 +71,38 @@ pub fn dispatch_class_object(
     request: Request<'_>,
     output: &mut [u8],
 ) -> Result<usize, CipError> {
-    if !matches!(
-        request.service,
-        service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
-    ) {
+    read_class_attributes(
+        revision,
+        || {
+            Ok(crate::InstanceStats {
+                max: max_instance,
+                count: num_instances,
+            })
+        },
+        request,
+        output,
+    )
+}
+
+pub(crate) fn read_class_attributes(
+    revision: u16,
+    stats: impl FnOnce() -> Result<crate::InstanceStats, CipError>,
+    request: Request<'_>,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    // Vol. 1 §4-6, Tables 5A-2.13, 5A-3.3 and Vol. 3 Table 5-4.7.
+    if request.service != service::GET_ATTRIBUTE_SINGLE {
         return Err(CipError::ServiceNotSupported);
     }
-    let value = match request.path.attribute {
-        Some(attr::CLASS_REVISION) => revision,
-        Some(attr::CLASS_MAX_INSTANCE) => max_instance,
-        Some(attr::CLASS_NUM_INSTANCES) => num_instances,
-        _ => return Err(CipError::AttributeNotSupported),
+    let Some(id @ attr::CLASS_REVISION..=attr::CLASS_NUM_INSTANCES) = request.path.attribute else {
+        return Err(CipError::AttributeNotSupported);
     };
     read_only(request)?;
+    let value = match id {
+        attr::CLASS_REVISION => revision,
+        attr::CLASS_MAX_INSTANCE => stats()?.max,
+        _ => stats()?.count,
+    };
     write_value(output, &value.to_le_bytes())
 }
 
@@ -304,7 +322,10 @@ impl Identity {
         name: &str,
     ) -> Result<(usize, Option<ResetKind>), CipError> {
         if request.path.instance == 0 {
-            return Ok((dispatch_class_object(1, 1, 1, request, output)?, None));
+            return Ok((
+                dispatch_class_object(crate::classes::IDENTITY.revision, 1, 1, request, output)?,
+                None,
+            ));
         }
         if request.path.instance != 1 {
             return Err(CipError::ObjectDoesNotExist);
@@ -517,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_set_checks_class_attribute_precedence_and_rejects_instance_set() {
+    fn identity_set_is_unsupported_at_both_levels_without_settable_attributes() {
         let identity = Identity {
             vendor_id: 0x1234,
             device_type: 0x27,
@@ -535,7 +556,7 @@ mod tests {
                 IdentityStatus::EMPTY,
                 "DN"
             ),
-            Err(CipError::AttributeNotSupported)
+            Err(CipError::ServiceNotSupported)
         );
         for instance in [0u16, 1] {
             let unsupported_svc = Request::new(0x35, ObjectPath::attribute(1, instance, 99), &[]);

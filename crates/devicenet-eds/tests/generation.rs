@@ -220,6 +220,12 @@ fn emfc_full_profile_eds_matches_vol3_ch7_and_canonical_sizes() {
         "EMFC + REAL has 10 standard assemblies"
     );
     assert!(eds.contains("MaxInst = 23;"), "EMFC + REAL MaxInst is 23");
+    // Vol. 3 Ed. 1.16 Tables 5-4.2/3. The rotary selector range includes PGM.
+    assert!(eds.contains("[DeviceNet Class]\n        Revision = 2;"));
+    let (_, baud) = eds
+        .split_once("\"Baud Switch Value\"")
+        .expect("baud switch");
+    assert!(baud.split_once(';').expect("ParamN").0.contains("0, 9, 2,"));
 
     let io_entries = parse_eds_io_entries(&eds);
     let expected: &[(IoDirection, u16)] = &[
@@ -374,8 +380,8 @@ fn emfc_full_profile_stc_matches_ct31_5_rules_and_dpo_profile_039() {
 }
 
 #[test]
-fn mfc_baseline_omits_optional_actuator_real_gas_and_switch_attrs() {
-    // CIP Vol. 1 Ed. 3.37 §6-29 baseline INT-only MFC without switches or optional S-series.
+fn reduced_mfc_omits_actuator_real_gas_and_switch_attrs() {
+    // Explicitly reduced for testing. A complete §6-29 controller requires the actuator.
     let desc = DeviceDescriptor::mfc(
         mfc_identity(),
         "GT-1000-D",
@@ -1509,8 +1515,37 @@ fn device_descriptor_getters_expose_configured_properties() {
 }
 
 #[test]
+fn ack_handler_is_advertised_for_event_support_even_with_optional_suppression() {
+    // Vol. 3 Ed. 1.16 §3-13. An acknowledged allocation targets 0x2B/1.
+    // The supported-choices mask may *also* advertise unacknowledged allocation.
+    let base = full_emfc_descriptor();
+    assert!(!base.uses_ack_handler());
+    assert!(!render_stc(&base).expect("Poll only").contains("[<43>]"));
+
+    for events in [
+        AllocationChoice::COS,
+        AllocationChoice::CYCLIC,
+        AllocationChoice::EVENT_MASK,
+    ] {
+        for option in [AllocationChoice::EMPTY, AllocationChoice::ACK_SUPPRESS] {
+            let desc = base.with_io_connections(base.io_connections() | events | option);
+            assert!(desc.uses_ack_handler());
+            assert_eq!(desc.class_ids().filter(|&id| id == 0x2b).count(), 1);
+            let stc = render_stc(&desc).expect("event-capable STC");
+            assert_eq!(stc.matches("[<43>]").count(), 1);
+            assert_eq!(
+                stc_block_fields(&stc, "02", "IAL").expect("[<02>] IAL")[0],
+                "=(1,2,3,4,5,43,48,49,50,51,52)",
+                "0x02/1/1 Object_list, supported choices {:?}",
+                desc.io_connections()
+            );
+        }
+    }
+}
+
+#[test]
 fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
-    let multi_no_ack = full_emfc_descriptor().with_io_connections(
+    let multi_acknowledged = full_emfc_descriptor().with_io_connections(
         AllocationChoice::EXPLICIT
             | AllocationChoice::POLL
             | AllocationChoice::BIT_STROBE
@@ -1518,7 +1553,7 @@ fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
             | AllocationChoice::COS
             | AllocationChoice::CYCLIC,
     );
-    let eds_multi = render_eds(&multi_no_ack).expect("multi IO EDS");
+    let eds_multi = render_eds(&multi_acknowledged).expect("multi IO EDS");
     for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
         assert!(
             eds_multi.contains(&format!("{key}\n                0x0013,")),
@@ -1526,7 +1561,7 @@ fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
         );
     }
 
-    let single_cos_suppressed = full_emfc_descriptor().with_io_connections(
+    let single_cos_with_suppression = full_emfc_descriptor().with_io_connections(
         AllocationChoice::EXPLICIT
             | AllocationChoice::POLL
             | AllocationChoice::BIT_STROBE
@@ -1534,25 +1569,15 @@ fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
             | AllocationChoice::COS
             | AllocationChoice::ACK_SUPPRESS,
     );
-    let eds_cos_sup = render_eds(&single_cos_suppressed).expect("COS+ACK_SUPPRESS EDS");
-    let stc_cos_sup = render_stc(&single_cos_suppressed).expect("COS+ACK_SUPPRESS STC");
+    let eds_cos_sup = render_eds(&single_cos_with_suppression).expect("COS+ACK_SUPPRESS EDS");
     for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
         assert!(
             eds_cos_sup.contains(&format!("{key}\n                0x0017,")),
             "{key} must allow single COS trigger when ACK_SUPPRESS is set"
         );
     }
-    assert!(
-        !stc_cos_sup.contains("[<43>]"),
-        "ACK_SUPPRESS omits [<43>] Ack Handler"
-    );
-    assert_eq!(
-        stc_block_fields(&stc_cos_sup, "02", "IAL").expect("[<02>] IAL")[0],
-        "=(1,2,3,4,5,48,49,50,51,52)",
-        "ACK_SUPPRESS omits 43 from 0x02/1/1 Object_list"
-    );
 
-    let both_events_suppressed = full_emfc_descriptor().with_io_connections(
+    let both_events_with_suppression = full_emfc_descriptor().with_io_connections(
         AllocationChoice::EXPLICIT
             | AllocationChoice::POLL
             | AllocationChoice::BIT_STROBE
@@ -1561,7 +1586,8 @@ fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
             | AllocationChoice::CYCLIC
             | AllocationChoice::ACK_SUPPRESS,
     );
-    let eds_both_sup = render_eds(&both_events_suppressed).expect("both events + ACK_SUPPRESS EDS");
+    let eds_both_sup =
+        render_eds(&both_events_with_suppression).expect("both events + ACK_SUPPRESS EDS");
     for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
         assert!(
             eds_both_sup.contains(&format!("{key}\n                0x0013,")),
@@ -1614,4 +1640,136 @@ fn mixed_switch_setting_mechanisms_and_rs01_assemblies() {
         pos18_ovr < pos18_val,
         "Assem18 must encode Override before Valve"
     );
+}
+
+#[test]
+fn eds_class_attributes_and_stc_object_list_follow_online_profile() {
+    use cip_semiconductor_objects::{
+        FlowControllerProfile, IntInputs, IntOutputCommand, SemiconductorDevice,
+    };
+    use devicenet_core::{CipError, ObjectDictionary, Request};
+
+    struct Backend(VendorAssemblySpec);
+
+    impl SemiconductorDevice for Backend {
+        fn int_inputs(&self) -> Result<IntInputs, CipError> {
+            Ok(IntInputs::default())
+        }
+
+        fn apply_int_outputs(&mut self, _: IntOutputCommand) -> Result<(), CipError> {
+            Ok(())
+        }
+
+        fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
+            core::slice::from_ref(&self.0)
+        }
+    }
+
+    // CIP Vol. 1 Ed. 3.37 Tables 5A-3.2, 5A-5.3, 6-29.1, 6-39.1, 7-3.5.
+    fn compare<const SENSORS: u16>(desc: &DeviceDescriptor<'_>) {
+        let app =
+            Backend(VendorAssemblySpec::try_new(157, IoDirection::Produced, 4).expect("vendor"));
+        let desc = desc
+            .with_vendor_assemblies(app.vendor_assemblies())
+            .with_vendor_classes(&[0x300, 100]);
+        let mut online =
+            FlowControllerProfile::<_, SENSORS>::new(Backend(app.0), desc.capabilities());
+        let mut classes = vec![1, 2, 3, 5, 100, 0x300];
+        online.for_each_class_id(&mut |class| classes.push(class));
+        classes.sort_unstable();
+        assert_eq!(desc.class_ids().collect::<Vec<_>>(), classes);
+        let stc = render_stc(&desc).expect("STC");
+        let expected = classes
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let values = stc_block_fields(&stc, "02", "IAL").expect("Message Router IAL");
+        assert_eq!(values[0], format!("=({expected})"));
+
+        let eds = render_eds(&desc).expect("EDS");
+        let assembly = eds.split_once("[Assembly]\n").expect("Assembly section").1;
+        for (id, keyword) in [
+            (1, "Revision"),
+            (2, "MaxInst"),
+            (3, "Number_Of_Static_Instances"),
+        ] {
+            let mut data = [0; 2];
+            assert_eq!(
+                online.dispatch(Request::get_attribute(4, 0, id), &mut data),
+                Ok(2)
+            );
+            let value = u16::from_le_bytes(data);
+            assert!(
+                assembly.contains(&format!("{keyword} = {value};")),
+                "{keyword}"
+            );
+        }
+        assert!(assembly.contains("Revision = 3;"));
+        assert!(assembly.contains("MaxInst = 157;"));
+        for (_, size, _, id) in parse_eds_io_entries(&eds) {
+            let mut data = [0; 2];
+            assert_eq!(
+                online.dispatch(Request::get_attribute(4, id, 4), &mut data),
+                Ok(2)
+            );
+            assert_eq!(u16::from_le_bytes(data), u16::from(size));
+        }
+        // Vol. 1 Ed. 3.37 Tables 6-29.13 / 6-39.14. The network restriction
+        // is determined by the profile regardless of the installed backend.
+        let emfc = SENSORS == 3;
+        assert_eq!(eds.contains("20 33 24 01 30 07"), emfc);
+        let read = stc_block_fields(&stc, "51a", "IAG").expect("Controller IAG");
+        let write = stc_block_fields(&stc, "51a", "IAS").expect("Controller IAS");
+        assert_eq!(read[6], if emfc { "X" } else { "" });
+        assert_eq!(write[6], "");
+        let expected = if emfc {
+            Ok(2)
+        } else {
+            Err(CipError::AttributeNotSupported.into())
+        };
+        assert_eq!(
+            online.dispatch(Request::get_attribute(0x33, 1, 7), &mut [0; 4]),
+            expected
+        );
+    }
+
+    for bits in 0..=15 {
+        let caps = DeviceCapabilities::from_bits_truncate(bits);
+        compare::<1>(&DeviceDescriptor::mfc(mfc_identity(), "MFC", "Test", caps));
+        compare::<3>(&DeviceDescriptor::emfc(
+            emfc_identity(),
+            "EMFC",
+            "Test",
+            caps,
+        ));
+    }
+}
+
+#[test]
+fn vendor_parameters_respect_controller_profile_network_access() {
+    // Vol. 1 Ed. 3.37 Tables 6-29.13 and 6-39.14.
+    let mfc = DeviceDescriptor::mfc(mfc_identity(), "MFC", "Test", DeviceCapabilities::mfc());
+    let emfc = full_emfc_descriptor();
+    let mut alias = scalar_param("Alias", 0xC3, 2, "0");
+
+    for id in [7, 8, 9] {
+        alias.path = (0x33, 1, id);
+        let invalid = Err(Error::InvalidVendorParam { name: "path" });
+        assert_eq!(mfc.with_vendor_params(&[alias]).validate(), invalid);
+        assert_eq!(
+            emfc.with_vendor_params(&[alias]).validate(),
+            if id == 7 { Ok(()) } else { invalid }
+        );
+    }
+    alias.access = ParamAccess::ReadWrite;
+    alias.path = (0x33, 1, 7);
+    assert_eq!(
+        emfc.with_vendor_params(&[alias]).validate(),
+        Err(Error::InvalidVendorParam { name: "access" })
+    );
+    for path in [(0x33, 1, 6), (0x33, 1, 100), (0x64, 1, 7)] {
+        alias.path = path;
+        assert_eq!(mfc.with_vendor_params(&[alias]).validate(), Ok(()));
+    }
 }

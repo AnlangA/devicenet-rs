@@ -70,20 +70,21 @@
 //!      connection calls use `DN_DN_ALLOC_*` bitmask constants.
 //! 4. **Unified C extensions (`custom-objects` feature, before `Online`)**:
 //!    - **Custom CIP Classes** (`dn_device_set_custom_classes`, up to `DN_MAX_CUSTOM_CLASSES = 8`):
-//!      registers vendor/custom class IDs on generic, MFC, or EMFC devices (rejecting `0`,
-//!      `0x01..=0x05`, `0x2B`, duplicates, and `0x30..=0x34` on MFC/EMFC), auto-advertised in
+//!      registers distinct vendor class IDs (`0x64..=0xC7`, `0x300..=0x4FF`) on generic, MFC,
+//!      or EMFC devices. They are advertised in
 //!      Message Router `0x02/1/1` `Object_list` and dispatched to `dn_custom_dispatch_fn`
 //!      (including inside `Multiple_Service_Packet` `0x0A` sub-requests).
 //!    - **Custom CIP Attributes** (`dn_device_set_custom_attributes`, up to
-//!      `DN_MAX_CUSTOM_ATTRS = 16`): registers attributes with `attr_id >= 100` on existing
+//!      `DN_MAX_CUSTOM_ATTRS = 16`): registers attributes in the vendor ranges
+//!      (`0x64..=0xC7`, `0x300..=0x4FF`, `0x900..=0xCFF`) on existing
 //!      built-in (`0x01..=0x05`, `0x2B`) or profile (`0x30..=0x34`) classes. `instance_id == 0`
 //!      matches any existing non-zero instance; overlapping wildcard/specific rules, duplicates,
-//!      `class_id == 0`, `attr_id < 100`, invalid `access`, or missing `write_attr` for RW entries
+//!      `class_id == 0`, non-vendor attribute IDs, invalid `access`, or missing `write_attr` for RW entries
 //!      are rejected with [`DN_INVALID`]. Read-only entries (`DN_ATTR_ACCESS_RO`) automatically
 //!      return CIP `0x0E` (`AttributeNotSettable`) without invoking C.
 //!    - **Unified Custom / Generic Assemblies** (`dn_device_set_assemblies`, up to
 //!      `DN_MAX_CUSTOM_ASSEMBLIES = 8`): registers I/O Assemblies (`0x04`) identically across
-//!      generic slaves (any non-zero instance `1..=65535`) and MFC/EMFC devices (vendor range
+//!      generic slaves (`1..=209` or `240..=65535`) and MFC/EMFC devices (vendor range
 //!      `100..=199`, automatically wired into `FlowControllerProfile`).
 //! 5. **COS sampling, Reset, BOI, and diagnostics**:
 //!    - `cos_sample_period_ms == 0` selects notify-only COS (`dn_device_notify_cos_dirty`);

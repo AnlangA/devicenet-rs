@@ -16,8 +16,10 @@ use core::ffi::c_void;
 use core::ptr;
 use devicenet_core::CipError;
 
-/// Default capability bitmask for a baseline MFC (`0x1A`) device (`REAL = 0x02`).
-pub const DN_PROFILE_CAP_MFC_DEFAULT: DnProfileCaps = 0x02;
+/// Default controller capabilities for MFC (`0x1A`) devices (`ACTUATOR | REAL = 0x03`).
+/// CIP Vol. 1 Ed. 3.37 Table 6-29.1 requires the actuator for a controller.
+/// A reduced capability mask remains available for nonstandard configurations.
+pub const DN_PROFILE_CAP_MFC_DEFAULT: DnProfileCaps = 0x03;
 
 const _: () = assert!(
     DN_PROFILE_CAP_MFC_DEFAULT == DeviceCapabilities::mfc().bits(),

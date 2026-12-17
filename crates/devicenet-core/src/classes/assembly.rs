@@ -1,0 +1,224 @@
+//! Static Assembly object (CIP Vol. 1 Ed. 3.37 §5A-5).
+
+use core::marker::PhantomData;
+
+use super::{ASSEMBLY, ClassDescriptor, ClassServer, InstanceStats};
+use crate::objects::write_value;
+use crate::protocol::{attr, service};
+use crate::{CipError, ExplicitError, IoDirection, Request};
+
+/// Application-specific layout and I/O for a static Assembly class.
+///
+/// Implement this on a marker type and register [`AssemblyClass<B>`](AssemblyClass)
+/// with the other classes sharing `C`. The entry is resolved once per request so
+/// the layout and data access always refer to the same instance. Entries are
+/// owned by the request and need not borrow the mutable application context.
+pub trait AssemblyBackend<C: ?Sized> {
+    /// A resolved standard layout or vendor descriptor.
+    type Entry;
+
+    /// Whether this configuration advertises the Assembly class.
+    fn enabled(_ctx: &C) -> bool {
+        true
+    }
+
+    /// Live highest instance ID and number of instances, excluding instance zero.
+    fn stats(ctx: &C) -> InstanceStats;
+
+    /// Selects a nonzero instance by ID, including any vendor-defined entries.
+    fn resolve(ctx: &C, instance: u16) -> Option<Self::Entry>;
+
+    /// Produced (input) or consumed (output) from the device's perspective.
+    fn direction(entry: &Self::Entry) -> IoDirection;
+
+    /// Number of octets encoded by the Data attribute.
+    fn size(entry: &Self::Entry) -> u16;
+
+    /// Encodes one coherent snapshot of the Data attribute.
+    ///
+    /// # Errors
+    /// Returns a buffer or application error if the image cannot be produced.
+    fn read(ctx: &C, entry: Self::Entry, output: &mut [u8]) -> Result<usize, ExplicitError>;
+
+    /// Validates length and contents before applying an output image.
+    ///
+    /// # Errors
+    /// Returns a size, state or application error if the image cannot be applied.
+    fn write(ctx: &mut C, entry: Self::Entry, data: &[u8]) -> Result<(), ExplicitError>;
+}
+
+/// Static Assembly (`0x04`) with Data and Size, backed by [`AssemblyBackend`].
+#[derive(Debug)]
+pub struct AssemblyClass<B>(PhantomData<fn() -> B>);
+
+impl<C: ?Sized, B: AssemblyBackend<C>> ClassServer<C> for AssemblyClass<B> {
+    const CLASS: ClassDescriptor = ASSEMBLY;
+
+    fn enabled(ctx: &C) -> bool {
+        B::enabled(ctx)
+    }
+
+    fn instance_exists(ctx: &C, instance: u16) -> bool {
+        B::resolve(ctx, instance).is_some()
+    }
+
+    fn instance_stats(ctx: &C) -> Result<InstanceStats, CipError> {
+        Ok(B::stats(ctx))
+    }
+
+    fn class_service(
+        ctx: &mut C,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        // Table 5A-5.5 does not define Set_Attribute_Single at class level.
+        if request.service != service::GET_ATTRIBUTE_SINGLE {
+            return Err(CipError::ServiceNotSupported.into());
+        }
+        if !request.data.is_empty() {
+            return Err(CipError::TooMuchData.into());
+        }
+        let value = match request.path.attribute {
+            Some(attr::CLASS_REVISION) => ASSEMBLY.revision,
+            Some(attr::CLASS_MAX_INSTANCE) => B::stats(ctx).max,
+            Some(attr::CLASS_NUM_INSTANCES) => B::stats(ctx).count,
+            Some(_) => return Err(CipError::AttributeNotSupported.into()),
+            None => return Err(CipError::PathDestinationUnknown.into()),
+        };
+        Ok(write_value(output, &value.to_le_bytes())?)
+    }
+
+    fn instance_service(
+        ctx: &mut C,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        let entry = B::resolve(ctx, request.path.instance).ok_or(CipError::ObjectDoesNotExist)?;
+        // Tables 5A-5.4 and 5A-5.5. Only consumed images implement Set.
+        if request.service != service::GET_ATTRIBUTE_SINGLE
+            && !(request.service == service::SET_ATTRIBUTE_SINGLE
+                && B::direction(&entry) == IoDirection::Consumed)
+        {
+            return Err(CipError::ServiceNotSupported.into());
+        }
+        let attribute = request
+            .path
+            .attribute
+            .ok_or(CipError::PathDestinationUnknown)?;
+        if request.service == service::SET_ATTRIBUTE_SINGLE {
+            return match attribute {
+                attr::assembly::DATA => {
+                    B::write(ctx, entry, request.data)?;
+                    Ok(0)
+                }
+                attr::assembly::SIZE => Err(CipError::AttributeNotSettable.into()),
+                _ => Err(CipError::AttributeNotSupported.into()),
+            };
+        }
+        if !request.data.is_empty() {
+            return Err(CipError::TooMuchData.into());
+        }
+        match attribute {
+            attr::assembly::DATA => B::read(ctx, entry, output),
+            attr::assembly::SIZE => Ok(write_value(output, &B::size(&entry).to_le_bytes())?),
+            _ => Err(CipError::AttributeNotSupported.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClassSet;
+    use core::cell::Cell;
+
+    #[derive(Default)]
+    struct Images {
+        lookups: Cell<usize>,
+        output: u8,
+    }
+
+    struct Layout;
+    type Classes = crate::class_set!(AssemblyClass<Layout>);
+
+    impl AssemblyBackend<Images> for Layout {
+        type Entry = IoDirection;
+
+        fn stats(_: &Images) -> InstanceStats {
+            InstanceStats { max: 101, count: 2 }
+        }
+
+        fn resolve(ctx: &Images, instance: u16) -> Option<Self::Entry> {
+            ctx.lookups.set(ctx.lookups.get() + 1);
+            match instance {
+                2 => Some(IoDirection::Produced),
+                101 => Some(IoDirection::Consumed),
+                _ => None,
+            }
+        }
+
+        fn direction(entry: &IoDirection) -> IoDirection {
+            *entry
+        }
+
+        fn size(_: &IoDirection) -> u16 {
+            1
+        }
+
+        fn read(ctx: &Images, _: IoDirection, output: &mut [u8]) -> Result<usize, ExplicitError> {
+            Ok(write_value(output, &[ctx.output])?)
+        }
+
+        fn write(ctx: &mut Images, _: IoDirection, data: &[u8]) -> Result<(), ExplicitError> {
+            let [byte] = *data else {
+                return Err(CipError::InvalidAttributeValue.into());
+            };
+            ctx.output = byte;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn class_queries_use_sparse_statistics_without_resolving_an_instance() {
+        let mut images = Images::default();
+        let mut out = [0; 2];
+        for (id, expected) in [(1, 3), (2, 101), (3, 2)] {
+            let get = Request::get_attribute(4, 0, id);
+            assert_eq!(Classes::route(&mut images, get, &mut out), Some(Ok(2)));
+            assert_eq!(u16::from_le_bytes(out), expected);
+        }
+        let set = Request::set_attribute(4, 0, 1, &[1, 0]);
+        assert_eq!(
+            Classes::route(&mut images, set, &mut out),
+            Some(Err(CipError::ServiceNotSupported.into()))
+        );
+        assert_eq!(images.lookups.get(), 0);
+    }
+
+    #[test]
+    fn static_services_resolve_once_and_only_write_consumed_data() {
+        let mut images = Images::default();
+        let mut out = [0; 2];
+        for (instance, attribute, error) in [
+            (100, 3, CipError::ObjectDoesNotExist),
+            (2, 3, CipError::ServiceNotSupported),
+            (101, 4, CipError::AttributeNotSettable),
+            (101, 5, CipError::AttributeNotSupported),
+        ] {
+            let set = Request::set_attribute(4, instance, attribute, &[42]);
+            assert_eq!(
+                Classes::route(&mut images, set, &mut out),
+                Some(Err(error.into()))
+            );
+            assert_eq!(images.output, 0);
+            assert_eq!(images.lookups.take(), 1);
+        }
+        let set = Request::set_attribute(4, 101, 3, &[42]);
+        assert_eq!(Classes::route(&mut images, set, &mut out), Some(Ok(0)));
+        assert_eq!(images.lookups.take(), 1);
+        let get = Request::get_attribute(4, 101, 3);
+        assert_eq!(Classes::route(&mut images, get, &mut out), Some(Ok(1)));
+        assert_eq!(out, [42, 0]);
+        assert_eq!(images.lookups.take(), 1);
+    }
+}

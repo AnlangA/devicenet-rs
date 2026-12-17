@@ -3,8 +3,15 @@
 //! Applications supply an [`ObjectDictionary`], a monotonic millisecond clock via
 //! [`Device::on_time`] / [`Node::on_time`], and an optional [`NonvolatileStore`]. Built-in CIP
 //! objects cover Identity (`0x01`), Message Router (`0x02`), `DeviceNet` (`0x03`), Connection
-//! (`0x05`), and (when `cos` or `cyclic` is enabled) Acknowledge Handler (`0x2B`) per
-//! `DeviceNet` Vol. 3 Ed. 1.16 §§2–5.
+//! (`0x05`), and Acknowledge Handler (`0x2B`, see [`DeviceMode::has_ack_handler`]) per
+//! `DeviceNet` Vol. 3 Ed. 1.16 §§2–6.
+//!
+//! Each built-in implements [`devicenet_core::ClassServer`] over a request-scoped context.
+//! Their [`devicenet_core::ClassSet`] routes local and wire requests, including embedded
+//! services, and supplies the built-in IDs in the Message Router `Object_list`.
+//! Applications can extend an existing instance via [`ObjectDictionary::claims_extension`]
+//! for [vendor operations](devicenet_core::classes::is_vendor_operation) (CIP Vol. 1
+//! Ed. 3.37 §4-10.2.1). Standard services never fall through on error.
 //!
 //! Compile-time Cargo features select available transports and predefined I/O modes, while
 //! [`DeviceMode`] picks the per-instance network personality. Predefined explicit

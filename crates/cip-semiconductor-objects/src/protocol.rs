@@ -1185,8 +1185,8 @@ pub mod attr {
     pub const SUPERVISOR_CLASS_REVISION: u16 = super::SEMI_SUP_CLASS_REVISION;
     /// Default class revision (`1`) for S-series classes `0x31..=0x34`.
     pub const DEFAULT_CLASS_REVISION: u16 = super::SEMI_DEFAULT_CLASS_REVISION;
-    /// CIP Assembly (`0x04`) class revision (`2`).
-    pub const ASSEMBLY_CLASS_REVISION: u16 = 2;
+    /// CIP Assembly (`0x04`) revision from CIP Vol. 1 Ed. 3.37 Table 5A-5.3.
+    pub const ASSEMBLY_CLASS_REVISION: u16 = devicenet_core::classes::ASSEMBLY.revision;
     /// Shared `Subclass` attribute ID (`99`) across S-series objects.
     pub const SUBCLASS: u16 = super::SEMI_ATTR_SUBCLASS;
 

@@ -24,11 +24,15 @@
 //!     [`SemiconductorDevice::write_vendor_assembly`]
 //! - [`DeviceCapabilities`]: Static capability bitflags (`ACTUATOR`, `REAL`, `GAS_CALIBRATION`,
 //!   `EXTENDED_EXCEPTION`) locked immutably at [`FlowControllerProfile::new`] construction.
+//! - Each class is a [`devicenet_core::ClassServer`] using a borrowed context.
+//!   S-series classes implement [`devicenet_core::AttributeServer`] for common services.
+//!   [`visit_profile_classes`] and [`visit_standard_assemblies`] expose the same
+//!   capability filters to offline descriptors.
 //! - [`FlowControllerProfile`]: Shared [`devicenet_core::ObjectDictionary`],
 //!   [`devicenet_core::IoAssemblyMap`], and [`devicenet_core::RoutedDictionary`] implementation
 //!   (`SENSORS = 1` for MFC, `SENSORS = 3` for EMFC) enforcing active standard I/O `INT`/`REAL`
 //!   mutual exclusion (pure-vendor I/O connections never mutate or lock `Data_Type`) and leaving
-//!   vendor attributes (`>= 100`, CIP Vol. 1 Table 4-4.1) open to composed extensions via
+//!   vendor ranges (CIP Vol. 1 Tables 4-10.5, 4-10.6 and 4-10.8) open to extensions via
 //!   [`devicenet_core::ExtendedDictionary`].
 //! - [`protocol`]: Canonical CIP Semiconductor S-series constants, typed enums
 //!   ([`protocol::SemiClassId`], [`protocol::SupervisorService`], [`protocol::SensorSafeState`],
@@ -41,7 +45,7 @@
 //!
 //! | Class | Object | Condition | Class `0` Rev / Max / Num / Subclass | Key Attributes & Services |
 //! | --- | --- | --- | --- | --- |
-//! | `0x04` | Assembly | Always | `2` / dynamic (`7..=23`, or up to `199` with vendor assemblies) / dynamic (`2..=10` + distinct vendor) / — | Attr `3` (`Data`), Attr `4` (`Size` `UINT`); standard `{2, 6, 7, 8, 14, 18, 19, 20, 21, 23}` + vendor `100..=199` ([`VendorAssemblySpec`]) |
+//! | `0x04` | Assembly | Always | `3` / dynamic (`7..=23`, or up to `199` with vendor assemblies) / dynamic (`2..=10` + distinct vendor) / — | Attr `3` (`Data`), Attr `4` (`Size` `UINT`); standard `{2, 6, 7, 8, 14, 18, 19, 20, 21, 23}` + vendor `100..=199` ([`VendorAssemblySpec`]) |
 //! | `0x30` | S-Device Supervisor | Always | `2` / `1` / `1` / optional `99` | Attr `3..=11`, coherent `12` (`Exception_Status`), gated `13..=14`, `15..=16`; services `0x05` (`Reset`), `0x06` (`Start`), `0x07` (`Stop`), `0x4B` (`Abort`), `0x4C` (`Recover`), `0x4E` (`Perform_Diagnostics`) |
 //! | `0x31` | S-Analog Sensor | Always | `1` / `SENSORS` / `SENSORS` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `6` (`Value`), `8..=9`, `25` (`Safe_State`), gated `35` (`Active_Gas_Calibration_Instance`), inst `1` attr `99 = 1`; services `0x4B` (`Zero_Adjust`), `0x4C` (`Gain_Adjust`) |
 //! | `0x32` | S-Analog Actuator | [`DeviceCapabilities::ACTUATOR`] | `1` / `1` / `1` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `5` ([`ValveOverride`]), `6` (`Value`), `7` (`Status`), `8..=9`, `21` (`Safe_State`) |
@@ -102,19 +106,21 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use devicenet_core::{AssemblyEndpoint, CipError, IoMapping, ObjectPath, ResetKind};
 
 mod assembly;
+mod controller;
 mod numeric;
 mod profile;
 pub mod protocol;
 mod standard;
 
-pub use assembly::{AssemblyLayout, VendorAssemblySpec};
+pub use assembly::{AssemblyLayout, VendorAssemblySpec, visit_standard_assemblies};
 #[cfg(feature = "host-codec")]
 pub use assembly::{
     decode_int_input_assembly, decode_real_input_assembly, encode_int_output_assembly,
     encode_real_output_assembly,
 };
+pub use controller::FlowController;
 pub use numeric::DataType;
-pub use profile::FlowControllerProfile;
+pub use profile::{FlowControllerProfile, visit_profile_classes};
 pub use standard::{
     ExceptionDetail, GasCalibrationEntry, GasCalibrationSlot, GasFullScale, ProfileKind, ShortText,
     StandardBytes, StandardValue, SupervisorCommand, SupervisorEvent, SupervisorState,
@@ -163,12 +169,17 @@ protocol::define_u8_bitflags! {
 /// Reflects the optional and conditional object/assembly capabilities defined in
 /// CIP Vol. 1 Ed. 3.37 §6-29 (MFC) and §6-39 (EMFC). Locked immutably when constructing
 /// [`FlowControllerProfile`].
+///
+/// Tables 6-29.1 and 6-39.1 require both Actuator and Controller on a flow
+/// controller. EMFC also requires at least one Gas Calibration instance.
+/// Explicitly reduced capabilities are useful for custom devices and testing
+/// but do not represent a complete controller profile.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceCapabilities(u8);
 
 impl DeviceCapabilities {
-    /// Empty capability set (baseline `INT`-only MFC without optional objects).
+    /// Empty capability set for reduced, integer-only configurations.
     pub const EMPTY: Self = Self(0);
     /// S-Analog Actuator (`0x32`) and actuator assemblies (`6`/`8`, `18`/`20`).
     pub const ACTUATOR: Self = Self(1 << 0);
@@ -181,16 +192,17 @@ impl DeviceCapabilities {
     const VALID_MASK: u8 =
         Self::ACTUATOR.0 | Self::REAL.0 | Self::GAS_CALIBRATION.0 | Self::EXTENDED_EXCEPTION.0;
 
-    /// Standard MFC (Device Type `0x1A`) baseline capabilities (supports `INT` and `REAL`, no actuator).
+    /// MFC controller with the required actuator and both numeric representations
+    /// (CIP Vol. 1 Ed. 3.37 Tables 6-29.1, 6-29.11 through 6-29.13).
     #[must_use]
     pub const fn mfc() -> Self {
-        Self::REAL
+        Self(Self::ACTUATOR.0 | Self::REAL.0)
     }
 
-    /// Standard MFC (Device Type `0x1A`) capabilities with S-Analog Actuator (`0x32`) and `REAL`.
+    /// Compatibility alias for [`Self::mfc`].
     #[must_use]
     pub const fn mfc_with_actuator() -> Self {
-        Self(Self::ACTUATOR.0 | Self::REAL.0)
+        Self::mfc()
     }
 
     /// Standard EMFC (Device Type `0x27`) baseline capabilities (actuator, `REAL`, gas cal, extended exception).
@@ -649,6 +661,10 @@ pub trait SemiconductorDevice {
     /// Returning `Ok(false)` indicates that the device does not provide a gas calibration table
     /// (falling back to single-instance `0x34/1` probing via [`Self::read_standard`]).
     /// Returning `Ok(true)` indicates that every active `0x34` instance was passed to `visit`.
+    /// Supply each nonzero instance exactly once. This table is authoritative for
+    /// class statistics, `Get_All_Instances`, instance attributes 3 and 4, and sensor
+    /// selection. An empty table represents zero instances. EMFC requires at least
+    /// one slot (CIP Vol. 1 Ed. 3.37 Table 6-39.1).
     ///
     /// # Errors
     ///

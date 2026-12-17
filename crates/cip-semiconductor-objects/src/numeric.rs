@@ -6,26 +6,15 @@
 
 use core::fmt;
 
+#[cfg(test)]
+use devicenet_core::Request;
 use devicenet_core::objects::write_value;
-use devicenet_core::protocol::service;
-use devicenet_core::{CipError, ObjectPath, Request, ResetKind};
+use devicenet_core::{CipError, ObjectPath, ResetKind};
 
 use crate::assembly::AssemblyBinding;
-use crate::protocol::{attr, class_id, limits, s_service, sensor_instance};
-use crate::standard::{
-    ProfileKind, StandardValue, SupervisorState, decode_array, decode_usint,
-    dispatch_sensor_calibration, dispatch_standard, ensure_actuator_writable, ensure_empty,
-    ensure_output_writable,
-};
-use crate::{
-    DeviceCapabilities, IntOutputCommand, RealOutputCommand, SemiconductorDevice, ValveOverride,
-};
-
-#[derive(Clone, Copy)]
-enum AttrOp {
-    Get,
-    Set,
-}
+use crate::protocol::{attr, class_id, limits, sensor_instance};
+use crate::standard::{ProfileKind, StandardValue, SupervisorState, decode_array, decode_usint};
+use crate::{DeviceCapabilities, SemiconductorDevice};
 
 /// CIP numeric representation code for S-series `Data_Type` (Attribute `3`).
 ///
@@ -500,7 +489,8 @@ impl NumericState {
         }
     }
 
-    pub(crate) fn dispatch_s_series<D: SemiconductorDevice + ?Sized>(
+    #[cfg(test)]
+    fn dispatch_s_series<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &mut D,
         capabilities: DeviceCapabilities,
@@ -508,133 +498,16 @@ impl NumericState {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        let path = request.path;
-        let sensors = profile.sensors();
-        if path.class == class_id::SENSOR
-            && path.instance >= 1
-            && path.instance <= sensors
-            && matches!(
-                request.service,
-                s_service::SENSOR_ZERO_ADJUST | s_service::SENSOR_GAIN_ADJUST
-            )
-        {
-            let fmt = self.current(device, capabilities, class_id::SENSOR, path.instance)?;
-            return dispatch_sensor_calibration(device, request, fmt);
-        }
-
-        let attr_op = match request.service {
-            service::GET_ATTRIBUTE_SINGLE => Some(AttrOp::Get),
-            service::SET_ATTRIBUTE_SINGLE => Some(AttrOp::Set),
-            _ => None,
-        };
-
-        if path.instance != 0
-            && let Some(op) = attr_op
-            && let Some(attr) = path.attribute
-            && let Some(res) =
-                self.dispatch_numeric_attr(device, capabilities, profile, op, attr, request, output)
-        {
-            return res;
-        }
-
-        dispatch_standard(device, capabilities, profile, request, output)
+        crate::standard::dispatch_for_test(device, self, capabilities, profile, request, output)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal dispatch helper passes profile context without extra wrapper structs"
-    )]
-    fn dispatch_numeric_attr<D: SemiconductorDevice + ?Sized>(
-        &mut self,
-        device: &mut D,
-        capabilities: DeviceCapabilities,
-        profile: ProfileKind,
-        op: AttrOp,
-        attr: u16,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Option<Result<usize, CipError>> {
-        let sensors = profile.sensors();
-        let path = request.path;
-        match (path.class, path.instance, attr) {
-            (class_id::SUPERVISOR, 1, attr::supervisor::EXCEPTION_STATUS) => Some(match op {
-                AttrOp::Get => {
-                    self.read_exception_status(device, capabilities, profile, request.data, output)
-                }
-                AttrOp::Set => Err(CipError::AttributeNotSettable),
-            }),
-            (class_id::SENSOR, inst, attr::sensor::DATA_TYPE) if inst <= sensors => {
-                Some(self.handle_data_type(
-                    device,
-                    capabilities,
-                    op,
-                    request.data,
-                    output,
-                    class_id::SENSOR,
-                    inst,
-                ))
-            }
-            (class_id::SENSOR, inst, attr::sensor::VALUE) if inst <= sensors => Some(match op {
-                AttrOp::Get => ensure_empty(request.data)
-                    .and_then(|()| self.read_sensor_value(device, capabilities, inst, output)),
-                AttrOp::Set => Err(CipError::AttributeNotSettable),
-            }),
-            (class_id::ACTUATOR, 1, attr::actuator::DATA_TYPE)
-                if capabilities.supports_actuator() =>
-            {
-                Some(self.handle_data_type(
-                    device,
-                    capabilities,
-                    op,
-                    request.data,
-                    output,
-                    class_id::ACTUATOR,
-                    1,
-                ))
-            }
-            (class_id::ACTUATOR, 1, attr::actuator::OVERRIDE)
-                if capabilities.supports_actuator() =>
-            {
-                Some(self.handle_actuator_override(device, capabilities, op, request.data, output))
-            }
-            (class_id::ACTUATOR, 1, attr::actuator::VALUE) if capabilities.supports_actuator() => {
-                Some(self.handle_actuator_value(device, capabilities, op, request.data, output))
-            }
-            (class_id::CONTROLLER, 1, attr::controller::DATA_TYPE) => Some(self.handle_data_type(
-                device,
-                capabilities,
-                op,
-                request.data,
-                output,
-                class_id::CONTROLLER,
-                1,
-            )),
-            (class_id::CONTROLLER, 1, attr::controller::SETPOINT) => Some(
-                self.handle_controller_setpoint(device, capabilities, op, request.data, output),
-            ),
-            (class_id::CONTROLLER, 1, attr::controller::PROCESS_VARIABLE)
-                if profile == ProfileKind::Emfc =>
-            {
-                Some(match op {
-                    AttrOp::Get => ensure_empty(request.data).and_then(|()| {
-                        self.read_controller_process_variable(device, capabilities, output)
-                    }),
-                    AttrOp::Set => Err(CipError::AttributeNotSettable),
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn read_exception_status<D: SemiconductorDevice + ?Sized>(
+    pub(crate) fn read_exception_status<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &D,
         capabilities: DeviceCapabilities,
         profile: ProfileKind,
-        data: &[u8],
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        ensure_empty(data)?;
         let status = match self.active_representation(device, capabilities, profile)? {
             DataType::Int => device.int_inputs()?.status,
             DataType::Real => device.real_inputs()?.status,
@@ -642,187 +515,27 @@ impl NumericState {
         write_value(output, &[status.bits()])
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal attribute handler forwards target slot and payload cleanly"
-    )]
-    fn handle_data_type<D: SemiconductorDevice + ?Sized>(
-        &mut self,
-        device: &mut D,
-        capabilities: DeviceCapabilities,
-        op: AttrOp,
-        data: &[u8],
-        output: &mut [u8],
-        class: u16,
-        instance: u16,
-    ) -> Result<usize, CipError> {
-        match op {
-            AttrOp::Get => {
-                ensure_empty(data)?;
-                let fmt = self.current(device, capabilities, class, instance)?;
-                write_value(output, &[fmt.as_u8()])
-            }
-            AttrOp::Set => {
-                let raw = decode_usint(data)?;
-                let fmt = DataType::try_from(raw)?;
-                self.set_data_type(device, capabilities, class, instance, fmt)?;
-                Ok(0)
-            }
-        }
-    }
-
-    fn read_controller_process_variable<D: SemiconductorDevice + ?Sized>(
+    pub(crate) fn read_data_type<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &D,
         capabilities: DeviceCapabilities,
+        path: ObjectPath,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
-        let fmt = self.current(device, capabilities, class_id::CONTROLLER, 1)?;
-        match fmt {
-            DataType::Int => write_value(output, &device.int_inputs()?.flow.to_le_bytes()),
-            DataType::Real => encode_f32(device.real_inputs()?.flow, output),
-        }
+        let fmt = self.current(device, capabilities, path.class, path.instance)?;
+        write_value(output, &[fmt.as_u8()])
     }
 
-    fn read_sensor_value<D: SemiconductorDevice + ?Sized>(
-        &mut self,
-        device: &D,
-        capabilities: DeviceCapabilities,
-        instance: u16,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        let fmt = self.current(device, capabilities, class_id::SENSOR, instance)?;
-        match fmt {
-            DataType::Int => {
-                let inputs = device.int_inputs()?;
-                let value = match instance {
-                    sensor_instance::MASSFLOW => inputs.flow,
-                    sensor_instance::PRESSURE => inputs.upstream.unwrap_or_default().pressure,
-                    sensor_instance::TEMPERATURE => inputs.upstream.unwrap_or_default().temperature,
-                    _ => return Err(CipError::ObjectDoesNotExist),
-                };
-                write_value(output, &value.to_le_bytes())
-            }
-            DataType::Real => {
-                let inputs = device.real_inputs()?;
-                let value = match instance {
-                    sensor_instance::MASSFLOW => inputs.flow,
-                    sensor_instance::PRESSURE => inputs.upstream.unwrap_or_default().pressure,
-                    sensor_instance::TEMPERATURE => inputs.upstream.unwrap_or_default().temperature,
-                    _ => return Err(CipError::ObjectDoesNotExist),
-                };
-                encode_f32(value, output)
-            }
-        }
-    }
-
-    fn handle_actuator_override<D: SemiconductorDevice + ?Sized>(
+    pub(crate) fn write_data_type<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &mut D,
         capabilities: DeviceCapabilities,
-        op: AttrOp,
+        path: ObjectPath,
         data: &[u8],
-        output: &mut [u8],
     ) -> Result<usize, CipError> {
-        match op {
-            AttrOp::Get => {
-                ensure_empty(data)?;
-                let fmt = self.current(device, capabilities, class_id::ACTUATOR, 1)?;
-                let mode = match fmt {
-                    DataType::Int => device.int_inputs()?.override_mode,
-                    DataType::Real => device.real_inputs()?.override_mode,
-                };
-                write_value(output, &[mode.as_u8()])
-            }
-            AttrOp::Set => {
-                let mode = ValveOverride::try_from(decode_usint(data)?)?;
-                ensure_actuator_writable(device)?;
-                let fmt = self.current(device, capabilities, class_id::ACTUATOR, 1)?;
-                match fmt {
-                    DataType::Int => device.apply_int_outputs(IntOutputCommand::Override(mode))?,
-                    DataType::Real => {
-                        device.apply_real_outputs(RealOutputCommand::Override(mode))?;
-                    }
-                }
-                Ok(0)
-            }
-        }
-    }
-
-    fn handle_actuator_value<D: SemiconductorDevice + ?Sized>(
-        &mut self,
-        device: &mut D,
-        capabilities: DeviceCapabilities,
-        op: AttrOp,
-        data: &[u8],
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        match op {
-            AttrOp::Get => {
-                ensure_empty(data)?;
-                let fmt = self.current(device, capabilities, class_id::ACTUATOR, 1)?;
-                match fmt {
-                    DataType::Int => write_value(output, &device.int_inputs()?.valve.to_le_bytes()),
-                    DataType::Real => encode_f32(device.real_inputs()?.valve, output),
-                }
-            }
-            AttrOp::Set => {
-                let fmt = self.current(device, capabilities, class_id::ACTUATOR, 1)?;
-                match fmt {
-                    DataType::Int => {
-                        let v = decode_i16(data)?;
-                        ensure_actuator_writable(device)?;
-                        device.apply_int_outputs(IntOutputCommand::Valve(v))?;
-                        Ok(0)
-                    }
-                    DataType::Real => {
-                        let v = decode_f32(data)?;
-                        ensure_actuator_writable(device)?;
-                        device.apply_real_outputs(RealOutputCommand::Valve(v))?;
-                        Ok(0)
-                    }
-                }
-            }
-        }
-    }
-
-    fn handle_controller_setpoint<D: SemiconductorDevice + ?Sized>(
-        &mut self,
-        device: &mut D,
-        capabilities: DeviceCapabilities,
-        op: AttrOp,
-        data: &[u8],
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        match op {
-            AttrOp::Get => {
-                ensure_empty(data)?;
-                let fmt = self.current(device, capabilities, class_id::CONTROLLER, 1)?;
-                match fmt {
-                    DataType::Int => {
-                        write_value(output, &device.int_inputs()?.setpoint.to_le_bytes())
-                    }
-                    DataType::Real => encode_f32(device.real_inputs()?.setpoint, output),
-                }
-            }
-            AttrOp::Set => {
-                let fmt = self.current(device, capabilities, class_id::CONTROLLER, 1)?;
-                match fmt {
-                    DataType::Int => {
-                        let sp = decode_i16(data)?;
-                        ensure_output_writable(device)?;
-                        device.apply_int_outputs(IntOutputCommand::Setpoint(sp))?;
-                        Ok(0)
-                    }
-                    DataType::Real => {
-                        let sp = decode_f32(data)?;
-                        ensure_output_writable(device)?;
-                        device.apply_real_outputs(RealOutputCommand::Setpoint(sp))?;
-                        Ok(0)
-                    }
-                }
-            }
-        }
+        let fmt = DataType::try_from(decode_usint(data)?)?;
+        self.set_data_type(device, capabilities, path.class, path.instance, fmt)?;
+        Ok(0)
     }
 
     const fn slot_index(class: u16, instance: u16) -> Option<usize> {
@@ -856,8 +569,8 @@ mod tests {
     use super::*;
     use crate::assembly::standard_binding;
     use crate::{
-        ExceptionStatus, IntInputs, IntUpstream, RealInputs, RealUpstream,
-        SensorCalibrationCommand, SensorCalibrationValue,
+        ExceptionStatus, IntInputs, IntOutputCommand, IntUpstream, RealInputs, RealUpstream,
+        SensorCalibrationCommand, SensorCalibrationValue, ValveOverride,
     };
     use devicenet_core::{IoAssemblyPair, IoMapping};
 
@@ -941,6 +654,10 @@ mod tests {
         }
 
         fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+            // Even a permissive backend cannot expose a profile-prohibited attribute.
+            if path == ObjectPath::attribute(0x33, 1, 7) {
+                return Ok(StandardValue::Uint(42));
+            }
             if path.attribute == Some(3) {
                 self.nv_reads.set(self.nv_reads.get() + 1);
                 if !self.nv_supported {
@@ -1301,6 +1018,17 @@ mod tests {
                 caps,
                 ProfileKind::Mfc,
                 Request::get_attribute(0x33, 1, 7),
+                &mut out,
+            ),
+            Err(CipError::AttributeNotSupported)
+        );
+
+        assert_eq!(
+            num.dispatch_s_series(
+                &mut dev,
+                caps,
+                ProfileKind::Mfc,
+                Request::set_attribute(0x33, 1, 7, &[0, 0]),
                 &mut out,
             ),
             Err(CipError::AttributeNotSupported)

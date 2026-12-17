@@ -118,8 +118,8 @@
 /**
  * Minimum allowed CIP Attribute ID for custom attributes (`100`).
  *
- * Enforcing `attr_id >= 100` prevents custom attribute registrations from shadowing standard
- * CIP attributes on built-in (`0x01..=0x05`, `0x2B`) or semiconductor (`0x30..=0x34`) classes.
+ * Vendor ranges are `0x64..=0xC7`, `0x300..=0x4FF`, and `0x900..=0xCFF`
+ * (CIP Vol. 1 Ed. 3.37, Table 4-10.6).
  */
 #define DN_CUSTOM_ATTR_MIN_ID 100
 #endif
@@ -599,7 +599,7 @@ typedef struct {
    */
   uint16_t instance_id;
   /**
-   * Target CIP Attribute ID (must be `>= DN_CUSTOM_ATTR_MIN_ID`, i.e. `>= 100`).
+   * Target vendor Attribute ID (`0x64..=0xC7`, `0x300..=0x4FF`, or `0x900..=0xCFF`).
    */
   uint16_t attr_id;
   /**
@@ -675,13 +675,13 @@ typedef struct {
 /**
  * C ABI descriptor for one custom or generic Assembly (`dn_assembly_spec_t`).
  *
- * Generic devices initialized via [`dn_device_init`](crate::dn_device_init) accept any non-zero
- * `instance_id` (`1..=65535`); MFC and EMFC profiles restrict `instance_id` to vendor instances
- * `100..=199`.
+ * Generic devices accept static Assembly IDs `1..=209` or `240..=65535` (CIP Vol. 1 Ed. 3.37
+ * Table 5A-5.2). IDs `210..=239` are diagnostic, reserved or heartbeat IDs. MFC and EMFC
+ * profiles restrict `instance_id` to vendor instances `100..=199`.
  */
 typedef struct {
   /**
-   * CIP Assembly (`0x04`) instance ID (`1..=65535` generic; `100..=199` MFC/EMFC).
+   * CIP Assembly (`0x04`) instance ID (`1..=209` or `240..=65535` generic, `100..=199` MFC/EMFC).
    */
   uint16_t instance_id;
   /**
@@ -1475,7 +1475,8 @@ dn_status_t dn_device_set_custom_classes(dn_device_storage_t *device,
  * descriptors are copied by value into device storage. Passing `{0}` (`attr_count == 0`,
  * `read_attr == NULL`, `write_attr == NULL`) clears previously registered custom attributes.
  *
- * Validation rejects `class_id == 0`, `attr_id < DN_CUSTOM_ATTR_MIN_ID` (`100`), duplicate
+ * Validation rejects `class_id == 0`, attribute IDs outside the vendor ranges (CIP Vol. 1
+ * Table 4-10.6, `0x64..=0xC7`, `0x300..=0x4FF`, `0x900..=0xCFF`), duplicate
  * `(class_id, instance_id, attr_id)` or overlapping wildcard (`instance_id == 0`) / specific
  * rules, invalid `access` values, missing `read_attr`, or missing `write_attr` when any entry
  * has [`DN_ATTR_ACCESS_RW`]. Read-only entries automatically reject `Set_Attribute_Single`
@@ -1507,8 +1508,8 @@ dn_status_t dn_device_set_custom_attributes(dn_device_storage_t *device,
  *
  * Provides one unified assembly registration API across all three device kinds:
  *
- * - **Generic devices** ([`dn_device_init`](crate::dn_device_init)): accepts any unique non-zero
- *   `instance_id` (`1..=65535`), advertises `0x04` in Message Router `0x02/1/1`, enables explicit
+ * - **Generic devices** ([`dn_device_init`](crate::dn_device_init)): accepts unique static
+ *   IDs (`1..=209` or `240..=65535`), advertises `0x04` in Message Router `0x02/1/1`, enables explicit
  *   `0x04` access and dynamic path configuration, and unlocks predefined I/O binding. Must be
  *   called before binding any predefined I/O or ACK assembly.
  * - **MFC / EMFC devices** (`dn_mfc_init`, `dn_emfc_init`): validates every `instance_id` into
@@ -1534,7 +1535,8 @@ dn_status_t dn_device_set_custom_attributes(dn_device_storage_t *device,
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.
  */
-dn_status_t dn_device_set_assemblies(dn_device_storage_t *device, const dn_assembly_hooks_t *hooks);
+dn_status_t dn_device_set_assemblies(dn_device_storage_t *device,
+                                     const dn_assembly_hooks_t *hooks);
 #endif
 
 #if defined(DN_ENABLE_DEVICE)

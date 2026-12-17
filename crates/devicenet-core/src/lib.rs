@@ -13,8 +13,9 @@
 //! - **CIP Object Model**: [`ObjectPath`] (with padded EPATH encode/decode), [`Request`],
 //!   [`CipError`], [`ExplicitError`], shared I/O assembly mapping contracts
 //!   ([`AssemblyEndpoint`], [`IoAssemblyPair`], [`IoMapping`], [`IoAssemblyMap`],
-//!   [`PredefinedConnection`]), the [`ObjectDictionary`] / [`CipClass`] dispatch traits
-//!   composable inline via [`StaticDictionary`], [`DeclaredDictionary`],
+//!   [`PredefinedConnection`]), [`ClassServer`] and [`AttributeServer`] with shared
+//!   state via [`class_set!`] and [`ClassDictionary`]. Classes with independent
+//!   state use [`CipClass`] and [`StaticDictionary`]. Both compose via [`DeclaredDictionary`],
 //!   [`ExtendedDictionary`], and [`RoutedDictionary`], plus [`Identity`] and CIP
 //!   Connection/Class object helpers in [`objects`].
 //! - **Fragmentation & Dynamic Connections**: acknowledged explicit fragmentation
@@ -66,6 +67,7 @@
 
 mod can;
 mod cip;
+pub mod classes;
 mod dictionary;
 mod explicit_fragment;
 mod io_fragment;
@@ -84,10 +86,12 @@ pub use cip::{
     InvalidResetKind, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping, ObjectDictionary,
     ObjectPath, PredefinedConnection, Request, ResetKind, UnmappedCipStatus,
 };
+pub use classes::{AttributeServer, ClassDescriptor, ClassServer, ClassSet, InstanceStats};
 #[doc(hidden)]
 pub use dictionary::ClassList;
 pub use dictionary::{
-    DeclaredDictionary, DuplicateClass, ExtendedDictionary, RoutedDictionary, StaticDictionary,
+    ClassDictionary, DeclaredDictionary, DuplicateClass, ExtendedDictionary, RoutedDictionary,
+    StaticDictionary,
 };
 pub use explicit_fragment::{
     ExplicitFragmentEngine, ExplicitRoute, FragmentRx, FragmentTimerEvent,

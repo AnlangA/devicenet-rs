@@ -7,10 +7,10 @@
 //! - [`dn_device_set_custom_classes`]: registers up to [`DN_MAX_CUSTOM_CLASSES`] (`8`) custom CIP
 //!   classes, automatically advertised in Message Router `0x02/1/1` (`Object_list`).
 //! - [`dn_device_set_custom_attributes`]: registers up to [`DN_MAX_CUSTOM_ATTRS`] (`16`) custom
-//!   attributes (`attr_id >= 100`) on existing built-in (`0x01..=0x05`, `0x2B`) or profile
+//!   vendor attributes on existing built-in (`0x01..=0x05`, `0x2B`) or profile
 //!   (`0x30..=0x34`) classes, with automatic read-only `0x0E` (`AttributeNotSettable`) enforcement.
 //! - [`dn_device_set_assemblies`]: registers up to [`DN_MAX_CUSTOM_ASSEMBLIES`] (`8`) I/O
-//!   Assemblies (`0x04`) — instances `1..=65535` on generic slaves, or vendor instances `100..=199`
+//!   Assemblies (`0x04`) — instances `1..=209` or `240..=65535` on generic slaves, or `100..=199`
 //!   automatically wired into `FlowControllerProfile` on MFC/EMFC devices.
 
 #[cfg(any(feature = "mfc", feature = "emfc"))]
@@ -20,20 +20,19 @@ use crate::{DN_INVALID, DN_OK, DN_STATE, DnCipStatus, DnRequest, DnStatus, valid
 use core::ffi::c_void;
 use core::num::NonZeroU16;
 use core::{ptr, slice};
-use devicenet_core::objects::{dispatch_class_object, write_value};
-use devicenet_core::protocol::{additional_status, attr, can_id, class_id, service};
+use devicenet_core::classes::{self, AssemblyBackend, AssemblyClass};
+use devicenet_core::protocol::{additional_status, can_id, service};
 use devicenet_core::{
-    AssemblyEndpoint, CipError, ExplicitError, IoAssemblyPair, IoDirection, IoMapping,
-    NetworkState, ObjectPath, PredefinedConnection, Request,
+    AssemblyEndpoint, CipError, ClassSet, ExplicitError, InstanceStats, IoAssemblyMap,
+    IoAssemblyPair, IoDirection, IoMapping, NetworkState, ObjectDictionary, ObjectPath,
+    PredefinedConnection, Request,
 };
 use devicenet_device::PredefinedCapability;
 
-const ASSEMBLY_CLASS_REVISION: u16 = 2;
-
 /// Minimum allowed CIP Attribute ID for custom attributes (`100`).
 ///
-/// Enforcing `attr_id >= 100` prevents custom attribute registrations from shadowing standard
-/// CIP attributes on built-in (`0x01..=0x05`, `0x2B`) or semiconductor (`0x30..=0x34`) classes.
+/// Vendor ranges are `0x64..=0xC7`, `0x300..=0x4FF`, and `0x900..=0xCFF`
+/// (CIP Vol. 1 Ed. 3.37, Table 4-10.6).
 pub const DN_CUSTOM_ATTR_MIN_ID: u16 = 100;
 
 /// Assembly direction: device-produced input assembly (`0`).
@@ -60,13 +59,13 @@ pub const DN_ATTR_ACCESS_RW: DnAttrAccess = 1;
 
 /// C ABI descriptor for one custom or generic Assembly (`dn_assembly_spec_t`).
 ///
-/// Generic devices initialized via [`dn_device_init`](crate::dn_device_init) accept any non-zero
-/// `instance_id` (`1..=65535`); MFC and EMFC profiles restrict `instance_id` to vendor instances
-/// `100..=199`.
+/// Generic devices accept static Assembly IDs `1..=209` or `240..=65535` (CIP Vol. 1 Ed. 3.37
+/// Table 5A-5.2). IDs `210..=239` are diagnostic, reserved or heartbeat IDs. MFC and EMFC
+/// profiles restrict `instance_id` to vendor instances `100..=199`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnAssemblySpec {
-    /// CIP Assembly (`0x04`) instance ID (`1..=65535` generic; `100..=199` MFC/EMFC).
+    /// CIP Assembly (`0x04`) instance ID (`1..=209` or `240..=65535` generic, `100..=199` MFC/EMFC).
     pub instance_id: u16,
     /// Assembly direction (`DN_IO_DIR_INPUT = 0` produced by device, `DN_IO_DIR_OUTPUT = 1` consumed by device).
     pub direction: u8,
@@ -189,7 +188,7 @@ pub struct DnCustomAttrSpec {
     pub class_id: u16,
     /// Target CIP Instance ID (`0` matches any existing non-zero instance; `>= 1` matches that exact instance).
     pub instance_id: u16,
-    /// Target CIP Attribute ID (must be `>= DN_CUSTOM_ATTR_MIN_ID`, i.e. `>= 100`).
+    /// Target vendor Attribute ID (`0x64..=0xC7`, `0x300..=0x4FF`, or `0x900..=0xCFF`).
     pub attr_id: u16,
     /// Attribute access mode (`DN_ATTR_ACCESS_RO = 0` or `DN_ATTR_ACCESS_RW = 1`).
     pub access: DnAttrAccess,
@@ -286,10 +285,6 @@ impl AssemblyEntry {
         self.endpoint.size() as usize
     }
 
-    const fn is_output(self) -> bool {
-        matches!(self.direction, IoDirection::Consumed)
-    }
-
     const fn endpoint(self) -> AssemblyEndpoint {
         self.endpoint
     }
@@ -379,6 +374,11 @@ impl GenericAssemblies {
         let mut table = Self::empty();
         let mut has_output = false;
         for (idx, item) in raw_slice.iter().enumerate() {
+            // Table 5A-5.2 excludes predefined diagnostics, reserved IDs and
+            // heartbeat connection points from vendor-defined static data.
+            if (210..=239).contains(&item.instance_id) {
+                return Err(DN_INVALID);
+            }
             let Some(endpoint) = AssemblyEndpoint::new(item.instance_id, u16::from(item.byte_len))
             else {
                 return Err(DN_INVALID);
@@ -417,7 +417,17 @@ impl GenericAssemblies {
         Ok(table)
     }
 
-    pub(crate) fn resolve_io_assembly_size(
+    pub(super) fn check_instance(&self, class: u16, instance: u16) -> Result<(), CipError> {
+        GenericClasses::check_instance(self, class, instance)
+    }
+}
+
+impl ObjectDictionary for GenericAssemblies {
+    fn supports_io_path_config(&self) -> bool {
+        CAssembly::enabled(self)
+    }
+
+    fn resolve_io_assembly_size(
         &self,
         instance: u16,
         direction: IoDirection,
@@ -431,7 +441,21 @@ impl GenericAssemblies {
             .ok_or(CipError::InvalidAttributeValue)
     }
 
-    pub(crate) fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        GenericClasses::visit(self, visit);
+    }
+
+    fn dispatch(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        GenericClasses::route(self, request, output).ok_or(CipError::PathDestinationUnknown)?
+    }
+}
+
+impl IoAssemblyMap for GenericAssemblies {
+    fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
         if self.is_empty() {
             return Err(CipError::ServiceNotSupported);
         }
@@ -456,7 +480,7 @@ impl GenericAssemblies {
         Ok(IoMapping::new(produced, consumed))
     }
 
-    pub(crate) fn predefined_mapping(
+    fn predefined_mapping(
         &self,
         kind: PredefinedConnection,
         pair: IoAssemblyPair,
@@ -488,32 +512,65 @@ impl GenericAssemblies {
             | PredefinedConnection::Cyclic => self.poll_mapping(pair),
         }
     }
+}
 
-    fn stats(&self) -> (u16, u16) {
-        let mut max_id = 0u16;
-        for entry in self.as_slice() {
-            max_id = max_id.max(entry.instance());
-        }
-        (max_id, u16::from(self.len))
+// Generic devices and flow controllers share the static Assembly service
+// implementation. The C table also resolves the I/O connection points.
+struct CAssembly;
+type GenericClasses = devicenet_core::class_set!(AssemblyClass<CAssembly>);
+
+impl AssemblyBackend<GenericAssemblies> for CAssembly {
+    type Entry = AssemblyEntry;
+
+    fn enabled(table: &GenericAssemblies) -> bool {
+        !table.is_empty()
     }
 
-    fn read_image(&self, entry: AssemblyEntry, output: &mut [u8]) -> Result<usize, ExplicitError> {
+    fn stats(table: &GenericAssemblies) -> InstanceStats {
+        InstanceStats {
+            max: table
+                .as_slice()
+                .iter()
+                .map(|entry| entry.instance())
+                .max()
+                .unwrap_or(0),
+            count: u16::from(table.len),
+        }
+    }
+
+    fn resolve(table: &GenericAssemblies, instance: u16) -> Option<AssemblyEntry> {
+        table.find(instance)
+    }
+
+    fn direction(entry: &AssemblyEntry) -> IoDirection {
+        entry.direction
+    }
+
+    fn size(entry: &AssemblyEntry) -> u16 {
+        entry.byte_len_u16()
+    }
+
+    fn read(
+        table: &GenericAssemblies,
+        entry: AssemblyEntry,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
         let expected = entry.byte_len_usize();
         let buf = output
             .get_mut(..expected)
             .ok_or(CipError::ReplyDataTooLarge)?;
-        let read = self.read_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        let read = table.read_cb.ok_or(CipError::ObjectDoesNotExist)?;
         let mut written = 0usize;
         let buf_ptr = if buf.is_empty() {
             ptr::null_mut()
         } else {
             buf.as_mut_ptr()
         };
-        // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
+        // SAFETY: Callback pointer and `table.ctx` remain valid until replaced or `dn_device_deinit`;
         // `buf_ptr` matches `buf` (or `NULL` when empty) and `&raw mut written` is a local `usize`.
         let status = unsafe {
             read(
-                self.ctx,
+                table.ctx,
                 entry.instance(),
                 buf_ptr,
                 buf.len(),
@@ -530,7 +587,11 @@ impl GenericAssemblies {
         Ok(written)
     }
 
-    fn write_image(&self, entry: AssemblyEntry, data: &[u8]) -> Result<(), ExplicitError> {
+    fn write(
+        table: &mut GenericAssemblies,
+        entry: AssemblyEntry,
+        data: &[u8],
+    ) -> Result<(), ExplicitError> {
         let expected = entry.byte_len_usize();
         if data.len() < expected {
             return Err(CipError::NotEnoughData.into());
@@ -538,73 +599,16 @@ impl GenericAssemblies {
         if data.len() > expected {
             return Err(CipError::TooMuchData.into());
         }
-        let write = self.write_cb.ok_or(CipError::ObjectDoesNotExist)?;
+        let write = table.write_cb.ok_or(CipError::ObjectDoesNotExist)?;
         let data_ptr = if data.is_empty() {
             ptr::null()
         } else {
             data.as_ptr()
         };
-        // SAFETY: Callback pointer and `self.ctx` remain valid until replaced or `dn_device_deinit`;
+        // SAFETY: Callback pointer and `table.ctx` remain valid until replaced or `dn_device_deinit`;
         // `data_ptr` points to `data.len()` initialized bytes (or `NULL` when empty).
-        let status = unsafe { write(self.ctx, entry.instance(), data_ptr, data.len()) };
+        let status = unsafe { write(table.ctx, entry.instance(), data_ptr, data.len()) };
         status_to_explicit(status)
-    }
-
-    pub(crate) fn dispatch_assembly(
-        &self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        if self.is_empty() || request.path.class != class_id::ASSEMBLY {
-            return Err(CipError::PathDestinationUnknown.into());
-        }
-        if request.path.instance == 0 {
-            let (max_inst, num_inst) = self.stats();
-            return Ok(dispatch_class_object(
-                ASSEMBLY_CLASS_REVISION,
-                max_inst,
-                num_inst,
-                request,
-                output,
-            )?);
-        }
-        let Some(entry) = self.find(request.path.instance) else {
-            return Err(CipError::ObjectDoesNotExist.into());
-        };
-        // CIP Vol. 1 Ed. 3.37 §5A-5.4 / CIP PCTS §4.0: Input Assemblies only support GET (0x0E);
-        // Output Assemblies support GET (0x0E) and SET (0x10).
-        if request.service != service::GET_ATTRIBUTE_SINGLE
-            && !(entry.is_output() && request.service == service::SET_ATTRIBUTE_SINGLE)
-        {
-            return Err(CipError::ServiceNotSupported.into());
-        }
-        let attr_id = request
-            .path
-            .attribute
-            .ok_or(CipError::PathDestinationUnknown)?;
-        match request.service {
-            service::GET_ATTRIBUTE_SINGLE => {
-                if !request.data.is_empty() {
-                    return Err(CipError::TooMuchData.into());
-                }
-                match attr_id {
-                    attr::assembly::DATA => self.read_image(entry, output),
-                    attr::assembly::SIZE => {
-                        Ok(write_value(output, &entry.byte_len_u16().to_le_bytes())?)
-                    }
-                    _ => Err(CipError::AttributeNotSupported.into()),
-                }
-            }
-            service::SET_ATTRIBUTE_SINGLE => match attr_id {
-                attr::assembly::DATA => {
-                    self.write_image(entry, request.data)?;
-                    Ok(0)
-                }
-                attr::assembly::SIZE => Err(CipError::AttributeNotSettable.into()),
-                _ => Err(CipError::AttributeNotSupported.into()),
-            },
-            _ => Err(CipError::ServiceNotSupported.into()),
-        }
     }
 }
 
@@ -663,7 +667,7 @@ impl CustomClasses {
         let raw_slice = unsafe { slice::from_raw_parts(hooks.class_ids, hooks.class_count) };
         let mut table = Self::empty();
         for (idx, &cls) in raw_slice.iter().enumerate() {
-            if !is_valid_vendor_class(cls) {
+            if !classes::is_valid_vendor_class(cls) {
                 return Err(DN_INVALID);
             }
             let prev = table.classes.get(..idx).ok_or(DN_INVALID)?;
@@ -815,7 +819,7 @@ impl CustomAttributes {
             return None;
         }
         let attr_id = path.attribute?;
-        if attr_id < DN_CUSTOM_ATTR_MIN_ID {
+        if !classes::is_vendor_attribute(attr_id) {
             return None;
         }
         self.as_slice()
@@ -848,7 +852,7 @@ impl CustomAttributes {
         let mut table = Self::empty();
         let mut has_rw = false;
         for (idx, item) in raw_slice.iter().enumerate() {
-            if item.class_id == 0 || item.attr_id < DN_CUSTOM_ATTR_MIN_ID {
+            if item.class_id == 0 || !classes::is_vendor_attribute(item.attr_id) {
                 return Err(DN_INVALID);
             }
             let access = match item.access {
@@ -953,10 +957,6 @@ impl CustomAttributes {
     }
 }
 
-const fn is_valid_vendor_class(cls: u16) -> bool {
-    matches!(cls, 0x64..=0xC7 | 0x300..=0x4FF)
-}
-
 const fn status_to_explicit(code: DnCipStatus) -> Result<(), ExplicitError> {
     if code == 0 {
         Ok(())
@@ -1032,7 +1032,8 @@ pub unsafe extern "C" fn dn_device_set_custom_classes(
 /// descriptors are copied by value into device storage. Passing `{0}` (`attr_count == 0`,
 /// `read_attr == NULL`, `write_attr == NULL`) clears previously registered custom attributes.
 ///
-/// Validation rejects `class_id == 0`, `attr_id < DN_CUSTOM_ATTR_MIN_ID` (`100`), duplicate
+/// Validation rejects `class_id == 0`, attribute IDs outside the vendor ranges (CIP Vol. 1
+/// Table 4-10.6, `0x64..=0xC7`, `0x300..=0x4FF`, `0x900..=0xCFF`), duplicate
 /// `(class_id, instance_id, attr_id)` or overlapping wildcard (`instance_id == 0`) / specific
 /// rules, invalid `access` values, missing `read_attr`, or missing `write_attr` when any entry
 /// has [`DN_ATTR_ACCESS_RW`]. Read-only entries automatically reject `Set_Attribute_Single`
@@ -1087,8 +1088,8 @@ pub unsafe extern "C" fn dn_device_set_custom_attributes(
 ///
 /// Provides one unified assembly registration API across all three device kinds:
 ///
-/// - **Generic devices** ([`dn_device_init`](crate::dn_device_init)): accepts any unique non-zero
-///   `instance_id` (`1..=65535`), advertises `0x04` in Message Router `0x02/1/1`, enables explicit
+/// - **Generic devices** ([`dn_device_init`](crate::dn_device_init)): accepts unique static
+///   IDs (`1..=209` or `240..=65535`), advertises `0x04` in Message Router `0x02/1/1`, enables explicit
 ///   `0x04` access and dynamic path configuration, and unlocks predefined I/O binding. Must be
 ///   called before binding any predefined I/O or ACK assembly.
 /// - **MFC / EMFC devices** (`dn_mfc_init`, `dn_emfc_init`): validates every `instance_id` into

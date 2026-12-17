@@ -402,9 +402,20 @@ fn base_objects_attribute_precedence_and_bus_off_counter_reset() {
         dev.dispatch(Request::set_attribute(2, 1, 99, &[0]), &mut out),
         Err(CipError::ServiceNotSupported.into())
     );
-    for (class, instance) in [(2u16, 0u16), (3, 0), (3, 1), (5, 0)] {
+    // Vol. 1 Ed. 3.37 §4-6, Vol. 3 Ed. 1.16 Table 5-4.7. Of these
+    // targets, only DeviceNet instance 1 offers Set_Attribute_Single.
+    for (class, instance) in [(1u16, 0u16), (2, 0), (3, 0), (3, 1), (5, 0)] {
+        let expected = if instance == 0 {
+            CipError::ServiceNotSupported
+        } else {
+            CipError::AttributeNotSupported
+        };
         assert_eq!(
             dev.dispatch(Request::set_attribute(class, instance, 99, &[0]), &mut out),
+            Err(expected.into())
+        );
+        assert_eq!(
+            dev.dispatch(Request::get_attribute(class, instance, 99), &mut out),
             Err(CipError::AttributeNotSupported.into())
         );
         assert_eq!(
@@ -1368,8 +1379,7 @@ fn bind_storage_is_atomic_on_save_failure_and_rejects_after_boi_access() {
 }
 
 #[cfg(all(feature = "group2-only", feature = "poll"))]
-#[test]
-fn poll_path_config_matrix_and_restore_defaults_recovers_factory_poll_mapping() {
+fn configuring_poll_with_path_overrides() -> (Device<impl ObjectDictionary>, IoMapping) {
     struct DynamicPathApp;
     impl ObjectDictionary for DynamicPathApp {
         fn supports_io_path_config(&self) -> bool {
@@ -1422,6 +1432,61 @@ fn poll_path_config_matrix_and_restore_defaults_recovers_factory_poll_mapping() 
     dev.on_frame(&CanFrame::from_raw(0x42e, &[1, 0x4b, 3, 1, 3, 1]).unwrap())
         .unwrap();
     dev.tx_result(TxOutcome::Sent);
+
+    (dev, factory_poll)
+}
+
+#[cfg(all(feature = "group2-only", feature = "poll"))]
+#[test]
+fn poll_paths_accept_assembly_connection_points_and_return_packed_paths() {
+    // Vol. 1 Ed. 3.37 §§3-4.5.13..16, 5A-5.3 and C-1.4.2. Both a Connection
+    // Point and an explicit instance/Data path select the same endpoint.
+    let (mut dev, _) = configuring_poll_with_path_overrides();
+    for (attr_id, point, canonical) in [
+        (
+            14,
+            &[0x20, 4, 0x2d, 5, 1][..],
+            &[0x20, 4, 0x25, 5, 1, 0x30, 3][..],
+        ),
+        (16, &[0x20, 4, 0x2c, 8], &[0x20, 4, 0x24, 8, 0x30, 3]),
+    ] {
+        let mut out = [0; 8];
+        for path in [point, canonical] {
+            assert_eq!(
+                dev.dispatch(Request::set_attribute(5, 2, attr_id, path), &mut []),
+                Ok(0)
+            );
+            assert_eq!(dev.dispatch(get_req(5, 2, attr_id - 1), &mut out), Ok(2));
+            assert_eq!(
+                usize::from(u16::from_le_bytes([out[0], out[1]])),
+                canonical.len()
+            );
+            let len = dev.dispatch(get_req(5, 2, attr_id), &mut out).unwrap();
+            assert_eq!(&out[..len], canonical);
+        }
+    }
+    let expected = IoMapping::new(
+        AssemblyEndpoint::new(0x0105, 6),
+        AssemblyEndpoint::new(8, 4),
+    );
+    assert_eq!(dev.poll_mapping(), Some(expected));
+    for invalid in [
+        &[0x20, 4, 0x2c, 0][..],
+        &[0x20, 4, 0x2c, 8, 0x30, 3],
+        &[0x20, 4, 0x2d, 1, 8, 0],
+    ] {
+        assert_eq!(
+            dev.dispatch(Request::set_attribute(5, 2, 16, invalid), &mut []),
+            Err(CipError::InvalidAttributeValue.into())
+        );
+        assert_eq!(dev.poll_mapping(), Some(expected));
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "poll"))]
+#[test]
+fn poll_path_config_matrix_and_restore_defaults_recovers_factory_poll_mapping() {
+    let (mut dev, factory_poll) = configuring_poll_with_path_overrides();
 
     // 16-bit logical instance without attribute segment succeeds.
     let epath_16bit = [0x20, 0x04, 0x25, 0x00, 0x05, 0x01];
@@ -2224,16 +2289,24 @@ fn ucmm_device_ignores_group2_unconnected_port_msg6_and_supports_explicit_get_se
 
 #[test]
 fn pgm_baud_without_valid_nv_defaults_to_125k_on_reset0() {
-    let cfg =
-        test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::from_rotary_switches(5, 2));
-    let mut dev = Device::<_, NoStorage, 64, 16>::new(cfg, StaticDictionary::new());
-    assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
+    let modes = [
+        DeviceMode::Local,
+        #[cfg(feature = "group2-only")]
+        DeviceMode::Group2Only,
+        #[cfg(feature = "ucmm")]
+        DeviceMode::Ucmm,
+    ];
+    for mode in modes {
+        let cfg = test_config(mode).with_switches(SwitchConfig::from_rotary_switches(5, 2));
+        let mut dev = Device::<_, NoStorage, 64, 16>::new(cfg, StaticDictionary::new());
+        assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
 
-    // Dial baud switch to PGM (3) and execute Type 0 Reset with no valid NV baud.
-    dev.update_hardware_switches(5, 3);
-    dev.reset_with(ResetKind::PowerCycle).unwrap();
-    assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
-    assert_eq!(dev.pending_baud_rate(), BaudRate::Baud125k);
+        // Dial baud switch to PGM (3) and execute Type 0 Reset with no valid NV baud.
+        dev.update_hardware_switches(5, 3);
+        dev.reset_with(ResetKind::PowerCycle).unwrap();
+        assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
+        assert_eq!(dev.pending_baud_rate(), BaudRate::Baud125k);
+    }
 }
 
 #[cfg(feature = "group2-only")]
@@ -2541,7 +2614,7 @@ fn local_delete_instance4_bumps_tx_token_for_queued_producer_frame() {
 #[test]
 fn msp_allocate_with_zero_sub_output_returns_reply_data_too_large_without_leaking_owner() {
     use crate::builtin_objects::DispatchOrigin;
-    use crate::device::ExplicitOrigin;
+    use crate::explicit::ExplicitPort;
 
     let mut dev = Device::<StaticDictionary, NoStorage, 64, 16>::new(
         test_config(DeviceMode::Group2Only),
@@ -2566,7 +2639,7 @@ fn msp_allocate_with_zero_sub_output_returns_reply_data_too_large_without_leakin
             64,
             req,
             &mut exact_header_out,
-            DispatchOrigin::Wire(ExplicitOrigin::Predefined),
+            DispatchOrigin::Wire(ExplicitPort::Predefined),
         ),
         Err(CipError::ReplyDataTooLarge.into()),
         "MSP 0x4B with zero sub_output must return ReplyDataTooLarge"

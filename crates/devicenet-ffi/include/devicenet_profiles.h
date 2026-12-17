@@ -734,9 +734,11 @@ typedef struct {
 
 #if (defined(DN_ENABLE_DEVICE) && defined(DN_ENABLE_MFC))
 /**
- * Default capability bitmask for a baseline MFC (`0x1A`) device (`REAL = 0x02`).
+ * Default controller capabilities for MFC (`0x1A`) devices (`ACTUATOR | REAL = 0x03`).
+ * CIP Vol. 1 Ed. 3.37 Table 6-29.1 requires the actuator for a controller.
+ * A reduced capability mask remains available for nonstandard configurations.
  */
-#define DN_PROFILE_CAP_MFC_DEFAULT 2
+#define DN_PROFILE_CAP_MFC_DEFAULT 3
 #endif
 
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))

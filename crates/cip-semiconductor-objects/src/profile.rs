@@ -6,52 +6,35 @@
 //! assemblies (`100..=199`), S-series explicit dispatch, and active `INT`/`REAL` I/O
 //! mutual exclusion across MFC (`SENSORS = 1`) and EMFC (`SENSORS = 3`).
 
-use devicenet_core::objects::write_value;
-use devicenet_core::protocol::{
-    IdentityStatus, attr as core_attr, can_id, class_id as core_class, service,
-};
+mod assembly;
+
+use devicenet_core::classes::AssemblyClass;
+use devicenet_core::protocol::{IdentityStatus, can_id};
 use devicenet_core::{
-    CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
+    CipError, ClassSet, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
     ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind, RoutedDictionary,
+    classes,
 };
 
 use crate::assembly::{
-    AssemblyBinding, AssemblyLayout, VendorAssemblySpec, check_exact_len,
-    decode_int_output_assembly, decode_real_output_assembly, encode_int_input_assembly,
-    encode_int_output_image, encode_real_input_assembly, encode_real_output_image,
-    resolve_input_layout, resolve_output_layout, standard_binding,
+    AssemblyBinding, AssemblyLayout, VendorAssemblySpec, resolve_input_layout,
+    resolve_output_layout, standard_binding,
 };
 use crate::numeric::{DataType, NumericState};
-use crate::protocol::{EMFC_SENSOR_INSTANCES, MFC_SENSOR_INSTANCES, attr, class_id};
-use crate::standard::{
-    ProfileKind, SupervisorEvent, SupervisorState, ensure_empty, ensure_output_writable,
-};
-use crate::{DeviceCapabilities, SemiconductorDevice, unsupported_instance};
+#[cfg(test)]
+use crate::protocol::attr;
+use crate::protocol::{EMFC_SENSOR_INSTANCES, MFC_SENSOR_INSTANCES};
+use crate::standard::{ProfileKind, SupervisorEvent, SupervisorState};
+use crate::{DeviceCapabilities, SemiconductorDevice};
 
-#[derive(Clone, Copy)]
-enum ResolvedAssembly {
-    Standard(AssemblyLayout),
-    Vendor(VendorAssemblySpec),
-}
+type ProfileClasses = (AssemblyClass<assembly::Backend>, crate::standard::Classes);
 
-impl ResolvedAssembly {
-    const fn direction(self) -> IoDirection {
-        match self {
-            Self::Standard(layout) => layout.direction(),
-            Self::Vendor(spec) => spec.direction(),
-        }
-    }
-
-    const fn is_output(self) -> bool {
-        matches!(self.direction(), IoDirection::Consumed)
-    }
-
-    const fn byte_len_u16(self) -> u16 {
-        match self {
-            Self::Standard(layout) => layout.byte_len_u16(),
-            Self::Vendor(spec) => spec.byte_len() as u16,
-        }
-    }
+/// Visits the enabled profile class IDs, including Assembly, in ascending order.
+/// Uses the same class descriptors and capability gates as online dispatch.
+/// The caller can generate an offline descriptor without a device backend.
+pub fn visit_profile_classes(capabilities: DeviceCapabilities, visit: &mut dyn FnMut(u16)) {
+    visit(classes::ASSEMBLY.id);
+    crate::standard::visit_classes(capabilities, visit);
 }
 
 /// Shared CIP Semiconductor Flow Controller profile wrapper (`0x04` + `0x30..=0x34`).
@@ -137,6 +120,24 @@ pub struct FlowControllerProfile<D, const SENSORS: u16> {
     numeric: NumericState,
 }
 
+impl<D: SemiconductorDevice, const SENSORS: u16> crate::standard::Context
+    for FlowControllerProfile<D, SENSORS>
+{
+    type Device = D;
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.capabilities
+    }
+    fn profile(&self) -> ProfileKind {
+        Self::profile_kind()
+    }
+    fn device(&self) -> &D {
+        &self.device
+    }
+    fn split(&mut self) -> (&mut D, &mut NumericState) {
+        (&mut self.device, &mut self.numeric)
+    }
+}
+
 impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSORS> {
     /// Wraps `device` in a shared flow controller profile handler with locked `capabilities`.
     ///
@@ -188,6 +189,26 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     #[must_use]
     pub const fn capabilities(&self) -> DeviceCapabilities {
         self.capabilities
+    }
+
+    /// Tests whether this profile exposes the class (instance zero) or instance.
+    /// Dynamic gas slot lookups can invoke the application. Use [`Self::check_instance`]
+    /// to distinguish a lookup failure from a missing instance.
+    #[must_use]
+    pub fn contains_instance(&self, class: u16, instance: u16) -> bool {
+        ProfileClasses::contains_instance(self, class, instance)
+    }
+
+    /// Checks the same class and instance rules used by explicit services.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::PathDestinationUnknown`] for disabled or unknown classes,
+    /// [`CipError::ObjectDoesNotExist`] for absent instances of supported classes
+    /// and propagates backend errors while resolving sparse gas calibration tables
+    /// (Vol. 1 Ed. 3.37 Table B-1.1).
+    pub fn check_instance(&self, class: u16, instance: u16) -> Result<(), CipError> {
+        ProfileClasses::check_instance(self, class, instance)
     }
 
     fn resolve_vendor_assembly(&self, instance: u16) -> Option<VendorAssemblySpec> {
@@ -375,266 +396,6 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             self.device.supervisor_event(SupervisorEvent::IoClosed);
         }
     }
-
-    fn read_vendor_image(
-        &self,
-        spec: VendorAssemblySpec,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        let expected = spec.byte_len_usize();
-        let buf = output
-            .get_mut(..expected)
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        let len = self.device.read_vendor_assembly(spec.instance(), buf)?;
-        if len != expected {
-            return Err(CipError::ResourceUnavailable);
-        }
-        Ok(len)
-    }
-
-    fn read_standard_input(
-        &self,
-        layout: AssemblyLayout,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        if layout.is_real() {
-            let inputs = self.device.real_inputs()?;
-            encode_real_input_assembly(layout, &inputs, output)
-        } else {
-            let inputs = self.device.int_inputs()?;
-            encode_int_input_assembly(layout, &inputs, output)
-        }
-    }
-
-    fn write_resolved_output(
-        &mut self,
-        resolved: ResolvedAssembly,
-        data: &[u8],
-    ) -> Result<(), CipError> {
-        match resolved {
-            ResolvedAssembly::Standard(layout) => {
-                if !layout.is_output() {
-                    return Err(CipError::AttributeNotSettable);
-                }
-                if let Some(active) = self.numeric.active_io_format()
-                    && layout.data_type() != active
-                {
-                    return Err(CipError::ObjectStateConflict);
-                }
-                if layout.is_real() {
-                    let command = decode_real_output_assembly(layout, data)?;
-                    ensure_output_writable(&self.device)?;
-                    self.device.apply_real_outputs(command)
-                } else {
-                    let command = decode_int_output_assembly(layout, data)?;
-                    ensure_output_writable(&self.device)?;
-                    self.device.apply_int_outputs(command)
-                }
-            }
-            ResolvedAssembly::Vendor(spec) => {
-                if spec.direction() != IoDirection::Consumed {
-                    return Err(CipError::AttributeNotSettable);
-                }
-                check_exact_len(data.len(), spec.byte_len_usize())?;
-                ensure_output_writable(&self.device)?;
-                self.device.write_vendor_assembly(spec.instance(), data)
-            }
-        }
-    }
-
-    /// Encodes a supported input assembly (`2`, `6`, `14`, `18`, `21`, `23`, or vendor `100..=199`)
-    /// into `output`.
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`CipError::AttributeNotGettable`] if `instance` is an output assembly.
-    /// - Returns [`CipError::ObjectDoesNotExist`] / [`CipError::AttributeNotSupported`] if
-    ///   `instance` is unknown.
-    /// - Returns [`CipError::ReplyDataTooLarge`] if `output` is too small.
-    /// - Returns [`CipError::InvalidAttributeValue`] if a `REAL` input field is non-finite.
-    pub fn read_input_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
-        let Some(resolved) = self.resolve_any_assembly(instance) else {
-            return Err(unsupported_instance(instance));
-        };
-        if resolved.is_output() {
-            return Err(CipError::AttributeNotGettable);
-        }
-        match resolved {
-            ResolvedAssembly::Standard(layout) => self.read_standard_input(layout, output),
-            ResolvedAssembly::Vendor(spec) => self.read_vendor_image(spec, output),
-        }
-    }
-
-    /// Decodes and applies a supported output assembly (`7`, `8`, `19`, `20`, or vendor `100..=199`),
-    /// enforcing Supervisor writability and active I/O representation coherence.
-    ///
-    /// # Errors
-    ///
-    /// - Returns [`CipError::AttributeNotSettable`] if `instance` is an input assembly.
-    /// - Returns [`CipError::ObjectDoesNotExist`] if `instance` is unsupported.
-    /// - Returns [`CipError::ObjectStateConflict`] if an active standard I/O connection uses
-    ///   the opposite representation.
-    /// - Returns [`CipError::DeviceStateConflict`] if the supervisor state disallows writes.
-    /// - Returns [`CipError::NotEnoughData`], [`CipError::TooMuchData`], or
-    ///   [`CipError::InvalidAttributeValue`] if `data` is malformed.
-    pub fn write_output_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), CipError> {
-        let Some(resolved) = self.resolve_any_assembly(instance) else {
-            return Err(unsupported_instance(instance));
-        };
-        self.write_resolved_output(resolved, data)
-    }
-
-    fn assembly_stats(&self) -> (u16, u16) {
-        let caps = self.capabilities;
-        let profile = Self::profile_kind();
-        let mut count = 0u16;
-        let mut max_id = 0u16;
-
-        for layout in AssemblyLayout::ALL {
-            if layout.is_supported(caps, profile) {
-                count = count.saturating_add(1);
-                max_id = max_id.max(layout.instance());
-            }
-        }
-
-        // Deduplicate vendor assembly IDs (`100..=199`, 100 possible values) with a 128-bit mask.
-        let mut seen_vendor = [0u64; 2];
-        for spec in self.device.vendor_assemblies() {
-            let offset = usize::from(spec.instance() - VendorAssemblySpec::MIN_INSTANCE);
-            let word = offset / 64;
-            let bit = 1u64 << (offset % 64);
-            if let Some(slot) = seen_vendor.get_mut(word)
-                && (*slot & bit) == 0
-            {
-                *slot |= bit;
-                count = count.saturating_add(1);
-                max_id = max_id.max(spec.instance());
-            }
-        }
-
-        (max_id, count)
-    }
-
-    fn s_series_instance_exists(&self, class: u16, instance: u16) -> bool {
-        match class {
-            class_id::SUPERVISOR | class_id::CONTROLLER => instance <= 1,
-            class_id::SENSOR => instance <= SENSORS,
-            class_id::ACTUATOR => self.capabilities.supports_actuator() && instance <= 1,
-            class_id::GAS_CALIBRATION => {
-                self.capabilities.supports_gas_calibration()
-                    && (instance == 0
-                        || crate::standard::ensure_gas_calibration_instance(&self.device, instance)
-                            .is_ok())
-            }
-            _ => false,
-        }
-    }
-
-    fn resolve_any_assembly(&self, instance: u16) -> Option<ResolvedAssembly> {
-        let caps = self.capabilities;
-        resolve_input_layout(instance, caps, Self::profile_kind())
-            .or_else(|| resolve_output_layout(instance, caps))
-            .map(ResolvedAssembly::Standard)
-            .or_else(|| {
-                self.resolve_vendor_assembly(instance)
-                    .map(ResolvedAssembly::Vendor)
-            })
-    }
-
-    fn read_output_image(
-        &self,
-        layout: AssemblyLayout,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        if layout.is_real() {
-            let inputs = self.device.real_inputs()?;
-            encode_real_output_image(layout, inputs.setpoint, inputs.override_mode, output)
-        } else {
-            let inputs = self.device.int_inputs()?;
-            encode_int_output_image(layout, inputs.setpoint, inputs.override_mode, output)
-        }
-    }
-
-    fn dispatch_assembly_class0(
-        &self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        if request.service != service::GET_ATTRIBUTE_SINGLE {
-            return Err(CipError::ServiceNotSupported);
-        }
-        ensure_empty(request.data)?;
-        let attr_id = request
-            .path
-            .attribute
-            .ok_or(CipError::PathDestinationUnknown)?;
-        let (max_inst, num_inst) = self.assembly_stats();
-        let val = match attr_id {
-            core_attr::CLASS_REVISION => attr::ASSEMBLY_CLASS_REVISION,
-            core_attr::CLASS_MAX_INSTANCE => max_inst,
-            core_attr::CLASS_NUM_INSTANCES => num_inst,
-            _ => return Err(CipError::AttributeNotSupported),
-        };
-        write_value(output, &val.to_le_bytes())
-    }
-
-    fn dispatch_assembly(
-        &mut self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, CipError> {
-        if request.path.instance == 0 {
-            return self.dispatch_assembly_class0(request, output);
-        }
-
-        let Some(resolved) = self.resolve_any_assembly(request.path.instance) else {
-            return Err(CipError::ObjectDoesNotExist);
-        };
-
-        // CIP Vol. 1 Ed. 3.37 §5A-5.4 / CIP PCTS §4.0: Input Assemblies only support GET (0x0E);
-        // Output Assemblies support GET (0x0E) and SET (0x10).
-        if request.service != service::GET_ATTRIBUTE_SINGLE
-            && !(resolved.is_output() && request.service == service::SET_ATTRIBUTE_SINGLE)
-        {
-            return Err(CipError::ServiceNotSupported);
-        }
-
-        let attr_id = request
-            .path
-            .attribute
-            .ok_or(CipError::PathDestinationUnknown)?;
-
-        match request.service {
-            service::GET_ATTRIBUTE_SINGLE => {
-                ensure_empty(request.data)?;
-                match attr_id {
-                    core_attr::assembly::DATA => match resolved {
-                        ResolvedAssembly::Standard(layout) => {
-                            if layout.is_output() {
-                                self.read_output_image(layout, output)
-                            } else {
-                                self.read_standard_input(layout, output)
-                            }
-                        }
-                        ResolvedAssembly::Vendor(spec) => self.read_vendor_image(spec, output),
-                    },
-                    core_attr::assembly::SIZE => {
-                        write_value(output, &resolved.byte_len_u16().to_le_bytes())
-                    }
-                    _ => Err(CipError::AttributeNotSupported),
-                }
-            }
-            service::SET_ATTRIBUTE_SINGLE => match attr_id {
-                core_attr::assembly::DATA => {
-                    self.write_resolved_output(resolved, request.data)?;
-                    Ok(0)
-                }
-                core_attr::assembly::SIZE => Err(CipError::AttributeNotSettable),
-                _ => Err(CipError::AttributeNotSupported),
-            },
-            _ => Err(CipError::ServiceNotSupported),
-        }
-    }
 }
 
 impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
@@ -703,41 +464,13 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
-        visit(core_class::ASSEMBLY);
-        visit(class_id::SUPERVISOR);
-        visit(class_id::SENSOR);
-        if self.capabilities.supports_actuator() {
-            visit(class_id::ACTUATOR);
-        }
-        visit(class_id::CONTROLLER);
-        if self.capabilities.supports_gas_calibration() {
-            visit(class_id::GAS_CALIBRATION);
-        }
+        ProfileClasses::visit(self, visit);
     }
 
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        let _ = service;
-        let is_vendor_attr =
-            matches!(path.attribute, Some(attr) if attr >= crate::standard::VENDOR_ATTR_START);
-        match path.class {
-            core_class::ASSEMBLY => {
-                if !is_vendor_attr {
-                    return true;
-                }
-                path.instance != 0 && self.resolve_any_assembly(path.instance).is_none()
-            }
-            class_id::SUPERVISOR
-            | class_id::SENSOR
-            | class_id::ACTUATOR
-            | class_id::CONTROLLER
-            | class_id::GAS_CALIBRATION => {
-                if !is_vendor_attr {
-                    return true;
-                }
-                !self.s_series_instance_exists(path.class, path.instance)
-            }
-            _ => false,
-        }
+        // A missing instance or backend failure must never fall through
+        // to a vendor handler. Fallible dispatch preserves the precise error.
+        self.try_declares(path, service).unwrap_or(true)
     }
 
     fn dispatch(
@@ -745,18 +478,8 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        let len = if request.path.class == core_class::ASSEMBLY {
-            self.dispatch_assembly(request, output)?
-        } else {
-            self.numeric.dispatch_s_series(
-                &mut self.device,
-                self.capabilities,
-                Self::profile_kind(),
-                request,
-                output,
-            )?
-        };
-        Ok(len)
+        ProfileClasses::route(self, request, output)
+            .unwrap_or_else(|| Err(CipError::PathDestinationUnknown.into()))
     }
 }
 
@@ -779,8 +502,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> IoAssemblyMap
 impl<D: SemiconductorDevice, const SENSORS: u16> RoutedDictionary
     for FlowControllerProfile<D, SENSORS>
 {
-    fn declares(&self, path: ObjectPath, service: u8) -> bool {
-        self.claims_extension(path, service)
+    fn reserves_class(&self, id: u16) -> bool {
+        ProfileClasses::registered(self, id)
+    }
+
+    fn try_declares(&self, path: ObjectPath, service: u8) -> Result<bool, CipError> {
+        ProfileClasses::try_owns(self, path, service)
     }
 }
 
@@ -931,13 +658,14 @@ mod tests {
     fn assembly_class0_and_size_attributes_reflect_capabilities() {
         let mut out = [0u8; 32];
 
-        let caps = DeviceCapabilities::mfc();
+        let caps = DeviceCapabilities::mfc().without_actuator();
         let mut basic = FlowControllerProfile::<_, 1>::new(DummyController::new(caps), caps);
         assert_eq!(
             basic.dispatch(Request::get_attribute(0x04, 0, 1), &mut out),
             Ok(2)
         );
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 2);
+        // Vol. 1 Ed. 3.37 Table 5A-5.3 assigns Assembly revision 3.
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 3);
         basic
             .dispatch(Request::get_attribute(0x04, 0, 2), &mut out)
             .unwrap();
@@ -947,7 +675,7 @@ mod tests {
             .unwrap();
         assert_eq!(u16::from_le_bytes([out[0], out[1]]), 4);
 
-        let int_only = DeviceCapabilities::mfc().without_real();
+        let int_only = DeviceCapabilities::mfc().without_actuator().without_real();
         let mut basic_int =
             FlowControllerProfile::<_, 1>::new(DummyController::new(int_only), int_only);
         basic_int

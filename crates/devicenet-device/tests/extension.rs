@@ -46,8 +46,8 @@ fn claims(path: ObjectPath, service: u8) -> bool {
         (path.class, path.instance, path.attribute, service),
         (1, 1, Some(1), 0x0e | 0x10)
             | (1, 1, Some(0x80), 0x0e)
-            | (2, 1 | 2, Some(9), 0x0e)
-            | (3, 1, None, 0x60 | 0x4b)
+            | (2, 1 | 2, Some(9 | 100), 0x0e)
+            | (3, 1, None, 0x32 | 0x60 | 0x4b)
             | (5, 1 | 2, Some(0x80), 0x0e)
     )
 }
@@ -65,8 +65,8 @@ fn declared_operations_extend_builtins_and_preserve_existing_checks() {
     let mut out = [0; 2];
     for req in [
         request(1, 1, Some(0x80), 0x0e),
-        request(2, 1, Some(9), 0x0e),
-        request(3, 1, None, 0x60),
+        request(2, 1, Some(100), 0x0e),
+        request(3, 1, None, 0x32),
     ] {
         assert_eq!(device.dispatch(req, &mut out), Ok(1));
         assert_eq!(out[0], 0xa5);
@@ -85,7 +85,14 @@ fn declared_operations_extend_builtins_and_preserve_existing_checks() {
             },
             CipError::TooMuchData,
         ),
-        (request(2, 2, Some(9), 0x0e), CipError::ObjectDoesNotExist),
+        // Vol. 1 Ed. 3.37 §4-10.2.1 and Tables 4-10.6, 4-10.8. Neither open
+        // attribute 9 nor object-specific service 0x60 is a vendor extension.
+        (
+            request(2, 1, Some(9), 0x0e),
+            CipError::AttributeNotSupported,
+        ),
+        (request(3, 1, None, 0x60), CipError::ServiceNotSupported),
+        (request(2, 2, Some(100), 0x0e), CipError::ObjectDoesNotExist),
         #[cfg(feature = "group2-only")]
         (
             request(5, 1, Some(0x80), 0x0e),
@@ -242,7 +249,7 @@ fn ucmm_owns_connection_lifetime_but_exposes_vendor_attributes_when_open() {
 
 #[test]
 fn custom_vendor_attributes_on_builtin_classes_preserve_mandatory_attributes() {
-    // CIP Vol. 1 Ed. 3.37 Table 4-4.1 (vendor attributes >= 100 on built-in classes 0x01..=0x05, 0x2B).
+    // CIP Vol. 1 Ed. 3.37 Table 4-10.6 (vendor attribute 100 on built-in classes).
     let mac = MacId::new(2).unwrap();
     #[cfg(feature = "group2-only")]
     let cfg = DeviceConfig::group2_only(mac, identity());
@@ -252,13 +259,14 @@ fn custom_vendor_attributes_on_builtin_classes_preserve_mandatory_attributes() {
     let dict = DeclaredDictionary::new(Vendor(0), |path: ObjectPath, service: u8| {
         matches!(service, 0x0E | 0x10)
             && matches!(path.class, 0x01..=0x05 | 0x2B)
-            && path.attribute.is_some_and(|attr| attr >= 100)
+            && path
+                .attribute
+                .is_some_and(devicenet_core::classes::is_vendor_attribute)
     });
     let mut device: Device<_, NoStorage> = Device::new(cfg, dict);
     let mut out = [0u8; 4];
 
-    // Classes 0x01, 0x02, 0x03, 0x04, and 0x2B (unallocated Ack Handler falls through) route attr >= 100.
-    for class in [0x01u16, 0x02, 0x03, 0x04, 0x2B] {
+    for class in [0x01u16, 0x02, 0x03, 0x04] {
         out[0] = 0;
         assert_eq!(
             device.dispatch(request(class, 1, Some(100), 0x0E), &mut out),
@@ -267,6 +275,18 @@ fn custom_vendor_attributes_on_builtin_classes_preserve_mandatory_attributes() {
         );
         assert_eq!(out[0], 0xA5);
     }
+
+    // Vol. 1 Ed. 3.37 Table B-1.1. A disabled class is unknown (0x05), even
+    // when the application claims a vendor attribute within it.
+    let ack_result = if device.mode().has_ack_handler() {
+        Ok(1)
+    } else {
+        Err(CipError::PathDestinationUnknown.into())
+    };
+    assert_eq!(
+        device.dispatch(request(0x2B, 1, Some(100), 0x0E), &mut out),
+        ack_result
+    );
 
     // Standard mandatory attributes remain strictly owned by built-in objects.
     assert_eq!(
@@ -280,7 +300,7 @@ fn custom_vendor_attributes_on_builtin_classes_preserve_mandatory_attributes() {
     );
     assert_eq!(out[0], 2);
 
-    // When Group 2 Explicit (0x05/1) and COS Ack Handler (0x2B/1) are active, vendor attr >= 100
+    // When Group 2 Explicit (0x05/1) and COS Ack Handler (0x2B/1) are active, vendor attr 100
     // routes cleanly while standard Connection/Ack Handler attributes stay built-in.
     #[cfg(feature = "group2-only")]
     {

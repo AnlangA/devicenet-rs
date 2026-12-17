@@ -354,6 +354,59 @@ fn msp_embedded_errors_return_0x1e_and_encode_every_reply() {
 
 #[cfg(feature = "multiple-service-packet")]
 #[test]
+fn msp_normalizes_assembly_points_before_dispatching_embedded_services() {
+    // CIP Vol. 1 Ed. 3.37 §§5A-5.3, A-4.10, C-1.4.2. The service path uses
+    // 16-bit words. Its 16-bit Connection Point segment needs a zero pad.
+    #[derive(Default)]
+    struct Assemblies(u8);
+
+    impl ObjectDictionary for Assemblies {
+        fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
+            match (req.service, req.path, req.data) {
+                (service::SET_ATTRIBUTE_SINGLE, path, [value])
+                    if path == ObjectPath::attribute(class_id::ASSEMBLY, 8, 3) =>
+                {
+                    self.0 = *value;
+                    Ok(0)
+                }
+                (service::GET_ATTRIBUTE_SINGLE, path, [])
+                    if path == ObjectPath::attribute(class_id::ASSEMBLY, 0x105, 3) =>
+                {
+                    *out.first_mut().ok_or(CipError::ReplyDataTooLarge)? = self.0;
+                    Ok(1)
+                }
+                _ => Err(CipError::ObjectDoesNotExist.into()),
+            }
+        }
+    }
+
+    let mut dev: Device<Assemblies> = Device::new(
+        DeviceConfig::new(MacId::new(2).unwrap(), test_identity()),
+        Assemblies::default(),
+    );
+    let set = [0x10, 2, 0x20, 4, 0x2c, 8, 0x5a];
+    let get = [0x0e, 3, 0x20, 4, 0x2d, 0, 5, 1];
+    let (buf, n) = build_msp(&[&set, &get]);
+    let mut out = [0; 15];
+    assert_eq!(dev.dispatch(msp_req(&buf[..n]), &mut out), Ok(15));
+    assert_eq!(out, [2, 0, 6, 0, 10, 0, 0x90, 0, 0, 0, 0x8e, 0, 0, 0, 0x5a]);
+
+    for bad in [
+        &[0x10, 2, 0x20, 4, 0x2c, 0, 0xee][..],
+        &[0x10, 3, 0x20, 4, 0x2d, 1, 8, 0, 0xee],
+        &[0x10, 3, 0x20, 4, 0x2c, 8, 0x30, 3, 0xee],
+    ] {
+        let (buf, n) = build_msp(&[bad, &get]);
+        assert_eq!(
+            dev.dispatch(msp_req(&buf[..n]), &mut out),
+            Err(CipError::EmbeddedServiceError.into())
+        );
+        assert_eq!(out, [2, 0, 6, 0, 10, 0, 0x90, 0, 4, 0, 0x8e, 0, 0, 0, 0x5a]);
+    }
+}
+
+#[cfg(feature = "multiple-service-packet")]
+#[test]
 fn msp_validates_instances_headers_and_offsets() {
     // CIP Vol. 1 Ed. 3.37 Table 5A-3.3, Table A-4.17; CIP PCTS §4.0.
     let mut dev = make_local_device();

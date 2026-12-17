@@ -1,10 +1,9 @@
 //! Single-source `#![no_std]` `DeviceNet` EDS (Vol. 3 Ch. 7) and CT31.5-DN `.stc` baseline generator.
 //!
-//! `devicenet-eds` derives all CIP Identity (`0x01`), `DeviceNet` (`0x03`), Assembly (`0x04`),
-//! Connection (`0x05`), Acknowledge Handler (`0x2B`), and Semiconductor S-series (`0x30..=0x34`)
-//! metadata directly from [`devicenet_core`] and [`cip_semiconductor_objects`] types so that
-//! firmware descriptors, ODVA Electronic Data Sheets (`.eds`), and CT31.5-DN Statement of
-//! Conformance files (`.stc`) cannot drift apart.
+//! The [`DeviceDescriptor`] uses the same class codes, revisions and profile
+//! capability rules as [`devicenet_core`] and [`cip_semiconductor_objects`].
+//! Configure its transport options, vendor objects and capabilities to match
+//! the target firmware. CT-specific test options remain part of the STC template.
 //!
 //! # References
 //!
@@ -70,12 +69,14 @@ use core::error::Error as CoreError;
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
-use cip_semiconductor_objects::protocol::assembly as semi_assembly;
+use cip_semiconductor_objects::protocol::{assembly as semi_assembly, attr::controller, class_id};
 use cip_semiconductor_objects::{
     AssemblyLayout, DEFAULT_POLL_MAPPING, DeviceCapabilities, ProfileKind, VendorAssemblySpec,
+    visit_profile_classes, visit_standard_assemblies,
 };
+use devicenet_core::classes;
 use devicenet_core::protocol::{AllocationChoice, identity_status};
-use devicenet_core::{BaudRate, Identity, IoDirection, MacId};
+use devicenet_core::{BaudRate, Identity, InstanceStats, IoDirection, MacId};
 
 mod eds;
 mod stc;
@@ -92,43 +93,14 @@ pub const MIN_EXPLICIT_CAPACITY: u16 = 7;
 /// Maximum product name byte length (`32` bytes, CIP Vol. 1 §5A-2.3.7).
 pub const MAX_PRODUCT_NAME_LEN: usize = identity_status::MAX_PRODUCT_NAME_LEN;
 
-/// Lowest CIP vendor-specific object Class ID in the 8-bit range (`0x64` = `100`, CIP Vol. 1 Table 4-10.4).
-pub const VENDOR_CLASS_MIN: u16 = 0x64;
-
-/// Highest CIP vendor-specific object Class ID in the 8-bit range (`0xC7` = `199`, CIP Vol. 1 Table 4-10.4).
-pub const VENDOR_CLASS_MAX: u16 = 0xC7;
-
-/// Lowest CIP vendor-specific object Class ID in the extended 16-bit range (`0x300` = `768`, CIP Vol. 1 Table 4-10.4).
-pub const VENDOR_CLASS_EXT_MIN: u16 = 0x300;
-
-/// Highest CIP vendor-specific object Class ID in the extended 16-bit range (`0x4FF` = `1279`, CIP Vol. 1 Table 4-10.4).
-pub const VENDOR_CLASS_EXT_MAX: u16 = 0x4FF;
-
-/// Returns `true` when `class_id` lies in a CIP vendor-specific Class ID range
-/// (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4).
-#[must_use]
-pub const fn is_valid_vendor_class(class_id: u16) -> bool {
-    (class_id >= VENDOR_CLASS_MIN && class_id <= VENDOR_CLASS_MAX)
-        || (class_id >= VENDOR_CLASS_EXT_MIN && class_id <= VENDOR_CLASS_EXT_MAX)
-}
+// Keep the original EDS API while sharing the Vol. 1 Table 4-10.4 ranges with the server.
+pub use devicenet_core::classes::{
+    VENDOR_CLASS_EXT_MAX, VENDOR_CLASS_EXT_MIN, VENDOR_CLASS_MAX, VENDOR_CLASS_MIN,
+    is_valid_vendor_class,
+};
 
 /// Maximum EDS parameter name byte length (`32` bytes, CIP Vol. 1 §7-3.6.6).
 pub const MAX_PARAM_NAME_LEN: usize = 32;
-
-/// Canonical ordered list of all standard MFC/EMFC assemblies implemented by
-/// [`cip_semiconductor_objects`].
-pub(crate) const STANDARD_LAYOUTS: [AssemblyLayout; 10] = [
-    AssemblyLayout::Input2,
-    AssemblyLayout::Input6,
-    AssemblyLayout::Output7,
-    AssemblyLayout::Output8,
-    AssemblyLayout::Input14,
-    AssemblyLayout::Input18,
-    AssemblyLayout::Output19,
-    AssemblyLayout::Output20,
-    AssemblyLayout::Input21,
-    AssemblyLayout::Input23,
-];
 
 /// Error returned while validating a [`DeviceDescriptor`] or emitting EDS/STC output.
 #[must_use]
@@ -221,7 +193,7 @@ pub enum Error {
     InvalidVendorClass(u16),
     /// Two vendor-specific CIP Class IDs had the same value.
     DuplicateVendorClass(u16),
-    /// A [`VendorParam`] declared a zero byte length or invalid zero class/attribute path.
+    /// A [`VendorParam`] has an invalid path, access mode, type, size, or default value.
     InvalidVendorParam {
         /// Name of the invalid vendor parameter.
         name: &'static str,
@@ -627,7 +599,13 @@ pub struct AssemblyDescriptor {
     pub standard: Option<AssemblyLayout>,
 }
 
-/// Single-source device profile metadata used to emit both `.eds` and CT31.5 `.stc` baselines.
+/// Device profile metadata used to emit both `.eds` and CT31.5 `.stc` baselines.
+///
+/// Use [`DeviceCapabilities::mfc`] or [`DeviceCapabilities::emfc`] for the standard
+/// controller class sets (CIP Vol. 1 Ed. 3.37 Tables 6-29.1 and 6-39.1). An explicitly
+/// reduced configuration is described as supplied. For example, omitting the actuator
+/// on a controller or gas calibration on EMFC is outside those controller profiles.
+/// [`Self::validate`] checks descriptor consistency, not profile conformance.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceDescriptor<'a> {
     profile: ProfileKind,
@@ -833,7 +811,11 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Sets the supported predefined connection bitmask (`AllocationChoice`).
+    /// Sets the supported predefined connection bitmask ([`AllocationChoice`]).
+    ///
+    /// With COS or cyclic I/O, [`AllocationChoice::ACK_SUPPRESS`] indicates support
+    /// for unacknowledged allocation in addition to the acknowledged mode.
+    /// Both modes advertise the Acknowledge Handler in `Object_list`.
     #[must_use]
     pub const fn with_io_connections(mut self, connections: AllocationChoice) -> Self {
         self.io_connections = connections;
@@ -871,6 +853,9 @@ impl<'a> DeviceDescriptor<'a> {
 
     /// Declares vendor-specific CIP object Class IDs (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4)
     /// exposed via Message Router (`0x02/1/1`) `Object_list` and EDS vendor class sections.
+    ///
+    /// The ID-only API assumes revision 1 with one static instance (ID 1) and no
+    /// dynamic instances, per the EDS fields in Vol. 1 Ed. 3.37 §7-3.6.1.3.
     #[must_use]
     pub const fn with_vendor_classes(mut self, class_ids: &'a [u16]) -> Self {
         self.vendor_classes = class_ids;
@@ -878,6 +863,8 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     /// Attaches vendor-specific parameters appended to EDS `[Params]` (CIP Vol. 1 §7-3.6.6).
+    /// Controller paths must respect Tables 6-29.13 and 6-39.14, including this
+    /// implementation's read-only Process Variable on EMFC.
     #[must_use]
     pub const fn with_vendor_params(mut self, params: &'a [VendorParam<'a>]) -> Self {
         self.vendor_params = params;
@@ -1081,27 +1068,55 @@ impl<'a> DeviceDescriptor<'a> {
         self.mac_setting.has_hardware_switch() || self.baud_setting.has_hardware_switch()
     }
 
-    /// Returns `true` when Acknowledge Handler (`0x2B`) is instantiated (acknowledged COS/Cyclic).
+    /// Whether the device exposes the Acknowledge Handler (`0x2B`).
+    ///
+    /// `DeviceNet` Vol. 3 Ed. 1.16 §3-13, Figures 3-13.1 and 3-13.2. Suppression
+    /// selects the behavior of an individual connection. The class remains
+    /// available for acknowledged allocations.
     #[must_use]
     pub const fn uses_ack_handler(&self) -> bool {
         self.io_connections.intersects(AllocationChoice::EVENT_MASK)
-            && !self.io_connections.contains(AllocationChoice::ACK_SUPPRESS)
+    }
+
+    /// Returns the supported class codes in ascending order for Message Router
+    /// `Object_list` (CIP Vol. 1 Ed. 3.37 Table 5A-3.2), including vendor classes.
+    ///
+    /// The two standard registries overlap in order (Assembly precedes Connection).
+    /// The supported standard objects all precede both vendor ranges.
+    pub fn class_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        ordered_ids(|visit| self.visit_standard_classes(visit)).chain(self.ordered_vendor_classes())
+    }
+
+    fn ordered_vendor_classes(&self) -> impl Iterator<Item = u16> + '_ {
+        ordered_ids(|visit| self.vendor_classes.iter().copied().for_each(visit))
+    }
+
+    fn visit_standard_classes(&self, visit: &mut dyn FnMut(u16)) {
+        classes::visit_device_classes(visit);
+        if self.uses_ack_handler() {
+            visit(classes::ACK_HANDLER.id);
+        }
+        visit_profile_classes(self.capabilities, visit);
+    }
+
+    fn has_standard_class(&self, class: u16) -> bool {
+        let mut found = false;
+        self.visit_standard_classes(&mut |id| found |= id == class);
+        found
     }
 
     /// Visits every enabled standard and vendor Assembly (`0x04`) descriptor in deterministic
     /// order (standard assemblies in ascending instance order, followed by vendor assemblies
     /// in ascending instance order).
     pub fn for_each_assembly(&self, mut visit: impl FnMut(AssemblyDescriptor)) {
-        for layout in STANDARD_LAYOUTS {
-            if layout_supported(layout, self.capabilities, self.profile) {
-                visit(AssemblyDescriptor {
-                    instance: layout.instance(),
-                    direction: layout.direction(),
-                    byte_len: standard_byte_len(layout),
-                    standard: Some(layout),
-                });
-            }
-        }
+        visit_standard_assemblies(self.capabilities, self.profile, &mut |layout| {
+            visit(AssemblyDescriptor {
+                instance: layout.instance(),
+                direction: layout.direction(),
+                byte_len: standard_byte_len(layout),
+                standard: Some(layout),
+            });
+        });
         // Emit vendor assemblies in ascending instance order without allocation.
         let mut prev_min: Option<u16> = None;
         loop {
@@ -1213,9 +1228,7 @@ impl<'a> DeviceDescriptor<'a> {
         {
             return Err(Error::InvalidIoConnections(self.io_connections));
         }
-        if (self.capabilities.supports_gas_calibration() && self.gas_calibration_slots == 0)
-            || (!self.capabilities.supports_gas_calibration() && self.gas_calibration_slots > 0)
-        {
+        if self.capabilities.supports_gas_calibration() != (self.gas_calibration_slots > 0) {
             return Err(Error::InvalidGasCalibrationSlots(
                 self.gas_calibration_slots,
             ));
@@ -1302,35 +1315,31 @@ impl<'a> DeviceDescriptor<'a> {
             if param.byte_len == 0 {
                 return Err(Error::InvalidVendorParam { name: "byte_len" });
             }
-            if param.path.0 == 0 || param.path.2 == 0 {
-                return Err(Error::InvalidVendorParam { name: "path" });
+            // The same restrictions apply when a ParamN is supplied manually
+            // (Vol. 1 Ed. 3.37 Tables 6-29.13 and 6-39.14).
+            match param.path {
+                (0, _, _)
+                | (_, _, 0)
+                | (
+                    class_id::CONTROLLER,
+                    1,
+                    controller::CV_DATA_TYPE | controller::CONTROL_VARIABLE,
+                ) => {
+                    return Err(Error::InvalidVendorParam { name: "path" });
+                }
+                (class_id::CONTROLLER, 1, controller::PROCESS_VARIABLE) => {
+                    if !self.profile.supports_process_variable() {
+                        return Err(Error::InvalidVendorParam { name: "path" });
+                    }
+                    if param.access.is_writable() {
+                        return Err(Error::InvalidVendorParam { name: "access" });
+                    }
+                }
+                _ => {}
             }
             validate_vendor_param_type_and_default(param)?;
         }
         Ok(())
-    }
-
-    /// Visits declared vendor CIP Class IDs (`0x64..=0xC7` or `0x300..=0x4FF`) in ascending order without allocation.
-    pub(crate) fn for_each_vendor_class(&self, mut visit: impl FnMut(u16)) {
-        let mut prev_min: Option<u16> = None;
-        loop {
-            let mut next_id: Option<u16> = None;
-            for &id in self.vendor_classes {
-                if let Some(floor) = prev_min
-                    && id <= floor
-                {
-                    continue;
-                }
-                if next_id.is_none_or(|best| id < best) {
-                    next_id = Some(id);
-                }
-            }
-            let Some(id) = next_id else {
-                break;
-            };
-            prev_min = Some(id);
-            visit(id);
-        }
     }
 
     pub(crate) fn find_assembly(
@@ -1347,16 +1356,13 @@ impl<'a> DeviceDescriptor<'a> {
         found
     }
 
-    pub(crate) fn assembly_stats(&self) -> (u16, u16) {
-        let mut max_inst = 0u16;
-        let mut count = 0u16;
+    fn assembly_stats(&self) -> InstanceStats {
+        let mut stats = InstanceStats::default();
         self.for_each_assembly(|asm| {
-            if asm.instance > max_inst {
-                max_inst = asm.instance;
-            }
-            count = count.saturating_add(1);
+            stats.max = stats.max.max(asm.instance);
+            stats.count += 1;
         });
-        (max_inst, count)
+        stats
     }
 }
 
@@ -1418,24 +1424,21 @@ pub(crate) const fn expected_device_type(profile: ProfileKind) -> u16 {
     }
 }
 
-pub(crate) const fn layout_supported(
-    layout: AssemblyLayout,
-    capabilities: DeviceCapabilities,
-    profile: ProfileKind,
-) -> bool {
-    match layout {
-        AssemblyLayout::Input2 | AssemblyLayout::Output7 => true,
-        AssemblyLayout::Input6 | AssemblyLayout::Output8 => capabilities.supports_actuator(),
-        AssemblyLayout::Input14 | AssemblyLayout::Output19 => capabilities.supports_real(),
-        AssemblyLayout::Input18 | AssemblyLayout::Output20 => {
-            capabilities.supports_real() && capabilities.supports_actuator()
-        }
-        AssemblyLayout::Input21 => matches!(profile, ProfileKind::Emfc),
-        AssemblyLayout::Input23 => {
-            matches!(profile, ProfileKind::Emfc) && capabilities.supports_real()
-        }
-        _ => false,
-    }
+// Selection by successive minima keeps streaming independent of the object count,
+// even when the vendor class table resides in immutable flash.
+fn ordered_ids(mut enumerate: impl FnMut(&mut dyn FnMut(u16))) -> impl Iterator<Item = u16> {
+    let mut previous = None;
+    core::iter::from_fn(move || {
+        let mut next = None;
+        enumerate(&mut |id| {
+            if previous.is_none_or(|prev| id > prev) && next.is_none_or(|best| id < best) {
+                next = Some(id);
+            }
+        });
+        let id = next?;
+        previous = Some(id);
+        Some(id)
+    })
 }
 
 pub(crate) const fn standard_byte_len(layout: AssemblyLayout) -> u8 {
@@ -1677,18 +1680,26 @@ mod tests {
 
     #[test]
     fn canonical_standard_sizes_match_assembly_layout_table() {
-        for layout in STANDARD_LAYOUTS {
-            assert_eq!(
-                usize::from(standard_byte_len(layout)),
-                layout.byte_len(),
-                "canonical assembly byte_len mismatch for {layout:?}"
-            );
-            assert_eq!(
-                semi_assembly::standard_size(layout.instance()),
-                Some(layout.byte_len()),
-                "protocol::assembly::standard_size mismatch for {layout:?}"
-            );
-        }
+        let mut count = 0;
+        visit_standard_assemblies(
+            DeviceCapabilities::emfc(),
+            ProfileKind::Emfc,
+            &mut |layout| {
+                count += 1;
+
+                assert_eq!(
+                    usize::from(standard_byte_len(layout)),
+                    layout.byte_len(),
+                    "canonical assembly byte_len mismatch for {layout:?}"
+                );
+                assert_eq!(
+                    semi_assembly::standard_size(layout.instance()),
+                    Some(layout.byte_len()),
+                    "protocol::assembly::standard_size mismatch for {layout:?}"
+                );
+            },
+        );
+        assert_eq!(count, 10, "all standard layouts included");
     }
 
     #[test]

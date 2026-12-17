@@ -1,19 +1,21 @@
-//! Local UCMM explicit-message server addressed to the controller itself (Vol. 3 Ed. 1.16 §§2-7.2, 3-15.4.2, 3-16.1).
+//! Local UCMM explicit-message server addressed to the controller itself (Vol. 3 Ed. 1.16 §§2-7.2..2-7.3, 3-15.2, 3-16.1).
 //!
 //! Exposes the controller's Identity (`0x01`), Message Router (`0x02`), `DeviceNet` (`0x03`),
-//! and Connection (`0x05`) objects via [`LocalServer`].
+//! and Connection (`0x05`) objects via [`LocalServer`]. One static class set
+//! routes connected requests and supplies the Message Router's `Object_list`.
+
+mod objects;
 
 use core::fmt;
-use devicenet_core::objects::{dispatch_class_object, read_only, write_value};
 use devicenet_core::protocol::{
-    IdentityStatus, additional_status, attr, can_id, class_id,
+    IdentityStatus, can_id,
     fragment::{EXPLICIT_FRAG_BIT, EXPLICIT_NO_XID_MASK, EXPLICIT_XID_BIT, KIND_ACK, KIND_SHIFT},
     identity_status, service,
 };
 use devicenet_core::{
-    BaudRate, CanFrame, CipError, ConnectedRoute, ExplicitFragmentEngine, Identity, MacId, Node,
-    ObjectPath, PendingTx, ReceiveBusy, Request, ResetKind, TxCompletion, TxOutcome, TxToken,
-    UCMM_INSTANCE, UcmmResponder,
+    BaudRate, CanFrame, CipError, ConnectedRoute, ExplicitError, ExplicitFragmentEngine, Identity,
+    MacId, Node, ObjectDictionary, PendingTx, ReceiveBusy, TxCompletion, TxOutcome, TxToken,
+    UcmmResponder,
 };
 
 const LOCAL_EXPLICIT_CAP: usize = 64;
@@ -27,29 +29,6 @@ const _: () = assert!(
     DEFAULT_SCANNER_NAME.len() <= identity_status::MAX_PRODUCT_NAME_LEN,
     "default scanner product name fits MAX_PRODUCT_NAME_LEN"
 );
-const DEFAULT_CLASS_REVISION: u16 = 1;
-const DEVICENET_CLASS_REVISION: u16 = 2;
-const LOCAL_NUMBER_AVAILABLE: u16 = 1;
-const LOCAL_OBJECT_COUNT: u16 = 4;
-const LOCAL_OBJECT_CLASSES: [u16; 4] = [
-    class_id::IDENTITY,
-    class_id::MESSAGE_ROUTER,
-    class_id::DEVICENET,
-    class_id::CONNECTION,
-];
-
-const fn build_object_list() -> [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] {
-    let [c0, c1] = LOCAL_OBJECT_COUNT.to_le_bytes();
-    let [id0_lo, id0_hi] = LOCAL_OBJECT_CLASSES[0].to_le_bytes();
-    let [id1_lo, id1_hi] = LOCAL_OBJECT_CLASSES[1].to_le_bytes();
-    let [id2_lo, id2_hi] = LOCAL_OBJECT_CLASSES[2].to_le_bytes();
-    let [id3_lo, id3_hi] = LOCAL_OBJECT_CLASSES[3].to_le_bytes();
-    [
-        c0, c1, id0_lo, id0_hi, id1_lo, id1_hi, id2_lo, id2_hi, id3_lo, id3_hi,
-    ]
-}
-
-const LOCAL_OBJECT_LIST: [u8; 2 + LOCAL_OBJECT_CLASSES.len() * 2] = build_object_list();
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum LocalTxSource {
@@ -58,8 +37,9 @@ enum LocalTxSource {
     Fragments,
 }
 
-/// Local UCMM explicit server handling requests addressed to the controller itself.
-pub struct LocalServer {
+// Keep the application state separate so the class servers can borrow it while
+// their request and response payloads live in the fragment engine.
+struct LocalObjects {
     mac: MacId,
     baud_rate: BaudRate,
     boi: bool,
@@ -67,27 +47,32 @@ pub struct LocalServer {
     identity: Option<Identity>,
     status: IdentityStatus,
     reset_after_reply: bool,
-    reset_requested: bool,
     name: [u8; identity_status::MAX_PRODUCT_NAME_LEN],
     name_len: usize,
     connection: UcmmResponder,
+    now: u64,
+}
+
+/// Local UCMM explicit server handling requests addressed to the controller itself.
+pub struct LocalServer {
+    objects: LocalObjects,
+    reset_requested: bool,
     fragments: ExplicitFragmentEngine<LOCAL_EXPLICIT_CAP>,
     management: Option<CanFrame>,
     retired: Option<CanFrame>,
     head_tx: Option<LocalTxSource>,
     tx_token: TxToken,
-    now: u64,
 }
 
 impl fmt::Debug for LocalServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalServer")
-            .field("mac", &self.mac)
-            .field("configured", &self.identity.is_some())
-            .field("status", &self.status)
-            .field("reset_after_reply", &self.reset_after_reply)
+            .field("mac", &self.objects.mac)
+            .field("configured", &self.objects.identity.is_some())
+            .field("status", &self.objects.status)
+            .field("reset_after_reply", &self.objects.reset_after_reply)
             .field("reset_requested", &self.reset_requested)
-            .field("now", &self.now)
+            .field("now", &self.objects.now)
             .finish_non_exhaustive()
     }
 }
@@ -98,23 +83,25 @@ impl LocalServer {
     #[must_use]
     pub const fn new(mac: MacId) -> Self {
         Self {
-            mac,
-            baud_rate: BaudRate::Baud125k,
-            boi: false,
-            bus_off_counter: 0,
-            identity: None,
-            status: IdentityStatus::EMPTY,
-            reset_after_reply: false,
+            objects: LocalObjects {
+                mac,
+                baud_rate: BaudRate::Baud125k,
+                boi: false,
+                bus_off_counter: 0,
+                identity: None,
+                status: IdentityStatus::EMPTY,
+                reset_after_reply: false,
+                name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
+                name_len: 0,
+                connection: const { UcmmResponder::for_scanner() },
+                now: 0,
+            },
             reset_requested: false,
-            name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
-            name_len: 0,
-            connection: const { UcmmResponder::for_scanner() },
             fragments: ExplicitFragmentEngine::new(),
             management: None,
             retired: None,
             head_tx: None,
             tx_token: TxToken::from_raw(0),
-            now: 0,
         }
     }
 
@@ -125,52 +112,53 @@ impl LocalServer {
     /// Returns [`CipError::InvalidAttributeValue`] if `name.len()` exceeds 32 bytes.
     pub fn configure(&mut self, identity: Identity, name: &str) -> Result<(), CipError> {
         let dst = self
+            .objects
             .name
             .get_mut(..name.len())
             .ok_or(CipError::InvalidAttributeValue)?;
         dst.copy_from_slice(name.as_bytes());
-        self.name_len = name.len();
-        self.identity = Some(identity);
+        self.objects.name_len = name.len();
+        self.objects.identity = Some(identity);
         Ok(())
     }
 
     /// Returns `true` once [`Self::configure`] or [`Self::set_network_identity`] has populated Identity.
     #[must_use]
     pub const fn is_configured(&self) -> bool {
-        self.identity.is_some()
+        self.objects.identity.is_some()
     }
 
     /// Returns the configured [`Identity`], if set.
     #[must_use]
     pub const fn identity(&self) -> Option<Identity> {
-        self.identity
+        self.objects.identity
     }
 
     /// Sets the controller's CIP Identity Status word derived from network and application state.
     pub const fn set_status(&mut self, status: IdentityStatus) {
-        self.status = status;
+        self.objects.status = status;
     }
 
     #[cfg(test)]
     pub(crate) const fn status(&self) -> IdentityStatus {
-        self.status
+        self.objects.status
     }
 
     /// Returns the controller's configured CAN baud rate (`0x03/1/2`).
     #[must_use]
     pub const fn baud_rate(&self) -> BaudRate {
-        self.baud_rate
+        self.objects.baud_rate
     }
 
     /// Sets the CAN baud rate reported by `DeviceNet` Object attribute `2`.
     pub const fn set_baud_rate(&mut self, baud_rate: BaudRate) {
-        self.baud_rate = baud_rate;
+        self.objects.baud_rate = baud_rate;
     }
 
     /// Returns the Bus-Off Interrupt behavior (`0x03/1/3`: `false` = hold in reset, `true` = reset & restart).
     #[must_use]
     pub const fn boi(&self) -> bool {
-        self.boi
+        self.objects.boi
     }
 
     /// Sets the Bus-Off Interrupt behavior reported by `DeviceNet` Object attribute `3`.
@@ -179,18 +167,18 @@ impl LocalServer {
         reason = "DeviceNet BOI attribute 0x03/1/3 models a single boolean selector"
     )]
     pub const fn set_boi(&mut self, boi: bool) {
-        self.boi = boi;
+        self.objects.boi = boi;
     }
 
     /// Returns the saturating bus-off event counter (`0x03/1/4`).
     #[must_use]
     pub const fn bus_off_counter(&self) -> u8 {
-        self.bus_off_counter
+        self.objects.bus_off_counter
     }
 
     /// Increments the saturating bus-off event counter (`0x03/1/4`).
     pub const fn record_bus_off(&mut self) {
-        self.bus_off_counter = self.bus_off_counter.saturating_add(1);
+        self.objects.bus_off_counter = self.objects.bus_off_counter.saturating_add(1);
     }
 
     /// Take the latched Identity Reset trigger after the reply has left the CAN controller.
@@ -206,7 +194,7 @@ impl LocalServer {
 
     /// Keep Identity and Duplicate MAC ID Check parameters synchronized.
     pub fn set_network_identity(&mut self, vendor: u16, serial: u32) {
-        if let Some(id) = &mut self.identity {
+        if let Some(id) = &mut self.objects.identity {
             id.vendor_id = vendor;
             id.serial_number = serial;
         } else {
@@ -230,20 +218,20 @@ impl LocalServer {
     ///
     /// The adapter must withdraw any old driver-owned frame before resetting.
     pub fn reset(&mut self) {
-        self.connection = UcmmResponder::for_scanner();
+        self.objects.connection = UcmmResponder::for_scanner();
         self.fragments.reset();
         self.management = None;
         self.retired = None;
         self.head_tx = None;
         self.tx_token = self.tx_token.next();
         self.reset_requested = false;
-        self.reset_after_reply = false;
+        self.objects.reset_after_reply = false;
     }
 
     /// Resets the local explicit server and binds it to a new MAC address.
     pub fn set_address(&mut self, mac: MacId) {
         self.reset();
-        self.mac = mac;
+        self.objects.mac = mac;
     }
 
     /// Process a CAN frame if it targets this controller's UCMM or connected explicit port.
@@ -271,19 +259,22 @@ impl LocalServer {
         service: u8,
         data: &[u8],
     ) -> Result<bool, ReceiveBusy> {
-        if header & EXPLICIT_NO_XID_MASK != self.mac.get() || service & service::REPLY_BIT != 0 {
+        if header & EXPLICIT_NO_XID_MASK != self.objects.mac.get()
+            || service & service::REPLY_BIT != 0
+        {
             return Ok(false);
         }
         if self.pending_frame_inner().is_some() {
             return Err(ReceiveBusy);
         }
-        let was_open = self.connection.is_open();
+        let was_open = self.objects.connection.is_open();
         let mut bytes = [0u8; 8];
         let [b0, b1, rest @ ..] = &mut bytes;
         *b0 = (header & EXPLICIT_XID_BIT) | peer.get();
-        let result = self
-            .connection
-            .management(peer, service, data, rest, self.now);
+        let result =
+            self.objects
+                .connection
+                .management(peer, service, data, rest, self.objects.now);
         let len = match result {
             Ok(n) => {
                 *b1 = service | service::REPLY_BIT;
@@ -298,12 +289,12 @@ impl LocalServer {
                 4
             }
         };
-        if self.connection.is_open() != was_open {
+        if self.objects.connection.is_open() != was_open {
             self.fragments.reset();
         }
         let slice = bytes.get(..len).unwrap_or(&[]);
         self.management = Some(
-            CanFrame::new(can_id::ucmm_response_id(self.mac), slice)
+            CanFrame::new(can_id::ucmm_response_id(self.objects.mac), slice)
                 .expect("UCMM management reply always fits 8 classic CAN bytes"),
         );
         self.sync_head_tx();
@@ -330,7 +321,11 @@ impl LocalServer {
         {
             return Ok(false);
         }
-        let Some(connected) = self.connection.connected_route(self.mac, frame, header) else {
+        let Some(connected) =
+            self.objects
+                .connection
+                .connected_route(self.objects.mac, frame, header)
+        else {
             return Ok(false);
         };
         if self.management.is_some() || self.retired.is_some() {
@@ -355,12 +350,12 @@ impl LocalServer {
                 return Ok(true);
             }
             if refreshes {
-                self.connection.touch(self.now);
+                self.objects.connection.touch(self.objects.now);
             }
             completed
         } else {
             self.fragments.accept_unfragmented()?;
-            self.connection.touch(self.now);
+            self.objects.connection.touch(self.objects.now);
             true
         };
         if ready {
@@ -379,42 +374,14 @@ impl LocalServer {
         let body = unfragmented_body.unwrap_or(assembled);
         let len = match body.split_first() {
             Some((&svc, _)) if svc & service::REPLY_BIT == 0 => {
-                let name = self
-                    .name
-                    .get(..self.name_len)
-                    .and_then(|s| core::str::from_utf8(s).ok())
-                    .unwrap_or("");
-                let result = connected.format.decode_request(body).and_then(|req| {
-                    if req.path.class == class_id::IDENTITY
-                        && req.service == service::RESET
-                        && req.path.instance == 1
-                    {
-                        if self.identity.is_none() {
-                            return Err(CipError::ResourceUnavailable);
-                        }
-                        return match Identity::parse_reset(req.data)? {
-                            ResetKind::PowerCycle => {
-                                self.reset_after_reply = true;
-                                Ok(0)
-                            }
-                            // Only Type 0 (PowerCycle) reset is supported on the local controller.
-                            _ => Err(CipError::InvalidParameter),
-                        };
-                    }
-                    let out_payload = output.get_mut(1..).ok_or(CipError::ReplyDataTooLarge)?;
-                    dispatch(
-                        self.mac,
-                        self.baud_rate,
-                        &mut self.boi,
-                        &mut self.bus_off_counter,
-                        self.now,
-                        self.identity.map(|id| (id, self.status)),
-                        name,
-                        &mut self.connection,
-                        req,
-                        out_payload,
-                    )
-                });
+                let result = connected
+                    .format
+                    .decode_request(body)
+                    .map_err(ExplicitError::from)
+                    .and_then(|req| {
+                        let payload = output.get_mut(1..).ok_or(CipError::ReplyDataTooLarge)?;
+                        self.objects.dispatch(req, payload)
+                    });
                 match result {
                     Ok(n) => {
                         if let Some(first) = output.first_mut() {
@@ -426,7 +393,7 @@ impl LocalServer {
                 }
             }
             None if unfragmented_body.is_none() => {
-                write_error_body(output, CipError::NotEnoughData)
+                write_error_body(output, CipError::NotEnoughData.into())
             }
             _ => return,
         };
@@ -469,13 +436,11 @@ impl LocalServer {
     }
 }
 
-fn write_error_body(output: &mut [u8], err: CipError) -> usize {
+// Vol. 3 Ed. 1.16 §2-7.3.4, Figure 2-7.14. Preserve class-specific additional status.
+fn write_error_body(output: &mut [u8], err: ExplicitError) -> usize {
     if let Some(dst) = output.get_mut(..3) {
-        dst.copy_from_slice(&[
-            service::ERROR_RESPONSE,
-            err.as_u8(),
-            additional_status::NONE,
-        ]);
+        let (general, additional) = err.codes();
+        dst.copy_from_slice(&[service::ERROR_RESPONSE, general, additional]);
     }
     3
 }
@@ -488,169 +453,24 @@ fn is_reset_reply(frame: &CanFrame) -> bool {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal dispatch helper carries DeviceNet 0x03/1 state alongside identity and UCMM responder"
-)]
-fn dispatch(
-    mac: MacId,
-    baud_rate: BaudRate,
-    boi: &mut bool,
-    bus_off_counter: &mut u8,
-    now: u64,
-    identity: Option<(Identity, IdentityStatus)>,
-    name: &str,
-    link: &mut UcmmResponder,
-    req: Request<'_>,
-    out: &mut [u8],
-) -> Result<usize, CipError> {
-    let ObjectPath {
-        class,
-        instance,
-        attribute,
-    } = req.path;
-    match class {
-        class_id::IDENTITY => {
-            let (identity, status) = identity.ok_or(CipError::ResourceUnavailable)?;
-            identity.dispatch(req, out, status, name)
-        }
-        // Delegate both Instance 0 class attributes and UCMM_INSTANCE to UcmmResponder.
-        class_id::CONNECTION => link.object(mac, LOCAL_EXPLICIT_CAP_U16, req, out, now),
-        class_id::MESSAGE_ROUTER if instance == 0 => {
-            dispatch_class_object(DEFAULT_CLASS_REVISION, 1, 1, req, out)
-        }
-        class_id::DEVICENET if instance == 0 => {
-            dispatch_class_object(DEVICENET_CLASS_REVISION, 1, 1, req, out)
-        }
-        class_id::MESSAGE_ROUTER if instance == 1 => {
-            dispatch_message_router(link, req, attribute, out)
-        }
-        class_id::DEVICENET if instance == 1 => {
-            dispatch_devicenet(mac, baud_rate, boi, bus_off_counter, req, attribute, out)
-        }
-        class_id::MESSAGE_ROUTER | class_id::DEVICENET => Err(CipError::ObjectDoesNotExist),
-        _ => Err(CipError::PathDestinationUnknown),
-    }
-}
-
-fn dispatch_message_router(
-    link: &UcmmResponder,
-    req: Request<'_>,
-    attribute: Option<u16>,
-    out: &mut [u8],
-) -> Result<usize, CipError> {
-    if !matches!(
-        req.service,
-        service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
-    ) {
-        return Err(CipError::ServiceNotSupported);
-    }
-    // Validate attribute existence before `read_only` so SET on unknown attributes returns
-    // `AttributeNotSupported` (0x14) rather than `AttributeNotSettable` (0x0E).
-    match attribute {
-        // Object list: a UINT count followed by UINT class IDs (§5A-3.2).
-        Some(attr::message_router::OBJECT_LIST) => {
-            read_only(req)?;
-            write_value(out, &LOCAL_OBJECT_LIST)
-        }
-        Some(attr::message_router::NUMBER_AVAILABLE) => {
-            read_only(req)?;
-            write_value(out, &LOCAL_NUMBER_AVAILABLE.to_le_bytes())
-        }
-        Some(attr::message_router::NUMBER_ACTIVE) => {
-            read_only(req)?;
-            write_value(out, &u16::from(link.is_open()).to_le_bytes())
-        }
-        Some(attr::message_router::ACTIVE_CONNECTIONS) => {
-            read_only(req)?;
-            if link.is_open() {
-                write_value(out, &UCMM_INSTANCE.to_le_bytes())
-            } else {
-                Ok(0)
-            }
-        }
-        _ => Err(CipError::AttributeNotSupported),
-    }
-}
-
-fn dispatch_devicenet(
-    mac: MacId,
-    baud_rate: BaudRate,
-    boi: &mut bool,
-    bus_off_counter: &mut u8,
-    req: Request<'_>,
-    attribute: Option<u16>,
-    out: &mut [u8],
-) -> Result<usize, CipError> {
-    if !matches!(
-        req.service,
-        service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
-    ) {
-        return Err(CipError::ServiceNotSupported);
-    }
-    match attribute {
-        Some(attr::devicenet::MAC_ID) => {
-            read_only(req)?;
-            write_value(out, &[mac.get()])
-        }
-        Some(attr::devicenet::BAUD_RATE) => {
-            read_only(req)?;
-            write_value(out, &[baud_rate.as_u8()])
-        }
-        Some(attr::devicenet::BOI) => {
-            if req.service == service::SET_ATTRIBUTE_SINGLE {
-                let value = match req.data {
-                    [] => return Err(CipError::NotEnoughData),
-                    [value @ 0..=1] => *value,
-                    [_] => return Err(CipError::InvalidAttributeValue),
-                    _ => return Err(CipError::TooMuchData),
-                };
-                *boi = value == 1;
-                return Ok(0);
-            }
-            read_only(req)?;
-            write_value(out, &[u8::from(*boi)])
-        }
-        Some(attr::devicenet::BUS_OFF_COUNTER) => {
-            if req.service == service::SET_ATTRIBUTE_SINGLE {
-                match req.data {
-                    [] => return Err(CipError::NotEnoughData),
-                    [_] => {
-                        *bus_off_counter = 0;
-                        return Ok(0);
-                    }
-                    _ => return Err(CipError::TooMuchData),
-                }
-            }
-            read_only(req)?;
-            write_value(out, &[*bus_off_counter])
-        }
-        Some(attr::devicenet::ALLOCATION_INFO) => {
-            read_only(req)?;
-            write_value(out, &[0, additional_status::NONE])
-        }
-        _ => Err(CipError::AttributeNotSupported),
-    }
-}
-
 impl Node for LocalServer {
     fn on_time(&mut self, now: u64) {
-        self.now = self.now.max(now);
-        let was_open = self.connection.is_open();
-        self.connection.on_time(self.now);
-        if was_open && !self.connection.is_open() {
+        self.objects.now = self.objects.now.max(now);
+        let was_open = self.objects.connection.is_open();
+        self.objects.connection.on_time(self.objects.now);
+        if was_open && !self.objects.connection.is_open() {
             // A CAN mailbox already advertised to the outer scanner remains
             // stable until its completion, even as the watchdog discards state.
             self.retired = self.fragments.pending().copied();
             if !self.retired.as_ref().is_some_and(is_reset_reply) {
-                self.reset_after_reply = false;
+                self.objects.reset_after_reply = false;
             }
             self.fragments.reset();
             if self.head_tx == Some(LocalTxSource::Fragments) {
                 self.head_tx = self.retired.as_ref().map(|_| LocalTxSource::Retired);
             }
         } else {
-            self.fragments.on_time(self.now);
+            self.fragments.on_time(self.objects.now);
         }
         self.sync_head_tx();
     }
@@ -680,9 +500,9 @@ impl Node for LocalServer {
         if outcome != TxOutcome::Sent {
             return TxCompletion::Applied;
         }
-        if self.reset_after_reply && is_reset_reply(&current) {
+        if self.objects.reset_after_reply && is_reset_reply(&current) {
             self.reset();
-            self.bus_off_counter = 0;
+            self.objects.bus_off_counter = 0;
             self.reset_requested = true;
             return TxCompletion::Applied;
         }
@@ -690,7 +510,7 @@ impl Node for LocalServer {
             LocalTxSource::Management => self.management = None,
             LocalTxSource::Retired => self.retired = None,
             LocalTxSource::Fragments => {
-                self.fragments.tx_result(TxOutcome::Sent, self.now);
+                self.fragments.tx_result(TxOutcome::Sent, self.objects.now);
             }
         }
         self.head_tx = None;
@@ -700,7 +520,8 @@ impl Node for LocalServer {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        self.connection
+        self.objects
+            .connection
             .next_deadline()
             .into_iter()
             .chain(self.fragments.next_deadline())
@@ -711,6 +532,7 @@ impl Node for LocalServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devicenet_core::UCMM_INSTANCE;
     const UCMM_INST_U8: u8 = crate::u16_to_u8(UCMM_INSTANCE);
 
     fn frame(id: u16, data: &[u8]) -> CanFrame {
@@ -749,7 +571,7 @@ mod tests {
 
     #[test]
     fn local_and_proxy_destinations_keep_distinct_headers() {
-        // DeviceNet Vol. 3 Ed. 1.16 §3-15.4.2, §3-16.1.
+        // DeviceNet Vol. 3 Ed. 1.16 §§3-15.2..3-15.3, 3-16.1.
         let mut node = online();
         assert!(
             !node
@@ -832,19 +654,116 @@ mod tests {
     }
 
     #[test]
-    fn set_on_unknown_attribute_returns_attribute_not_supported_before_not_settable() {
-        // CIP Vol. 1 Ed. 3.37 §4-4.1: unknown attribute (0x14) takes precedence over read-only (0x0E).
+    fn object_list_and_class_services_agree_on_the_wire() {
+        // Vol. 1 Ed. 3.37 Table 5A-3.2, Vol. 3 Ed. 1.16 §2-9.3.
+        // One UINT count, four UINT class IDs, spread over two fragments.
         let mut node = online();
-        for (class, instance) in [(2, 0), (2, 1), (3, 0), (3, 1), (5, 0)] {
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 2, 1, 1]),
+            frame(0x703, &[0x85, 0, 0x8e, 4, 0, 1, 0, 2])
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[0x83, 0xc0, 0]),
+            frame(0x703, &[0x85, 0x81, 0, 3, 0, 5, 0])
+        );
+        assert!(node.try_receive(&frame(0x685, &[0x83, 0xc1, 0])).unwrap());
+        assert!(node.pending_tx().is_none());
+        for (class, revision) in [(1, 1), (2, 1), (3, 2), (5, 1)] {
+            assert_eq!(
+                request(&mut node, 0x685, &[3, 0x0e, class, 0, 1]),
+                frame(0x703, &[5, 0x8e, revision, 0])
+            );
+            assert_eq!(
+                request(&mut node, 0x685, &[3, 0x0e, class, 42, 1]),
+                frame(0x703, &[5, 0x94, 0x16, 0xff])
+            );
+        }
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 4, 1, 1]),
+            frame(0x703, &[5, 0x94, 0x05, 0xff])
+        );
+    }
+
+    #[test]
+    fn class_and_router_statistics_follow_the_ucmm_lifetime() {
+        use devicenet_core::Request;
+        // Vol. 1 Ed. 3.37 §§3-4.2, 4-4.1 and Table 5A-3.2. The only
+        // local connection is sparse, so its instance number differs from its count.
+        let mut node = online();
+        let mut output = [0; 2];
+        for (max, count) in [(UCMM_INSTANCE, 1u16), (0, 0)] {
+            for (class, instance, attribute, expected) in [
+                (5, 0, 2, max),
+                (5, 0, 3, count),
+                (2, 1, 2, 1),
+                (2, 1, 3, count),
+            ] {
+                let req = Request::get_attribute(class, instance, attribute);
+                assert_eq!(node.objects.dispatch(req, &mut output), Ok(2));
+                assert_eq!(u16::from_le_bytes(output), expected);
+            }
+            let active = Request::get_attribute(2, 1, 4);
+            assert_eq!(
+                node.objects.dispatch(active, &mut output),
+                Ok(usize::from(count) * 2)
+            );
+            node.reset();
+        }
+        let missing = Request::get_attribute(5, UCMM_INSTANCE, 1);
+        assert_eq!(
+            node.objects.dispatch(missing, &mut output),
+            Err(CipError::ObjectDoesNotExist.into())
+        );
+    }
+
+    #[test]
+    fn set_requires_a_supported_service_before_checking_attribute_access() {
+        // Vol. 1 Ed. 3.37 §4-6 and Table 5A-3.3, Vol. 3 Table 5-4.7.
+        let mut node = online();
+        for (class, instance, unknown, known) in [
+            (2, 0, 8, 8),
+            (2, 1, 8, 8),
+            (3, 0, 8, 8),
+            (3, 1, 0x14, 0x0e),
+            (5, 0, 8, 8),
+        ] {
             assert_eq!(
                 request(&mut node, 0x685, &[3, 0x10, class, instance, 99, 0]).data(),
-                [5, 0x94, 0x14, 0xff]
+                [5, 0x94, unknown, 0xff]
             );
             assert_eq!(
                 request(&mut node, 0x685, &[3, 0x10, class, instance, 1, 0]).data(),
-                [5, 0x94, 0x0e, 0xff]
+                [5, 0x94, known, 0xff]
             );
         }
+    }
+
+    #[test]
+    fn single_attribute_services_validate_targets_before_payload_and_preserve_state() {
+        // Vol. 1 Ed. 3.37 Appendix B, Vol. 3 Ed. 1.16 §§5-4.2.3..5-4.2.4.
+        let mut node = online();
+        node.set_boi(true);
+        node.record_bus_off();
+        for (request_bytes, status) in [
+            (&[3, 0x0e, 2, 1, 5, 0][..], 0x14),
+            (&[3, 0x0e, 2, 1, 4, 0], 0x15),
+            (&[3, 0x10, 2, 1, 4], 0x08),
+            (&[3, 0x0e, 3, 1, 6, 0], 0x14),
+            (&[3, 0x0e, 3, 1, 5, 0], 0x15),
+            (&[3, 0x10, 3, 1, 5], 0x0e),
+            (&[3, 0x10, 3, 1, 3], 0x13),
+            (&[3, 0x10, 3, 1, 4], 0x13),
+            (&[3, 0x10, 3, 1, 3, 0, 0], 0x15),
+            (&[3, 0x10, 3, 1, 4, 0, 0], 0x15),
+        ] {
+            assert_eq!(
+                request(&mut node, 0x685, request_bytes),
+                frame(0x703, &[5, 0x94, status, 0xff]),
+                "request {request_bytes:02x?}"
+            );
+        }
+        assert!(node.boi());
+        assert_eq!(node.bus_off_counter(), 1);
     }
 
     #[test]
@@ -852,6 +771,12 @@ mod tests {
         let mut server = LocalServer::new(MacId::new(3).unwrap());
         let open = request(&mut server, 0x785, &[3, 0x4b, 0, 0x32]);
         assert_eq!(open, frame(0x743, &[5, 0xcb, 0, 4, UCMM_INST_U8, 0]));
+        for instance in [0, 1] {
+            assert_eq!(
+                request(&mut server, 0x685, &[3, 0x0e, 1, instance, 1]).data(),
+                [5, 0x94, 0x02, 0xff]
+            );
+        }
         assert_eq!(
             request(&mut server, 0x685, &[3, 5, 1, 1, 0]).data(),
             [5, 0x94, 0x02, 0xff]
@@ -861,7 +786,7 @@ mod tests {
 
     #[test]
     fn reset_is_emitted_once_after_the_successful_response_leaves_can() {
-        // CIP Vol. 1 Ed. 3.37 §5A-2.4.1 table 5A-2.15 (Instance 1 only).
+        // CIP Vol. 1 Ed. 3.37 §5A-2.4.1, Tables 5A-2.13..15. This scanner supports Type 0.
         for req in [&[3, 5, 1, 1][..], &[3, 5, 1, 1, 0]] {
             let mut node = online();
             assert_eq!(
@@ -917,7 +842,7 @@ mod tests {
 
     #[test]
     fn reset_on_identity_instance_zero_returns_service_not_supported() {
-        // CIP Vol. 1 Ed. 3.37 §§5A-2.2, 5A-2.4.1: Reset applies to Instance 1 only.
+        // CIP Vol. 1 Ed. 3.37 Table 5A-2.13. The scanner omits the optional class Reset.
         let mut node = online();
         assert_eq!(
             request(&mut node, 0x685, &[3, 5, 1, 0]).data(),

@@ -260,7 +260,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         } else if let Some(ep) = endpoint {
             let len =
                 ObjectPath::attribute(class_id::ASSEMBLY, ep.instance(), attr::assembly::DATA)
-                    .encode_padded_epath(&mut buf)?;
+                    .encode_packed_epath(&mut buf)?;
             buf.get(..len).ok_or(CipError::ReplyDataTooLarge)?
         } else {
             &[]

@@ -218,10 +218,11 @@ fn tier1_f09_cprofiletest_full_class_scan_0x01_to_0xff() {
                 "declared EMFC class 0x{cls:02x}/{inst}/{attr} failed: {res:?}"
             );
         } else {
+            // CIP Vol. 1 Ed. 3.37 Table B-1.1, unknown class in path.
             assert_eq!(
                 res,
-                Err((0x16, 0xff)),
-                "undeclared class 0x{cls:02x} must return 0x16 Object_Does_Not_Exist"
+                Err((0x05, 0xff)),
+                "undeclared class 0x{cls:02x} must return 0x05 Path_Destination_Unknown"
             );
         }
     }

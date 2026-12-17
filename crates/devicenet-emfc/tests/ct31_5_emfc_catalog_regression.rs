@@ -2524,12 +2524,13 @@ fn ct31_5_prof_01_emfc_0x27_class_scan_and_prohibited_classes() {
     }
     assert_eq!(discovered, expected);
 
-    // Prohibited / unrelated profile classes must return 0x16 (Object_Does_Not_Exist)
+    // Vol. 1 Ed. 3.37 Table B-1.1: unknown class (0x05), distinct from a
+    // missing instance of an implemented class (0x16).
     for prohibited in [0x06u16, 0x2e, 0x12, 0x1f, 0x22, 0x38, 0x41] {
         assert_eq!(
             bus.get_attr(&mut client, prohibited, 1, 1),
-            Err((0x16, 0xff)),
-            "prohibited class 0x{prohibited:02x} must return 0x16"
+            Err((0x05, 0xff)),
+            "prohibited class 0x{prohibited:02x} must return 0x05"
         );
     }
 }
@@ -3149,7 +3150,7 @@ fn ct31_5_asm_01_class0_attr3_4_sync_emfc_sizes_and_int_real_lock() {
 
     assert_eq!(
         bus.get_attr(&mut client, 0x04, 0, 1),
-        Ok(2u16.to_le_bytes().to_vec())
+        Ok(3u16.to_le_bytes().to_vec()) // Vol. 1 Ed. 3.37 Table 5A-5.3
     );
     assert_eq!(
         bus.get_attr(&mut client, 0x04, 0, 2),

@@ -2,7 +2,7 @@
 
 use crate::protocol::{IdentityStatus, attr, can_id, class_id, service};
 use crate::{
-    AssemblyEndpoint, CipClass, CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair,
+    AssemblyEndpoint, CipClass, CipError, ClassSet, ExplicitError, IoAssemblyMap, IoAssemblyPair,
     IoDirection, IoMapping, ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
 };
 use core::error::Error;
@@ -10,6 +10,12 @@ use core::fmt;
 
 /// Dictionary that declares which CIP operations it handles without executing them.
 pub trait RoutedDictionary: ObjectDictionary {
+    /// Reserves a class code for this dictionary even if configuration disables
+    /// the class. Extensions may add operations but cannot advertise that code.
+    fn reserves_class(&self, _id: u16) -> bool {
+        false
+    }
+
     /// Reports whether this dictionary owns the `(path, service)` operation.
     ///
     /// Matches class, instance, attribute, and service independently of payload,
@@ -18,6 +24,70 @@ pub trait RoutedDictionary: ObjectDictionary {
     /// a read-only attribute).
     fn declares(&self, path: ObjectPath, service: u8) -> bool {
         self.claims_extension(path, service)
+    }
+
+    /// Resolves ownership during dispatch, preserving a dynamic lookup failure.
+    ///
+    /// # Errors
+    /// A missing instance or a backend failure stops routing before a vendor
+    /// callback can handle the request or the lookup is retried.
+    fn try_declares(&self, path: ObjectPath, service: u8) -> Result<bool, CipError> {
+        Ok(self.declares(path, service))
+    }
+
+    /// Routes one operation if declared. An error consumes the request just as
+    /// a successful response does. Composite dictionaries descend once per
+    /// branch so they do not re-probe a dynamic instance before handling it.
+    fn dispatch_if_declared(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Option<Result<usize, ExplicitError>> {
+        match self.try_declares(request.path, request.service) {
+            Ok(true) => Some(self.dispatch(request, output)),
+            Ok(false) => None,
+            Err(err) => Some(Err(err.into())),
+        }
+    }
+}
+
+/// A [`ClassSet`] bound to application state via [`ClassSet::bind`].
+///
+/// Suitable for explicit-only classes. Profiles with I/O or identity hooks
+/// implement [`ObjectDictionary`] directly and call [`ClassSet::route`].
+#[derive(Debug)]
+pub struct ClassDictionary<C, Servers> {
+    /// Application state shared by all classes.
+    pub context: C,
+    pub(crate) servers: core::marker::PhantomData<fn() -> Servers>,
+}
+
+impl<C, Servers: ClassSet<C>> ObjectDictionary for ClassDictionary<C, Servers> {
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        Servers::visit(&self.context, visit);
+    }
+
+    fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
+        self.try_declares(path, service).unwrap_or(true)
+    }
+
+    fn dispatch(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        Servers::route(&mut self.context, request, output)
+            .ok_or(CipError::PathDestinationUnknown)?
+    }
+}
+
+impl<C, Servers: ClassSet<C>> RoutedDictionary for ClassDictionary<C, Servers> {
+    fn reserves_class(&self, id: u16) -> bool {
+        Servers::registered(&self.context, id)
+    }
+
+    fn try_declares(&self, path: ObjectPath, service: u8) -> Result<bool, CipError> {
+        Servers::try_owns(&self.context, path, service)
     }
 }
 
@@ -277,7 +347,11 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
 
     fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
         self.base.for_each_class_id(visit);
-        self.extension.for_each_class_id(visit);
+        self.extension.for_each_class_id(&mut |id| {
+            if !self.base.reserves_class(id) {
+                visit(id);
+            }
+        });
     }
 
     fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
@@ -337,17 +411,31 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        if self.base_owns(request.path, request.service) {
-            self.base.dispatch(request, output)
-        } else {
-            self.extension.dispatch(request, output)
-        }
+        self.dispatch_if_declared(request, output)
+            .unwrap_or_else(|| self.base.dispatch(request, output))
     }
 }
 
 impl<Base: RoutedDictionary, Extension: RoutedDictionary> RoutedDictionary
     for ExtendedDictionary<Base, Extension>
 {
+    fn reserves_class(&self, id: u16) -> bool {
+        self.base.reserves_class(id) || self.extension.reserves_class(id)
+    }
+
+    fn try_declares(&self, path: ObjectPath, service: u8) -> Result<bool, CipError> {
+        Ok(self.base.try_declares(path, service)? || self.extension.try_declares(path, service)?)
+    }
+
+    fn dispatch_if_declared(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Option<Result<usize, ExplicitError>> {
+        self.base
+            .dispatch_if_declared(request, output)
+            .or_else(|| self.extension.dispatch_if_declared(request, output))
+    }
 }
 
 fn resolve_extension_mapping<E: RoutedDictionary>(
@@ -532,6 +620,13 @@ pub trait ClassList: sealed::Sealed {
     }
     /// Notifies all registered classes once after an I/O connection becomes established.
     fn io_connection_opened(&mut self, _pair: IoAssemblyPair) {}
+    /// Commits a binding or rolls back any successfully opened classes.
+    ///
+    /// # Errors
+    /// Returns the first class error.
+    fn try_io_connection_opened(&mut self, _pair: IoAssemblyPair) -> Result<(), CipError> {
+        Ok(())
+    }
     /// Notifies all registered classes once when an I/O connection closes or times out.
     fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {}
 
@@ -579,6 +674,14 @@ impl<C: CipClass, Rest: ClassList> ClassList for (C, Rest) {
     fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
         self.0.io_connection_opened(pair);
         self.1.io_connection_opened(pair);
+    }
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.0.try_io_connection_opened(pair)?;
+        if let Err(error) = self.1.try_io_connection_opened(pair) {
+            self.0.io_connection_closed(pair);
+            return Err(error);
+        }
+        Ok(())
     }
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
         self.0.io_connection_closed(pair);
@@ -639,6 +742,9 @@ impl<Classes: ClassList> ObjectDictionary for StaticDictionary<Classes> {
     }
     fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
         self.classes.io_connection_opened(pair);
+    }
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.classes.try_io_connection_opened(pair)
     }
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
         self.classes.io_connection_closed(pair);

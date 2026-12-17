@@ -959,20 +959,24 @@ pub mod identity_status {
 }
 
 pub mod epath {
-    //! CIP padded logical EPATH segment codes (CIP Vol. 1 Appendix C §C-1.4.2).
+    //! CIP packed and padded logical EPATH segment codes (CIP Vol. 1 Appendix C §C-1.4.2).
 
-    /// Segment format bit (`0x01`) switching an 8-bit logical segment to 16-bit padded width.
+    /// Segment format bit (`0x01`) switching an 8-bit logical segment to 16-bit width.
     pub const WIDTH_16_BIT: u8 = 0x01;
     /// 8-bit Logical Class ID segment header (`0x20`).
     pub const LOGICAL_CLASS_8: u8 = 0x20;
-    /// 16-bit padded Logical Class ID segment header (`0x21`).
+    /// 16-bit Logical Class ID segment header (`0x21`).
     pub const LOGICAL_CLASS_16: u8 = 0x21;
     /// 8-bit Logical Instance ID segment header (`0x24`).
     pub const LOGICAL_INSTANCE_8: u8 = 0x24;
-    /// 16-bit padded Logical Instance ID segment header (`0x25`).
+    /// 16-bit Logical Instance ID segment header (`0x25`).
     pub const LOGICAL_INSTANCE_16: u8 = 0x25;
+    /// 8-bit Logical Connection Point segment header (`0x2C`).
+    pub const LOGICAL_CONNECTION_POINT_8: u8 = 0x2c;
+    /// 16-bit Logical Connection Point segment header (`0x2D`).
+    pub const LOGICAL_CONNECTION_POINT_16: u8 = 0x2d;
     /// 8-bit Logical Attribute ID segment header (`0x30`).
     pub const LOGICAL_ATTR_8: u8 = 0x30;
-    /// 16-bit padded Logical Attribute ID segment header (`0x31`).
+    /// 16-bit Logical Attribute ID segment header (`0x31`).
     pub const LOGICAL_ATTR_16: u8 = 0x31;
 }

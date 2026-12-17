@@ -1,8 +1,8 @@
 //! CIP object paths, explicit requests/errors, I/O assembly mapping contracts, and object traits.
 
 use crate::protocol::{
-    AllocationChoice, CipGeneralStatus, IdentityStatus, additional_status, connection, epath,
-    service,
+    AllocationChoice, CipGeneralStatus, IdentityStatus, additional_status, attr, class_id,
+    connection, epath, service,
 };
 use core::error::Error;
 use core::fmt;
@@ -312,6 +312,7 @@ impl Error for InvalidResetKind {}
 /// let len = path.encode_padded_epath(&mut buf)?;
 /// assert_eq!(&buf[..len], &[0x20, 0x04, 0x24, 0x07, 0x30, 0x03]);
 /// assert_eq!(ObjectPath::decode_padded_epath(&buf[..len])?, path);
+/// assert_eq!(ObjectPath::decode_padded_epath(&[0x20, 4, 0x2c, 7])?, path);
 /// # Ok(())
 /// # }
 /// ```
@@ -323,6 +324,29 @@ pub struct ObjectPath {
     pub instance: u16,
     /// Optional CIP attribute identifier.
     pub attribute: Option<u16>,
+}
+
+#[derive(Clone, Copy)]
+enum EpathFormat {
+    Packed,
+    Padded,
+}
+
+impl EpathFormat {
+    // Vol. 1 Ed. 3.37 §C-1.4.2. A 16-bit logical value follows the segment
+    // header immediately in packed paths and a required zero byte in padded paths.
+    const fn segment(self, bytes: &[u8]) -> Option<(u8, u16, &[u8])> {
+        match (self, bytes) {
+            (_, [code, value, rest @ ..]) if *code & epath::WIDTH_16_BIT == 0 => {
+                Some((*code, *value as u16, rest))
+            }
+            (Self::Packed, [code, lo, hi, rest @ ..])
+            | (Self::Padded, [code, 0, lo, hi, rest @ ..]) => {
+                Some((*code, u16::from_le_bytes([*lo, *hi]), rest))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ObjectPath {
@@ -365,6 +389,22 @@ impl ObjectPath {
     ///
     /// Returns [`CipError::ReplyDataTooLarge`] if `out` cannot hold the encoded path.
     pub fn encode_padded_epath(self, out: &mut [u8]) -> Result<usize, CipError> {
+        self.encode_epath(EpathFormat::Padded, out)
+    }
+
+    /// Encodes the class, instance and optional attribute as a packed logical EPATH.
+    ///
+    /// Connection attributes 14 and 16 carry byte-sized packed paths (CIP Vol. 1
+    /// Ed. 3.37 §§3-4.5.14, 3-4.5.16 and C-1.4.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::ReplyDataTooLarge`] without partially updating `out`.
+    pub fn encode_packed_epath(self, out: &mut [u8]) -> Result<usize, CipError> {
+        self.encode_epath(EpathFormat::Packed, out)
+    }
+
+    fn encode_epath(self, format: EpathFormat, out: &mut [u8]) -> Result<usize, CipError> {
         let mut buf = [0u8; 12];
         let mut len = 0usize;
 
@@ -375,10 +415,15 @@ impl ObjectPath {
                     len += 2;
                 }
             } else {
+                let code = base_type | epath::WIDTH_16_BIT;
                 let [lo, hi] = value.to_le_bytes();
-                if let Some(slot) = buf.get_mut(len..len + 4) {
-                    slot.copy_from_slice(&[base_type | epath::WIDTH_16_BIT, 0, lo, hi]);
-                    len += 4;
+                let bytes: &[u8] = match format {
+                    EpathFormat::Packed => &[code, lo, hi],
+                    EpathFormat::Padded => &[code, 0, lo, hi],
+                };
+                if let Some(slot) = buf.get_mut(len..len + bytes.len()) {
+                    slot.copy_from_slice(bytes);
+                    len += bytes.len();
                 }
             }
         };
@@ -400,6 +445,8 @@ impl ObjectPath {
     ///
     /// Follows CIP Vol. 1 Ed. 3.37 Appendix C §C-1.4.2, accepting 8-bit or 16-bit
     /// padded logical segments for each component and rejecting trailing bytes.
+    /// An Assembly connection point denotes the corresponding instance's Data
+    /// attribute (Vol. 1 §5A-5.3). A connection point must be nonzero and final.
     ///
     /// # Errors
     ///
@@ -407,44 +454,52 @@ impl ObjectPath {
     /// [`CipError::PathSegmentError`] if segment headers or padding bytes are malformed,
     /// or [`CipError::TooMuchData`] if trailing bytes follow the attribute segment.
     pub const fn decode_padded_epath(bytes: &[u8]) -> Result<Self, CipError> {
+        Self::decode_epath(EpathFormat::Padded, bytes)
+    }
+
+    /// Decodes a packed logical EPATH, including Assembly connection points.
+    ///
+    /// The 16-bit values are little endian with no padding (Vol. 1 §C-1.4.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::decode_padded_epath`].
+    pub const fn decode_packed_epath(bytes: &[u8]) -> Result<Self, CipError> {
+        Self::decode_epath(EpathFormat::Packed, bytes)
+    }
+
+    const fn decode_epath(format: EpathFormat, bytes: &[u8]) -> Result<Self, CipError> {
         if bytes.is_empty() {
             return Err(CipError::NotEnoughData);
         }
-        let (class, after_class) = match bytes {
-            [epath::LOGICAL_CLASS_8, class, rest @ ..] => (*class as u16, rest),
-            [epath::LOGICAL_CLASS_16, 0, lo, hi, rest @ ..] => {
-                (u16::from_le_bytes([*lo, *hi]), rest)
+        let Some((epath::LOGICAL_CLASS_8 | epath::LOGICAL_CLASS_16, class, after_class)) =
+            format.segment(bytes)
+        else {
+            return Err(CipError::PathSegmentError);
+        };
+        let (instance, after_inst) = match format.segment(after_class) {
+            Some((epath::LOGICAL_INSTANCE_8 | epath::LOGICAL_INSTANCE_16, id, rest)) => (id, rest),
+            Some((
+                epath::LOGICAL_CONNECTION_POINT_8 | epath::LOGICAL_CONNECTION_POINT_16,
+                id,
+                [],
+            )) if class == class_id::ASSEMBLY && id != 0 => {
+                return Ok(Self::attribute(class, id, attr::assembly::DATA));
             }
             _ => return Err(CipError::PathSegmentError),
         };
-        let (instance, after_inst) = match after_class {
-            [epath::LOGICAL_INSTANCE_8, inst, rest @ ..] => (*inst as u16, rest),
-            [epath::LOGICAL_INSTANCE_16, 0, lo, hi, rest @ ..] => {
-                (u16::from_le_bytes([*lo, *hi]), rest)
-            }
-            _ => return Err(CipError::PathSegmentError),
+        if after_inst.is_empty() {
+            return Ok(Self::instance(class, instance));
+        }
+        let Some((epath::LOGICAL_ATTR_8 | epath::LOGICAL_ATTR_16, attribute, trailing)) =
+            format.segment(after_inst)
+        else {
+            return Err(CipError::PathSegmentError);
         };
-        let attribute = match after_inst {
-            [] => None,
-            [epath::LOGICAL_ATTR_8, attr, rest @ ..] => {
-                if !rest.is_empty() {
-                    return Err(CipError::TooMuchData);
-                }
-                Some(*attr as u16)
-            }
-            [epath::LOGICAL_ATTR_16, 0, lo, hi, rest @ ..] => {
-                if !rest.is_empty() {
-                    return Err(CipError::TooMuchData);
-                }
-                Some(u16::from_le_bytes([*lo, *hi]))
-            }
-            _ => return Err(CipError::PathSegmentError),
-        };
-        Ok(Self {
-            class,
-            instance,
-            attribute,
-        })
+        if !trailing.is_empty() {
+            return Err(CipError::TooMuchData);
+        }
+        Ok(Self::attribute(class, instance, attribute))
     }
 }
 
@@ -1023,8 +1078,9 @@ pub trait ObjectDictionary {
 
 /// Statically identifiable CIP object class for inline dispatch (CIP Vol. 1 Ed. 3.37, Ch. 4).
 ///
-/// The class handles its own class object (instance `0`), instances, services,
-/// and attributes.
+/// The class owns its own state and handles its class object (instance `0`),
+/// instances, services and attributes. Use [`crate::ClassServer`] with
+/// [`crate::class_set!`] for classes sharing a device context.
 pub trait CipClass {
     /// CIP class identifier handled by this implementation.
     const CLASS_ID: u16;
@@ -1043,6 +1099,16 @@ pub trait CipClass {
 
     /// Notifies the class once after an I/O connection becomes established.
     fn io_connection_opened(&mut self, _pair: IoAssemblyPair) {}
+
+    /// Commits an I/O binding. Revert local changes before returning an error.
+    /// The static dictionary closes previously committed classes in reverse order.
+    ///
+    /// # Errors
+    /// Returns a persistence or application failure to the connection manager.
+    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
+        self.io_connection_opened(pair);
+        Ok(())
+    }
 
     /// Notifies the class once when an established I/O connection closes or times out.
     fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {}
@@ -1321,6 +1387,70 @@ mod tests {
             fmt_to_buf(&mut text, format_args!("{}", ObjectPath::instance(1, 1))),
             "0x01/1"
         );
+    }
+
+    #[test]
+    fn assembly_connection_points_are_complete_data_paths() {
+        // CIP Vol. 1 Ed. 3.37 §§5A-5.3, C-1.4.2. Only the Assembly
+        // object gives a Connection Point this instance/attribute meaning.
+        let short = ObjectPath::attribute(4, 7, 3);
+        let long = ObjectPath::attribute(4, 0x1234, 3);
+        assert_eq!(
+            ObjectPath::decode_padded_epath(&[0x20, 4, 0x2c, 7]),
+            Ok(short)
+        );
+        assert_eq!(
+            ObjectPath::decode_packed_epath(&[0x20, 4, 0x2c, 7]),
+            Ok(short)
+        );
+        assert_eq!(
+            ObjectPath::decode_padded_epath(&[0x21, 0, 4, 0, 0x2d, 0, 0x34, 0x12]),
+            Ok(long)
+        );
+        assert_eq!(
+            ObjectPath::decode_packed_epath(&[0x21, 4, 0, 0x2d, 0x34, 0x12]),
+            Ok(long)
+        );
+        for malformed in [
+            &[0x20, 4, 0x2c, 0][..],
+            &[0x20, 4, 0x2d, 0, 0, 0],
+            &[0x20, 4, 0x2d, 1, 7, 0],
+            &[0x20, 4, 0x2d, 0x34, 0x12],
+            &[0x20, 4, 0x2c, 7, 0x30, 3],
+            &[0x20, 4, 0x2d, 0, 7, 0, 0x2c, 1],
+            &[0x20, 5, 0x2c, 7],
+            &[0x20, 4, 0x2e, 0, 7, 0, 0, 0],
+        ] {
+            assert_eq!(
+                ObjectPath::decode_padded_epath(malformed),
+                Err(CipError::PathSegmentError)
+            );
+        }
+        for malformed in [
+            &[0x20, 4, 0x2d, 0, 0][..],
+            &[0x20, 4, 0x2d, 0, 7, 0],
+            &[0x20, 4, 0x2c, 7, 0x30, 3],
+            &[0x20, 5, 0x2c, 7],
+        ] {
+            assert_eq!(
+                ObjectPath::decode_packed_epath(malformed),
+                Err(CipError::PathSegmentError)
+            );
+        }
+    }
+
+    #[test]
+    fn packed_paths_encode_each_wide_component_without_padding() {
+        let path = ObjectPath::attribute(0x1234, 0xabcd, 0x0102);
+        let mut out = [0xa5; 9];
+        assert_eq!(
+            path.encode_packed_epath(&mut out[..8]),
+            Err(CipError::ReplyDataTooLarge)
+        );
+        assert_eq!(out, [0xa5; 9]);
+        assert_eq!(path.encode_packed_epath(&mut out), Ok(9));
+        assert_eq!(out, [0x21, 0x34, 0x12, 0x25, 0xcd, 0xab, 0x31, 2, 1]);
+        assert_eq!(ObjectPath::decode_packed_epath(&out), Ok(path));
     }
 
     #[test]

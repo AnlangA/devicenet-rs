@@ -364,23 +364,6 @@ impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
         }
     }
 
-    pub(crate) fn connection_instance_stats(&self) -> (u16, u16) {
-        match self {
-            Self::Local => (0, 0),
-            #[cfg(feature = "group2-only")]
-            Self::Group2(predefined) => predefined.instance_stats(),
-            #[cfg(feature = "ucmm")]
-            Self::Ucmm(u) => {
-                let (mut max_id, mut count) = u.predefined.instance_stats();
-                if u.ucmm.is_open() {
-                    max_id = max_id.max(devicenet_core::UCMM_INSTANCE);
-                    count += 1;
-                }
-                (max_id, count)
-            }
-        }
-    }
-
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
     pub(crate) const fn predefined(&self) -> Option<&PredefinedSet<IO_CAP>> {
         match self {

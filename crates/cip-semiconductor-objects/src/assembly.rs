@@ -210,6 +210,22 @@ impl AssemblyLayout {
     }
 }
 
+/// Visits supported standard I/O assemblies in ascending instance order.
+///
+/// The object dictionary and offline descriptors use the same layout filters
+/// (CIP Vol. 1 Ed. 3.37 §6-29.4 and §6-39.7).
+pub fn visit_standard_assemblies(
+    capabilities: DeviceCapabilities,
+    profile: ProfileKind,
+    visit: &mut dyn FnMut(AssemblyLayout),
+) {
+    for layout in AssemblyLayout::ALL {
+        if layout.is_supported(capabilities, profile) {
+            visit(layout);
+        }
+    }
+}
+
 /// Validated descriptor for an application-defined vendor-specific Assembly (`0x04`, `100..=199`).
 ///
 /// Guarantees by construction that `instance` lies in `100..=199` and `byte_len` is non-zero.

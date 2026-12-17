@@ -5,7 +5,10 @@
 
 use core::fmt;
 
+use cip_semiconductor_objects::protocol::class_id;
 use cip_semiconductor_objects::{DeviceCapabilities, ProfileKind};
+use devicenet_core::classes;
+use devicenet_core::protocol::{attr, service};
 use devicenet_core::{BaudRate, IoDirection};
 
 use crate::{DeviceDescriptor, Error, MIN_EXPLICIT_CAPACITY, TransportMode};
@@ -31,16 +34,16 @@ pub(crate) fn write_stc_body<W: fmt::Write>(
     write_message_router_block(desc, out)?;
     write_devicenet_block(desc, out)?;
     write_connection_blocks(desc, out)?;
-    if desc.uses_ack_handler() {
+    if desc.has_standard_class(classes::ACK_HANDLER.id) {
         write_ack_handler_block(out)?;
     }
     write_supervisor_block(desc, out)?;
     write_sensor_blocks(desc, out)?;
-    if desc.capabilities.supports_actuator() {
+    if desc.has_standard_class(class_id::ACTUATOR) {
         write_actuator_block(desc, out)?;
     }
     write_controller_block(desc, out)?;
-    if desc.capabilities.supports_gas_calibration() {
+    if desc.has_standard_class(class_id::GAS_CALIBRATION) {
         write_gas_calibration_block(desc, out)?;
     }
     write_assembly_blocks(desc, out)?;
@@ -79,24 +82,19 @@ fn write_header_block<W: fmt::Write>(
         desc.identity.product_code,
     )?;
 
-    let (profile_code, profile_name) = match desc.profile {
-        ProfileKind::Mfc => (26u16, "Mass Flow Controller"),
-        ProfileKind::Emfc => (39u16, "Enhanced Mass Flow Controller"),
+    let profile_code = desc.identity.device_type;
+    let profile_name = match desc.profile {
+        ProfileKind::Mfc => "Mass Flow Controller",
+        ProfileKind::Emfc => "Enhanced Mass Flow Controller",
     };
+    // dpo.dat's DevProfile lists possible CT test modules, even those disabled
+    // for this product. Only the Message Router IAL lists active classes.
     write!(
         out,
         "  DevProfile |{profile_code}|{profile_name}|,04,05,06,15,16,43,48,49,50,51,52,55,243,244"
     )?;
-    let mut write_err: Option<Error> = None;
-    desc.for_each_vendor_class(|class_id| {
-        if write_err.is_none()
-            && let Err(err) = write!(out, ",{class_id}")
-        {
-            write_err = Some(err.into());
-        }
-    });
-    if let Some(err) = write_err {
-        return Err(err);
+    for class_id in desc.ordered_vendor_classes() {
+        write!(out, ",{class_id}")?;
     }
     writeln!(out, "|")?;
     writeln!(out, "  PhysConf   || | | | |0|")?;
@@ -135,7 +133,9 @@ fn write_header_block<W: fmt::Write>(
     let poll_out_id = desc.default_poll_output.unwrap_or(7);
     writeln!(
         out,
-        "  MsgGrp Imp | | |{ucmm_grp3}| | | |4|{poll_in_id}|3|4|{poll_out_id}|3|"
+        "  MsgGrp Imp | | |{ucmm_grp3}| | | |{class}|{poll_in_id}|{data}|{class}|{poll_out_id}|{data}|",
+        class = classes::ASSEMBLY.id,
+        data = attr::assembly::DATA,
     )?;
 
     write_header_frag_and_safety(desc, out)
@@ -159,7 +159,11 @@ fn write_header_frag_and_safety<W: fmt::Write>(
     };
     writeln!(
         out,
-        "  Frag Impl  |{frag_flag}|{ack_timeout}|16|1|1|7|14|1|1|7|"
+        "  Frag Impl  |{frag_flag}|{ack_timeout}|{}|{class}|1|{name}|{}|{class}|1|{name}|",
+        service::SET_ATTRIBUTE_SINGLE,
+        service::GET_ATTRIBUTE_SINGLE,
+        class = classes::IDENTITY.id,
+        name = attr::identity::PRODUCT_NAME,
     )?;
 
     let out_len = desc
@@ -187,14 +191,19 @@ fn write_header_frag_and_safety<W: fmt::Write>(
     Ok(())
 }
 
+fn write_block_id<W: fmt::Write>(out: &mut W, id: u16, suffix: &str) -> Result<(), Error> {
+    writeln!(
+        out,
+        "[<{id:02}{suffix}>]--------------------------------------------------"
+    )?;
+    Ok(())
+}
+
 fn write_identity_block<W: fmt::Write>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
-    writeln!(
-        out,
-        "[<01>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::IDENTITY.id, "")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -234,10 +243,7 @@ fn write_message_router_block<W: fmt::Write>(
     //   IS slot 1 = Get_Attribute_Single (0x0E)
     //   IS slot 2 = Multiple_Service_Packet (0x0A)
     //   IS slot 3 = Send_Receive_Fragment (0x0B)
-    writeln!(
-        out,
-        "[<02>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::MESSAGE_ROUTER.id, "")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -246,7 +252,12 @@ fn write_message_router_block<W: fmt::Write>(
     writeln!(out, "  IAG        |X|X| | |")?;
     writeln!(out, "  IAS        | | | | |")?;
     write!(out, "  IAL        | =(")?;
-    write_message_router_object_list(desc, out)?;
+    for (index, id) in desc.class_ids().enumerate() {
+        if index != 0 {
+            out.write_char(',')?;
+        }
+        write!(out, "{id}")?;
+    }
     writeln!(out, ")| | | |")?;
     let msp_mark = mark!(desc.multiple_service_packet.is_supported());
     writeln!(out, "  IS         | |X|{msp_mark}| | | | | | | | | |")?;
@@ -256,46 +267,13 @@ fn write_message_router_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_message_router_object_list<W: fmt::Write>(
-    desc: &DeviceDescriptor<'_>,
-    out: &mut W,
-) -> Result<(), Error> {
-    out.write_str("1,2,3,4,5")?;
-    if desc.uses_ack_handler() {
-        out.write_str(",43")?;
-    }
-    out.write_str(",48,49")?;
-    if desc.capabilities.supports_actuator() {
-        out.write_str(",50")?;
-    }
-    out.write_str(",51")?;
-    if desc.capabilities.supports_gas_calibration() {
-        out.write_str(",52")?;
-    }
-    let mut write_err: Option<Error> = None;
-    desc.for_each_vendor_class(|class_id| {
-        if write_err.is_none()
-            && let Err(err) = write!(out, ",{class_id}")
-        {
-            write_err = Some(err.into());
-        }
-    });
-    if let Some(err) = write_err {
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn write_devicenet_block<W: fmt::Write>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
     let sw = desc.exposes_switch_attributes();
     let sw_mark = mark!(sw);
-    writeln!(
-        out,
-        "[<03>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::DEVICENET.id, "")?;
     writeln!(out, "  CAG        |X|X|X| | | | |")?;
     writeln!(out, "  CAS        | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | |")?;
@@ -340,10 +318,7 @@ fn write_connection_blocks<W: fmt::Write>(
 
     // [<05a>]: Explicit Messaging Connection (Instance 1, plus Instance 6 under UCMM).
     // CSP/ISP Reset (0x05) & Apply_Attributes (0x0D) left unchecked per CT31.5 0x046576.
-    writeln!(
-        out,
-        "[<05a>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::CONNECTION.id, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -364,10 +339,7 @@ fn write_connection_blocks<W: fmt::Write>(
     writeln!(out, "  OPT        |{explicit_conns}|0|{explicit_conns}|")?;
 
     // [<05b>]: Predefined I/O Connection (Instance 2..=5).
-    writeln!(
-        out,
-        "[<05b>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::CONNECTION.id, "b")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -391,10 +363,7 @@ fn write_connection_blocks<W: fmt::Write>(
 
 fn write_ack_handler_block<W: fmt::Write>(out: &mut W) -> Result<(), Error> {
     // Class 0x2B (43) Acknowledge Handler (CIP Vol. 1 §5A-31, CT31.5 CAckObjTest 0x009e80).
-    writeln!(
-        out,
-        "[<43>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::ACK_HANDLER.id, "")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -416,10 +385,7 @@ fn write_supervisor_block<W: fmt::Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     let ext = mark!(desc.capabilities.supports_extended_exception());
-    writeln!(
-        out,
-        "[<48a>]--------------------------------------------------"
-    )?;
+    write_block_id(out, class_id::SUPERVISOR, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | |")?;
@@ -451,14 +417,11 @@ fn write_sensor_blocks<W: fmt::Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     let dt_range = data_type_range(desc.capabilities);
-    let has_gas = desc.capabilities.supports_gas_calibration();
+    let has_gas = desc.has_standard_class(class_id::GAS_CALIBRATION);
     let gas_mark = mark!(has_gas);
 
     // [<49b>]: S-Analog Sensor Instance 1 (Flow, Subclass 01 = FlowDiagnostics).
-    writeln!(
-        out,
-        "[<49b>]--------------------------------------------------"
-    )?;
+    write_block_id(out, class_id::SENSOR, "b")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -492,10 +455,7 @@ fn write_sensor_blocks<W: fmt::Write>(
 
     // [<49a>]: EMFC upstream Pressure (2) & Temperature (3) sensors (no FlowDiagnostics subclass).
     if matches!(desc.profile, ProfileKind::Emfc) {
-        writeln!(
-            out,
-            "[<49a>]--------------------------------------------------"
-        )?;
+        write_block_id(out, class_id::SENSOR, "a")?;
         writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
         writeln!(out, "  CAS        | | | | | | | | | |")?;
         writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -533,10 +493,7 @@ fn write_actuator_block<W: fmt::Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     let dt_range = data_type_range(desc.capabilities);
-    writeln!(
-        out,
-        "[<50a>]--------------------------------------------------"
-    )?;
+    write_block_id(out, class_id::ACTUATOR, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | |")?;
@@ -567,22 +524,22 @@ fn write_controller_block<W: fmt::Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     let dt_range = data_type_range(desc.capabilities);
-    writeln!(
-        out,
-        "[<51a>]--------------------------------------------------"
-    )?;
+    write_block_id(out, class_id::CONTROLLER, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | |")?;
     writeln!(out, "  CS         |X|")?;
     writeln!(out, "  CSP        | |")?;
+    // CIP Vol. 1 Ed. 3.37 Tables 6-29.13 and 6-39.14: Process Variable
+    // is inaccessible over the network on MFC and implemented read-only on EMFC.
+    let pv = mark!(desc.profile.supports_process_variable());
     // Vol. 1 §6-39.9.5 Table 6-39.14 / CT31.5 0x3ba6d8:
     // Attr 8 (CV Data Type, index 7), Attr 9 (Control Variable, index 8),
     // Attr 17 (Safe State, index 16), and Attr 18 (Safe Value, index 17) remain blank;
     // Attrs 13..=16 (tracking alarm/warning) and Attr 19 (Ramp_Rate) are gettable/settable.
     writeln!(
         out,
-        "  IAG        | | |X|X|X|X|X| | |X|X|X|X|X|X|X| | |X| |"
+        "  IAG        | | |X|X|X|X|{pv}| | |X|X|X|X|X|X|X| | |X| |"
     )?;
     writeln!(
         out,
@@ -604,10 +561,7 @@ fn write_gas_calibration_block<W: fmt::Write>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
-    writeln!(
-        out,
-        "[<52b>]--------------------------------------------------"
-    )?;
+    write_block_id(out, class_id::GAS_CALIBRATION, "b")?;
     writeln!(out, "  CAG        |X|X|X| | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | |")?;
@@ -632,10 +586,7 @@ fn write_assembly_blocks<W: fmt::Write>(
     out: &mut W,
 ) -> Result<(), Error> {
     // [<04a>]: Input (device-produced) assemblies.
-    writeln!(
-        out,
-        "[<04a>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::ASSEMBLY.id, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;
@@ -653,10 +604,7 @@ fn write_assembly_blocks<W: fmt::Write>(
     writeln!(out, "|")?;
 
     // [<04b>]: Output (device-consumed) assemblies.
-    writeln!(
-        out,
-        "[<04b>]--------------------------------------------------"
-    )?;
+    write_block_id(out, classes::ASSEMBLY.id, "b")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | | |")?;
     writeln!(out, "  CAL        | | | | | | | | | |")?;

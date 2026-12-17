@@ -389,7 +389,7 @@ fn class0_attributes_and_routed_declarations_follow_profile_rules() {
     );
     assert!(
         mfc.declares(ObjectPath::attribute(0x34, 1, 3), 0x0e),
-        "baseline MFC owns disabled gas calibration to return ObjectDoesNotExist"
+        "MFC owns disabled gas calibration to return PathDestinationUnknown"
     );
     assert!(
         mfc.declares(ObjectPath::attribute(0x34, 1, 100), 0x0e),
@@ -512,6 +512,12 @@ struct VendorAttrs {
 }
 
 impl ObjectDictionary for VendorAttrs {
+    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
+        for class in [0x31, 0x32, 0x34, 0x64] {
+            visit(class);
+        }
+    }
+
     fn dispatch(
         &mut self,
         request: Request<'_>,
@@ -570,8 +576,8 @@ fn vendor_attr_matcher(path: ObjectPath, service: u8) -> bool {
 #[test]
 fn extended_profile_routes_vendor_attributes_on_assembly_and_s_series_while_protecting_standard_attrs()
  {
-    // CIP Vol. 1 Ed. 3.37 Table 4-4.1: attributes >= 100 are vendor-specific and must be
-    // claimable by composed extensions ONLY on existing instances without shadowing standard attrs.
+    // CIP Vol. 1 Ed. 3.37 Tables 4-10.5/6: vendor attributes extend existing
+    // instances without shadowing standard attributes.
     use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
 
     let caps = DeviceCapabilities::emfc();
@@ -667,7 +673,7 @@ fn extended_profile_routes_vendor_attributes_on_assembly_and_s_series_while_prot
 fn disabled_s_series_classes_reject_vendor_attributes_without_calling_extension() {
     use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
 
-    let mfc_caps = DeviceCapabilities::mfc();
+    let mfc_caps = DeviceCapabilities::mfc().without_actuator();
     let mfc_profile = FlowControllerProfile::<_, 1>::new(Plant::idle(mfc_caps), mfc_caps);
     let mfc_ext = DeclaredDictionary::new(
         VendorAttrs {
@@ -677,17 +683,345 @@ fn disabled_s_series_classes_reject_vendor_attributes_without_calling_extension(
         vendor_attr_matcher,
     );
     let mut mfc_dict = ExtendedDictionary::new(mfc_profile, mfc_ext);
+    let mut classes = Vec::new();
+    mfc_dict.for_each_class_id(&mut |id| classes.push(id));
+    assert_eq!(
+        classes,
+        [0x04, 0x30, 0x31, 0x33, 0x64],
+        "Extensions cannot re-enable reserved classes"
+    );
     let mut out = [0u8; 8];
     for class in [0x32u16, 0x34] {
         assert_eq!(
             mfc_dict.dispatch(Request::get_attribute(class, 1, 100), &mut out),
-            Err(ExplicitError::from(CipError::ObjectDoesNotExist)),
-            "disabled class 0x{class:02X}/1/100 must return ObjectDoesNotExist"
+            Err(ExplicitError::from(CipError::PathDestinationUnknown)),
+            "disabled class 0x{class:02X}/1/100 must return PathDestinationUnknown (Table B-1.1)"
         );
     }
     assert_eq!(
         mfc_dict.extension.inner().calls,
         0,
         "extension must not be called for disabled S-series classes"
+    );
+}
+
+#[test]
+fn online_and_offline_class_sets_agree_for_all_capability_combinations() {
+    use cip_semiconductor_objects::{visit_profile_classes, visit_standard_assemblies};
+
+    fn check<const N: u16>(caps: DeviceCapabilities) {
+        let mut profile = FlowControllerProfile::<_, N>::new(Plant::idle(caps), caps);
+        let mut runtime = Vec::new();
+        profile.for_each_class_id(&mut |id| runtime.push(id));
+        let mut offline = Vec::new();
+        visit_profile_classes(caps, &mut |id| offline.push(id));
+        assert_eq!(runtime, offline);
+        let mut out = [0u8; 2];
+        for (class, revision) in [
+            (4, 3),
+            (0x30, 2),
+            (0x31, 1),
+            (0x32, 1),
+            (0x33, 1),
+            (0x34, 1),
+        ] {
+            let enabled = runtime.contains(&class);
+            assert_eq!(profile.contains_instance(class, 0), enabled);
+            let res = profile.dispatch(Request::get_attribute(class, 0, 1), &mut out);
+            if enabled {
+                assert_eq!(res, Ok(2));
+                assert_eq!(u16::from_le_bytes(out), revision);
+            } else {
+                assert_eq!(res, Err(CipError::PathDestinationUnknown.into()));
+            }
+        }
+        let mut layouts = Vec::new();
+        visit_standard_assemblies(
+            caps,
+            FlowControllerProfile::<Plant, N>::profile_kind(),
+            &mut |a| layouts.push(a),
+        );
+        assert!(
+            layouts.is_sorted_by_key(|a| a.instance()),
+            "Assembly IDs must be ordered"
+        );
+        for layout in &layouts {
+            assert!(
+                profile.contains_instance(4, layout.instance()),
+                "Missing {layout:?}"
+            );
+            assert_eq!(
+                profile.dispatch(Request::get_attribute(4, layout.instance(), 4), &mut out),
+                Ok(2)
+            );
+            assert_eq!(u16::from_le_bytes(out), layout.byte_len_u16());
+        }
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(4, 0, 3), &mut out),
+            Ok(2)
+        );
+        assert_eq!(usize::from(u16::from_le_bytes(out)), layouts.len());
+    }
+    // Tables 6-29.1 and 6-39.1 require an actuator on both standard controllers.
+    for caps in [DeviceCapabilities::mfc(), DeviceCapabilities::emfc()] {
+        assert!(
+            caps.supports_actuator(),
+            "Controller must implement S-Analog Actuator"
+        );
+    }
+    assert!(
+        DeviceCapabilities::emfc().supports_gas_calibration(),
+        "EMFC requires gas calibration"
+    );
+    for flags in 0..=15 {
+        let caps = DeviceCapabilities::from_bits_truncate(flags);
+        check::<1>(caps);
+        check::<3>(caps);
+    }
+}
+
+#[test]
+fn standard_ownership_and_instance_errors_follow_the_class_registry() {
+    // Vol. 1 Ed. 3.37 Tables 4-10.6, 4-10.8 and B-1.1.
+    let caps = DeviceCapabilities::mfc();
+    let mut profile = FlowControllerProfile::<_, 1>::new(Plant::idle(caps), caps);
+    for attr in [99, 200, 0x2ff, 0x500, 0x8ff, 0xd00] {
+        assert_eq!(
+            profile.try_declares(ObjectPath::attribute(0x31, 1, attr), 0x0e),
+            Ok(true)
+        );
+    }
+    for attr in [100, 199, 0x300, 0x4ff, 0x900, 0xcff] {
+        assert_eq!(
+            profile.try_declares(ObjectPath::attribute(0x31, 1, attr), 0x0e),
+            Ok(false)
+        );
+        assert_eq!(
+            profile.try_declares(ObjectPath::attribute(0x31, 2, attr), 0x0e),
+            Err(CipError::ObjectDoesNotExist)
+        );
+    }
+    let sensor = ObjectPath::instance(0x31, 1);
+    for svc in [0x32, 0x4a] {
+        assert_eq!(profile.try_declares(sensor, svc), Ok(false));
+    }
+    for svc in [0x31, 0x4b, 0x4c] {
+        assert_eq!(profile.try_declares(sensor, svc), Ok(true));
+    }
+    for (class, instance, err) in [
+        (0x34, 1, CipError::PathDestinationUnknown),
+        (0x35, 0, CipError::PathDestinationUnknown),
+        (0x31, 2, CipError::ObjectDoesNotExist),
+        (4, 21, CipError::ObjectDoesNotExist),
+    ] {
+        assert_eq!(profile.check_instance(class, instance), Err(err));
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(class, instance, 1), &mut [0; 2]),
+            Err(err.into())
+        );
+    }
+}
+
+#[derive(Default)]
+struct GasTable {
+    entries: Option<&'static [u16]>,
+    probes: std::cell::Cell<usize>,
+    failed: bool,
+}
+
+impl SemiconductorDevice for GasTable {
+    fn int_inputs(&self) -> Result<IntInputs, CipError> {
+        Ok(IntInputs::default())
+    }
+    fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+        Ok(())
+    }
+    fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+        // No backend callback may create an extra instance or override the
+        // authoritative row. Instance 1 has no data without an enumerator.
+        if path.class == 0x34 && path.instance != 1 {
+            return Ok(StandardValue::Uint(42));
+        }
+        Err(CipError::AttributeNotSupported)
+    }
+    fn write_standard(&mut self, path: ObjectPath, _value: StandardValue) -> Result<(), CipError> {
+        if path == ObjectPath::attribute(0x31, 1, 35) {
+            return Ok(());
+        }
+        Err(CipError::AttributeNotSupported)
+    }
+    fn visit_gas_calibrations(
+        &self,
+        visit: &mut dyn FnMut(GasCalibrationEntry),
+    ) -> Result<bool, CipError> {
+        self.probes.set(self.probes.get() + 1);
+        if self.failed {
+            return Err(CipError::ResourceUnavailable);
+        }
+        let Some(entries) = self.entries else {
+            return Ok(false);
+        };
+        for &instance in entries {
+            visit(GasCalibrationEntry {
+                instance,
+                gas_standard_number: 13,
+                valid_sensor_instance: 1,
+            });
+        }
+        Ok(true)
+    }
+}
+
+#[test]
+fn gas_class_list_and_instance_statistics_distinguish_empty_and_default_tables() {
+    // Tables 5A-39.2 and 5A-39.4. No enumerator means the default instance
+    // with zeroed required attributes. An explicit empty table has zero slots.
+    let mut profile = FlowControllerProfile::<_, 1>::new(
+        GasTable::default(),
+        DeviceCapabilities::mfc().with_gas_calibration(),
+    );
+    let mut out = [0u8; 16];
+    let list = Request::service(0x4b, 0x34, 0, &[]);
+    assert_eq!(profile.dispatch(list, &mut out), Ok(8));
+    assert_eq!(&out[..8], &[1, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        profile.dispatch(list, &mut [0; 7]),
+        Err(CipError::ReplyDataTooLarge.into())
+    );
+    assert_eq!(profile.check_instance(0x34, 1), Ok(()));
+    assert_eq!(
+        profile.check_instance(0x34, 2),
+        Err(CipError::ObjectDoesNotExist)
+    );
+    // Table 5A-39.2 specifies sensor ID zero as no valid sensor.
+    assert_eq!(
+        profile.dispatch(Request::set_attribute(0x31, 1, 35, &[1, 0]), &mut out),
+        Err(CipError::InvalidAttributeValue.into())
+    );
+    profile.device_mut().entries = Some(&[]);
+    assert_eq!(profile.dispatch(list, &mut out), Ok(2));
+    assert_eq!(&out[..2], &[0, 0]);
+    assert_eq!(
+        profile.check_instance(0x34, 1),
+        Err(CipError::ObjectDoesNotExist)
+    );
+    profile.device_mut().entries = Some(&[2, 9]);
+    assert_eq!(profile.dispatch(list, &mut out), Ok(14));
+    assert_eq!(&out[..14], &[2, 0, 2, 0, 13, 0, 1, 0, 9, 0, 13, 0, 1, 0]);
+    for (attr, expected) in [(3, 13), (4, 1)] {
+        let before = profile.device().probes.get();
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x34, 9, attr), &mut out),
+            Ok(2)
+        );
+        assert_eq!(&out[..2], &[expected, 0]);
+        assert_eq!(profile.device().probes.get(), before + 1);
+    }
+    assert_eq!(
+        profile.dispatch(Request::set_attribute(0x31, 1, 35, &[9, 0]), &mut out),
+        Ok(0)
+    );
+    for (attr, expected) in [(2, 9), (3, 2)] {
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x34, 0, attr), &mut out),
+            Ok(2)
+        );
+        assert_eq!(&out[..2], &[expected, 0]);
+    }
+}
+
+#[test]
+fn sparse_gas_vendor_lookup_is_fallible_and_probes_once_per_request() {
+    use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
+    let table = GasTable {
+        entries: Some(&[2, 9]),
+        ..GasTable::default()
+    };
+    let profile = FlowControllerProfile::<_, 3>::new(table, DeviceCapabilities::emfc());
+    let handler = VendorAttrs {
+        user_full_scale: [0.0; 3],
+        calls: 0,
+    };
+    let mut dict = ExtendedDictionary::new(
+        profile,
+        DeclaredDictionary::new(handler, vendor_attr_matcher),
+    );
+    let mut out = [0u8; 1];
+    assert_eq!(
+        dict.dispatch(Request::get_attribute(0x34, 9, 100), &mut out),
+        Ok(1)
+    );
+    assert_eq!(dict.base.device().probes.get(), 1);
+    assert_eq!(
+        dict.dispatch(Request::get_attribute(0x34, 3, 100), &mut out),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+    assert_eq!(dict.base.device().probes.get(), 2);
+    dict.base.device_mut().failed = true;
+    assert_eq!(
+        dict.dispatch(Request::get_attribute(0x34, 9, 100), &mut out),
+        Err(CipError::ResourceUnavailable.into())
+    );
+    assert_eq!(dict.base.device().probes.get(), 3);
+    assert_eq!(dict.extension.inner().calls, 1);
+}
+
+#[test]
+fn read_only_instance_attributes_do_not_reach_a_permissive_write_hook() {
+    // Vol. 1 Ed. 3.37 Tables 5A-35.2 through 5A-39.2 and 6-29.2/6-39.2.
+    struct Permissive {
+        writes: usize,
+    }
+    impl SemiconductorDevice for Permissive {
+        fn int_inputs(&self) -> Result<IntInputs, CipError> {
+            Ok(IntInputs::default())
+        }
+        fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+            Ok(())
+        }
+        fn read_standard(&self, _path: ObjectPath) -> Result<StandardValue, CipError> {
+            Ok(StandardValue::Uint(42))
+        }
+        fn write_standard(
+            &mut self,
+            _path: ObjectPath,
+            _value: StandardValue,
+        ) -> Result<(), CipError> {
+            self.writes += 1;
+            Ok(())
+        }
+    }
+    let mut profile =
+        FlowControllerProfile::<_, 3>::new(Permissive { writes: 0 }, DeviceCapabilities::emfc());
+    let mut out = [0u8; 2];
+    assert_eq!(
+        profile.dispatch(Request::get_attribute(0x31, 1, 99), &mut out),
+        Ok(2)
+    );
+    assert_eq!(out, 1u16.to_le_bytes());
+    for (class, attrs) in [
+        (
+            0x30,
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 18, 19, 20, 21, 23, 24, 99,
+            ][..],
+        ),
+        (0x31, &[1, 2, 5, 6, 7, 10, 11, 13, 15, 28, 30, 32, 33, 99]),
+        (0x32, &[1, 2, 7, 12, 14]),
+        (0x33, &[1, 2, 7, 10]),
+        (0x34, &[1, 2, 3, 4, 8, 9, 10, 95, 96, 99]),
+    ] {
+        for &attr in attrs {
+            assert_eq!(
+                profile.dispatch(Request::set_attribute(class, 1, attr, &[1]), &mut out),
+                Err(CipError::AttributeNotSettable.into()),
+                "Unexpected SET response for {class:#X}/1/{attr}"
+            );
+        }
+    }
+    assert_eq!(
+        profile.device().writes,
+        0,
+        "Read-only attributes must not reach write_standard"
     );
 }

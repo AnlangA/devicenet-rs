@@ -698,6 +698,19 @@ impl UcmmResponder {
         }
     }
 
+    /// Connection class statistics for a responder without the predefined set.
+    #[must_use]
+    pub const fn instance_stats(&self) -> crate::InstanceStats {
+        if self.is_open() {
+            crate::InstanceStats {
+                max: UCMM_INSTANCE,
+                count: 1,
+            }
+        } else {
+            crate::InstanceStats { max: 0, count: 0 }
+        }
+    }
+
     /// Handles Connection Object (`0x05`) Instance `0` class attributes `1..=3` (CIP Vol. 1 Ed. 3.37 §3-4.2).
     ///
     /// Intended for a standalone UCMM responder without a predefined connection set.
@@ -713,9 +726,14 @@ impl UcmmResponder {
         if req.path.instance != 0 {
             return Err(CipError::ObjectDoesNotExist);
         }
-        let max_instance = if self.is_open() { UCMM_INSTANCE } else { 0 };
-        let num_instances = u16::from(self.is_open());
-        dispatch_class_object(1, max_instance, num_instances, req, out)
+        let stats = self.instance_stats();
+        dispatch_class_object(
+            crate::classes::CONNECTION.revision,
+            stats.max,
+            stats.count,
+            req,
+            out,
+        )
     }
 
     /// Handles CIP Connection Object (`0x05`) requests for Instance `0` and [`UCMM_INSTANCE`].
@@ -844,12 +862,12 @@ mod tests {
         let unsupported_set = Request::set_attribute(5, 0, 99, &[0]);
         assert_eq!(
             ucmm.class_object(unsupported_set, &mut out),
-            Err(CipError::AttributeNotSupported)
+            Err(CipError::ServiceNotSupported)
         );
         let ro_set = Request::set_attribute(5, 0, 1, &[0]);
         assert_eq!(
             ucmm.class_object(ro_set, &mut out),
-            Err(CipError::AttributeNotSettable)
+            Err(CipError::ServiceNotSupported)
         );
     }
 

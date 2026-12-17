@@ -851,6 +851,8 @@ struct CalPlant {
     sup_state: u8,
     cal_calls: u32,
     last_cal: Option<profiles::DnSensorCalibration>,
+    gas_visits: core::cell::Cell<u32>,
+    gas_error: core::cell::Cell<Option<CipError>>,
     gas_slots: [cip_semiconductor_objects::GasCalibrationSlot; 12],
 }
 
@@ -866,6 +868,8 @@ impl Default for CalPlant {
             sup_state: 2,
             cal_calls: 0,
             last_cal: None,
+            gas_visits: core::cell::Cell::new(0),
+            gas_error: core::cell::Cell::new(None),
             gas_slots: [
                 make(1, 13, 1, "N2"),
                 make(2, 4, 1, "Ar"),
@@ -958,6 +962,10 @@ unsafe extern "C" fn cal_visit_gases(
 ) -> DnCipStatus {
     // SAFETY: Test binds `ctx` to stack-owned `CalPlant`.
     let plant = unsafe { &*(ctx.cast::<CalPlant>()) };
+    plant.gas_visits.set(plant.gas_visits.get() + 1);
+    if let Some(err) = plant.gas_error.get() {
+        return err.as_u8();
+    }
     for slot in &plant.gas_slots {
         let entry = profiles::DnGasCalibrationEntry {
             instance_id: slot.instance,
@@ -1567,7 +1575,6 @@ fn vendor_assemblies_ffi_and_stack_version_prefix() {
         vendor_id: 0x0715,
         product_code: 115,
         minor_revision: 1,
-        mode: DN_MODE_GROUP2_ONLY,
         ..base_config(2, 2)
     };
     // Deliberately pass a null profile ctx while passing `&mut st` in `DnAssemblyHooks.ctx`
@@ -2279,13 +2286,16 @@ fn verify_wire_custom_additional_status(s: *mut DnDeviceStorage) {
 #[cfg(feature = "custom-objects")]
 fn verify_generic_assembly_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCtx) {
     let mut buf = [0u8; 64];
-    // SAFETY: `s` is live.
-    let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 4, 0, 2), &[], &mut buf) };
-    assert_eq!(
-        (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
-        (DN_OK, 2, 101),
-        "Assembly Max Instance = 101"
-    );
+    // Vol. 1 Ed. 3.37 Tables 4-4.2, 5A-5.3. Count and maximum differ.
+    for (attr, expected) in [(1, 3), (2, 101), (3, 2)] {
+        // SAFETY: `s` is live.
+        let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 4, 0, attr), &[], &mut buf) };
+        assert_eq!(
+            (rc, len, u16::from_le_bytes([buf[0], buf[1]])),
+            (DN_OK, 2, expected),
+            "Assembly class attribute {attr}"
+        );
+    }
     // SAFETY: `s` is live.
     let (rc, len) = unsafe { dispatch_raw(s, attr_req(0x0E, 4, 100, 3), &[], &mut buf) };
     assert_eq!((rc, len), (DN_OK, 4), "Assembly 100 Data GET");
@@ -2426,6 +2436,35 @@ fn register_and_verify_generic_assemblies(s: *mut DnDeviceStorage, ctx: &mut Cus
         rc, DN_INVALID,
         "output assembly without write callback -> DN_INVALID"
     );
+
+    // CIP Vol. 1 Ed. 3.37 Table 5A-5.2. The C registration interface defines
+    // static data, not predefined diagnostic or heartbeat connection points.
+    for (instance_id, expected) in [
+        (0, DN_INVALID),
+        (1, DN_OK),
+        (209, DN_OK),
+        (210, DN_INVALID),
+        (215, DN_INVALID),
+        (216, DN_INVALID),
+        (236, DN_INVALID),
+        (237, DN_INVALID),
+        (239, DN_INVALID),
+        (240, DN_OK),
+        (u16::MAX, DN_OK),
+    ] {
+        let spec = DnAssemblySpec {
+            instance_id,
+            direction: DN_IO_DIR_INPUT,
+            byte_len: 4,
+        };
+        let hooks = DnAssemblyHooks {
+            assemblies: &raw const spec,
+            ..bad_asm_no_write
+        };
+        // SAFETY: Stack-owned spec and hooks are valid and disjoint from s.
+        let rc = unsafe { dn_device_set_assemblies(s, &raw const hooks) };
+        assert_eq!(rc, expected, "generic static assembly {instance_id}");
+    }
 
     let asm_specs = [
         DnAssemblySpec {
@@ -3778,6 +3817,64 @@ const GENERIC_PROBE_ATTRS: [DnCustomAttrSpec; 14] = [
 
 #[cfg(feature = "custom-objects")]
 #[test]
+fn ffi_vendor_attribute_ranges_are_checked_at_registration_and_dispatch() {
+    // CIP Vol. 1 Ed. 3.37 Table 4-10.6. Extended IDs are supported locally
+    // even when the selected DeviceNet body format uses one-byte attributes.
+    let mut storage = zero_storage();
+    let s = &raw mut storage;
+    let cfg = base_config(6, 0);
+    let probe = CustomProbeCtx::default();
+    // SAFETY: Config and fixed-address storage are valid and disjoint.
+    let rc = unsafe { dn_device_init(s, DN_DEVICE_STORAGE_BYTES, &raw const cfg, 0, ptr::null()) };
+    assert_eq!(rc, DN_OK, "generic device init");
+
+    for (attr_id, expected) in [
+        (0x63, DN_INVALID),
+        (0x64, DN_OK),
+        (0xC7, DN_OK),
+        (0xC8, DN_INVALID),
+        (0xFF, DN_INVALID),
+        (0x100, DN_INVALID),
+        (0x2FF, DN_INVALID),
+        (0x300, DN_OK),
+        (0x4FF, DN_OK),
+        (0x500, DN_INVALID),
+        (0x8FF, DN_INVALID),
+        (0x900, DN_OK),
+        (0xCFF, DN_OK),
+        (0xD00, DN_INVALID),
+        (u16::MAX, DN_INVALID),
+    ] {
+        let spec = ro_attr(1, 1, attr_id);
+        let hooks = DnCustomAttrHooks {
+            ctx: (&raw const probe).cast_mut().cast(),
+            attrs: &raw const spec,
+            attr_count: 1,
+            read_attr: Some(probe_custom_attr_read),
+            write_attr: None,
+        };
+        // SAFETY: The descriptor is copied on registration. Probe outlives the device.
+        let rc = unsafe { dn_device_set_custom_attributes(s, &raw const hooks) };
+        assert_eq!(rc, expected, "vendor attribute 0x{attr_id:04x}");
+        if expected == DN_OK {
+            let mut out = [0u8; 2];
+            // SAFETY: `s` is live and disjoint from output.
+            let result = unsafe { dispatch_raw(s, attr_req(0x0e, 1, 1, attr_id), &[], &mut out) };
+            assert_eq!(
+                result,
+                (DN_OK, 2),
+                "dispatch vendor attribute 0x{attr_id:04x}"
+            );
+        }
+    }
+    assert_eq!(probe.attr_reads.get(), 6, "one callback per legal boundary");
+    // SAFETY: `s` is live.
+    let rc = unsafe { dn_device_deinit(s) };
+    assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(feature = "custom-objects")]
+#[test]
 fn custom_attrs_reject_nonexistent_instances_and_classes_on_generic_device() {
     let mut storage = zero_storage();
     let s = &raw mut storage;
@@ -3892,6 +3989,9 @@ fn custom_attrs_reject_nonexistent_instances_and_classes_on_generic_device() {
 #[cfg(all(feature = "custom-objects", feature = "mfc", feature = "emfc"))]
 #[test]
 fn mfc_custom_attrs_reject_disabled_classes_and_missing_instances() {
+    // Vol. 1 Ed. 3.37 Table B-1.1: 0x05 for an unknown class and 0x16
+    // for a missing instance of a supported class.
+    let unknown_class = i32::from(CipGeneralStatusAbi::PathDestinationUnknown as u8);
     let not_exist = i32::from(CipGeneralStatusAbi::ObjectDoesNotExist as u8);
     let mut buf = [0u8; 8];
     let mut storage = zero_storage();
@@ -3939,21 +4039,21 @@ fn mfc_custom_attrs_reject_disabled_classes_and_missing_instances() {
     let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
     assert_eq!(rc, DN_OK, "registering MFC custom attrs");
 
-    for (cls, inst, attr) in [
-        (0x30u16, 2u16, 100u16),
-        (0x31, 2, 101),
-        (0x32, 1, 100),
-        (0x32, 1, 102),
-        (0x33, 2, 100),
-        (0x34, 1, 100),
-        (0x34, 1, 102),
+    for (cls, inst, attr, expected) in [
+        (0x30u16, 2u16, 100u16, not_exist),
+        (0x31, 2, 101, not_exist),
+        (0x32, 1, 100, unknown_class),
+        (0x32, 1, 102, unknown_class),
+        (0x33, 2, 100, not_exist),
+        (0x34, 1, 100, unknown_class),
+        (0x34, 1, 102, unknown_class),
     ] {
         // SAFETY: `s` is live.
         let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, cls, inst, attr), &[], &mut buf) };
         assert_eq!(
             (rc, probe.attr_reads.get()),
-            (not_exist, 0),
-            "MFC disabled/non-existent 0x{cls:02x}/{inst}/{attr} must return 0x16 without calling C"
+            (expected, 0),
+            "MFC invalid path 0x{cls:02x}/{inst}/{attr} must fail without calling C"
         );
     }
     // SAFETY: `s` is live.
@@ -4008,6 +4108,7 @@ fn emfc_custom_attrs_reject_missing_gas_slots_and_sensors() {
     let rc = unsafe { dn_device_set_custom_attributes(s, &raw const attr_hooks) };
     assert_eq!(rc, DN_OK, "registering EMFC custom attrs");
 
+    let visits = plant.gas_visits.get();
     for (cls, inst, attr) in [(0x31u16, 4u16, 100u16), (0x34, 99, 101), (0x34, 99, 102)] {
         // SAFETY: `s` is live.
         let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, cls, inst, attr), &[], &mut buf) };
@@ -4030,6 +4131,23 @@ fn emfc_custom_attrs_reject_missing_gas_slots_and_sensors() {
         (rc, len, buf[0], buf[1], probe.attr_reads.get()),
         (DN_OK, 2, 0x34, 12, 2),
         "EMFC wildcard valid gas slot 0x34/12/102 must dispatch to C"
+    );
+    assert_eq!(
+        plant.gas_visits.get(),
+        visits + 4,
+        "one slot lookup per gas request"
+    );
+    plant.gas_error.set(Some(CipError::ResourceUnavailable));
+    // SAFETY: `s` is live and the synchronous callbacks borrow stack-owned data.
+    let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, 0x34, 12, 102), &[], &mut buf) };
+    assert_eq!(
+        (rc, plant.gas_visits.get(), probe.attr_reads.get()),
+        (
+            i32::from(CipError::ResourceUnavailable.as_u8()),
+            visits + 5,
+            2
+        ),
+        "propagate a dynamic gas backend error without invoking the vendor attribute"
     );
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };

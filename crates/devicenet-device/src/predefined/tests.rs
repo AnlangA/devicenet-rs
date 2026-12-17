@@ -510,8 +510,10 @@ mod full_predefined_tests {
         assert_eq!(f.set.configure_ack(ack), Err(CipError::ObjectStateConflict));
         f.read(2, 7, &[9, 0]);
         f.read(2, 8, &[1, 0]);
-        f.read(2, 13, &[8, 0]);
-        f.read(2, 14, &[0x20, 4, 0x25, 0, 9, 1, 0x30, 3]);
+        // Vol. 1 Ed. 3.37 §§3-4.5.13/.14 and C-1.4.2: path size in bytes,
+        // packed 16-bit logical instance without a pad after 0x25.
+        f.read(2, 13, &[7, 0]);
+        f.read(2, 14, &[0x20, 4, 0x25, 9, 1, 0x30, 3]);
         f.read(4, 7, &[3, 0]);
         f.read(4, 8, &[13, 0]);
         f.read(4, 15, &[4, 0]);
@@ -947,13 +949,10 @@ mod full_predefined_tests {
             &mut dict,
         )
         .unwrap();
-        set.ack_object_dispatch(
-            Request::set_attribute(0x2b, 1, 1, &50u16.to_le_bytes()),
-            &mut reply[..2],
-        )
-        .unwrap();
-        set.ack_object_dispatch(Request::set_attribute(0x2b, 1, 2, &[3]), &mut [])
+        set.ack_handler()
+            .set_ack_attr(1, &50u16.to_le_bytes(), &mut reply[..2])
             .unwrap();
+        set.ack_handler().set_ack_attr(2, &[3], &mut []).unwrap();
         set.dispatch(
             mac,
             EXP_CAP,
@@ -999,17 +998,13 @@ mod full_predefined_tests {
             set.producer_frame().is_none(),
             "AutoDelete must clear pending producer frame"
         );
-        let n = set
-            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 1), &mut reply)
-            .unwrap();
+        let n = set.ack_handler().get_ack_attr(1, &mut reply).unwrap();
         assert_eq!(
             &reply[..n],
             &16u16.to_le_bytes(),
             "AutoDelete must reset ack_ms to 16"
         );
-        let n = set
-            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 2), &mut reply)
-            .unwrap();
+        let n = set.ack_handler().get_ack_attr(2, &mut reply).unwrap();
         assert_eq!(&reply[..n], &[1], "AutoDelete must reset retry_limit to 1");
     }
 
@@ -1036,13 +1031,10 @@ mod full_predefined_tests {
             &mut dict,
         )
         .unwrap();
-        set.ack_object_dispatch(
-            Request::set_attribute(0x2b, 1, 1, &50u16.to_le_bytes()),
-            &mut reply[..2],
-        )
-        .unwrap();
-        set.ack_object_dispatch(Request::set_attribute(0x2b, 1, 2, &[3]), &mut [])
+        set.ack_handler()
+            .set_ack_attr(1, &50u16.to_le_bytes(), &mut reply[..2])
             .unwrap();
+        set.ack_handler().set_ack_attr(2, &[3], &mut []).unwrap();
         set.dispatch(
             mac,
             EXP_CAP,
@@ -1067,17 +1059,13 @@ mod full_predefined_tests {
             set.producer_frame().is_none(),
             "TimedOut must stop pending producer frame immediately"
         );
-        let n = set
-            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 1), &mut reply)
-            .unwrap();
+        let n = set.ack_handler().get_ack_attr(1, &mut reply).unwrap();
         assert_eq!(
             &reply[..n],
             &50u16.to_le_bytes(),
             "TimedOut must preserve ack_ms"
         );
-        let n = set
-            .ack_object_dispatch(Request::get_attribute(0x2b, 1, 2), &mut reply)
-            .unwrap();
+        let n = set.ack_handler().get_ack_attr(2, &mut reply).unwrap();
         assert_eq!(&reply[..n], &[3], "TimedOut must preserve retry_limit");
     }
 

@@ -1,11 +1,10 @@
 //! Explicit messaging port framing, UCMM management, zero-copy reply encoding, and allocation
 //! routing (`DeviceNet` Vol. 3 Ed. 1.16 §§2-7, 2-9.3, 3-5, 3-14).
 
-use crate::builtin_objects::DispatchOrigin;
+use crate::builtin_objects::{DispatchOrigin, is_allocation_service};
 use crate::device::{Device, DeviceCore, ExplicitOrigin};
 use crate::exp_cap_u16;
 use crate::persistence::NonvolatileStore;
-use crate::predefined::AllocationParent;
 #[cfg(all(feature = "ucmm", feature = "multicast-poll"))]
 use crate::predefined::PredefinedSet;
 #[cfg(feature = "ucmm")]
@@ -32,7 +31,7 @@ pub(crate) enum ExplicitPort {
 }
 
 impl ExplicitPort {
-    const fn body_format(self) -> MessageBodyFormat {
+    pub(crate) const fn body_format(self) -> MessageBodyFormat {
         match self {
             #[cfg(feature = "group2-only")]
             Self::Unconnected => MessageBodyFormat::EightEight,
@@ -59,7 +58,7 @@ impl ExplicitPort {
             reason = "returns None for ExplicitPort::Unconnected when group2-only feature is enabled"
         )
     )]
-    const fn origin(self) -> Option<ExplicitOrigin> {
+    pub(crate) const fn origin(self) -> Option<ExplicitOrigin> {
         match self {
             #[cfg(feature = "group2-only")]
             Self::Unconnected => None,
@@ -71,41 +70,6 @@ impl ExplicitPort {
 }
 
 impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
-    #[cfg(feature = "multiple-service-packet")]
-    #[cfg_attr(
-        not(feature = "ucmm"),
-        expect(
-            clippy::unused_self,
-            reason = "reads self.transport when ucmm feature is enabled"
-        )
-    )]
-    pub(crate) fn explicit_port_for_origin(&self, origin: ExplicitOrigin) -> ExplicitPort {
-        match origin {
-            ExplicitOrigin::Predefined => ExplicitPort::Predefined,
-            #[cfg(feature = "ucmm")]
-            ExplicitOrigin::Ucmm => {
-                let format = if let CoreTransport::Ucmm(u) = &self.transport {
-                    u.ucmm.body_format().unwrap_or_default()
-                } else {
-                    MessageBodyFormat::default()
-                };
-                ExplicitPort::Dynamic(format)
-            }
-        }
-    }
-
-    #[cfg(feature = "ucmm")]
-    pub(crate) fn reconcile_ucmm_children(&mut self) {
-        if let CoreTransport::Ucmm(u) = &mut self.transport {
-            let was_open = u.ucmm.is_open();
-            u.ucmm
-                .reconcile_children(self.now, u.predefined.child_connections());
-            if was_open && !u.ucmm.is_open() {
-                u.predefined.dynamic_parent_closed();
-            }
-        }
-    }
-
     fn touch_explicit_port(&mut self, port: ExplicitPort) {
         let now = self.now;
         match port {
@@ -162,34 +126,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         let unconnected = port.is_unconnected();
-        if unconnected
-            && !matches!(
-                svc,
-                service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
-            )
-        {
+        if unconnected && !is_allocation_service(svc) {
             return Err(CipError::ResourceUnavailable
                 .with_additional(alloc_status::G2O_UNSUPPORTED_SERVICE)); // Volume 3 Ed. 1.16 §3-14
         }
         let Some((class, instance, arguments)) = port.body_format().decode_path(body) else {
             return Err(CipError::NotEnoughData.into());
         };
-        if (class, instance) == (class_id::DEVICENET, 1)
-            && matches!(
-                svc,
-                service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
-            )
-        {
-            let before = self.io_bindings();
-            let result = self.allocation_service(port, svc, arguments, output);
-            self.bindings_changed(before);
-            #[cfg(feature = "ucmm")]
-            self.reconcile_ucmm_children();
-            #[cfg(any(feature = "cos", feature = "cyclic"))]
-            self.synchronize_io();
-            return result;
-        }
-        if unconnected {
+        if unconnected && (class, instance) != (class_id::DEVICENET, 1) {
             return Err(CipError::ResourceUnavailable
                 .with_additional(alloc_status::G2O_UNSUPPORTED_SERVICE));
         }
@@ -209,41 +153,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             },
             data,
         };
-        let origin = port
-            .origin()
-            .map_or(DispatchOrigin::Local, DispatchOrigin::Wire);
-        self.dispatch_request(exp_cap, request, output, origin)
-    }
-
-    pub(crate) fn allocation_service(
-        &mut self,
-        port: ExplicitPort,
-        svc: u8,
-        body: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        let now = self.now;
-        #[cfg(feature = "ucmm")]
-        let parent = if matches!(port, ExplicitPort::Dynamic(_)) {
-            AllocationParent::Dynamic
-        } else {
-            AllocationParent::Predefined
-        };
-        #[cfg(not(feature = "ucmm"))]
-        let parent = AllocationParent::Predefined;
-
-        let Some(predefined) = self.transport.predefined_mut() else {
-            return Err(CipError::ServiceNotSupported.into());
-        };
-        if svc == service::ALLOCATE_MASTER_SLAVE {
-            let first = out.first_mut().ok_or(CipError::ReplyDataTooLarge)?;
-            predefined.allocation_request(body, now, parent)?;
-            *first = port.body_format().as_u8(); // Vol. 3 §3-5.1.3: format of the requesting port.
-            Ok(1)
-        } else {
-            predefined.release_request(body)?;
-            Ok(0)
-        }
+        self.dispatch_request(exp_cap, request, output, DispatchOrigin::Wire(port))
     }
 }
 
@@ -432,7 +342,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             }
             self.core.bindings_changed(before);
             #[cfg(any(feature = "cos", feature = "cyclic"))]
-            if was_open && !self.core.ucmm_is_open() {
+            if was_open && !self.core.transport.dynamic_open() {
                 self.synchronize_io();
             }
             self.reconcile_closed_ports();
