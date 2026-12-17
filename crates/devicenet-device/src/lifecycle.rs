@@ -3,13 +3,15 @@
 use crate::config::DeviceMode;
 use crate::device::{Device, DeviceCore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use crate::device::{ExplicitOrigin, TxSource};
-use crate::persistence::{DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
+use crate::device::{PortReplyAction, TxSource};
+use crate::persistence::{
+    DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore, load_nv_byte, sync_nv_byte_if_changed,
+};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::{Bindings, PredefinedSet};
-use crate::switches::{ActiveBaudMode, ActiveMacMode, load_nv_byte, sync_nv_byte_if_changed};
+use crate::switches::{ActiveBaudMode, ActiveMacMode};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use crate::transport::{CoreTransport, ExplicitPorts};
+use crate::transport::{CoreTransport, ExplicitOrigin, ExplicitPorts};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::CanFrame;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -23,7 +25,7 @@ use devicenet_core::protocol::general_status;
 use devicenet_core::protocol::{can_id, fragment, service};
 use devicenet_core::{BaudRate, CipError, MacId, NetworkState, ObjectDictionary, ResetKind};
 
-impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
+impl<D: ObjectDictionary, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
     pub(crate) fn io_bindings(&self) -> Bindings {
         self.transport
@@ -74,21 +76,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         any(feature = "cos", feature = "cyclic")
     ))]
     pub(crate) fn synchronize_io(&mut self) {
-        let was_producer_head = self.head_tx == Some(TxSource::Producer);
-        let mac = self.mac;
-        let now = self.now;
-        let prev_gen = self
-            .transport
-            .predefined()
-            .map_or(0, PredefinedSet::producer_generation);
-        if let Some(predefined) = self.transport.predefined_mut() {
-            predefined.synchronize_io(mac, now, &mut self.dictionary);
-        }
-        let next_gen = self
-            .transport
-            .predefined()
-            .map_or(0, PredefinedSet::producer_generation);
-        if was_producer_head && prev_gen != next_gen {
+        let Some(predefined) = self.transport.predefined_mut() else {
+            return;
+        };
+        let previous = predefined.producer_generation();
+        predefined.synchronize_io(self.mac, self.now, &mut self.dictionary);
+        if self.head_tx == Some(TxSource::Producer) && previous != predefined.producer_generation()
+        {
             self.tx_token = self.tx_token.next();
         }
     }
@@ -108,11 +102,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.bindings_changed(before);
         self.reply = None;
     }
+}
 
-    pub(crate) fn reset_with_core(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        self.reset_with_core_and_mac(kind, None)
-    }
-
+impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
     pub(crate) fn reset_with_core_and_mac(
         &mut self,
         kind: ResetKind,
@@ -128,10 +120,6 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.apply_core_reset_state_with_mac(kind, pending_mac)
     }
 
-    pub(crate) fn apply_core_reset_state(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        self.apply_core_reset_state_with_mac(kind, None)
-    }
-
     pub(crate) fn apply_core_reset_state_with_mac(
         &mut self,
         kind: ResetKind,
@@ -141,92 +129,73 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.bus_off_counter = 0;
         self.switches.latch_on_reset();
 
-        let (mac_changed, mac_sync_err) = self.reset_mac_address(kind, pending_mac);
-        let baud_sync_err = self.reset_baud_rate(kind);
-
-        let app_res = self.dictionary.try_reset_application(kind);
+        // After clear_all succeeds, the reset is committed. Run all callbacks
+        // and restart admission even when a switch or application hook fails.
+        let previous_mac = self.mac;
+        let mac_result = self.reset_mac_address(kind, pending_mac);
+        let baud_result = self.reset_baud_rate(kind);
+        let app_result = self.dictionary.try_reset_application(kind);
         if self.mode() != DeviceMode::Local {
-            if mac_changed {
+            if self.mac != previous_mac {
                 self.network.set_mac(self.mac);
             }
             self.network.reset_at(self.now);
         }
-        app_res?;
-        mac_sync_err?;
-        baud_sync_err
+        app_result.and(mac_result).and(baud_result)
     }
 
     fn reset_mac_address(
         &mut self,
         kind: ResetKind,
         pending_mac: Option<MacId>,
-    ) -> (bool, Result<(), CipError>) {
+    ) -> Result<(), CipError> {
         match self.switches.mac.mode {
-            ActiveMacMode::Hardware {
-                mac: hw_mac,
-                sync_nv,
-            } => {
-                let changed = hw_mac != self.mac;
-                self.mac = hw_mac;
-                let sync_res = if sync_nv && let Some(store) = &mut self.store {
-                    sync_nv_byte_if_changed(store, DEVICENET_MAC, hw_mac.get())
-                } else {
-                    Ok(())
-                };
-                (changed, sync_res)
+            ActiveMacMode::Hardware { mac, sync_nv } => {
+                self.mac = mac;
+                if sync_nv && let Some(store) = &mut self.store {
+                    sync_nv_byte_if_changed(store, DEVICENET_MAC, mac.get())?;
+                }
+            }
+            ActiveMacMode::Software if kind == ResetKind::RestoreDefaults => {
+                self.mac = self.default_mac;
             }
             ActiveMacMode::Software => {
-                if kind == ResetKind::RestoreDefaults {
-                    let changed = self.default_mac != self.mac;
-                    self.mac = self.default_mac;
-                    (changed, Ok(()))
-                } else if let Some(new_mac) = pending_mac {
-                    let changed = new_mac != self.mac;
-                    self.mac = new_mac;
-                    (changed, Ok(()))
+                if let Some(mac) = pending_mac {
+                    self.mac = mac;
                 } else if let Some(store) = &mut self.store
-                    && let Some(raw_mac) = load_nv_byte(store, DEVICENET_MAC)
-                    && let Some(nv_mac) = MacId::new(raw_mac)
+                    && let Some(mac) = load_nv_byte(store, DEVICENET_MAC)?.and_then(MacId::new)
                 {
-                    let changed = nv_mac != self.mac;
-                    self.mac = nv_mac;
-                    (changed, Ok(()))
-                } else {
-                    (false, Ok(()))
+                    self.mac = mac;
                 }
             }
         }
+        Ok(())
     }
 
     fn reset_baud_rate(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        let mut sync_res = Ok(());
         match self.switches.baud.mode {
-            ActiveBaudMode::Hardware {
-                baud: hw_baud,
-                sync_nv,
-            } => {
-                self.configured_baud_rate = hw_baud;
+            ActiveBaudMode::Hardware { baud, sync_nv } => {
+                self.baud_rate = baud;
+                self.configured_baud_rate = baud;
                 if sync_nv && let Some(store) = &mut self.store {
-                    sync_res = sync_nv_byte_if_changed(store, DEVICENET_BAUD, hw_baud.as_u8());
+                    sync_nv_byte_if_changed(store, DEVICENET_BAUD, baud.as_u8())?;
                 }
             }
             ActiveBaudMode::Software => {
-                // DeviceNet Vol. 3 Ed. 1.16 §5-4.2.2: software-settable (PGM) baud defaults to 125 kbps
-                // when no valid NV baud is stored or on Type 1 Reset.
-                if kind == ResetKind::RestoreDefaults {
-                    self.configured_baud_rate = BaudRate::Baud125k;
-                } else if let Some(store) = &mut self.store
-                    && let Some(raw_baud) = load_nv_byte(store, DEVICENET_BAUD)
-                    && let Some(nv_baud) = BaudRate::from_u8(raw_baud)
-                {
-                    self.configured_baud_rate = nv_baud;
-                } else {
-                    self.configured_baud_rate = BaudRate::Baud125k;
-                }
+                // Vol. 3 Ed. 1.16 §5-4.2.2. Retain the current rates on a
+                // backend failure. A missing setting selects the factory rate.
+                let stored = match (kind, &mut self.store) {
+                    (ResetKind::PowerCycle, Some(store)) => load_nv_byte(store, DEVICENET_BAUD)?,
+                    _ => None,
+                };
+                let baud = stored
+                    .and_then(BaudRate::from_u8)
+                    .unwrap_or(BaudRate::Baud125k);
+                self.configured_baud_rate = baud;
+                self.baud_rate = baud;
             }
         }
-        self.baud_rate = self.configured_baud_rate;
-        sync_res
+        Ok(())
     }
 
     pub(crate) fn apply_mac_change_core(&mut self, new_mac: MacId) {
@@ -243,10 +212,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
 impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CAP: usize>
     Device<D, S, EXP_CAP, IO_CAP>
 {
-    /// Reports a CAN bus-off condition and increments the saturating Bus-Off Counter (`0x03/1/4`).
+    /// Reports a CAN bus-off condition and invalidates outstanding transmit tokens.
     ///
-    /// With Bus-Off Interrupt (BOI) enabled, an online port restarts duplicate MAC ID detection
-    /// (`DeviceNet` Vol. 3 §2-3.1, §5-4).
+    /// An online device with [BOI](Self::restart_on_bus_off) enabled restarts duplicate
+    /// MAC ID detection. Otherwise a network device enters
+    /// [`NetworkState::CommunicationFault`] and ignores further bus-off indications
+    /// until reset. Each accepted event increments [`Self::bus_off_counter`] up to 255.
+    /// Local mode only updates the counter and clears pending connections.
+    /// See `DeviceNet` Vol. 3 Ed. 1.16 §§2-3.1 and 5-4.2.3.
     pub fn bus_off(&mut self) {
         if self.mode() != DeviceMode::Local
             && !matches!(self.state(), NetworkState::Checking | NetworkState::Online)
@@ -268,21 +241,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         self.refresh_tx_head();
     }
 
-    /// Power-cycle reset (Identity Reset Type `0`), retaining NV attributes.
+    /// Performs a best-effort power cycle (Identity Reset Type `0`).
+    ///
+    /// This convenience method discards storage and application errors. Use
+    /// [`Self::reset_with`] with [`ResetKind::PowerCycle`] to observe those errors.
     pub fn reset(&mut self) {
-        if self
-            .core
-            .apply_core_reset_state(ResetKind::PowerCycle)
-            .is_err()
-        {
-            // Infallible PowerCycle reset ignores best-effort HW-switch NV sync errors.
-        }
-        #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        {
-            let _ = self.core.take_ports_need_reset();
-            self.ports.reset();
-        }
-        self.refresh_tx_head();
+        let _best_effort = self.reset_with(ResetKind::PowerCycle);
     }
 
     /// Resets the device according to `kind` ([`ResetKind::PowerCycle`] or [`ResetKind::RestoreDefaults`]).
@@ -293,14 +257,20 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ///
     /// # Errors
     ///
-    /// Propagates any [`CipError`] returned by [`NonvolatileStore::clear_all`] during a
-    /// [`ResetKind::RestoreDefaults`] reset without mutating device state, or any error
-    /// returned when syncing hardware switches to nonvolatile storage or resetting the
-    /// application dictionary.
+    /// If [`NonvolatileStore::clear_all`] fails, the device keeps its current
+    /// connections and pending transmissions. The storage provider is responsible
+    /// for the atomicity of the erase.
+    ///
+    /// Once reset starts, the device closes its connections, retires old tokens,
+    /// calls [`ObjectDictionary::try_reset_application`] and restarts network
+    /// admission even when a hook fails. The returned error is the first failure
+    /// in priority order (application, MAC ID, baud rate). A failed storage read
+    /// preserves the prior software setting. Hardware selections still take
+    /// effect, with no write to the unreadable key.
     pub fn reset_with(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        let res = self.core.reset_with_core(kind);
+        let res = self.core.reset_with_core_and_mac(kind, None);
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-        if self.core.take_ports_need_reset() || res.is_ok() || kind == ResetKind::PowerCycle {
+        if self.core.take_ports_need_reset() {
             self.ports.reset();
         }
         self.refresh_tx_head();
@@ -311,7 +281,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ///
     /// Updates the internal clock to `now_ms` (monotonically) before restarting Duplicate
     /// MAC ID admission so the full 1 000 ms wait applies even if [`Self::complete_tx`]
-    /// is called before the next [`Self::on_time`] tick.
+    /// is called before the next [`Self::on_time`] tick. The clock remains
+    /// advanced even if erasing persistent defaults fails.
     ///
     /// # Errors
     ///
@@ -330,14 +301,6 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
     }
 
-    #[cfg(all(
-        any(feature = "group2-only", feature = "ucmm"),
-        any(feature = "cos", feature = "cyclic")
-    ))]
-    pub(crate) fn synchronize_io(&mut self) {
-        self.core.synchronize_io();
-    }
-
     #[cfg_attr(
         not(any(feature = "group2-only", feature = "ucmm")),
         expect(
@@ -351,22 +314,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             if self.core.take_ports_need_reset() || self.state() != NetworkState::Online {
                 self.ports.reset();
                 self.core.pending_reply_actions.clear_all();
-                let ucmm_head = {
-                    #[cfg(feature = "ucmm")]
-                    {
-                        self.core.head_tx == Some(TxSource::Ucmm)
-                    }
-                    #[cfg(not(feature = "ucmm"))]
-                    {
-                        false
-                    }
-                };
                 if self.core.reply.take().is_some()
                     || matches!(
                         self.core.head_tx,
-                        Some(TxSource::Reply | TxSource::Predefined)
+                        Some(TxSource::Reply | TxSource::Explicit(_))
                     )
-                    || ucmm_head
                 {
                     self.core.head_tx = None;
                     self.core.tx_token = self.core.tx_token.next();
@@ -421,21 +373,15 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         pending_mac: Option<MacId>,
     ) {
         if kind == ResetKind::RestoreDefaults {
-            if let Some(store) = &mut self.core.store
-                && store.clear_all().is_err()
-            {
-                // Best-effort NV erase; wire reset must still restore volatile defaults.
+            // The wire response is already confirmed. Restore volatile
+            // defaults even if the backing store cannot be erased.
+            if let Some(store) = &mut self.core.store {
+                let _best_effort = store.clear_all();
             }
             self.core.restart_on_bus_off = false;
             self.core.transport.restore_defaults();
         }
-        if self
-            .core
-            .apply_core_reset_state_with_mac(kind, pending_mac)
-            .is_err()
-        {
-            // Wire reset must always complete even when NV storage fails.
-        }
+        let _best_effort = self.core.apply_core_reset_state_with_mac(kind, pending_mac);
         let _ = self.core.take_ports_need_reset();
         self.ports.reset();
         self.refresh_tx_head();
@@ -465,21 +411,22 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let msp_final = is_msp_final_reply(data);
         #[cfg(not(feature = "multiple-service-packet"))]
         let msp_final = false;
-        if let Some(kind) = action.reset {
-            if matches!(data, [header, RESET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
-                || msp_final
+        match action {
+            PortReplyAction::Reset { kind, pending_mac }
+                if msp_final
+                    || matches!(data, [header, RESET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0) =>
             {
-                self.execute_wire_reset_with_mac(kind, action.pending_mac);
-                return true;
+                self.execute_wire_reset_with_mac(kind, pending_mac);
             }
-        } else if let Some(new_mac) = action.pending_mac
-            && (matches!(data, [header, SET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0)
-                || msp_final)
-        {
-            self.apply_mac_change(new_mac);
-            return true;
+            PortReplyAction::ChangeMac(new_mac)
+                if msp_final
+                    || matches!(data, [header, SET_REPLY] if header & fragment::EXPLICIT_FRAG_BIT == 0) =>
+            {
+                self.apply_mac_change(new_mac);
+            }
+            _ => return false,
         }
-        false
+        true
     }
 }
 

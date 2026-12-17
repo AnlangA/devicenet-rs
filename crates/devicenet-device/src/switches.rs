@@ -1,9 +1,8 @@
 //! Hardware and software (PGM) rotary switch tracking (`DeviceNet` Vol. 3 Ed. 1.16 §5-4.2).
 
 use crate::config::{BaudSwitchMode, MacSwitchMode, SwitchConfig};
-use crate::persistence::NonvolatileStore;
 use devicenet_core::protocol::can_id;
-use devicenet_core::{BaudRate, CipError, MacId, ObjectPath};
+use devicenet_core::{BaudRate, MacId};
 
 const MAX_BAUD_RATE_RAW: u8 = BaudRate::Baud500k as u8;
 
@@ -185,23 +184,4 @@ impl HardwareSwitches {
         self.baud.mismatch = self.baud.live_value <= MAX_BAUD_RATE_RAW
             && self.baud.live_value != active_baud.as_u8();
     }
-}
-
-pub(crate) fn load_nv_byte<S: NonvolatileStore>(store: &mut S, key: ObjectPath) -> Option<u8> {
-    let mut byte = [0u8; 1];
-    match store.load(key, &mut byte) {
-        Ok(Some(1)) => byte.first().copied(),
-        _ => None,
-    }
-}
-
-pub(crate) fn sync_nv_byte_if_changed<S: NonvolatileStore>(
-    store: &mut S,
-    key: ObjectPath,
-    value: u8,
-) -> Result<(), CipError> {
-    if load_nv_byte(store, key) != Some(value) {
-        store.save(key, &[value])?;
-    }
-    Ok(())
 }

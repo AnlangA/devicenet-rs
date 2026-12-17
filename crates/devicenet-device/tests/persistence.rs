@@ -420,3 +420,90 @@ fn device_bind_storage_propagates_mac_and_baud_errors() {
         assert!(!device.has_storage());
     }
 }
+
+// Vol. 3 Ed. 1.16 §§5-4.2.1–2: only valid settings may replace the
+// active MAC/baud. A failed read must not be treated as an absent key.
+#[derive(Default)]
+struct FaultStore {
+    read_fault: Option<(u16, Result<Option<usize>, CipError>)>,
+    writes: Vec<ObjectPath>,
+}
+
+impl NonvolatileStore for FaultStore {
+    fn load(&mut self, key: ObjectPath, _: &mut [u8]) -> Result<Option<usize>, CipError> {
+        if let Some((id, result)) = self.read_fault
+            && key == ObjectPath::attribute(3, 1, id)
+        {
+            return result;
+        }
+        Ok(None)
+    }
+
+    fn save(&mut self, key: ObjectPath, _: &[u8]) -> Result<(), CipError> {
+        self.writes.push(key);
+        Ok(())
+    }
+}
+
+#[test]
+fn reset_reports_storage_read_errors_and_keeps_software_settings() {
+    use devicenet_device::{BaudRate, SwitchConfig};
+
+    let cfg = DeviceConfig::new(MacId::new(17).unwrap(), default_identity())
+        .with_baud_rate(BaudRate::Baud500k)
+        .with_switches(SwitchConfig::from_rotary_switches(99, 9));
+    for (id, fault, expected) in [
+        (
+            1,
+            Err(CipError::ResourceUnavailable),
+            CipError::ResourceUnavailable,
+        ),
+        (
+            2,
+            Err(CipError::ResourceUnavailable),
+            CipError::ResourceUnavailable,
+        ),
+        (2, Ok(Some(0)), CipError::StoreOperationFailure),
+        (2, Ok(Some(2)), CipError::StoreOperationFailure),
+    ] {
+        let mut device: Device<_, FaultStore> = Device::new(cfg, StaticDictionary::new());
+        device.bind_storage(FaultStore::default()).unwrap();
+        device.storage_mut().unwrap().read_fault = Some((id, fault));
+        assert_eq!(device.reset_with(ResetKind::PowerCycle), Err(expected));
+        assert_eq!(device.mac(), cfg.mac);
+        if id == 2 {
+            assert_eq!(device.baud_rate(), cfg.baud_rate);
+            assert_eq!(device.pending_baud_rate(), cfg.baud_rate);
+        }
+        assert!(device.storage().unwrap().writes.is_empty());
+        let reset = Request::service(5, 1, 1, &[]);
+        assert_eq!(device.dispatch(reset, &mut []), Err(expected.into()));
+    }
+}
+
+#[test]
+fn hardware_reset_does_not_write_an_unreadable_key() {
+    use devicenet_device::{BaudRate, SwitchConfig};
+
+    let cfg = DeviceConfig::new(MacId::new(2).unwrap(), default_identity())
+        .with_switches(SwitchConfig::from_rotary_switches(2, 0));
+    for id in [1, 2] {
+        let mut device: Device<_, FaultStore> = Device::new(cfg, StaticDictionary::new());
+        device.bind_storage(FaultStore::default()).unwrap();
+        let store = device.storage_mut().unwrap();
+        store.writes.clear();
+        store.read_fault = Some((id, Err(CipError::ResourceUnavailable)));
+        device.update_hardware_switches(21, 2);
+        assert_eq!(
+            device.reset_with(ResetKind::PowerCycle),
+            Err(CipError::ResourceUnavailable)
+        );
+        // Both switches latch even on failure. Only the readable key is synchronized.
+        assert_eq!(device.mac().get(), 21);
+        assert_eq!(device.baud_rate(), BaudRate::Baud500k);
+        assert_eq!(
+            device.storage().unwrap().writes,
+            [ObjectPath::attribute(3, 1, 3 - id)]
+        );
+    }
+}

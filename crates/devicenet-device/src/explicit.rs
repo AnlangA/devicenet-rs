@@ -2,14 +2,14 @@
 //! routing (`DeviceNet` Vol. 3 Ed. 1.16 §§2-7, 2-9.3, 3-5, 3-14).
 
 use crate::builtin_objects::{DispatchOrigin, is_allocation_service};
-use crate::device::{Device, DeviceCore, ExplicitOrigin};
+use crate::device::{Device, DeviceCore};
 use crate::exp_cap_u16;
 use crate::persistence::NonvolatileStore;
 #[cfg(all(feature = "ucmm", feature = "multicast-poll"))]
 use crate::predefined::PredefinedSet;
 #[cfg(feature = "ucmm")]
 use crate::transport::CoreTransport;
-use crate::transport::ExplicitPortState;
+use crate::transport::ExplicitOrigin;
 use devicenet_core::FragmentRx;
 use devicenet_core::protocol::{
     additional_status, alloc_status, can_id, class_id, fragment, service,
@@ -115,6 +115,25 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.reply = bytes
             .get(..len)
             .and_then(|slice| CanFrame::new(id, slice).ok());
+    }
+
+    // Both short and reassembled messages use the port's response buffer.
+    // The first byte is reserved for the service code on success.
+    fn connected_reply<const EXP_CAP: usize>(
+        &mut self,
+        port: ExplicitPort,
+        svc: u8,
+        args: &[u8],
+        output: &mut [u8],
+    ) -> usize {
+        let result = self.explicit_service(
+            exp_cap_u16::<EXP_CAP>(),
+            port,
+            svc,
+            args,
+            output.get_mut(1..).unwrap_or(&mut []),
+        );
+        encode_explicit_reply(result, svc, output)
     }
 
     fn explicit_service(
@@ -343,7 +362,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             self.core.bindings_changed(before);
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             if was_open && !self.core.transport.dynamic_open() {
-                self.synchronize_io();
+                self.core.synchronize_io();
             }
             self.reconcile_closed_ports();
             res
@@ -395,56 +414,37 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         if !is_ack && self.pending_frame().is_some() {
             return Err(ReceiveBusy);
         }
-        let (complete, activity, drop_gt_7f, ack_rejected, frag_error) = {
-            let port = self.port_mut(port_kind).ok_or(ReceiveBusy)?;
-            let rx = port.engine.receive_fragment(bytes, route)?;
-            let complete = rx.completed().is_some();
-            let refreshes = rx.refreshes_watchdog();
-            let ack_rejected = matches!(rx, FragmentRx::AckRejected(_));
-            #[cfg(feature = "diagnostics")]
-            let frag_error = matches!(
-                rx,
-                FragmentRx::OverflowNackQueued | FragmentRx::AckRejected(_) | FragmentRx::Ignored
-            );
-            #[cfg(not(feature = "diagnostics"))]
-            let frag_error = false;
-            let drop_gt_7f = !is_ack
-                && port
-                    .engine
-                    .input_data()
-                    .first()
-                    .is_some_and(|s| s & service::REPLY_BIT != 0);
-            if drop_gt_7f {
-                port.engine.reset();
-                port.pending_dispatch = None;
-            }
-            (
-                complete,
-                !drop_gt_7f && refreshes,
-                drop_gt_7f,
-                ack_rejected,
-                frag_error,
-            )
-        };
+        let origin = port_kind.origin().ok_or(ReceiveBusy)?;
+        let port = self.ports.port_mut(origin).ok_or(ReceiveBusy)?;
+        let rx = port.engine.receive_fragment(bytes, route)?;
         #[cfg(feature = "diagnostics")]
-        if frag_error {
+        if matches!(
+            rx,
+            FragmentRx::OverflowNackQueued | FragmentRx::AckRejected(_) | FragmentRx::Ignored
+        ) {
             self.core.diagnostics.inc_explicit_frag_errors();
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = frag_error;
-        if ack_rejected && let Some(origin) = port_kind.origin() {
+        if matches!(rx, FragmentRx::AckRejected(_)) {
             self.core.pending_reply_actions.clear_for(origin);
         }
-        if drop_gt_7f {
+        let activity = rx.refreshes_watchdog();
+        if rx.completed().is_some() {
+            port.pending_dispatch = Some((port_kind, route));
+        }
+        if !is_ack
+            && port
+                .engine
+                .input_data()
+                .first()
+                .is_some_and(|s| s & service::REPLY_BIT != 0)
+        {
+            port.reset();
             #[cfg(feature = "diagnostics")]
             self.core.diagnostics.inc_silent_drop_invalid_service();
             return Ok(());
         }
         if activity {
             self.core.touch_explicit_port(port_kind);
-        }
-        if complete && let Some(port) = self.port_mut(port_kind) {
-            port.pending_dispatch = Some(route);
         }
         Ok(())
     }
@@ -461,112 +461,56 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
         // Split borrows: `core` dispatches directly into `port.engine.response_buffer()`
         // with zero `EXP_CAP` stack allocation or copying.
-        let (core, port) = self.split_port_mut(port_kind).ok_or(ReceiveBusy)?;
+        let origin = port_kind.origin().ok_or(ReceiveBusy)?;
+        let port = self.ports.port_mut(origin).ok_or(ReceiveBusy)?;
         port.engine.accept_unfragmented()?;
         port.pending_dispatch = None;
-        if let Some(origin) = port_kind.origin() {
-            core.pending_reply_actions.clear_for(origin);
-        }
-        core.touch_explicit_port(port_kind);
-        let resp_buf = port.engine.response_buffer();
-        let result = core.explicit_service(
-            exp_cap_u16::<EXP_CAP>(),
+        self.core.pending_reply_actions.clear_for(origin);
+        self.core.touch_explicit_port(port_kind);
+        let len = self.core.connected_reply::<EXP_CAP>(
             port_kind,
             svc,
             args,
-            resp_buf.get_mut(1..).unwrap_or(&mut []),
+            port.engine.response_buffer(),
         );
-        let len = encode_explicit_reply(result, svc, resp_buf);
         port.engine.finish_response(len, route);
         self.reconcile_closed_ports();
         Ok(())
     }
 
-    fn port_mut(&mut self, port: ExplicitPort) -> Option<&mut ExplicitPortState<EXP_CAP>> {
-        match port {
-            #[cfg(feature = "group2-only")]
-            ExplicitPort::Unconnected => None,
-            ExplicitPort::Predefined => self.ports.predefined_mut(),
-            #[cfg(feature = "ucmm")]
-            ExplicitPort::Dynamic(_) => self.ports.ucmm_mut(),
-        }
-    }
-
-    fn split_port_mut(
-        &mut self,
-        port: ExplicitPort,
-    ) -> Option<(
-        &mut DeviceCore<D, S, IO_CAP>,
-        &mut ExplicitPortState<EXP_CAP>,
-    )> {
-        let port_state = match port {
-            #[cfg(feature = "group2-only")]
-            ExplicitPort::Unconnected => None,
-            ExplicitPort::Predefined => self.ports.predefined_mut(),
-            #[cfg(feature = "ucmm")]
-            ExplicitPort::Dynamic(_) => self.ports.ucmm_mut(),
-        }?;
-        Some((&mut self.core, port_state))
-    }
-
-    pub(crate) fn complete_explicit_port(&mut self, port_kind: ExplicitPort, outcome: TxOutcome) {
+    pub(crate) fn complete_explicit_port(&mut self, origin: ExplicitOrigin, outcome: TxOutcome) {
         let sent = outcome == TxOutcome::Sent;
         if sent
-            && let Some(origin) = port_kind.origin()
             && let Some(frame) = self
-                .port_mut(port_kind)
+                .ports
+                .port(origin)
                 .and_then(|p| p.engine.pending().copied())
             && self.confirmed_reply_action(origin, &frame)
         {
             return;
         }
-        let now = self.core.now;
-        let pending_dispatch = if let Some(port) = self.port_mut(port_kind) {
-            port.engine.tx_result(outcome, now);
-            if sent {
-                port.pending_dispatch.take()
-            } else {
-                None
+        if let Some(port) = self.ports.port_mut(origin) {
+            port.engine.tx_result(outcome, self.core.now);
+            // Vol. 3 Ed. 1.16 §2-9.3. The final fragment must be acknowledged
+            // before delivering the complete service to the application.
+            if sent && let Some((port_kind, route)) = port.pending_dispatch.take() {
+                self.core.pending_reply_actions.clear_for(origin);
+                let (input, output) = port.engine.buffers();
+                let len = match input.split_first() {
+                    Some((&svc, args)) if svc & service::REPLY_BIT == 0 => self
+                        .core
+                        .connected_reply::<EXP_CAP>(port_kind, svc, args, output),
+                    None => write_error_reply(
+                        output,
+                        CipError::NotEnoughData.as_u8(),
+                        additional_status::NONE,
+                    ),
+                    _ => return,
+                };
+                port.engine.finish_response(len, route);
             }
-        } else {
-            None
-        };
-
-        if let Some(route) = pending_dispatch {
-            self.dispatch_reassembled_request(port_kind, route);
         }
         self.reconcile_closed_ports();
-    }
-
-    fn dispatch_reassembled_request(&mut self, port_kind: ExplicitPort, route: ExplicitRoute) {
-        // Split borrows: read directly from `port.engine.input` and write directly into
-        // `port.engine.output` with zero `EXP_CAP` stack arrays.
-        let Some((core, port)) = self.split_port_mut(port_kind) else {
-            return;
-        };
-        let (input, resp_buf) = port.engine.buffers();
-        if let Some(origin) = port_kind.origin() {
-            core.pending_reply_actions.clear_for(origin);
-        }
-        let len = match input.split_first() {
-            Some((&svc, args)) if svc & service::REPLY_BIT == 0 => {
-                let res = core.explicit_service(
-                    exp_cap_u16::<EXP_CAP>(),
-                    port_kind,
-                    svc,
-                    args,
-                    resp_buf.get_mut(1..).unwrap_or(&mut []),
-                );
-                encode_explicit_reply(res, svc, resp_buf)
-            }
-            None => write_error_reply(
-                resp_buf,
-                CipError::NotEnoughData.as_u8(),
-                additional_status::NONE,
-            ),
-            _ => return,
-        };
-        port.engine.finish_response(len, route);
     }
 }
 

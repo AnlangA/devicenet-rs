@@ -185,16 +185,6 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         self.poll_config
     }
 
-    #[cfg(feature = "cos")]
-    pub(crate) const fn has_cos_config(&self) -> bool {
-        self.cos_config.is_some()
-    }
-
-    #[cfg(feature = "cyclic")]
-    pub(crate) const fn has_cyclic_config(&self) -> bool {
-        self.cyclic_config.is_some()
-    }
-
     #[cfg(feature = "ucmm")]
     pub(crate) fn dynamic_parent_closed(&mut self) {
         self.dynamic_parent = false;
@@ -447,6 +437,25 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     #[cfg(any(feature = "cos", feature = "cyclic"))]
     pub(crate) fn ack_handler(&mut self) -> &mut crate::cos_cyclic::CosCyclic<IO_CAP> {
         &mut self.producer
+    }
+
+    /// Resolve the ACK path using the configured event mode. Before either
+    /// event is bound, try each compiled option, retaining the first error.
+    #[cfg(any(feature = "cos", feature = "cyclic"))]
+    pub(crate) fn ack_mapping(
+        &self,
+        dictionary: &impl devicenet_core::IoAssemblyMap,
+        pair: devicenet_core::IoAssemblyPair,
+    ) -> Result<IoMapping, CipError> {
+        let resolve = |kind| dictionary.predefined_mapping(kind, pair);
+        if cfg!(not(feature = "cyclic")) || self.event_config(Kind::ChangeOfState).is_some() {
+            return resolve(Kind::ChangeOfState);
+        }
+        if cfg!(not(feature = "cos")) || self.event_config(Kind::Cyclic).is_some() {
+            return resolve(Kind::Cyclic);
+        }
+        resolve(Kind::ChangeOfState)
+            .or_else(|cos_error| resolve(Kind::Cyclic).map_err(|_cyclic_error| cos_error))
     }
 
     #[cfg(any(feature = "cos", feature = "cyclic"))]

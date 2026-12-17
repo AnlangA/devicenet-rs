@@ -5,7 +5,20 @@ use devicenet_core::{CipError, ObjectPath};
 
 /// Synchronous, instance-local storage for nonvolatile CIP attributes.
 ///
-/// A missing key selects its factory default; a failed save must preserve the previous value.
+/// [`crate::Device::bind_storage`] uses a single byte for each of the following
+/// keys on the `DeviceNet` object (class 3, instance 1, Vol. 3 §5-4.2).
+///
+/// | Attribute | Stored value |
+/// | --- | --- |
+/// | 1, MAC ID | Node address, 0 through 63 |
+/// | 2, baud rate | [`crate::BaudRate::as_u8`], 0 through 2 |
+/// | 3, bus-off interrupt | 0 to hold, 1 to restart |
+///
+/// Return `Ok(None)` for an unset key and `Err` for a failed read.
+/// Each failed save must preserve the previous value. Multiple successful
+/// saves during initialization can precede a failure on another key. A
+/// writable store should implement [`Self::clear_all`] so a factory reset
+/// also takes effect on the next boot.
 ///
 /// # Examples
 ///
@@ -43,7 +56,10 @@ use devicenet_core::{CipError, ObjectPath};
 /// }
 /// ```
 pub trait NonvolatileStore {
-    /// Loads the persisted bytes for `key` into `out`, returning `Ok(None)` if unset.
+    /// Loads the persisted bytes for `key` into `out`.
+    ///
+    /// Return `Ok(Some(n))` with the exact byte count written or `Ok(None)`
+    /// if unset. A stored zero must be reported as `Ok(Some(1))` with `out[0] = 0`.
     ///
     /// # Errors
     ///
@@ -58,6 +74,9 @@ pub trait NonvolatileStore {
     fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError>;
 
     /// Clears persisted attributes for Identity Reset Type 1 (factory defaults).
+    ///
+    /// The default does nothing and returns success. Implementations that
+    /// persist settings must erase or reset them here.
     ///
     /// # Errors
     ///
@@ -107,3 +126,28 @@ pub(crate) const DEVICENET_BAUD: ObjectPath =
 
 pub(crate) const BUS_OFF_INTERRUPT: ObjectPath =
     ObjectPath::attribute(class_id::DEVICENET, 1, attr::devicenet::BOI);
+
+// All three built-in storage keys are one byte. Only a successful miss
+// selects a default. An unreadable value must never trigger a repair write.
+pub(crate) fn load_nv_byte<S: NonvolatileStore>(
+    store: &mut S,
+    key: ObjectPath,
+) -> Result<Option<u8>, CipError> {
+    let mut byte = [0u8; 1];
+    match store.load(key, &mut byte)? {
+        None => Ok(None),
+        Some(1) => Ok(Some(byte[0])),
+        Some(_) => Err(CipError::StoreOperationFailure),
+    }
+}
+
+pub(crate) fn sync_nv_byte_if_changed<S: NonvolatileStore>(
+    store: &mut S,
+    key: ObjectPath,
+    value: u8,
+) -> Result<(), CipError> {
+    if load_nv_byte(store, key)? != Some(value) {
+        store.save(key, &[value])?;
+    }
+    Ok(())
+}

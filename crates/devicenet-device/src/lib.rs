@@ -34,16 +34,27 @@
 //!
 //! # Driver Contract
 //!
-//! - **Receive backpressure ([`ReceiveBusy`])**: [`Device::on_frame`] / [`Node::on_frame`]
-//!   returns `Err(ReceiveBusy)` *before* mutating application state whenever a pending reply
-//!   or producer frame occupies the single TX slot. Drivers must keep the frame, drain
-//!   [`Device::pending_tx`] with [`TxOutcome::Sent`], and retry delivery.
-//! - **Generation tokens ([`TxToken`])**: [`Device::pending_tx`] pairs each pending CAN frame
-//!   with a monotonic [`TxToken`]. Passing that token to [`Device::complete_tx`] returns
-//!   [`TxCompletion::Stale`] for hardware TX interrupts invalidated by [`Device::reset`],
-//!   [`Device::bus_off`], or a prior completion.
+//! - [`Device::on_frame`] may return [`ReceiveBusy`] before an application write.
+//!   Keep the received frame, finish the outstanding send and retry delivery.
+//!   Certain control frames such as fragment acknowledgments can still be accepted.
+//! - [`Device::pending_tx`] pairs a CAN frame with an opaque [`TxToken`].
+//!   Pass that token to [`Device::complete_tx`] when the driver reports an outcome.
+//!   Report [`TxOutcome::Sent`] only after transmission. A stale token cannot
+//!   complete a later frame. Sequence values wrap and are local to the device.
 //! - **Loopback filtering**: CAN drivers must filter out local self-reception/loopback frames
 //!   before calling [`Device::on_frame`].
+//!
+//! # Configuration order
+//!
+//! 1. Choose a [`DeviceMode`] in [`DeviceConfig`], then pass an application
+//!    dictionary to [`Device::new`] or [`Device::init_in_place`].
+//! 2. If used, [bind storage](Device::bind_storage) before exposing the
+//!    Bus-Off Interrupt attribute or sending the first duplicate MAC probe.
+//! 3. [Configure](Device::configure_predefined) or [select](Device::select_predefined)
+//!    Assembly mappings before a controller allocates the connection set.
+//!    [`Device::predefined_capability`] reports whether a mapping is ready.
+//! 4. Advance [`Device::on_time`] in the same time domain as
+//!    [`DeviceConfig::boot_time_ms`]. Use [`Device::next_deadline`] for scheduling.
 //!
 //! # Examples
 //!

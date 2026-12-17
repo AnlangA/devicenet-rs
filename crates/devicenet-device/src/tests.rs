@@ -1935,7 +1935,8 @@ fn boot_time_ms_and_reset_with_at_preserve_full_dupmac_wait() {
 
 #[cfg(feature = "group2-only")]
 #[test]
-fn local_dispatch_reset_and_set_mac_and_nv_error_reset_unconditionally_reset_ports() {
+fn local_reset_and_set_mac_reset_explicit_ports() {
+    use crate::transport::ExplicitOrigin::Predefined;
     struct LargeApp;
     impl ObjectDictionary for LargeApp {
         fn dispatch(&mut self, req: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
@@ -1944,23 +1945,6 @@ fn local_dispatch_reset_and_set_mac_and_nv_error_reset_unconditionally_reset_por
                 return Ok(10);
             }
             Err(CipError::ObjectDoesNotExist.into())
-        }
-    }
-    struct FailSyncAfterClearStore {
-        fail_save: bool,
-    }
-    impl NonvolatileStore for FailSyncAfterClearStore {
-        fn load(&mut self, _key: ObjectPath, _out: &mut [u8]) -> Result<Option<usize>, CipError> {
-            Ok(None)
-        }
-        fn save(&mut self, key: ObjectPath, _data: &[u8]) -> Result<(), CipError> {
-            if self.fail_save && key == DEVICENET_MAC {
-                return Err(CipError::StoreOperationFailure);
-            }
-            Ok(())
-        }
-        fn clear_all(&mut self) -> Result<(), CipError> {
-            Ok(())
         }
     }
 
@@ -1991,7 +1975,14 @@ fn local_dispatch_reset_and_set_mac_and_nv_error_reset_unconditionally_reset_por
         TxCompletion::Stale
     );
     assert_eq!(dev.pending_frame().unwrap().id().raw(), 0x42f);
-    assert!(dev.ports.predefined().unwrap().engine.pending().is_none());
+    assert!(
+        dev.ports
+            .port(Predefined)
+            .unwrap()
+            .engine
+            .pending()
+            .is_none()
+    );
 
     // 2. Local Set MAC_ID while port has transmitting() == true && pending().is_none().
     dev.tx_result(TxOutcome::Sent);
@@ -2004,8 +1995,15 @@ fn local_dispatch_reset_and_set_mac_and_nv_error_reset_unconditionally_reset_por
     dev.on_frame(&CanFrame::from_raw(0x42c, &[1, 0x0e, 0x64, 1, 1]).unwrap())
         .unwrap();
     dev.tx_result(TxOutcome::Sent); // Sent frag 0 -> now transmitting() == true && pending().is_none()!
-    assert!(dev.ports.predefined().unwrap().engine.transmitting());
-    assert!(dev.ports.predefined().unwrap().engine.pending().is_none());
+    assert!(dev.ports.port(Predefined).unwrap().engine.transmitting());
+    assert!(
+        dev.ports
+            .port(Predefined)
+            .unwrap()
+            .engine
+            .pending()
+            .is_none()
+    );
 
     assert_eq!(
         dev.dispatch(Request::set_attribute(3, 1, 1, &[12]), &mut []),
@@ -2013,38 +2011,68 @@ fn local_dispatch_reset_and_set_mac_and_nv_error_reset_unconditionally_reset_por
     );
     assert_eq!(dev.mac().get(), 12);
     assert_eq!(dev.state(), NetworkState::Checking);
-    assert!(!dev.ports.predefined().unwrap().engine.transmitting());
+    assert!(!dev.ports.port(Predefined).unwrap().engine.transmitting());
+}
 
-    // 3. reset_with(RestoreDefaults) NV sync error after clear_all() still resets ports!
+#[cfg(feature = "group2-only")]
+#[test]
+fn restore_defaults_resets_explicit_ports_even_when_switch_sync_fails() {
+    use crate::transport::ExplicitOrigin::Predefined;
+
+    struct FailSyncAfterClearStore {
+        fail_save: bool,
+    }
+    impl NonvolatileStore for FailSyncAfterClearStore {
+        fn load(&mut self, _key: ObjectPath, _out: &mut [u8]) -> Result<Option<usize>, CipError> {
+            Ok(None)
+        }
+        fn save(&mut self, key: ObjectPath, _data: &[u8]) -> Result<(), CipError> {
+            if self.fail_save && key == DEVICENET_MAC {
+                return Err(CipError::StoreOperationFailure);
+            }
+            Ok(())
+        }
+        fn clear_all(&mut self) -> Result<(), CipError> {
+            Ok(())
+        }
+    }
+
     let hw_cfg = test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::hardware(
         MacId::new(7).unwrap(),
         BaudRate::Baud250k,
     ));
-    let mut dev3 =
+    let mut dev =
         Device::<_, FailSyncAfterClearStore, 64, 16>::new(hw_cfg, StaticDictionary::new());
-    dev3.bind_storage(FailSyncAfterClearStore { fail_save: false })
+    dev.bind_storage(FailSyncAfterClearStore { fail_save: false })
         .unwrap();
-    dev3.tx_result(TxOutcome::Sent);
-    dev3.on_time(1_000);
-    dev3.tx_result(TxOutcome::Sent);
-    dev3.on_time(2_000);
-    dev3.on_frame(&CanFrame::from_raw(0x43e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(1_000);
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_time(2_000);
+    dev.on_frame(&CanFrame::from_raw(0x43e, &[1, 0x4b, 3, 1, 1, 1]).unwrap())
         .unwrap();
-    dev3.tx_result(TxOutcome::Sent);
-    dev3.on_frame(&CanFrame::from_raw(0x43c, &[1, 0x0e, 1, 1, 1]).unwrap())
+    dev.tx_result(TxOutcome::Sent);
+    dev.on_frame(&CanFrame::from_raw(0x43c, &[1, 0x0e, 1, 1, 1]).unwrap())
         .unwrap();
-    let stale_tok = dev3.pending_tx().unwrap().token;
-    dev3.storage_mut().unwrap().fail_save = true;
+    let stale_tok = dev.pending_tx().unwrap().token;
+    dev.storage_mut().unwrap().fail_save = true;
     assert_eq!(
-        dev3.reset_with(ResetKind::RestoreDefaults),
+        dev.reset_with(ResetKind::RestoreDefaults),
         Err(CipError::StoreOperationFailure)
     );
     assert_eq!(
-        dev3.complete_tx(stale_tok, TxOutcome::Sent),
+        dev.complete_tx(stale_tok, TxOutcome::Sent),
         TxCompletion::Stale
     );
-    assert!(dev3.ports.predefined().unwrap().engine.pending().is_none());
-    assert_eq!(dev3.pending_frame().unwrap().id().raw(), 0x43f);
+    assert!(
+        dev.ports
+            .port(Predefined)
+            .unwrap()
+            .engine
+            .pending()
+            .is_none()
+    );
+    assert_eq!(dev.pending_frame().unwrap().id().raw(), 0x43f);
 }
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
@@ -2667,4 +2695,41 @@ fn msp_allocate_with_zero_sub_output_returns_reply_data_too_large_without_leakin
         &[0, 0xff],
         "Allocation_Info must remain unallocated with owner 0xFF"
     );
+}
+
+#[test]
+fn constructors_agree_on_transport_switches_and_first_token() {
+    let modes = [
+        DeviceMode::Local,
+        #[cfg(feature = "group2-only")]
+        DeviceMode::Group2Only,
+        #[cfg(feature = "ucmm")]
+        DeviceMode::Ucmm,
+    ];
+    for mode in modes {
+        // Construction and transport inspection do not require an application
+        // implementation or a storage driver.
+        type Unbound = Device<(), (), 128, 32>;
+        let config = test_config(mode)
+            .with_boot_time_ms(10_000)
+            .with_switches(SwitchConfig::from_rotary_switches(23, 2));
+        let server = Unbound::new(config, ());
+        let mut slot = MaybeUninit::uninit();
+        let in_place = Unbound::init_in_place(&mut slot, config, ());
+        assert_eq!(in_place.mode(), mode);
+        assert_eq!(in_place.mac().get(), 23);
+        assert_eq!(in_place.baud_rate(), BaudRate::Baud500k);
+        assert_eq!(in_place.pending_tx(), server.pending_tx());
+        assert_eq!(in_place.next_deadline(), server.next_deadline());
+        assert_eq!(in_place.ucmm_body_formats(), server.ucmm_body_formats());
+        assert_eq!(in_place.poll_mapping(), server.poll_mapping());
+        assert_eq!(in_place.state(), server.state());
+        in_place.update_hardware_switches(13, 0);
+        assert_eq!(in_place.mac(), server.mac());
+        assert_eq!(in_place.baud_rate(), server.baud_rate());
+        assert_eq!(
+            in_place.pending_frame().is_some(),
+            mode != DeviceMode::Local
+        );
+    }
 }

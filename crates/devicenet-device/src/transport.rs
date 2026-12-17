@@ -9,6 +9,8 @@ use crate::DeviceMode;
 ))]
 use crate::diagnostics::DeviceDiagnostics;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+use crate::explicit::ExplicitPort;
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::PredefinedSet;
 use devicenet_core::protocol::AllocationChoice;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -17,9 +19,18 @@ use devicenet_core::{ExplicitFragmentEngine, ExplicitRoute, FragmentTimerEvent};
 use devicenet_core::{UcmmBodyFormats, UcmmResponder};
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExplicitOrigin {
+    Predefined,
+    #[cfg(feature = "ucmm")]
+    Ucmm,
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 pub(crate) struct ExplicitPortState<const EXP_CAP: usize> {
     pub(crate) engine: ExplicitFragmentEngine<EXP_CAP>,
-    pub(crate) pending_dispatch: Option<ExplicitRoute>,
+    // Retain the negotiated body format until the final ACK has left CAN.
+    pub(crate) pending_dispatch: Option<(ExplicitPort, ExplicitRoute)>,
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -91,43 +102,30 @@ impl<const EXP_CAP: usize> ExplicitPorts<EXP_CAP> {
         }
     }
 
-    pub(crate) const fn predefined(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Local => None,
+    pub(crate) const fn port(&self, origin: ExplicitOrigin) -> Option<&ExplicitPortState<EXP_CAP>> {
+        match (self, origin) {
             #[cfg(feature = "group2-only")]
-            Self::Group2(port) => Some(port),
+            (Self::Group2(port), ExplicitOrigin::Predefined) => Some(port),
             #[cfg(feature = "ucmm")]
-            Self::Ucmm { predefined, .. } => Some(predefined),
-        }
-    }
-
-    pub(crate) const fn predefined_mut(&mut self) -> Option<&mut ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Local => None,
-            #[cfg(feature = "group2-only")]
-            Self::Group2(port) => Some(port),
+            (Self::Ucmm { predefined, .. }, ExplicitOrigin::Predefined) => Some(predefined),
             #[cfg(feature = "ucmm")]
-            Self::Ucmm { predefined, .. } => Some(predefined),
+            (Self::Ucmm { ucmm, .. }, ExplicitOrigin::Ucmm) => Some(ucmm),
+            _ => None,
         }
     }
 
-    #[cfg(feature = "ucmm")]
-    pub(crate) const fn ucmm(&self) -> Option<&ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Ucmm { ucmm, .. } => Some(ucmm),
-            Self::Local => None,
+    pub(crate) const fn port_mut(
+        &mut self,
+        origin: ExplicitOrigin,
+    ) -> Option<&mut ExplicitPortState<EXP_CAP>> {
+        match (self, origin) {
             #[cfg(feature = "group2-only")]
-            Self::Group2(_) => None,
-        }
-    }
-
-    #[cfg(feature = "ucmm")]
-    pub(crate) const fn ucmm_mut(&mut self) -> Option<&mut ExplicitPortState<EXP_CAP>> {
-        match self {
-            Self::Ucmm { ucmm, .. } => Some(ucmm),
-            Self::Local => None,
-            #[cfg(feature = "group2-only")]
-            Self::Group2(_) => None,
+            (Self::Group2(port), ExplicitOrigin::Predefined) => Some(port),
+            #[cfg(feature = "ucmm")]
+            (Self::Ucmm { predefined, .. }, ExplicitOrigin::Predefined) => Some(predefined),
+            #[cfg(feature = "ucmm")]
+            (Self::Ucmm { ucmm, .. }, ExplicitOrigin::Ucmm) => Some(ucmm),
+            _ => None,
         }
     }
 

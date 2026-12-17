@@ -153,8 +153,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             #[cfg(any(feature = "group2-only", feature = "ucmm"))]
             DispatchOrigin::Wire(port) => {
                 let origin = port.origin().ok_or(CipError::ServiceNotSupported)?;
-                self.pending_reply_actions
-                    .merge_from(origin, PortReplyAction { reset, pending_mac });
+                // An explicit port accepts only one request at a time. The
+                // MSP stage has already combined all embedded actions.
+                *self.pending_reply_actions.slot_mut(origin) = match reset {
+                    Some(kind) => Some(PortReplyAction::Reset { kind, pending_mac }),
+                    None => pending_mac.map(PortReplyAction::ChangeMac),
+                };
             }
             DispatchOrigin::Local => {
                 if let Some(kind) = reset {
