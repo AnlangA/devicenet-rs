@@ -27,20 +27,44 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 
 | Crate | 约束 | 定位与核心能力 |
 | --- | --- | --- |
-| [`devicenet-core`](crates/devicenet-core/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | `MacId`、`BaudRate`、经典 CAN 帧、`protocol::can_id` 统一编解码、`Node` 同步契约（`TxToken` / `PendingTx` / `TxOutcome` / `TxCompletion` / `TxSlot`）、`CipError` / `ExplicitError`、`ResetKind`、静态对象字典（`StaticDictionary` / `ExtendedDictionary` / `DeclaredDictionary` / `RoutedDictionary`）、短格式路径与 padded EPATH 编解码（`MessageBodyFormat` / `encode_padded_epath`）、`NetworkAccess`、`UcmmResponder` + `UcmmBodyFormats`、`Identity` 及显式/I/O 分片引擎（`ExplicitFragmentEngine`、`IoFragmenter`、`IoReassembly`）。 |
+| [`devicenet-core`](crates/devicenet-core/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | `MacId`、`BaudRate`、经典 CAN 帧、`protocol::can_id` 统一编解码、`Node` 同步契约（`TxToken` / `PendingTx` / `TxOutcome` / `TxCompletion` / `TxSlot`）、`CipError` / `ExplicitError`、`ResetKind`、CIP Class 服务（`ClassServer` / `AttributeServer` / `AssemblyBackend`）与静态对象字典（`ClassDictionary` / `StaticDictionary` / `ExtendedDictionary` / `DeclaredDictionary` / `RoutedDictionary`）、短格式路径与 packed / padded EPATH 编解码（`MessageBodyFormat` / `encode_padded_epath`）、`NetworkAccess`、`UcmmResponder` + `UcmmBodyFormats`、`Identity` 及显式/I/O 分片引擎（`ExplicitFragmentEngine`、`IoFragmenter`、`IoReassembly`）。 |
 | [`devicenet-device`](crates/devicenet-device/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | 通用从机 `Device<D, S, EXP_CAP, IO_CAP>`（默认 `EXP_CAP = 64, IO_CAP = 16`，支持 `init_in_place`）、基础对象（`0x01` Identity 含 Type 0/1 复位、`0x02` Message Router 含 `Object_list` 原地排序及可选 `0x0A` `Multiple_Service_Packet`、`0x03` DeviceNet 含 MAC/波特率/BOI/Bus-Off 计数/硬件拨码 `6..=9`、`0x05` Connection、`0x2B` Acknowledge Handler）、`SwitchConfig` / `IndicatorStatus`、可选零堆饱和诊断计数 `DeviceDiagnostics`、模块化预定义连接集（Poll / Bit-Strobe / Multicast Poll / COS / Cyclic）与独立双显式分片端口（Predefined Instance 1 + UCMM Instance 6）。 |
 | [`cip-semiconductor-objects`](crates/cip-semiconductor-objects/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | 半导体流控标准对象层（CIP Vol. 1 §5A-35..§5A-39）：16 方法 `SemiconductorDevice` 契约、`DeviceCapabilities`、`FlowControllerProfile<D, SENSORS>`（Assembly `0x04` 含 Class `0` / `Size` / 厂商 Assembly `100..=199`）、`NumericState`（默认 `INT` 含可选 NV 持久化与一致性 `Exception_Status`）、标准 S 系列对象（`0x30..=0x34`）及可选 `host-codec` 编解码。完整对象与条件项矩阵见其 crate rustdoc。 |
 | [`devicenet-mfc`](crates/devicenet-mfc/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | MFC（Device Type `0x1A`，`SENSOR_INSTANCES = 1`，Assembly `{2, 6, 7, 8, 14, 18, 19, 20}`）薄封装：`Mfc` / `MfcDevice`（默认 `EXP_CAP = 64, IO_CAP = 32`，默认 Poll 映射输入 `2` / 输出 `7`）、`identity()` 与异常位定义。 |
 | [`devicenet-emfc`](crates/devicenet-emfc/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | EMFC（Device Type `0x27`，`SENSOR_INSTANCES = 3`，含上游压力/温度 Assembly `{21, 23}` 及 S-Gas Calibration `0x34`）薄封装：`Emfc` / `EmfcDevice`（默认 `EXP_CAP = 64, IO_CAP = 32`，默认 Poll 映射输入 `2` / 输出 `7`）、`identity()` 与异常位定义。 |
 | [`devicenet-host`](crates/devicenet-host/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | `HostPing`（Node Ping）、`Group2Admission`、内置显式与 Poll I/O 分片的 `Group2Client<EXP_CAP, IO_CAP>` 与 `UcmmClient<EXP_CAP>`、`Group2Proxy<T, EXP_CAP>`，以及多节点调度 `Scanner<N, C, EXP_CAP, IO_CAP, T, ACK_CAP>`（支持 `init_in_place`、`PeerConfig::new`、token 化 TX 完成与释放后立即重分配）。 |
-| [`devicenet-eds`](crates/devicenet-eds/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | 单一事实源 `.eds`（DeviceNet Vol. 3 Ch. 7）与 CT31.5-DN `.stc` 基线生成器。直接从 `Identity`、`BaudRate`、`DeviceCapabilities`、`VendorAssemblySpec`、厂商类（`0x64..=0xC7`）、厂商参数（`VendorParam` + `ParamAccess`）与 `MultipleServiceSupport` 推导元数据；主 API 为零堆 `write_eds` / `write_stc_baseline`（`core::fmt::Write`），默认 `alloc` 特性提供 `generate_eds` / `generate_stc_baseline`。 |
+| [`devicenet-eds`](crates/devicenet-eds/src/lib.rs) | `#![no_std]` `#![forbid(unsafe_code)]` | 单一事实源 `.eds`（DeviceNet Vol. 3 Ch. 7）与 CT31.5-DN `.stc` 基线生成器。直接从 `Identity`、`BaudRate`、`DeviceCapabilities`、`VendorAssemblySpec`、厂商类（`0x64..=0xC7` 或 `0x300..=0x4FF`）、厂商参数（`VendorParam` + `ParamAccess`）与 `MultipleServiceSupport` 推导元数据；主 API 为零堆 `write_eds` / `write_stc_baseline`（`core::fmt::Write`），默认 `alloc` 特性提供 `generate_eds` / `generate_stc_baseline`。 |
 | [`devicenet-ffi`](crates/devicenet-ffi/src/lib.rs) | `#![no_std]` `#![deny(unsafe_op_in_unsafe_fn)]` | 零堆 C99/C11/C++17 静态库与 **7 个全自动 `cbindgen` 头文件**：单块 8 字节对齐 `dn_device_storage_t`（`4096 B`）、单一受审 `slot::FfiSlot` 防重入状态机、统一自定义 CIP 类/属性/Assembly 扩展 API、MFC/EMFC 钩子表、可选诊断计数及紧凑 `dn_host_*` / `dn_group2_*` / `dn_ucmm_*` / `dn_scanner_*` 主站接口。完整 FFI 契约见其 crate rustdoc。 |
 
 ---
 
+## CIP Class 架构
+
+从站、本地主站和半导体 Profile 各自声明静态 [`class_set!`](crates/devicenet-core/src/classes.rs)。同一个注册表决定显式服务的路由、实例查询和 Message Router 的 `Object_list`。编译器在常量求值时检查重复 Class ID。类服务处理实例 0，实例服务处理非零实例。缺失实例、停用类和未注册类有不同的路由结果，服务失败后不会再尝试其他处理器。
+
+| 实现位置 | 职责 |
+| --- | --- |
+| [基础对象](crates/devicenet-device/src/builtin_objects.rs) | `0x01/02/03/05/2B` 分别处理身份、消息路由、网络配置、连接、确认。普通请求与 MSP 子请求共享类入口，保留请求端口和待生效动作。 |
+| [主站本地对象](crates/devicenet-host/src/local/objects.rs) | 处理外部节点发往主站的 `0x01/02/03/05` 请求，读取本地 UCMM 状态。 |
+| [Assembly](crates/devicenet-core/src/classes/assembly.rs) | `AssemblyClass<B>` 通过 `B: AssemblyBackend<C>` 访问已解析的实例。通用 C 从站和 MFC/EMFC 共用一套服务。 |
+| [S 系列](crates/cip-semiconductor-objects/src/standard/mod.rs) | 每个类定义服务、实例和属性访问规则。Profile 持有应用与 `NumericState`，统一管理数值类型、I/O 互斥和 NV 回滚。 |
+| [对象字典](crates/devicenet-core/src/dictionary.rs) | `ExtendedDictionary` 组合应用和扩展，保留标准服务优先级与动态查询错误。 |
+
+接入多个共享应用状态的显式服务时，为每类实现 `ClassServer<C>`，对使用公共单属性服务的类实现 `AttributeServer<C>`。用 `type Objects = class_set!(Sensor, Diagnostic);` 声明类型，再把 `Objects::bind(context)` 作为 `Device::new` 的字典参数。需要处理 I/O 生命周期时，可直接实现 `ObjectDictionary` 并调用 `Objects::route`。独立持有状态的旧式 `CipClass` 仍可通过 `StaticDictionary::with` 注册。可编译示例见 [class_servers.rs](crates/devicenet-core/tests/class_servers.rs)。
+
+### 迁移注意事项
+
+以下表号对应 CIP Vol. 1 Ed. 3.37 和 DeviceNet Vol. 3 Ed. 1.16。改用新头文件后应同步重新编译使用默认能力常量的 C 应用。
+
+- **默认 MFC** 按表 6-29.1 公开执行器和控制器，`DN_PROFILE_CAP_MFC_DEFAULT` 由 `0x02` 变为 `0x03`。需要原精简配置时显式指定 `DeviceCapabilities::mfc().without_actuator()` 或 C 的 `DN_PROFILE_CAP_REAL`。精简配置缺少标准控制器要求的类。MFC 和 EMFC 分别是 `FlowController<A, 1>` 与 `FlowController<A, 3>` 的别名，派生的 Debug 名称随之改变。
+- **类属性与服务** 按表 5A-5.3 将 Assembly 修订号改为 3。基础对象类级不支持的 Set 返回 `0x08`。表 B-1.1 区分未知或未启用的类（`0x05`）和已启用类中缺失的实例（`0x16`）。标准属性与厂商属性分区见表 4-10.4 至 4-10.8。
+- **流控对象** 按表 6-29.13、6-39.14 限制 Controller 的 Process Variable（`0x33/1/7`），MFC 禁止网络访问，EMFC 支持只读。Supervisor 的 Endpoint（`0x30/1/24`）只读，Recipe（属性 25）可写。S-Gas Calibration 的稀疏表决定实例、枚举和属性 3、4，没有提供表时使用默认实例 1。显式空表表示没有实例，完整 EMFC 至少需要一个气体实例（表 6-39.1）。
+- **连接路径** 按 §§3-4.5.13–16 和 §5A-5.3，Connection 属性 14、16 返回 Packed EPATH。16 位 Assembly 实例的完整属性路径由 8 字节缩为 7 字节，长度属性同步更新。写入仍接受原完整填充路径。MSP 使用 Padded EPATH。两者都识别 Assembly Connection Point 和实例 Data 属性的等价路径。
+- **配置生成** 按 Vol. 3 §3-13，`ACK_SUPPRESS` 可随分配请求选择。只要声明支持 COS 或 Cyclic，STC 仍列出 Ack Handler。请让 EDS 的连接能力和固件构建、映射保持一致。仅提供 ID 的厂商类在 STC 中按修订号 1、单个静态实例描述。
+
 ## Rust 接入指南
 
-- **通用从机与对象扩展：** 使用 `DeviceConfig::new(mac, identity)` 与 `Device::<D, S, EXP_CAP, IO_CAP>::new`（或零栈拷贝的 `Device::init_in_place`）构建从机。`ObjectDictionary::dispatch` 与 `Device::dispatch` 统一返回 `Result<usize, ExplicitError>`；应用可通过 `CipClass` + `StaticDictionary::with` 注册新类，或利用 `ExtendedDictionary` / `DeclaredDictionary` 与 `ObjectDictionary::claims_extension` 为内置对象（`0x01..=0x05`, `0x2B`）及半导体对象（`0x30..=0x34`）声明自定义属性（`attr >= 100`，绝不遮蔽标准属性）。`EXP_CAP`（`7..=65535`，默认 `64`）同时约束本地 `dispatch` 与在线 Connection 属性 `7`/`8`；`IO_CAP`（`16..=255`，通用 `Device` 默认 `16`，`MfcDevice`/`EmfcDevice` 默认 `32`）参数化预定义 I/O 过程映像容量。
+- **通用从机与对象扩展：** 使用 `DeviceConfig::new(mac, identity)` 与 `Device::<D, S, EXP_CAP, IO_CAP>::new`（或零栈拷贝的 `Device::init_in_place`）构建从机。`ObjectDictionary::dispatch` 与 `Device::dispatch` 统一返回 `Result<usize, ExplicitError>`；应用可通过 `CipClass` + `StaticDictionary::with` 注册新类，或利用 `ExtendedDictionary` / `DeclaredDictionary` 与 `ObjectDictionary::claims_extension` 为内置对象（`0x01..=0x05`, `0x2B`）及半导体对象（`0x30..=0x34`）声明自定义属性（使用 `classes::is_vendor_attribute` 校验编号）。`EXP_CAP`（`7..=65535`，默认 `64`）同时约束本地 `dispatch` 与在线 Connection 属性 `7`/`8`；`IO_CAP`（`16..=255`，通用 `Device` 默认 `16`，`MfcDevice`/`EmfcDevice` 默认 `32`）参数化预定义 I/O 过程映像容量。
 - **可选 `Multiple_Service_Packet` 与 `DeviceDiagnostics`：**
   - 开启 `devicenet-device` 的 `multiple-service-packet` 特性后，Message Router `0x02/1` 支持 CIP Vol. 1 §A-4.10 `Multiple_Service_Packet`（`0x0A`），子服务失败时返回 `CipError::EmbeddedServiceError`（`0x1E`）并正确传播线缆 `Reset` / `ChangeMac` 延迟动作；关闭时返回 `ServiceNotSupported` 且不链接任何 MSP 代码。
   - 开启 `diagnostics` 特性后，`Device::diagnostics()`（返回 `#[non_exhaustive]` `DeviceDiagnostics`）与 `Device::reset_diagnostics()` 提供零堆饱和计数（收发帧、忙丢帧、`>0x7F` / 畸形 I/O / 非在线静默丢弃、显式与 I/O 分片错误/重试、Bus-Off 事件）；关闭时省去 40 B 状态与全部计数代码。
@@ -81,9 +105,9 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 
 | 扩展维度 | C API 与结构 | 容量与校验规则 |
 | --- | --- | --- |
-| **自定义 CIP 类** | `dn_device_set_custom_classes(dev, &hooks)` (`dn_custom_class_hooks_t` + `dn_custom_dispatch_fn`) | 最多 `DN_MAX_CUSTOM_CLASSES = 8` 个互异类 ID。拒绝 `0x0000`、内置类 `0x01..=0x05` / `0x2B`（MFC/EMFC 额外拒绝 `0x30..=0x34`）。自动并入 `0x02/1/1` `Object_list`，支持普通显式请求与 `Multiple_Service_Packet`（`0x0A`）子请求，并可返回可选附加状态码。 |
-| **自定义 CIP 属性** | `dn_device_set_custom_attributes(dev, &hooks)` (`dn_custom_attr_spec_t` + `dn_custom_attr_hooks_t` + `read_attr` / `write_attr`) | 最多 `DN_MAX_CUSTOM_ATTRS = 16` 条描述符：`{ class_id, instance_id /* 0 = 匹配该类任意已存在非零实例 */, attr_id /* >= DN_CUSTOM_ATTR_MIN_ID (100) */, access /* DN_ATTR_ACCESS_RO=0, DN_ATTR_ACCESS_RW=1 */ }`。同时支持内置类（`0x01..=0x05`, `0x2B`）与 S 系列类（`0x30..=0x34`，如 `0x31` Attr `110`）。拒绝 `class_id == 0`、`attr_id < 100`、重复或通配/精确重叠、缺失回调；`RO` 属性由 Rust 自动拦截 `Set_Attribute_Single` 返回 `0x0E`（不调用 C）；通配规则命中不存在实例时正常回落 `0x16`。 |
-| **统一 Assembly (`0x04`)** | `dn_device_set_assemblies(dev, &hooks)` (`dn_assembly_spec_t` + `dn_assembly_hooks_t` + `read_assembly` / `write_assembly`) | 最多 `DN_MAX_CUSTOM_ASSEMBLIES = 8` 个描述符：`{ instance_id, direction (DN_IO_DIR_INPUT/OUTPUT), byte_len (1..=DN_IO_CAPACITY) }`。通用从机接受 `1..=65535` 并自动宣告 `0x04` 启用预定义 I/O；MFC/EMFC 自动校验厂商范围 `100..=199` 并无缝接入 `FlowControllerProfile`（绑定任一受影响 Assembly 前注册）。 |
+| **自定义 CIP 类** | `dn_device_set_custom_classes(dev, &hooks)` (`dn_custom_class_hooks_t` + `dn_custom_dispatch_fn`) | 最多 `DN_MAX_CUSTOM_CLASSES = 8` 个互异类 ID。限 `0x64..=0xC7` 或 `0x300..=0x4FF`。自动并入 `0x02/1/1` `Object_list`，支持普通显式请求与 `Multiple_Service_Packet`（`0x0A`）子请求，并可返回可选附加状态码。 |
+| **自定义 CIP 属性** | `dn_device_set_custom_attributes(dev, &hooks)` (`dn_custom_attr_spec_t` + `dn_custom_attr_hooks_t` + `read_attr` / `write_attr`) | 最多 `DN_MAX_CUSTOM_ATTRS = 16` 条描述符：`{ class_id, instance_id /* 0 = 匹配该类任意已存在非零实例 */, attr_id, access /* DN_ATTR_ACCESS_RO=0, DN_ATTR_ACCESS_RW=1 */ }`。同时支持内置类（`0x01..=0x05`, `0x2B`）与 S 系列类（`0x30..=0x34`，如 `0x31` Attr `110`）。属性 ID 限 `0x64..=0xC7`、`0x300..=0x4FF` 或 `0x900..=0xCFF`。拒绝零类号、重复或通配/精确重叠、缺失回调；`RO` 属性由 Rust 自动拦截 `Set_Attribute_Single` 返回 `0x0E`（不调用 C）；通配规则命中不存在实例时正常回落 `0x16`。 |
+| **统一 Assembly (`0x04`)** | `dn_device_set_assemblies(dev, &hooks)` (`dn_assembly_spec_t` + `dn_assembly_hooks_t` + `read_assembly` / `write_assembly`) | 最多 `DN_MAX_CUSTOM_ASSEMBLIES = 8` 个描述符：`{ instance_id, direction (DN_IO_DIR_INPUT/OUTPUT), byte_len (1..=DN_IO_CAPACITY) }`。通用从机接受 `1..=209` 或 `240..=65535` 并自动宣告 `0x04` 启用预定义 I/O；MFC/EMFC 自动校验厂商范围 `100..=199` 并无缝接入 `FlowControllerProfile`（绑定任一受影响 Assembly 前注册）。 |
 
 ### 4. 错误码速查（`dn_status_t`）
 
@@ -125,26 +149,28 @@ llvm-size -A app.elf
 | `cip-semiconductor-objects` / `devicenet-mfc` / `devicenet-emfc` | `[]` | `host-codec`（主站侧 INT/REAL Assembly 编解码） |
 | `devicenet-eds` | `["alloc"]` | `alloc`（关闭后仅依赖 `core::fmt::Write`，零堆） |
 
-根 [`Cargo.toml`](Cargo.toml) 的 `[profile.release]` 采用 `opt-level = "s"`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`，并配合 `devicenet-device` 原地 `insertion_sort_u16` 彻底消除 `core::slice::sort` 体积开销；刻意不使用 `opt-level = "z"`，以避免 LLVM 在 Cortex-M0（`thumbv6m-none-eabi`）生成 `compiler_builtins` 缺失的 `__aeabi_u{read,write}*` 符号。
+根 [`Cargo.toml`](Cargo.toml) 的 `[profile.release]` 采用 `opt-level = "s"`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`，并配合 `devicenet-core` 的有序去重 `write_object_list_bounded` 彻底消除 `core::slice::sort` 体积开销；刻意不使用 `opt-level = "z"`，以避免 LLVM 在 Cortex-M0（`thumbv6m-none-eabi`）生成 `compiler_builtins` 缺失的 `__aeabi_u{read,write}*` 符号。
 
 ### 2. 实测裸机链接裁剪矩阵（`llvm-size`，单位：字节）
 
+以下数值来自同一工具链下对 `c612865` 和本次重构的两轮构建。最后一列为 `text` 相对 `c612865` 的字节差，12 种配置的 `data` 和 `bss` 均未变化。表中静态 RAM 不包含运行时栈。
+
 全部配置均由 `pwsh -File scripts/test-ffi.ps1 -CortexM0` 自动构建裸机 ELF，并通过 `llvm-nm --defined-only -C` 强制校验：**零堆分配符号**、**零 `core::slice::sort` 排序膨胀符号**、**零未启用特性残留符号**（如关闭 `ucmm` / `cos` / `bit-strobe` / `multicast-poll` / `mfc` / `emfc` / `host` / `diagnostics` / `multiple-service-packet` / `custom-objects` 时对应符号物理不可见）。
 
-| Target | Profile | Cargo Features | `text` (Flash) | `data` (RAM) | `bss` (RAM) | Total |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 20,500 | 0 | 4,100 | 24,600 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 37,422 | 0 | 4,100 | 41,522 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 37,946 | 0 | 4,100 | 42,046 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 46,146 | 0 | 4,100 | 50,246 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 55,184 | 0 | 10,244 | 65,428 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 117,771 | 0 | 18,440 | 136,211 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `minimal` | `group2-only,poll` | 20,826 | 0 | 4,100 | 24,926 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 39,040 | 0 | 4,100 | 43,140 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 39,424 | 0 | 4,100 | 43,524 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 47,448 | 0 | 4,100 | 51,548 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 59,110 | 0 | 10,244 | 69,354 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 124,981 | 0 | 18,440 | 143,421 |
+| Target | Profile | Cargo Features | `text` (Flash) | `data` (RAM) | `bss` (RAM) | Total | Flash 变化 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 20,442 | 0 | 4,100 | 24,542 | -700 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 40,408 | 0 | 4,100 | 44,508 | +884 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 40,420 | 0 | 4,100 | 44,520 | -180 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 49,594 | 0 | 4,100 | 53,694 | +244 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 52,300 | 0 | 10,244 | 62,544 | +88 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 124,216 | 0 | 18,440 | 142,656 | +3,001 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `minimal` | `group2-only,poll` | 21,254 | 0 | 4,100 | 25,354 | -44 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 41,932 | 0 | 4,100 | 46,032 | +148 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 42,640 | 0 | 4,100 | 46,740 | +656 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 52,502 | 0 | 4,100 | 56,602 | +1,766 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 56,590 | 0 | 10,244 | 66,834 | +56 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 132,312 | 0 | 18,440 | 150,752 | +4,161 |
 
 ---
 

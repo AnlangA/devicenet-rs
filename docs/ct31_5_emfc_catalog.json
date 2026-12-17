@@ -1454,13 +1454,18 @@
       "area": ">0x7F Explicit Service Drop",
       "requirement": "CT31.5 CCommonObjTest::UnusedServices (0x099ec0 / 0x09a008 / 0x09a067, waiver removed): drop svc > 0x7F (unfragmented & fragmented) with no reply (0x7FF).",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/explicit.rs:233-237",
-        "crates/devicenet-device/src/explicit.rs:319-323",
-        "crates/devicenet-device/src/explicit.rs:411-419",
-        "crates/devicenet-device/src/explicit.rs:451-460",
-        "crates/devicenet-device/src/explicit.rs:582-599",
-        "crates/devicenet-host/src/local.rs:265-297",
-        "crates/devicenet-host/src/proxy/mod.rs:392-427"
+        "crates/devicenet-device/src/explicit.rs:179-183",
+        "crates/devicenet-device/src/explicit.rs:265-269",
+        "crates/devicenet-device/src/explicit.rs:369-378",
+        "crates/devicenet-device/src/explicit.rs:411-442",
+        "crates/devicenet-device/src/explicit.rs:551-569",
+        "crates/devicenet-host/src/local.rs:255-266",
+        "crates/devicenet-host/src/local.rs:310-351",
+        "crates/devicenet-host/src/proxy/mod.rs:378-388",
+        "crates/devicenet-host/src/proxy/mod.rs:453-489",
+        "crates/devicenet-host/src/proxy/mod.rs:529-536",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:1776-1814",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:1838-1884"
       ],
       "devicenet_rs_status": "PASS (implemented across device & host crates and covered by ct31_5_emfc_catalog_regression)",
       "firmware_locations": [
@@ -1476,9 +1481,15 @@
       "area": "0x03 DeviceNet Attrs 6..=9, MsgID 6 & Switch >63 Fault",
       "requirement": "CDNObjTest 0x05042d..0x0504ae requires Attrs 6..=9 if switches can differ; 0x052085 requires fault on switch >63; 5.4 expects 94 02 03 on invalid MsgID 6.",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/builtin_objects.rs:425-486",
-        "crates/devicenet-device/src/switches.rs:148-182",
-        "crates/devicenet-device/src/explicit.rs:128-157"
+        "crates/devicenet-device/src/builtin_objects/devicenet.rs:74-111",
+        "crates/devicenet-device/src/builtin_objects/devicenet.rs:123-153",
+        "crates/devicenet-device/src/config.rs:47-55",
+        "crates/devicenet-device/src/switches.rs:148-176",
+        "crates/devicenet-device/src/builtin_objects/identity.rs:46-55",
+        "crates/devicenet-device/src/explicit.rs:107-139",
+        "crates/devicenet-ffi/src/device.rs:755-774",
+        "crates/devicenet-ffi/src/device.rs:1407-1419",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:3020-3043"
       ],
       "devicenet_rs_status": "PASS (Attrs 1..=9, live/latched switch tracking, PGM mode, and MsgID 6 implemented & exposed in devicenet-ffi)",
       "firmware_locations": [
@@ -1496,11 +1507,17 @@
       "area": "0x04 Assembly & 0x05 Connection Edge Cases",
       "requirement": "CCxnObjTest (0x048a70, 0x046576): WTA Attr 12 guarded in Configuring; EPR rounded UP; PIT<=EPR enforced in Configuring & Established/SET(Attr 9); Reset(0x05)/Apply(0x0D) match STC; EMFC 0x27 sizing/IO (0x01bdaf..0x01bee0, 0x01be41, 0x01dfc2..0x01e02b); recommended Poll defaults Input 2/6 & Output 7 (0x01f05c..0x01f1c1 gated by 0x01f033 on DevProfile=0x1A MFC only).",
       "devicenet_rs_locations": [
-        "crates/devicenet-device/src/predefined/connection_obj.rs:86-125",
-        "crates/devicenet-device/src/predefined/connection_obj.rs:320-347",
-        "crates/devicenet-device/src/predefined/connection_obj.rs:348-362",
-        "crates/devicenet-device/src/predefined/connection_obj.rs:363-371",
-        "crates/cip-semiconductor-objects/src/profile.rs:259-329"
+        "crates/devicenet-device/src/builtin_objects/connection.rs:104-151",
+        "crates/devicenet-device/src/predefined/connection_obj.rs:43-84",
+        "crates/devicenet-device/src/predefined/connection_obj.rs:111-125",
+        "crates/devicenet-device/src/predefined/connection_obj.rs:325-382",
+        "crates/devicenet-core/src/classes/assembly.rs:69-126",
+        "crates/cip-semiconductor-objects/src/assembly.rs:83-102",
+        "crates/cip-semiconductor-objects/src/profile/assembly.rs:46-82",
+        "crates/cip-semiconductor-objects/src/profile.rs:331-349",
+        "crates/cip-semiconductor-objects/src/numeric.rs:258-283",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:3454-3481",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:4354-4361"
       ],
       "devicenet_rs_status": "PASS (Assembly sizing/exclusivity, EPR/PIT/WTA guards, and Reset/Apply 0x08 implemented & regression-tested)",
       "firmware_locations": [
@@ -1518,10 +1535,16 @@
       "area": "Group 2 Only Explicit+Poll Concurrency & 0x2B Ack Handler",
       "requirement": "CG2SrvrTest Test 3 (0x061db0 / 0x062626): concurrent Explicit+Poll & UCMM Predefined Explicit 0x4B; CXprtLyrTest (0x0ffab0 / 0x100a43): <8B 1st-frag Too_Much_Data; CAckObjTest (0x009e80): 16ms default Ack_Timer & retry limit.",
       "devicenet_rs_locations": [
-        "crates/devicenet-core/src/explicit_fragment.rs:469-476",
-        "crates/devicenet-device/src/device.rs:928-961",
-        "crates/devicenet-device/src/explicit.rs:218-258",
-        "crates/devicenet-ffi/src/device.rs:76-80"
+        "crates/devicenet-core/src/explicit_fragment.rs:474-481",
+        "crates/devicenet-device/src/device.rs:1231-1273",
+        "crates/devicenet-device/src/explicit.rs:206-247",
+        "crates/devicenet-device/src/explicit.rs:485-510",
+        "crates/devicenet-device/src/builtin_objects/devicenet.rs:184-210",
+        "crates/devicenet-device/src/builtin_objects/ack_handler.rs:14-43",
+        "crates/devicenet-device/src/builtin_objects/ack_handler.rs:49-80",
+        "crates/devicenet-device/src/cos_cyclic.rs:28-29",
+        "crates/devicenet-device/src/cos_cyclic.rs:470-523",
+        "crates/devicenet-ffi/src/device.rs:1241-1257"
       ],
       "devicenet_rs_status": "PASS (independent ports + ReceiveBusy backpressure + 0x2B implemented)",
       "firmware_locations": [
@@ -1539,11 +1562,17 @@
       "area": "Dup MAC Power Cycle, BOI/Bus-Off, CAN Filters & Reset TX Confirm",
       "requirement": "CDupMacTest (0x057f34), CDNObjTest 5.3/6.3, CIdObjTest 0x0634b0/0x063917 (<3.3s after 0x85 TX + DupMAC early catch), Group 1/2/3/4 CAN reception.",
       "devicenet_rs_locations": [
-        "crates/devicenet-core/src/network.rs:109-193",
-        "crates/devicenet-device/src/builtin_objects.rs:488-513",
-        "crates/devicenet-device/src/lifecycle.rs:205-254",
-        "crates/devicenet-device/src/lifecycle.rs:333-378",
-        "crates/devicenet-device/src/device.rs:995-1060"
+        "crates/devicenet-core/src/network.rs:188-226",
+        "crates/devicenet-core/src/network.rs:249-261",
+        "crates/devicenet-core/src/network.rs:301-327",
+        "crates/devicenet-device/src/builtin_objects/devicenet.rs:154-175",
+        "crates/devicenet-device/src/lifecycle.rs:248-269",
+        "crates/devicenet-device/src/lifecycle.rs:418-442",
+        "crates/devicenet-device/src/lifecycle.rs:453-483",
+        "crates/devicenet-device/src/device.rs:1037-1070",
+        "crates/devicenet-device/src/device.rs:1115-1120",
+        "crates/devicenet-device/src/builtin_objects/identity.rs:20-42",
+        "crates/devicenet-device/src/explicit.rs:512-522"
       ],
       "devicenet_rs_status": "PASS (Dup MAC, BOI, Bus-Off counter, TX-confirmed Reset & token completion implemented)",
       "firmware_locations": [
@@ -1563,8 +1592,12 @@
       "area": "0x30 Supervisor Opcodes, Attr 8 RO & Exception Detail",
       "requirement": "CSDSObjTest: 0x05 Reset, 0x06 Start, 0x07 Stop, 0x4B Abort, 0x4C Recover, 0x4E Perform_Diagnostics; Attr 8 RO; EMFC Exception Detail 2B+2B+1B.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:203-275",
-        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:277-340"
+        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:154-202",
+        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:229-269",
+        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:285-357",
+        "crates/cip-semiconductor-objects/src/standard/mod.rs:182-190",
+        "crates/cip-semiconductor-objects/src/standard/types.rs:283-311",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:3684-3695"
       ],
       "devicenet_rs_status": "PASS (0x05/0x06/0x07/0x4B/0x4C/0x4E opcodes, Attr 8 RO guard, and EMFC 2B+2B+1B Exception Detail implemented)",
       "firmware_locations": [
@@ -1583,8 +1616,14 @@
       "area": "0x31 Sensor Zero_Adjust/Gain_Adjust, Attr 35, Units & Subclass 01",
       "requirement": "CSASObjTest (0x0c1a07, 0x0bfcc0, 0x0c2b10): Attr 35 UINT (0..max_gas_inst) cross-checked with 0x34/<id>/4; 0x4B/0x4C + 0x15 on 5B; per-instance units; unsupported Attr 99 returns 0x14.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/standard/sensor.rs:79-125",
-        "crates/cip-semiconductor-objects/src/standard/sensor.rs:142-220"
+        "crates/cip-semiconductor-objects/src/standard/sensor.rs:21-44",
+        "crates/cip-semiconductor-objects/src/standard/sensor.rs:75-123",
+        "crates/cip-semiconductor-objects/src/standard/sensor.rs:152-175",
+        "crates/cip-semiconductor-objects/src/standard/sensor.rs:189-209",
+        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:59-68",
+        "crates/cip-semiconductor-objects/src/numeric.rs:90-102",
+        "crates/cip-semiconductor-objects/src/standard/mod.rs:136-145",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:3996-4025"
       ],
       "devicenet_rs_status": "PASS (UINT Attr 35 cross-check, 0x4B/0x4C calibration services, and Attr 99 0x14 implemented)",
       "firmware_locations": [
@@ -1604,9 +1643,12 @@
       "area": "0x32 Actuator & 0x33 Controller Attr 7, Attr 8/9 & State Conflict",
       "requirement": "CSSCObjTest (0x3ba6d8, 0x0d5010) & CSAAObjTest (0x0b9730): 0x33 Attr 7 PV supported; Attr 8/9 forbidden (0x14); 0x0C Object_State_Conflict on 0x33 Attr 3 (& Attr 8 if enabled) & 0x32 in wrong Supervisor state; unsupported Attr 99 returns 0x14.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/numeric.rs:501-585",
-        "crates/cip-semiconductor-objects/src/standard/actuator.rs:28-55",
-        "crates/cip-semiconductor-objects/src/standard/controller.rs:12-82"
+        "crates/cip-semiconductor-objects/src/numeric.rs:193-227",
+        "crates/cip-semiconductor-objects/src/standard/supervisor.rs:120-152",
+        "crates/cip-semiconductor-objects/src/standard/actuator.rs:68-82",
+        "crates/cip-semiconductor-objects/src/standard/actuator.rs:99-136",
+        "crates/cip-semiconductor-objects/src/standard/controller.rs:68-90",
+        "crates/cip-semiconductor-objects/src/standard/controller.rs:108-140"
       ],
       "devicenet_rs_status": "PASS (0x33 Attr 7 PV, Attr 8/9/99 0x14 rejection, and Supervisor state conflict guards implemented)",
       "firmware_locations": [
@@ -1624,11 +1666,15 @@
       "area": "0x34 Gas Calibration 0x4B Gas_List, Multi-Instance & Buffer Sizing",
       "requirement": "CSGCObjTest (0x0d3ae0, 0x0e72cd, 0x0e7302): multi-instance 1..N, Attr 3 RO UINT GasStd, Attr 4 RO UINT ValidSensor, Attr 5 SHORT_STRING, Attrs 6..10,95,96,99=1; 0x4B [count:u16]+N*6B; Bytes >= 64B.",
       "devicenet_rs_locations": [
-        "crates/cip-semiconductor-objects/src/standard/types.rs:347-380",
-        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:18-142",
-        "crates/cip-semiconductor-objects/src/standard/mod.rs:105-156",
-        "crates/devicenet-emfc/src/lib.rs:104-131",
-        "crates/devicenet-ffi/include/devicenet_profiles.h:380-443"
+        "crates/cip-semiconductor-objects/src/standard/types.rs:390-418",
+        "crates/cip-semiconductor-objects/src/standard/types.rs:607-613",
+        "crates/cip-semiconductor-objects/src/standard/types.rs:741-814",
+        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:27-57",
+        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:98-136",
+        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:155-186",
+        "crates/cip-semiconductor-objects/src/standard/gas_cal.rs:231-294",
+        "crates/devicenet-ffi/include/devicenet_profiles.h:420-448",
+        "crates/devicenet-ffi/include/devicenet_profiles.h:470-506"
       ],
       "devicenet_rs_status": "PASS (64B StandardBytes, multi-instance 0x34, Subclass 01, typed GasFullScale, and visitor-based 0x4B 6B records implemented)",
       "firmware_locations": [
@@ -1645,8 +1691,12 @@
       "area": "h06 Device Type Identity (0x001A -> 0x0027 EMFC)",
       "requirement": "CProfileTest & CSDSObjTest (0x0c6783): Identity Device Type 0x0027, Supervisor Device Type 'EMFC', EMFC assemblies.",
       "devicenet_rs_locations": [
-        "crates/devicenet-emfc/src/lib.rs:104-131",
-        "crates/devicenet-emfc/src/lib.rs:320-389"
+        "crates/devicenet-emfc/src/lib.rs:98-126",
+        "crates/devicenet-emfc/src/lib.rs:316-340",
+        "crates/devicenet-ffi/src/device/emfc.rs:229-238",
+        "crates/cip-semiconductor-objects/src/assembly.rs:51-79",
+        "crates/cip-semiconductor-objects/src/assembly.rs:195-227",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:3652-3668"
       ],
       "devicenet_rs_status": "PASS (0x0027 & all 10 EMFC assemblies supported)",
       "firmware_locations": [
@@ -1665,9 +1715,12 @@
       "area": "scripts/test-ffi.ps1 Stale Filenames & Header Compatibility",
       "requirement": "Working Windows C ABI & Cortex-M compilation verification script; C99/C11/ArmClang header compatibility.",
       "devicenet_rs_locations": [
-        "scripts/test-ffi.ps1:468-620",
-        "scripts/test-ffi.ps1:633-742",
-        "crates/devicenet-ffi/include/devicenet.h:169-184"
+        "scripts/test-ffi.ps1:574-620",
+        "scripts/test-ffi.ps1:629-658",
+        "scripts/test-ffi.ps1:660-679",
+        "scripts/test-ffi.ps1:683-736",
+        "crates/devicenet-ffi/include/devicenet.h:170-184",
+        "crates/devicenet-ffi/include/devicenet.h:1592-1598"
       ],
       "devicenet_rs_status": "PASS (all 7 cbindgen headers portable across C99/C11/C++17/AC6; scripts/test-ffi.ps1 -CortexM0 passes)",
       "firmware_locations": [
@@ -1683,8 +1736,18 @@
       "area": ".stc, .eds & CLI .cfg Synchronization",
       "requirement": "Recreated h06_emfc.stc & h06_emfc.eds synchronized with firmware (DevProfile 39, EXP_CAP=64, IO_CAP=16, 0x33 Attr 8/9 blank, 0x05 Reset/Apply off, Attr 6..9 aligned with MAC Set/CRate Set).",
       "devicenet_rs_locations": [
-        "crates/devicenet-eds/src/stc.rs:19-23",
-        "crates/devicenet-eds/src/eds.rs:584-621"
+        "crates/devicenet-eds/src/lib.rs:1084-1100",
+        "crates/devicenet-eds/src/stc.rs:85-114",
+        "crates/devicenet-eds/src/stc.rs:270-308",
+        "crates/devicenet-eds/src/stc.rs:310-362",
+        "crates/devicenet-eds/src/stc.rs:522-558",
+        "crates/devicenet-eds/src/eds.rs:83-104",
+        "crates/devicenet-eds/src/eds.rs:600-665",
+        "crates/devicenet-eds/src/eds.rs:813-833",
+        "crates/devicenet-eds/tests/generation.rs:153-177",
+        "crates/devicenet-eds/tests/generation.rs:263-296",
+        "crates/devicenet-eds/tests/generation.rs:310-365",
+        "crates/devicenet-emfc/tests/ct31_5_emfc_catalog_regression.rs:4397-4426"
       ],
       "devicenet_rs_status": "PASS (CT31.5-DN / Vol 1 Ed. 3.40 STC & EDS generator synced)",
       "firmware_locations": [
