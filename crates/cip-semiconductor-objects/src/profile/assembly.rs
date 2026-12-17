@@ -3,43 +3,16 @@
 //! supported layouts, one coherent process snapshot and the I/O write guards.
 
 use crate::assembly::{
-    AssemblyLayout, VendorAssemblySpec, check_exact_len, decode_int_output_assembly,
-    decode_real_output_assembly, encode_int_input_assembly, encode_int_output_image,
-    encode_real_input_assembly, encode_real_output_image, resolve_input_layout,
-    resolve_output_layout,
+    AssemblyLayout, ResolvedAssembly, VendorAssemblySpec, check_exact_len,
+    decode_int_output_assembly, decode_real_output_assembly, encode_int_input_assembly,
+    encode_int_output_image, encode_real_input_assembly, encode_real_output_image,
 };
 use crate::standard::ensure_output_writable;
-use crate::{SemiconductorDevice, unsupported_instance, visit_standard_assemblies};
+use crate::{SemiconductorDevice, unsupported_instance};
 use devicenet_core::classes::AssemblyBackend;
 use devicenet_core::{CipError, ExplicitError, InstanceStats, IoDirection};
 
 use super::FlowControllerProfile;
-
-#[derive(Clone, Copy)]
-pub(super) enum ResolvedAssembly {
-    Standard(AssemblyLayout),
-    Vendor(VendorAssemblySpec),
-}
-
-impl ResolvedAssembly {
-    const fn direction(self) -> IoDirection {
-        match self {
-            Self::Standard(layout) => layout.direction(),
-            Self::Vendor(spec) => spec.direction(),
-        }
-    }
-
-    const fn is_output(self) -> bool {
-        matches!(self.direction(), IoDirection::Consumed)
-    }
-
-    const fn byte_len_u16(self) -> u16 {
-        match self {
-            Self::Standard(layout) => layout.byte_len_u16(),
-            Self::Vendor(spec) => spec.byte_len() as u16,
-        }
-    }
-}
 
 pub(super) struct Backend;
 
@@ -61,7 +34,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> AssemblyBackend<FlowControllerP
     }
 
     fn size(entry: &Self::Entry) -> u16 {
-        entry.byte_len_u16()
+        entry.endpoint().size()
     }
 
     fn read(
@@ -168,11 +141,13 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     ///   `instance` is unknown.
     /// - Returns [`CipError::ReplyDataTooLarge`] if `output` is too small.
     /// - Returns [`CipError::InvalidAttributeValue`] if a `REAL` input field is non-finite.
+    /// - Propagates application read errors. A vendor callback returning a
+    ///   different byte count from the descriptor yields [`CipError::ResourceUnavailable`].
     pub fn read_input_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
         let Some(resolved) = self.resolve_any_assembly(instance) else {
             return Err(unsupported_instance(instance));
         };
-        if resolved.is_output() {
+        if resolved.direction() == IoDirection::Consumed {
             return Err(CipError::AttributeNotGettable);
         }
         self.read_resolved(resolved, output)
@@ -184,12 +159,14 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     /// # Errors
     ///
     /// - Returns [`CipError::AttributeNotSettable`] if `instance` is an input assembly.
-    /// - Returns [`CipError::ObjectDoesNotExist`] if `instance` is unsupported.
+    /// - Returns [`CipError::AttributeNotSupported`] for instance zero and
+    ///   [`CipError::ObjectDoesNotExist`] for unknown nonzero instances.
     /// - Returns [`CipError::ObjectStateConflict`] if an active standard I/O connection uses
     ///   the opposite representation.
     /// - Returns [`CipError::DeviceStateConflict`] if the supervisor state disallows writes.
     /// - Returns [`CipError::NotEnoughData`], [`CipError::TooMuchData`], or
     ///   [`CipError::InvalidAttributeValue`] if `data` is malformed.
+    /// - Propagates application output errors without retrying the write.
     pub fn write_output_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), CipError> {
         let Some(resolved) = self.resolve_any_assembly(instance) else {
             return Err(unsupported_instance(instance));
@@ -203,10 +180,10 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         let mut count = 0u16;
         let mut max_id = 0u16;
 
-        visit_standard_assemblies(caps, profile, &mut |layout| {
-            count = count.saturating_add(1);
-            max_id = max_id.max(layout.instance());
-        });
+        for layout in AssemblyLayout::supported(caps, profile) {
+            count += 1;
+            max_id = layout.instance();
+        }
 
         // Deduplicate vendor assembly IDs (`100..=199`, 100 possible values) with a 128-bit mask.
         let mut seen_vendor = [0u64; 2];
@@ -226,15 +203,10 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         InstanceStats { max: max_id, count }
     }
 
-    fn resolve_any_assembly(&self, instance: u16) -> Option<ResolvedAssembly> {
-        let caps = self.capabilities;
-        resolve_input_layout(instance, caps, Self::profile_kind())
-            .or_else(|| resolve_output_layout(instance, caps))
-            .map(ResolvedAssembly::Standard)
-            .or_else(|| {
-                self.resolve_vendor_assembly(instance)
-                    .map(ResolvedAssembly::Vendor)
-            })
+    pub(super) fn resolve_any_assembly(&self, instance: u16) -> Option<ResolvedAssembly> {
+        ResolvedAssembly::resolve(instance, self.capabilities, Self::profile_kind(), || {
+            self.device.vendor_assemblies()
+        })
     }
 
     fn read_output_image(

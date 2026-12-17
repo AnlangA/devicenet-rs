@@ -9,17 +9,14 @@
 mod assembly;
 
 use devicenet_core::classes::AssemblyClass;
-use devicenet_core::protocol::{IdentityStatus, can_id};
+use devicenet_core::protocol::IdentityStatus;
 use devicenet_core::{
     CipError, ClassSet, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
     ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind, RoutedDictionary,
     classes,
 };
 
-use crate::assembly::{
-    AssemblyBinding, AssemblyLayout, VendorAssemblySpec, resolve_input_layout,
-    resolve_output_layout, standard_binding,
-};
+use crate::assembly::AssemblyBinding;
 use crate::numeric::{DataType, NumericState};
 #[cfg(test)]
 use crate::protocol::attr;
@@ -32,6 +29,17 @@ type ProfileClasses = (AssemblyClass<assembly::Backend>, crate::standard::Classe
 /// Visits the enabled profile class IDs, including Assembly, in ascending order.
 /// Uses the same class descriptors and capability gates as online dispatch.
 /// The caller can generate an offline descriptor without a device backend.
+/// This list excludes the network classes supplied by the enclosing device.
+///
+/// # Examples
+///
+/// ```
+/// use cip_semiconductor_objects::{DeviceCapabilities, visit_profile_classes};
+///
+/// let mut ids = Vec::new();
+/// visit_profile_classes(DeviceCapabilities::mfc(), &mut |id| ids.push(id));
+/// assert_eq!(ids, [0x04, 0x30, 0x31, 0x32, 0x33]);
+/// ```
 pub fn visit_profile_classes(capabilities: DeviceCapabilities, visit: &mut dyn FnMut(u16)) {
     visit(classes::ASSEMBLY.id);
     crate::standard::visit_classes(capabilities, visit);
@@ -144,26 +152,43 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     /// Enforces at compile time that `SENSORS` is `1` (MFC) or `3` (EMFC).
     #[must_use]
     pub const fn new(device: D, capabilities: DeviceCapabilities) -> Self {
-        const {
-            assert!(
-                SENSORS == MFC_SENSOR_INSTANCES || SENSORS == EMFC_SENSOR_INSTANCES,
-                "FlowControllerProfile SENSORS must be 1 (MFC) or 3 (EMFC)"
-            );
-        }
+        // Evaluate the same const guard used by offline metadata queries.
+        let _profile = Self::profile_kind();
         Self {
             device,
             capabilities,
             numeric: NumericState::new(),
         }
     }
+}
 
-    /// Returns the static [`ProfileKind`] corresponding to `SENSORS` (`1` = MFC, `3` = EMFC).
+impl<D, const SENSORS: u16> FlowControllerProfile<D, SENSORS> {
+    /// Returns the profile determined by `SENSORS` at compile time.
+    ///
+    /// A profile has either one sensor (MFC) or three sensors (EMFC).
+    /// An unsupported count is rejected during constant evaluation, even
+    /// when inspecting metadata without an application backend.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cip_semiconductor_objects::{FlowControllerProfile, ProfileKind};
+    /// const PROFILE: ProfileKind = FlowControllerProfile::<(), 3>::profile_kind();
+    /// assert_eq!(PROFILE.device_type(), 0x27);
+    /// ```
+    ///
+    /// ```compile_fail,E0080
+    /// use cip_semiconductor_objects::{FlowControllerProfile, ProfileKind};
+    /// const INVALID: ProfileKind = FlowControllerProfile::<(), 2>::profile_kind();
+    /// ```
     #[must_use]
     pub const fn profile_kind() -> ProfileKind {
-        if SENSORS == EMFC_SENSOR_INSTANCES {
-            ProfileKind::Emfc
-        } else {
-            ProfileKind::Mfc
+        const {
+            match SENSORS {
+                MFC_SENSOR_INSTANCES => ProfileKind::Mfc,
+                EMFC_SENSOR_INSTANCES => ProfileKind::Emfc,
+                _ => panic!("FlowControllerProfile SENSORS must be 1 (MFC) or 3 (EMFC)"),
+            }
         }
     }
 
@@ -190,7 +215,9 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     pub const fn capabilities(&self) -> DeviceCapabilities {
         self.capabilities
     }
+}
 
+impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSORS> {
     /// Tests whether this profile exposes the class (instance zero) or instance.
     /// Dynamic gas slot lookups can invoke the application. Use [`Self::check_instance`]
     /// to distinguish a lookup failure from a missing instance.
@@ -211,62 +238,9 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         ProfileClasses::check_instance(self, class, instance)
     }
 
-    fn resolve_vendor_assembly(&self, instance: u16) -> Option<VendorAssemblySpec> {
-        self.device
-            .vendor_assemblies()
-            .iter()
-            .copied()
-            .find(|spec| spec.instance() == instance)
-    }
-
     fn resolve_binding(&self, pair: IoAssemblyPair) -> Result<AssemblyBinding, CipError> {
-        let caps = self.capabilities;
-        let profile = Self::profile_kind();
-        let std_in = pair
-            .produced
-            .and_then(|id| resolve_input_layout(id, caps, profile));
-        let std_out = pair.consumed.and_then(|id| resolve_output_layout(id, caps));
-        let vendor_in = match pair.produced {
-            Some(id) if std_in.is_none() => Some(
-                self.resolve_vendor_assembly(id)
-                    .filter(|spec| spec.direction() == IoDirection::Produced)
-                    .ok_or(CipError::InvalidAttributeValue)?,
-            ),
-            _ => None,
-        };
-        let vendor_out = match pair.consumed {
-            Some(id) if std_out.is_none() => Some(
-                self.resolve_vendor_assembly(id)
-                    .filter(|spec| spec.direction() == IoDirection::Consumed)
-                    .ok_or(CipError::InvalidAttributeValue)?,
-            ),
-            _ => None,
-        };
-        if vendor_in.is_none() && vendor_out.is_none() {
-            return standard_binding(pair, caps, profile);
-        }
-
-        let format = match (std_in, std_out) {
-            (Some(i), Some(o)) => {
-                if i.is_real() != o.is_real() {
-                    return Err(CipError::InvalidAttributeValue);
-                }
-                Some(i.data_type())
-            }
-            (Some(layout), None) | (None, Some(layout)) => Some(layout.data_type()),
-            // Pure-vendor pairs do not bind a standard INT/REAL numeric representation.
-            (None, None) => None,
-        };
-        let produced = std_in
-            .map(AssemblyLayout::endpoint)
-            .or_else(|| vendor_in.map(VendorAssemblySpec::endpoint));
-        let consumed = std_out
-            .map(AssemblyLayout::endpoint)
-            .or_else(|| vendor_out.map(VendorAssemblySpec::endpoint));
-
-        Ok(AssemblyBinding {
-            format,
-            mapping: IoMapping::new(produced, consumed),
+        AssemblyBinding::resolve(pair, self.capabilities, Self::profile_kind(), || {
+            self.device.vendor_assemblies()
         })
     }
 
@@ -296,29 +270,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         kind: PredefinedConnection,
         pair: IoAssemblyPair,
     ) -> Result<IoMapping, CipError> {
-        match kind {
-            PredefinedConnection::Explicit => {
-                if !pair.is_empty() {
-                    return Err(CipError::InvalidParameter);
-                }
-                Ok(IoMapping::EMPTY)
-            }
-            PredefinedConnection::BitStrobe => {
-                let mapping = self.poll_mapping(pair)?;
-                if mapping
-                    .produced
-                    .is_some_and(|ep| usize::from(ep.size()) > can_id::MAX_DLC)
-                    || mapping.consumed.is_some_and(|ep| ep.size() > 1)
-                {
-                    return Err(CipError::InvalidParameter);
-                }
-                Ok(mapping)
-            }
-            PredefinedConnection::Poll
-            | PredefinedConnection::MulticastPoll
-            | PredefinedConnection::ChangeOfState
-            | PredefinedConnection::Cyclic => self.poll_mapping(pair),
-        }
+        kind.resolve_mapping(pair, |pair| self.poll_mapping(pair))
     }
 
     /// Resolves the byte width of an I/O assembly endpoint for `direction` without requiring
@@ -333,22 +285,17 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         instance: u16,
         direction: IoDirection,
     ) -> Result<usize, CipError> {
-        let caps = self.capabilities;
-        let std_len = match direction {
-            IoDirection::Produced => resolve_input_layout(instance, caps, Self::profile_kind()),
-            IoDirection::Consumed => resolve_output_layout(instance, caps),
-        }
-        .map(AssemblyLayout::byte_len);
-        if let Some(len) = std_len {
-            return Ok(len);
-        }
-        self.resolve_vendor_assembly(instance)
-            .filter(|spec| spec.direction() == direction)
-            .map(VendorAssemblySpec::byte_len_usize)
+        self.resolve_any_assembly(instance)
+            .filter(|entry| entry.direction() == direction)
+            .map(|entry| usize::from(entry.endpoint().size()))
             .ok_or(CipError::InvalidAttributeValue)
     }
 
-    /// Computes the device-wide coherent numeric representation (`INT` vs `REAL`).
+    /// Returns the format used to read the supervisor's exception status.
+    ///
+    /// An active standard I/O binding selects its format. Without one, the
+    /// profile reads the active `Data_Type` slots and uses [`DataType::Real`]
+    /// only when every slot is `REAL`. A mixed configuration uses [`DataType::Int`].
     ///
     /// # Errors
     ///
@@ -362,17 +309,27 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     ///
     /// Pure-vendor and empty pairs increment the open-connection guard without altering
     /// S-series `Data_Type` slots or locking `INT`/`REAL`.
+    /// A mixed vendor/standard pair adopts the standard endpoint's format.
+    /// [`SupervisorEvent::IoOpened`] is sent only after the binding is committed.
+    ///
+    /// A `DeviceNet` device using [`ObjectDictionary::try_io_connection_opened`]
+    /// manages this lifecycle automatically. When driving the profile directly,
+    /// follow each successful open with one [`Self::on_io_close`].
     ///
     /// # Errors
     ///
     /// - Returns [`CipError::InvalidAttributeValue`] if the assembly pair is invalid.
     /// - Returns [`CipError::ObjectStateConflict`] if an active standard I/O connection uses
     ///   the opposite numeric representation.
+    /// - Returns [`CipError::ResourceUnavailable`] if the reference count for
+    ///   standard or untyped connections has reached `u8::MAX`.
     /// - Propagates non-optional persistence errors (such as [`CipError::StoreOperationFailure`])
-    ///   when synchronizing S-series `Data_Type` attributes fails.
+    ///   when synchronizing S-series `Data_Type` attributes fails. The profile
+    ///   attempts to restore previously written slots and invalidates cached
+    ///   values that it could not restore.
     pub fn on_io_open(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
         let binding = self.resolve_binding(pair)?;
-        self.numeric.validate_io_open(binding)?;
+        let next = self.numeric.with_io_open(binding)?;
         if let Some(fmt) = binding.format {
             self.numeric.sync_nv_for_io_open(
                 &mut self.device,
@@ -381,17 +338,24 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
                 fmt,
             )?;
         }
-        self.numeric.on_io_open(binding)?;
+        self.numeric = next;
         self.device.supervisor_event(SupervisorEvent::IoOpened);
         Ok(())
     }
 
     /// Closes an active I/O connection, releasing the INT/REAL lock when the last standard
     /// connection closes.
+    ///
+    /// Pair each successful [`Self::on_io_open`] with one close of the same
+    /// pair. The profile counts bindings by representation and relies on the
+    /// caller to track individual connections. An invalid pair is ignored.
+    /// The last close emits [`SupervisorEvent::IoClosed`].
     pub fn on_io_close(&mut self, pair: IoAssemblyPair) {
+        let Ok(binding) = self.resolve_binding(pair) else {
+            return;
+        };
         let was_open = self.numeric.has_io();
-        let format = self.resolve_binding(pair).ok().and_then(|b| b.format);
-        self.numeric.on_io_close(format);
+        self.numeric.on_io_close(binding.format);
         if was_open && !self.numeric.has_io() {
             self.device.supervisor_event(SupervisorEvent::IoClosed);
         }
@@ -415,7 +379,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
 
     fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
         let binding = self.resolve_binding(pair)?;
-        self.numeric.validate_io_open(binding)
+        self.numeric.with_io_open(binding).map(|_| ())
     }
 
     fn io_data_received(&mut self) {
@@ -489,14 +453,6 @@ impl<D: SemiconductorDevice, const SENSORS: u16> IoAssemblyMap
     fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
         Self::poll_mapping(self, pair)
     }
-
-    fn predefined_mapping(
-        &self,
-        kind: PredefinedConnection,
-        pair: IoAssemblyPair,
-    ) -> Result<IoMapping, CipError> {
-        Self::predefined_mapping(self, kind, pair)
-    }
 }
 
 impl<D: SemiconductorDevice, const SENSORS: u16> RoutedDictionary
@@ -509,6 +465,16 @@ impl<D: SemiconductorDevice, const SENSORS: u16> RoutedDictionary
     fn try_declares(&self, path: ObjectPath, service: u8) -> Result<bool, CipError> {
         ProfileClasses::try_owns(self, path, service)
     }
+
+    fn dispatch_if_declared(
+        &mut self,
+        request: Request<'_>,
+        output: &mut [u8],
+    ) -> Option<Result<usize, ExplicitError>> {
+        // Route and check extension eligibility in one pass. A failed lookup
+        // consumes the request even if a vendor handler claims the attribute.
+        ProfileClasses::route_or_extend(self, request, output, |_, _, _| true)
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +483,7 @@ mod tests {
     use crate::{
         ExceptionStatus, IntInputs, IntOutputCommand, IntUpstream, RealInputs, RealOutputCommand,
         RealUpstream, StandardValue, SupervisorCommand, SupervisorEvent, ValveOverride,
+        VendorAssemblySpec,
     };
 
     const _: () = {
@@ -1051,6 +1018,50 @@ mod tests {
         );
         assert_eq!(emfc.device().cmd_mode, 0x15);
         assert_eq!(emfc.device().cmd_sp.to_bits(), 42.25f32.to_bits());
+    }
+
+    #[test]
+    fn invalid_close_cannot_release_an_untyped_binding() {
+        let mut profile =
+            FlowControllerProfile::<_, 3>::new(VendorApp::new(), DeviceCapabilities::emfc());
+        let vendor = IoAssemblyPair::new(Some(100), Some(101));
+        profile.on_io_open(vendor).unwrap();
+        profile.on_io_close(IoAssemblyPair::new(Some(101), Some(100)));
+        let format = [DataType::Int.as_u8()];
+        let request = Request::set_attribute(0x31, 1, 3, &format);
+        assert_eq!(
+            profile.dispatch(request, &mut []),
+            Err(CipError::ObjectStateConflict.into())
+        );
+        profile.on_io_close(vendor);
+        assert_eq!(profile.dispatch(request, &mut []), Ok(0));
+    }
+
+    #[test]
+    fn representable_binding_limit_is_checked_before_nv_writes() {
+        let int = IoAssemblyPair::new(Some(2), Some(7));
+        let real = IoAssemblyPair::new(Some(14), Some(19));
+        let mut profile =
+            FlowControllerProfile::<_, 3>::new(VendorApp::new(), DeviceCapabilities::emfc());
+        for _ in 0..u8::MAX {
+            profile.on_io_open(int).unwrap();
+        }
+        let before = profile.device().nv_datatype_writes;
+        assert_eq!(
+            profile.validate_io_assemblies(int),
+            Err(CipError::ResourceUnavailable)
+        );
+        assert_eq!(profile.on_io_open(int), Err(CipError::ResourceUnavailable));
+        assert_eq!(profile.device().nv_datatype_writes, before);
+        for _ in 1..u8::MAX {
+            profile.on_io_close(int);
+        }
+        assert_eq!(
+            profile.validate_io_assemblies(real),
+            Err(CipError::ObjectStateConflict)
+        );
+        profile.on_io_close(int);
+        assert_eq!(profile.validate_io_assemblies(real), Ok(()));
     }
 
     #[test]

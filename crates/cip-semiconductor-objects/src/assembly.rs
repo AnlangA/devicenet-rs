@@ -5,8 +5,6 @@
 //! and zero-allocation little-endian encoders and decoders per CIP Vol. 1 Ed. 3.37 §5A-5,
 //! §6-29, and §6-39.
 
-use core::num::NonZeroU16;
-
 use devicenet_core::objects::write_value;
 use devicenet_core::{AssemblyEndpoint, CipError, IoAssemblyPair, IoDirection, IoMapping};
 
@@ -48,6 +46,27 @@ pub enum AssemblyLayout {
 }
 
 impl AssemblyLayout {
+    /// Iterates over the standard assemblies exposed by a profile in ascending
+    /// instance order. This does not probe the application or sample process data.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cip_semiconductor_objects::{AssemblyLayout, DeviceCapabilities, ProfileKind};
+    ///
+    /// let layouts = AssemblyLayout::supported(DeviceCapabilities::mfc(), ProfileKind::Mfc);
+    /// let outputs = layouts.filter(|layout| layout.is_output()).map(AssemblyLayout::instance);
+    /// assert!(outputs.eq([7, 8, 19, 20]));
+    /// ```
+    pub fn supported(
+        capabilities: DeviceCapabilities,
+        profile: ProfileKind,
+    ) -> impl Iterator<Item = Self> + Clone {
+        Self::ALL
+            .into_iter()
+            .filter(move |layout| layout.is_supported(capabilities, profile))
+    }
+
     pub(crate) const ALL: [Self; 10] = [
         Self::Input2,
         Self::Input6,
@@ -61,96 +80,50 @@ impl AssemblyLayout {
         Self::Input23,
     ];
 
-    /// Returns the CIP Assembly instance number.
+    /// Returns the instance ID used for explicit requests and I/O paths.
     #[must_use]
     pub const fn instance(self) -> u16 {
-        match self {
-            Self::Input2 => assembly::INPUT_2,
-            Self::Input6 => assembly::INPUT_6,
-            Self::Input14 => assembly::INPUT_14,
-            Self::Input18 => assembly::INPUT_18,
-            Self::Input21 => assembly::INPUT_21,
-            Self::Input23 => assembly::INPUT_23,
-            Self::Output7 => assembly::OUTPUT_7,
-            Self::Output8 => assembly::OUTPUT_8,
-            Self::Output19 => assembly::OUTPUT_19,
-            Self::Output20 => assembly::OUTPUT_20,
-        }
+        self.endpoint().instance()
     }
 
-    /// Returns the fixed byte size reported by Assembly Attribute `4` (`Size`).
+    /// Returns the fixed wire size in bytes for allocating a process image.
     #[must_use]
     pub const fn byte_len(self) -> usize {
         self.byte_len_u16() as usize
     }
 
-    /// Returns the fixed byte size as a CIP `UINT` (`u16`) without narrowing casts.
+    /// Returns Assembly attribute 4 (`Size`) as a CIP `UINT`.
     #[must_use]
     pub const fn byte_len_u16(self) -> u16 {
-        match self {
-            Self::Input2 => assembly::LEN_INPUT_2 as u16,
-            Self::Input6 => assembly::LEN_INPUT_6 as u16,
-            Self::Input14 => assembly::LEN_INPUT_14 as u16,
-            Self::Input18 => assembly::LEN_INPUT_18 as u16,
-            Self::Input21 => assembly::LEN_INPUT_21 as u16,
-            Self::Input23 => assembly::LEN_INPUT_23 as u16,
-            Self::Output7 => assembly::LEN_OUTPUT_7 as u16,
-            Self::Output8 => assembly::LEN_OUTPUT_8 as u16,
-            Self::Output19 => assembly::LEN_OUTPUT_19 as u16,
-            Self::Output20 => assembly::LEN_OUTPUT_20 as u16,
-        }
+        self.endpoint().size()
     }
 
-    /// Returns the validated [`AssemblyEndpoint`] for this layout.
+    /// Returns the instance and byte count used to bind an I/O connection.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cip_semiconductor_objects::AssemblyLayout;
+    /// let endpoint = AssemblyLayout::Input21.endpoint();
+    /// assert_eq!((endpoint.instance(), endpoint.size()), (21, 7));
+    /// ```
     #[must_use]
     pub const fn endpoint(self) -> AssemblyEndpoint {
-        const fn nz(value: u16) -> NonZeroU16 {
-            match NonZeroU16::new(value) {
-                Some(v) => v,
-                None => panic!("standard assembly instance and byte length must be non-zero"),
-            }
+        const fn endpoint(id: u16, size: u8) -> AssemblyEndpoint {
+            AssemblyEndpoint::new(id, size as u16)
+                .expect("standard instances and sizes are nonzero")
         }
         match self {
-            Self::Input2 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::INPUT_2) },
-                const { nz(assembly::LEN_INPUT_2 as u16) },
-            ),
-            Self::Input6 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::INPUT_6) },
-                const { nz(assembly::LEN_INPUT_6 as u16) },
-            ),
-            Self::Input14 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::INPUT_14) },
-                const { nz(assembly::LEN_INPUT_14 as u16) },
-            ),
-            Self::Input18 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::INPUT_18) },
-                const { nz(assembly::LEN_INPUT_18 as u16) },
-            ),
-            Self::Input21 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::INPUT_21) },
-                const { nz(assembly::LEN_INPUT_21 as u16) },
-            ),
-            Self::Input23 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::INPUT_23) },
-                const { nz(assembly::LEN_INPUT_23 as u16) },
-            ),
-            Self::Output7 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::OUTPUT_7) },
-                const { nz(assembly::LEN_OUTPUT_7 as u16) },
-            ),
-            Self::Output8 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::OUTPUT_8) },
-                const { nz(assembly::LEN_OUTPUT_8 as u16) },
-            ),
-            Self::Output19 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::OUTPUT_19) },
-                const { nz(assembly::LEN_OUTPUT_19 as u16) },
-            ),
-            Self::Output20 => AssemblyEndpoint::from_non_zero(
-                const { nz(assembly::OUTPUT_20) },
-                const { nz(assembly::LEN_OUTPUT_20 as u16) },
-            ),
+            Self::Input2 => const { endpoint(assembly::INPUT_2, assembly::LEN_INPUT_2) },
+            Self::Input6 => const { endpoint(assembly::INPUT_6, assembly::LEN_INPUT_6) },
+            Self::Input14 => const { endpoint(assembly::INPUT_14, assembly::LEN_INPUT_14) },
+            Self::Input18 => const { endpoint(assembly::INPUT_18, assembly::LEN_INPUT_18) },
+            Self::Input21 => const { endpoint(assembly::INPUT_21, assembly::LEN_INPUT_21) },
+            Self::Input23 => const { endpoint(assembly::INPUT_23, assembly::LEN_INPUT_23) },
+            Self::Output7 => const { endpoint(assembly::OUTPUT_7, assembly::LEN_OUTPUT_7) },
+            Self::Output8 => const { endpoint(assembly::OUTPUT_8, assembly::LEN_OUTPUT_8) },
+            Self::Output19 => const { endpoint(assembly::OUTPUT_19, assembly::LEN_OUTPUT_19) },
+            Self::Output20 => const { endpoint(assembly::OUTPUT_20, assembly::LEN_OUTPUT_20) },
         }
     }
 
@@ -219,11 +192,7 @@ pub fn visit_standard_assemblies(
     profile: ProfileKind,
     visit: &mut dyn FnMut(AssemblyLayout),
 ) {
-    for layout in AssemblyLayout::ALL {
-        if layout.is_supported(capabilities, profile) {
-            visit(layout);
-        }
-    }
+    AssemblyLayout::supported(capabilities, profile).for_each(visit);
 }
 
 /// Validated descriptor for an application-defined vendor-specific Assembly (`0x04`, `100..=199`).
@@ -363,89 +332,117 @@ pub(crate) struct AssemblyBinding {
     pub(crate) mapping: IoMapping,
 }
 
-pub(crate) const fn resolve_input_layout(
-    instance: u16,
-    capabilities: DeviceCapabilities,
-    profile: ProfileKind,
-) -> Option<AssemblyLayout> {
-    let layout = match instance {
-        assembly::INPUT_2 => AssemblyLayout::Input2,
-        assembly::INPUT_6 => AssemblyLayout::Input6,
-        assembly::INPUT_14 => AssemblyLayout::Input14,
-        assembly::INPUT_18 => AssemblyLayout::Input18,
-        assembly::INPUT_21 => AssemblyLayout::Input21,
-        assembly::INPUT_23 => AssemblyLayout::Input23,
-        _ => return None,
-    };
-    if layout.is_supported(capabilities, profile) {
-        Some(layout)
-    } else {
-        None
+/// An instance resolved against the current profile or the application table.
+/// All explicit and I/O paths use the same direction, size and format.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResolvedAssembly {
+    Standard(AssemblyLayout),
+    Vendor(VendorAssemblySpec),
+}
+
+impl ResolvedAssembly {
+    pub(crate) fn resolve<'a>(
+        instance: u16,
+        capabilities: DeviceCapabilities,
+        profile: ProfileKind,
+        vendor: impl FnOnce() -> &'a [VendorAssemblySpec],
+    ) -> Option<Self> {
+        let layout = match instance {
+            assembly::INPUT_2 => AssemblyLayout::Input2,
+            assembly::INPUT_6 => AssemblyLayout::Input6,
+            assembly::INPUT_14 => AssemblyLayout::Input14,
+            assembly::INPUT_18 => AssemblyLayout::Input18,
+            assembly::INPUT_21 => AssemblyLayout::Input21,
+            assembly::INPUT_23 => AssemblyLayout::Input23,
+            assembly::OUTPUT_7 => AssemblyLayout::Output7,
+            assembly::OUTPUT_8 => AssemblyLayout::Output8,
+            assembly::OUTPUT_19 => AssemblyLayout::Output19,
+            assembly::OUTPUT_20 => AssemblyLayout::Output20,
+            VendorAssemblySpec::MIN_INSTANCE..=VendorAssemblySpec::MAX_INSTANCE => {
+                return vendor()
+                    .iter()
+                    .copied()
+                    .find(|spec| spec.instance() == instance)
+                    .map(Self::Vendor);
+            }
+            _ => return None,
+        };
+        layout
+            .is_supported(capabilities, profile)
+            .then_some(Self::Standard(layout))
+    }
+
+    pub(crate) const fn direction(self) -> IoDirection {
+        match self {
+            Self::Standard(layout) => layout.direction(),
+            Self::Vendor(spec) => spec.direction(),
+        }
+    }
+
+    pub(crate) const fn endpoint(self) -> AssemblyEndpoint {
+        match self {
+            Self::Standard(layout) => layout.endpoint(),
+            Self::Vendor(spec) => spec.endpoint(),
+        }
+    }
+
+    const fn format(self) -> Option<DataType> {
+        match self {
+            Self::Standard(layout) => Some(layout.data_type()),
+            Self::Vendor(_) => None,
+        }
     }
 }
 
-pub(crate) const fn resolve_output_layout(
-    instance: u16,
-    capabilities: DeviceCapabilities,
-) -> Option<AssemblyLayout> {
-    let layout = match instance {
-        assembly::OUTPUT_7 => AssemblyLayout::Output7,
-        assembly::OUTPUT_8 => AssemblyLayout::Output8,
-        assembly::OUTPUT_19 => AssemblyLayout::Output19,
-        assembly::OUTPUT_20 => AssemblyLayout::Output20,
-        _ => return None,
-    };
-    if layout.is_supported(capabilities, ProfileKind::Mfc) {
-        Some(layout)
-    } else {
-        None
+impl AssemblyBinding {
+    /// Bind both endpoints from the same snapshot of the vendor descriptor table.
+    /// Empty and standard pairs never access the table.
+    pub(crate) fn resolve<'a>(
+        pair: IoAssemblyPair,
+        capabilities: DeviceCapabilities,
+        profile: ProfileKind,
+        vendor: impl Fn() -> &'a [VendorAssemblySpec],
+    ) -> Result<Self, CipError> {
+        let mut table = None;
+        let mut endpoint = |id, direction| {
+            ResolvedAssembly::resolve(id, capabilities, profile, || {
+                *table.get_or_insert_with(&vendor)
+            })
+            .filter(|entry| entry.direction() == direction)
+            .ok_or(CipError::InvalidAttributeValue)
+        };
+        let input = pair
+            .produced
+            .map(|id| endpoint(id, IoDirection::Produced))
+            .transpose()?;
+        let output = pair
+            .consumed
+            .map(|id| endpoint(id, IoDirection::Consumed))
+            .transpose()?;
+        let input_type = input.and_then(ResolvedAssembly::format);
+        let output_type = output.and_then(ResolvedAssembly::format);
+        if let (Some(a), Some(b)) = (input_type, output_type)
+            && a != b
+        {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        Ok(Self {
+            format: input_type.or(output_type),
+            mapping: IoMapping::new(
+                input.map(ResolvedAssembly::endpoint),
+                output.map(ResolvedAssembly::endpoint),
+            ),
+        })
     }
 }
 
-pub(crate) const fn standard_binding(
+#[cfg(test)]
+pub(crate) fn standard_binding(
     pair: IoAssemblyPair,
     capabilities: DeviceCapabilities,
     profile: ProfileKind,
 ) -> Result<AssemblyBinding, CipError> {
-    let in_layout = match pair.produced {
-        Some(id) => match resolve_input_layout(id, capabilities, profile) {
-            Some(layout) => Some(layout),
-            None => return Err(CipError::InvalidAttributeValue),
-        },
-        None => None,
-    };
-    let out_layout = match pair.consumed {
-        Some(id) => match resolve_output_layout(id, capabilities) {
-            Some(layout) => Some(layout),
-            None => return Err(CipError::InvalidAttributeValue),
-        },
-        None => None,
-    };
-
-    let format = match (in_layout, out_layout) {
-        (Some(i), Some(o)) => {
-            if i.is_real() != o.is_real() {
-                return Err(CipError::InvalidAttributeValue);
-            }
-            Some(i.data_type())
-        }
-        (Some(layout), None) | (None, Some(layout)) => Some(layout.data_type()),
-        (None, None) => None,
-    };
-
-    let produced = match in_layout {
-        Some(i) => Some(i.endpoint()),
-        None => None,
-    };
-    let consumed = match out_layout {
-        Some(o) => Some(o.endpoint()),
-        None => None,
-    };
-
-    Ok(AssemblyBinding {
-        format,
-        mapping: IoMapping::new(produced, consumed),
-    })
+    AssemblyBinding::resolve(pair, capabilities, profile, || &[])
 }
 
 pub(crate) fn encode_int_input_assembly(
@@ -815,6 +812,50 @@ pub(crate) const fn check_exact_len(data_len: usize, expected: usize) -> Result<
 mod tests {
     use super::*;
     use crate::{ExceptionStatus, RealUpstream};
+
+    #[test]
+    fn mapping_probes_the_vendor_table_once_only_when_needed() {
+        use core::cell::Cell;
+
+        let caps = DeviceCapabilities::emfc();
+        let specs = [
+            VendorAssemblySpec::try_new(100, IoDirection::Produced, 64).unwrap(),
+            VendorAssemblySpec::try_new(101, IoDirection::Consumed, 5).unwrap(),
+        ];
+        let calls = Cell::new(0);
+        let resolve = |pair| {
+            AssemblyBinding::resolve(pair, caps, ProfileKind::Emfc, || {
+                calls.set(calls.get() + 1);
+                &specs
+            })
+        };
+
+        let standard = resolve(IoAssemblyPair::new(Some(2), Some(7))).unwrap();
+        assert_eq!(standard.format, Some(DataType::Int));
+        assert_eq!(
+            resolve(IoAssemblyPair::EMPTY).unwrap().mapping,
+            IoMapping::EMPTY
+        );
+        assert_eq!(
+            resolve(IoAssemblyPair::new(Some(7), None)),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(calls.get(), 0);
+
+        let pair = IoAssemblyPair::new(Some(100), Some(101));
+        let vendor = resolve(pair).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(vendor.format, None);
+        assert_eq!(vendor.mapping.instances(), pair);
+        let mixed = resolve(IoAssemblyPair::new(Some(100), Some(19))).unwrap();
+        assert_eq!(mixed.format, Some(DataType::Real));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            resolve(IoAssemblyPair::new(None, Some(100))),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(calls.get(), 3);
+    }
 
     #[test]
     fn standard_binding_rejects_mixed_int_and_real_and_leaves_empty_untyped() {

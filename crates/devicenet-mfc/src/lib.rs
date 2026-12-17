@@ -1,25 +1,38 @@
-//! Mass Flow Controller (Device Type `0x1A` / `26`) profile for `DeviceNet`, CIP Vol. 1 §6-29.
+//! Mass Flow Controller (MFC, device type `0x1A`) for `DeviceNet`.
 //!
-//! Lean, zero-heap, `#![no_std]` facade over [`FlowControllerProfile`] configured with
-//! `SENSORS = 1` (flow sensor `0x31/1`), S-Device Supervisor (`0x30`), S-Analog
-//! Actuator (`0x32`), S-Single-Stage Controller (`0x33`), and optional S-Gas Calibration
-//! (`0x34`). Supports `INT` Assemblies `{2, 6, 7, 8}` and optional `REAL` Assemblies
-//! `{14, 18, 19, 20}`, defaulting to Poll input Assembly `2` and output Assembly `7`
-//! ([`DEFAULT_POLL_MAPPING`]).
+//! Implement [`SemiconductorDevice`] once for your hardware. [`Mfc`] exposes its
+//! flow sensor (`0x31/1`), supervisor, valve and controller through the shared
+//! [`FlowControllerProfile`] class registry. Gas calibration is optional. Use
+//! [`MfcDevice`] to include the transport and built-in classes. Both types work
+//! without `std` or heap allocation.
 //!
-//! Enable the `host-codec` feature to re-export host-side Assembly encoders and decoders
-//! from [`cip_semiconductor_objects`].
+//! # Assembly selection
 //!
-//! # Examples
+//! CIP Vol. 1 Ed. 3.37 Tables 6-29.6–8 require the following controller
+//! assemblies. Input means produced by the device. A connection fixes the
+//! numeric representation for the duration of active I/O (§6-29.6).
+//!
+//! | Format | Inputs | Outputs |
+//! | --- | --- | --- |
+//! | `INT` | 2, 6 | 7, 8 |
+//! | `REAL` | 14, 18 | 19, 20 |
+//!
+//! The profile default is [`DEFAULT_POLL_PAIR`] (2, 7). Call [`Device::select_poll`]
+//! to bind it on a Poll-enabled device. A complete controller supplies both
+//! `INT` and `REAL` callbacks and supports the actuator (Table 6-29.1).
+//!
+//! # Read a local INT sample
+//!
+//! This small example implements just the INT callbacks. [`DeviceConfig::new`]
+//! selects local mode, so no CAN controller is needed.
 //!
 //! ```
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # fn main() -> Result<(), devicenet_mfc::devicenet_core::ExplicitError> {
 //! use devicenet_mfc::cip_semiconductor_objects::{IntInputs, IntOutputCommand};
 //! use devicenet_mfc::devicenet_core::{AssemblyEndpoint, MacId, Request};
-//! use devicenet_mfc::devicenet_device::DeviceMode;
 //! use devicenet_mfc::{
 //!     CipError, DEFAULT_POLL_MAPPING, DEFAULT_POLL_PAIR, DeviceCapabilities, DeviceConfig,
-//!     IoMapping, Mfc, MfcDevice, ProductIdentity, SemiconductorDevice, identity, new_device,
+//!     IoMapping, MfcDevice, ProductIdentity, SemiconductorDevice, identity, new_device,
 //! };
 //!
 //! struct App {
@@ -43,16 +56,8 @@
 //!     }
 //! }
 //!
-//! let mfc = Mfc::new(App { setpoint: 500 });
-//! let poll = mfc.poll_mapping(DEFAULT_POLL_PAIR)?;
-//! assert_eq!(
-//!     poll,
-//!     IoMapping::new(AssemblyEndpoint::new(2, 3), AssemblyEndpoint::new(7, 2))
-//! );
-//! assert_eq!(poll, DEFAULT_POLL_MAPPING);
-//!
 //! let cfg = DeviceConfig::new(
-//!     MacId::try_from(4)?,
+//!     MacId::new(4).unwrap(),
 //!     identity(ProductIdentity {
 //!         vendor_id: 0x1234,
 //!         product_code: 0x0001,
@@ -60,43 +65,76 @@
 //!         minor_revision: 0,
 //!         serial_number: 0x0000_0001,
 //!     }),
-//! )
-//! .with_mode(DeviceMode::Local);
-//! let mut dev: MfcDevice<_> = new_device(cfg, mfc.into_app(), DeviceCapabilities::mfc());
+//! );
+//! let caps = DeviceCapabilities::mfc().without_real();
+//! let mut dev: MfcDevice<_> = new_device(cfg, App { setpoint: 500 }, caps);
+//! let poll = dev.dictionary().poll_mapping(DEFAULT_POLL_PAIR)?;
+//! assert_eq!(poll, DEFAULT_POLL_MAPPING);
+//! assert_eq!(
+//!     poll,
+//!     IoMapping::new(AssemblyEndpoint::new(2, 3), AssemblyEndpoint::new(7, 2))
+//! );
 //! let mut out = [0u8; 8];
 //! let len = dev.dispatch(Request::get_attribute(0x04, 2, 3), &mut out)?;
 //! assert_eq!(&out[..len], &[0x00, 0xF4, 0x01]);
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Decode a Poll reply on the host
+//!
+//! Enable `host-codec` for scanner-side assembly codecs. Pass the assembled
+//! payload without CAN or fragmentation headers.
+//!
+//! ```
+//! # #[cfg(feature = "host-codec")]
+//! # fn main() -> Result<(), devicenet_mfc::CipError> {
+//! use devicenet_mfc::{
+//!     AssemblyLayout, IntOutputCommand, decode_int_input_assembly, encode_int_output_assembly,
+//! };
+//!
+//! let sample = decode_int_input_assembly(AssemblyLayout::Input2, &[0, 0xf4, 0x01])?;
+//! assert_eq!(sample.flow, 500);
+//! let mut output = [0; 2];
+//! let command = IntOutputCommand::Setpoint(750);
+//! let n = encode_int_output_assembly(AssemblyLayout::Output7, command, &mut output)?;
+//! assert_eq!(&output[..n], &750_i16.to_le_bytes());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "host-codec"))]
+//! # fn main() {}
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::fmt;
 use core::mem::MaybeUninit;
-use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+
+use cip_semiconductor_objects::ProfileKind;
 
 pub use cip_semiconductor_objects;
 pub use devicenet_core;
 pub use devicenet_device;
 
-pub use cip_semiconductor_objects::{
-    DataType, DeviceCapabilities, FlowControllerProfile, SemiconductorDevice,
-};
 #[cfg(feature = "host-codec")]
 pub use cip_semiconductor_objects::{
-    IntInputs, IntOutputCommand, RealInputs, RealOutputCommand, decode_int_input_assembly,
-    decode_real_input_assembly, encode_int_output_assembly, encode_real_output_assembly,
+    AssemblyLayout, IntInputs, IntOutputCommand, RealInputs, RealOutputCommand,
+    decode_int_input_assembly, decode_real_input_assembly, encode_int_output_assembly,
+    encode_real_output_assembly,
+};
+pub use cip_semiconductor_objects::{
+    DataType, DeviceCapabilities, FlowControllerProfile, MfcDeviceException, SemiconductorDevice,
 };
 pub use devicenet_core::{CipError, Identity, IoAssemblyPair, IoMapping, PredefinedConnection};
 pub use devicenet_device::{Device, DeviceConfig, NoStorage};
 
+const PROFILE: ProfileKind = ProfileKind::Mfc;
+
 /// CIP Device Type for Mass Flow Controller (`0x1A` = `26`, CIP Vol. 1 Ed. 3.37 §6-29).
-pub const DEVICE_TYPE: u16 = 0x1A;
+pub const DEVICE_TYPE: u16 = PROFILE.device_type();
 
 /// Number of S-Analog Sensor (`0x31`) instances for MFC (`1`, CIP Vol. 1 §6-29.1 Table 6-29.1).
-pub const SENSOR_INSTANCES: u16 = cip_semiconductor_objects::protocol::MFC_SENSOR_INSTANCES;
+pub const SENSOR_INSTANCES: u16 = PROFILE.sensors();
 
 /// Primary mass flow sensor instance (`0x31/1`, CIP Vol. 1 §6-29.1.2 Table 6-29.2).
 pub const FLOW_SENSOR_INSTANCE: u16 =
@@ -114,173 +152,11 @@ pub const DEFAULT_POLL_MAPPING: IoMapping = cip_semiconductor_objects::DEFAULT_P
 /// Default Poll assembly instance pair (`Input 2`, `Output 7`), CIP Vol. 1 Tables 6-29.6/7.
 pub const DEFAULT_POLL_PAIR: IoAssemblyPair = DEFAULT_POLL_MAPPING.instances();
 
-/// MFC Device Exception Detail byte bitflags (CIP Vol. 1 Ed. 3.37 §6-29.7.1.2 Table 6-29.10).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct MfcDeviceException(u8);
-
-impl MfcDeviceException {
-    /// Empty bitmask (`0x00`).
-    pub const EMPTY: Self = Self(0);
-    /// Bit `0` (`0x01`): S-Analog Sensor reading not valid (Warning Detail only; always `0` in Alarm).
-    pub const READING_NOT_VALID: Self = Self(0x01);
-    /// Bit `1` (`0x02`): S-Analog Sensor flow below low threshold.
-    pub const FLOW_LOW: Self = Self(0x02);
-    /// Bit `2` (`0x04`): S-Analog Sensor flow above high threshold.
-    pub const FLOW_HIGH: Self = Self(0x04);
-    /// Bit `3` (`0x08`): S-Single-Stage Controller flow control error band exceeded.
-    pub const FLOW_CONTROL: Self = Self(0x08);
-    /// Bit `4` (`0x10`): S-Analog Actuator valve position below low threshold.
-    pub const VALVE_LOW: Self = Self(0x10);
-    /// Bit `5` (`0x20`): S-Analog Actuator valve position above high threshold.
-    pub const VALVE_HIGH: Self = Self(0x20);
-
-    /// Wraps a raw 8-bit bitmask.
-    #[must_use]
-    pub const fn from_bits(bits: u8) -> Self {
-        Self(bits)
-    }
-
-    /// Returns the raw 8-bit bitmask.
-    #[must_use]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    /// Returns `true` when no exception bits are set.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Returns `true` if every bit in `other` is set in `self`.
-    #[must_use]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns `true` if any bit in `other` is set in `self`.
-    #[must_use]
-    pub const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
-    }
-
-    /// Returns the bitwise OR of `self` and `other`.
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Returns the bitwise AND of `self` and `other`.
-    #[must_use]
-    pub const fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-
-    /// Returns `self` with all bits in `other` cleared.
-    #[must_use]
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-}
-
-impl From<MfcDeviceException> for u8 {
-    fn from(flags: MfcDeviceException) -> Self {
-        flags.bits()
-    }
-}
-
-impl From<u8> for MfcDeviceException {
-    fn from(bits: u8) -> Self {
-        Self::from_bits(bits)
-    }
-}
-
-impl BitOr for MfcDeviceException {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self {
-        self.union(rhs)
-    }
-}
-
-impl BitOrAssign for MfcDeviceException {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-impl BitAnd for MfcDeviceException {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self {
-        self.intersection(rhs)
-    }
-}
-
-impl BitAndAssign for MfcDeviceException {
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.0 &= rhs.0;
-    }
-}
-
-impl fmt::LowerHex for MfcDeviceException {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::LowerHex::fmt(&self.0, f)
-    }
-}
-
-impl fmt::UpperHex for MfcDeviceException {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::UpperHex::fmt(&self.0, f)
-    }
-}
-
-impl fmt::Binary for MfcDeviceException {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Binary::fmt(&self.0, f)
-    }
-}
-
-/// Product-specific manufacturing fields for constructing an MFC [`Identity`].
+/// Manufacturing fields for the MFC Identity object (`0x01/1`).
 ///
-/// Groups the five vendor/product attributes so callers cannot transpose positional
-/// integer arguments; [`identity`] and [`From<ProductIdentity>`] pin `device_type`
-/// to [`DEVICE_TYPE`] (`0x1A`).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ProductIdentity {
-    /// ODVA-assigned Vendor ID.
-    pub vendor_id: u16,
-    /// Vendor-assigned Product Code.
-    pub product_code: u16,
-    /// Major revision byte.
-    pub major_revision: u8,
-    /// Minor revision byte.
-    pub minor_revision: u8,
-    /// Device serial number.
-    pub serial_number: u32,
-}
-
-impl ProductIdentity {
-    /// Converts these manufacturing fields into an [`Identity`] with `device_type = 0x1A`.
-    #[must_use]
-    pub const fn into_identity(self) -> Identity {
-        Identity {
-            vendor_id: self.vendor_id,
-            device_type: DEVICE_TYPE,
-            product_code: self.product_code,
-            major_revision: self.major_revision,
-            minor_revision: self.minor_revision,
-            serial_number: self.serial_number,
-        }
-    }
-}
-
-impl From<ProductIdentity> for Identity {
-    fn from(product: ProductIdentity) -> Self {
-        product.into_identity()
-    }
-}
+/// [`identity`] and [`ProductIdentity::into_identity`] set the product's device
+/// type to [`DEVICE_TYPE`] at compile time.
+pub type ProductIdentity = cip_semiconductor_objects::ProductIdentity<DEVICE_TYPE>;
 
 /// Constructs an MFC [`Identity`] with `device_type` pinned to [`DEVICE_TYPE`] (`0x1A`).
 #[must_use]
@@ -290,13 +166,19 @@ pub const fn identity(product: ProductIdentity) -> Identity {
 
 /// [`Device`] specialized for an [`Mfc`] profile application.
 ///
-/// Defaults `IO_CAP` to `32` bytes (covering all standard MFC assemblies up to `14` bytes and
-/// common vendor assemblies). Applications with larger vendor assemblies can specify a higher
-/// `IO_CAP` explicitly (for example, `255`).
+/// `EXP_CAP` reserves `7..=65535` bytes for explicit messages (default 64).
+/// `IO_CAP` reserves `16..=255` bytes for each I/O image (default 32). The largest
+/// MFC assembly implemented here is input 18 at 14 bytes. Choose a larger
+/// capacity if required by a vendor assembly. See [`Device::new`].
 pub type MfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 32> =
     Device<Mfc<A>, S, EXP_CAP, IO_CAP>;
 
-/// Constructs an [`MfcDevice`] hosting an [`Mfc`] object dictionary with locked `capabilities`.
+/// Creates an [`MfcDevice`] with the supplied application and fixed capabilities.
+///
+/// Start with [`DeviceCapabilities::mfc`] for the controller profile. The
+/// constructor uses the identity in `config` as supplied. Use [`identity`] to
+/// set its device type. To configure Poll, call [`Device::select_poll`] before
+/// allocation using [`DEFAULT_POLL_PAIR`] or a supported alternative.
 #[inline]
 #[must_use]
 pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP: usize>(
@@ -307,7 +189,30 @@ pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP:
     Device::new(config, Mfc::with_capabilities(app, capabilities))
 }
 
-/// Initializes an [`MfcDevice`] directly in caller-owned [`MaybeUninit`] storage.
+/// Initializes an [`MfcDevice`] in caller-owned [`MaybeUninit`] storage.
+///
+/// The returned reference borrows `slot`. Reusing a slot does not run the
+/// previous device's destructor. See [`Device::init_in_place`] for capacity
+/// constraints and how the transport is initialized.
+///
+/// # Examples
+///
+/// ```
+/// use core::mem::MaybeUninit;
+/// use devicenet_mfc::{DeviceCapabilities, DeviceConfig, MfcDevice, NoStorage,
+///                     SemiconductorDevice, init_device_in_place};
+///
+/// // Keep 128 bytes for explicit messages and use the default I/O capacity.
+/// type Node<A> = MfcDevice<A, NoStorage, 128>;
+///
+/// fn boot<A: SemiconductorDevice>(
+///     slot: &mut MaybeUninit<Node<A>>,
+///     config: DeviceConfig,
+///     app: A,
+/// ) -> &mut Node<A> {
+///     init_device_in_place(slot, config, app, DeviceCapabilities::mfc())
+/// }
+/// ```
 #[inline]
 #[must_use]
 pub fn init_device_in_place<

@@ -932,6 +932,7 @@ fn gas_class_list_and_instance_statistics_distinguish_empty_and_default_tables()
 
 #[test]
 fn sparse_gas_vendor_lookup_is_fallible_and_probes_once_per_request() {
+    use cip_semiconductor_objects::FlowController;
     use devicenet_core::{DeclaredDictionary, ExtendedDictionary};
     let table = GasTable {
         entries: Some(&[2, 9]),
@@ -964,6 +965,40 @@ fn sparse_gas_vendor_lookup_is_fallible_and_probes_once_per_request() {
     );
     assert_eq!(dict.base.device().probes.get(), 3);
     assert_eq!(dict.extension.inner().calls, 1);
+
+    // The public controller adapter must preserve the same single-pass lookup
+    // for both standard operations and delegated vendor attributes.
+    dict.base.device_mut().failed = false;
+    let mut wrapped =
+        ExtendedDictionary::new(FlowController::from_profile(dict.base), dict.extension);
+    let mut value = [0u8; 2];
+    assert_eq!(
+        wrapped.dispatch(Request::get_attribute(0x34, 9, 3), &mut value),
+        Ok(2)
+    );
+    assert_eq!(value, 13u16.to_le_bytes());
+    assert_eq!(wrapped.base.app().probes.get(), 4);
+    assert_eq!(wrapped.extension.inner().calls, 1);
+    assert_eq!(
+        wrapped.dispatch(Request::get_attribute(0x34, 9, 100), &mut value),
+        Ok(1)
+    );
+    assert_eq!(wrapped.base.app().probes.get(), 5);
+    assert_eq!(wrapped.extension.inner().calls, 2);
+
+    // No extension claims attribute 110 on this class. Resolving ownership
+    // must not probe the same dynamic slot again before the fallback read.
+    assert_eq!(
+        wrapped.dispatch(Request::get_attribute(0x34, 9, 110), &mut value),
+        Ok(2)
+    );
+    assert_eq!(
+        value,
+        42u16.to_le_bytes(),
+        "read_standard supplies the fallback"
+    );
+    assert_eq!(wrapped.base.app().probes.get(), 6);
+    assert_eq!(wrapped.extension.inner().calls, 2);
 }
 
 #[test]

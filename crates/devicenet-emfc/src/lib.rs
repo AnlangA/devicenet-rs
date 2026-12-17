@@ -1,24 +1,38 @@
-//! Enhanced Mass Flow Controller (Device Type `0x27` / `39`) profile for `DeviceNet`, CIP Vol. 1 §6-39.
+//! Enhanced Mass Flow Controller (EMFC, device type `0x27`) for `DeviceNet`.
 //!
-//! Lean, zero-heap, `#![no_std]` facade over [`FlowControllerProfile`] configured with
-//! `SENSORS = 3` (`0x31/1` flow, `0x31/2` upstream pressure, `0x31/3` upstream temperature),
-//! S-Device Supervisor (`0x30`), S-Analog Actuator (`0x32`), S-Single-Stage Controller
-//! (`0x33`), and S-Gas Calibration (`0x34`). Supports `INT` Assemblies `{2, 6, 7, 8, 21}` and
-//! optional `REAL` Assemblies `{14, 18, 19, 20, 23}`, defaulting to Poll input Assembly `2`
-//! and output Assembly `7` ([`DEFAULT_POLL_MAPPING`]).
+//! Implement [`SemiconductorDevice`] once for your hardware. [`Emfc`] exposes
+//! three S-Analog Sensor instances (`0x31/1` flow, `0x31/2` upstream pressure,
+//! `0x31/3` upstream temperature) through the shared [`FlowControllerProfile`]
+//! class registry. [`EmfcDevice`] includes the transport and built-in classes.
+//! Both types work without `std` or heap allocation.
 //!
-//! Enable the `host-codec` feature to re-export host-side Assembly encoders and decoders
-//! from [`cip_semiconductor_objects`].
+//! # Assembly selection
 //!
-//! # Examples
+//! CIP Vol. 1 Ed. 3.37 Tables 6-39.6–8 require the following controller
+//! assemblies. Input means produced by the device. A connection fixes the
+//! numeric representation for the duration of active I/O (§6-39.8.1).
+//!
+//! | Format | Inputs | Outputs |
+//! | --- | --- | --- |
+//! | `INT` | 2, 6, 21 | 7, 8 |
+//! | `REAL` | 14, 18, 23 | 19, 20 |
+//!
+//! The profile default is [`DEFAULT_POLL_PAIR`] (2, 7). Call [`Device::select_poll`]
+//! to bind it on a Poll-enabled device. For pressure and temperature, select
+//! input 21 or 23. A complete controller supplies both numeric formats,
+//! the actuator and at least one gas calibration instance (Table 6-39.1).
+//!
+//! # Read an upstream sample
+//!
+//! This example implements just the INT callbacks. [`DeviceConfig::new`]
+//! selects local mode, so no CAN controller is needed.
 //!
 //! ```
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # fn main() -> Result<(), devicenet_emfc::devicenet_core::ExplicitError> {
 //! use devicenet_emfc::cip_semiconductor_objects::{IntInputs, IntOutputCommand, IntUpstream};
 //! use devicenet_emfc::devicenet_core::{AssemblyEndpoint, MacId, Request};
-//! use devicenet_emfc::devicenet_device::DeviceMode;
 //! use devicenet_emfc::{
-//!     CipError, DeviceCapabilities, DeviceConfig, Emfc, EmfcDevice, IoAssemblyPair, IoMapping,
+//!     CipError, DeviceCapabilities, DeviceConfig, EmfcDevice, IoAssemblyPair, IoMapping,
 //!     ProductIdentity, SemiconductorDevice, identity, new_device,
 //! };
 //!
@@ -47,15 +61,8 @@
 //!     }
 //! }
 //!
-//! let emfc = Emfc::new(App { setpoint: 500 });
-//! let poll = emfc.poll_mapping(IoAssemblyPair::new(Some(21), Some(7)))?;
-//! assert_eq!(
-//!     poll,
-//!     IoMapping::new(AssemblyEndpoint::new(21, 7), AssemblyEndpoint::new(7, 2))
-//! );
-//!
 //! let cfg = DeviceConfig::new(
-//!     MacId::try_from(2)?,
+//!     MacId::new(2).unwrap(),
 //!     identity(ProductIdentity {
 //!         vendor_id: 0x1234,
 //!         product_code: 0x0027,
@@ -63,43 +70,83 @@
 //!         minor_revision: 0,
 //!         serial_number: 0x0000_0001,
 //!     }),
-//! )
-//! .with_mode(DeviceMode::Local);
-//! let mut dev: EmfcDevice<_> = new_device(cfg, emfc.into_app(), DeviceCapabilities::emfc());
+//! );
+//! let caps = DeviceCapabilities::emfc().without_real().without_gas_calibration();
+//! let mut dev: EmfcDevice<_> = new_device(cfg, App { setpoint: 500 }, caps);
+//! let poll = dev.dictionary().poll_mapping(IoAssemblyPair::new(Some(21), Some(7)))?;
+//! assert_eq!(
+//!     poll,
+//!     IoMapping::new(AssemblyEndpoint::new(21, 7), AssemblyEndpoint::new(7, 2))
+//! );
 //! let mut out = [0u8; 8];
 //! let len = dev.dispatch(Request::get_attribute(0x04, 21, 3), &mut out)?;
 //! assert_eq!(&out[..len], &[0x00, 0xF4, 0x01, 0xE8, 0x03, 0xFA, 0x00]);
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Read flow and upstream values on the host
+//!
+//! Enable `host-codec` for scanner-side assembly codecs. Input 23 contains
+//! one status byte and three little-endian REAL values, after reassembly.
+//!
+//! ```
+//! # #[cfg(feature = "host-codec")]
+//! # fn main() -> Result<(), devicenet_emfc::CipError> {
+//! use devicenet_emfc::{
+//!     AssemblyLayout, RealOutputCommand, decode_real_input_assembly, encode_real_output_assembly,
+//! };
+//!
+//! let input = [
+//!     0,                   // Status
+//!     0, 0, 0x48, 0x41,    // Flow 12.5
+//!     0, 0, 0xc8, 0x42,    // Pressure 100
+//!     0, 0, 0xc8, 0x41,    // Temperature 25
+//! ];
+//! let sample = decode_real_input_assembly(AssemblyLayout::Input23, &input)?;
+//! let upstream = sample.upstream.expect("input 23 includes both upstream sensors");
+//! assert_eq!((sample.flow, upstream.pressure, upstream.temperature), (12.5, 100.0, 25.0));
+//! let mut output = [0; 4];
+//! let command = RealOutputCommand::Setpoint(20.0);
+//! let n = encode_real_output_assembly(AssemblyLayout::Output19, command, &mut output)?;
+//! assert_eq!(&output[..n], &20.0_f32.to_le_bytes());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "host-codec"))]
+//! # fn main() {}
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::fmt;
 use core::mem::MaybeUninit;
-use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+
+use cip_semiconductor_objects::ProfileKind;
 
 pub use cip_semiconductor_objects;
 pub use devicenet_core;
 pub use devicenet_device;
 
-pub use cip_semiconductor_objects::{
-    DataType, DeviceCapabilities, FlowControllerProfile, SemiconductorDevice,
-};
 #[cfg(feature = "host-codec")]
 pub use cip_semiconductor_objects::{
-    IntInputs, IntOutputCommand, RealInputs, RealOutputCommand, decode_int_input_assembly,
-    decode_real_input_assembly, encode_int_output_assembly, encode_real_output_assembly,
+    AssemblyLayout, IntInputs, IntOutputCommand, RealInputs, RealOutputCommand,
+    decode_int_input_assembly, decode_real_input_assembly, encode_int_output_assembly,
+    encode_real_output_assembly,
+};
+pub use cip_semiconductor_objects::{
+    DataType, DeviceCapabilities, EmfcDeviceException0, EmfcDeviceException1,
+    FlowControllerProfile, SemiconductorDevice,
 };
 pub use devicenet_core::{CipError, Identity, IoAssemblyPair, IoMapping, PredefinedConnection};
 pub use devicenet_device::{Device, DeviceConfig, NoStorage};
 
-/// CIP Device Type for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 Ed. 3.37 §6-39).
-pub const DEVICE_TYPE: u16 = 0x27;
+const PROFILE: ProfileKind = ProfileKind::Emfc;
 
-/// Number of S-Analog Sensor (`0x31`) instances required for EMFC (`3`, CIP Vol. 1 §6-39.4).
-pub const SENSOR_INSTANCES: u16 = cip_semiconductor_objects::protocol::EMFC_SENSOR_INSTANCES;
+/// CIP Device Type for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 Ed. 3.37 §6-39).
+pub const DEVICE_TYPE: u16 = PROFILE.device_type();
+
+/// Number of S-Analog Sensor (`0x31`) instances required for EMFC (`3`, CIP Vol. 1 Table 6-39.1).
+pub const SENSOR_INSTANCES: u16 = PROFILE.sensors();
 
 /// Primary mass flow sensor instance (`0x31/1`, CIP Vol. 1 §6-39.2 Table 6-39.1).
 pub const FLOW_SENSOR_INSTANCE: u16 =
@@ -125,213 +172,11 @@ pub const DEFAULT_POLL_MAPPING: IoMapping = cip_semiconductor_objects::DEFAULT_P
 /// Default Poll assembly instance pair (`Input 2`, `Output 7`), CIP Vol. 1 Tables 6-39.6/7.
 pub const DEFAULT_POLL_PAIR: IoAssemblyPair = DEFAULT_POLL_MAPPING.instances();
 
-macro_rules! define_u8_bitflags {
-    (
-        $(#[$meta:meta])*
-        pub struct $Name:ident {
-            $(
-                $(#[$flag_meta:meta])*
-                const $FLAG:ident = $val:expr;
-            )*
-        }
-    ) => {
-        $(#[$meta])*
-        #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-        pub struct $Name(u8);
-
-        impl $Name {
-            /// Empty bitmask (`0x00`).
-            pub const EMPTY: Self = Self(0);
-            $(
-                $(#[$flag_meta])*
-                pub const $FLAG: Self = Self($val);
-            )*
-
-            /// Wraps a raw 8-bit bitmask.
-            #[must_use]
-            pub const fn from_bits(bits: u8) -> Self {
-                Self(bits)
-            }
-
-            /// Returns the raw 8-bit bitmask.
-            #[must_use]
-            pub const fn bits(self) -> u8 {
-                self.0
-            }
-
-            /// Returns `true` when no bits are set.
-            #[must_use]
-            pub const fn is_empty(self) -> bool {
-                self.0 == 0
-            }
-
-            /// Returns `true` if every bit in `other` is set in `self`.
-            #[must_use]
-            pub const fn contains(self, other: Self) -> bool {
-                (self.0 & other.0) == other.0
-            }
-
-            /// Returns `true` if any bit in `other` is set in `self`.
-            #[must_use]
-            pub const fn intersects(self, other: Self) -> bool {
-                (self.0 & other.0) != 0
-            }
-
-            /// Returns the bitwise OR of `self` and `other`.
-            #[must_use]
-            pub const fn union(self, other: Self) -> Self {
-                Self(self.0 | other.0)
-            }
-
-            /// Returns the bitwise AND of `self` and `other`.
-            #[must_use]
-            pub const fn intersection(self, other: Self) -> Self {
-                Self(self.0 & other.0)
-            }
-
-            /// Returns `self` with all bits in `other` cleared.
-            #[must_use]
-            pub const fn difference(self, other: Self) -> Self {
-                Self(self.0 & !other.0)
-            }
-        }
-
-        impl From<$Name> for u8 {
-            fn from(flags: $Name) -> Self {
-                flags.bits()
-            }
-        }
-
-        impl From<u8> for $Name {
-            fn from(bits: u8) -> Self {
-                Self::from_bits(bits)
-            }
-        }
-
-        impl BitOr for $Name {
-            type Output = Self;
-
-            fn bitor(self, rhs: Self) -> Self {
-                self.union(rhs)
-            }
-        }
-
-        impl BitOrAssign for $Name {
-            fn bitor_assign(&mut self, rhs: Self) {
-                self.0 |= rhs.0;
-            }
-        }
-
-        impl BitAnd for $Name {
-            type Output = Self;
-
-            fn bitand(self, rhs: Self) -> Self {
-                self.intersection(rhs)
-            }
-        }
-
-        impl BitAndAssign for $Name {
-            fn bitand_assign(&mut self, rhs: Self) {
-                self.0 &= rhs.0;
-            }
-        }
-
-        impl fmt::LowerHex for $Name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::LowerHex::fmt(&self.0, f)
-            }
-        }
-
-        impl fmt::UpperHex for $Name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::UpperHex::fmt(&self.0, f)
-            }
-        }
-
-        impl fmt::Binary for $Name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Binary::fmt(&self.0, f)
-            }
-        }
-    };
-}
-
-define_u8_bitflags! {
-    /// EMFC Device Exception Detail Byte 0 bitflags (CIP Vol. 1 Ed. 3.37 §6-39.9.1 Table 6-39.10).
-    pub struct EmfcDeviceException0 {
-        /// Bit `0` (`0x01`): Flow sensor (`0x31/1`) reading not valid (Warning Detail only; always `0` in Alarm).
-        const FLOW_NOT_READING_VALID = 0x01;
-        /// Bit `1` (`0x02`): Flow sensor (`0x31/1`) reading below low threshold.
-        const FLOW_LOW = 0x02;
-        /// Bit `2` (`0x04`): Flow sensor (`0x31/1`) reading above high threshold.
-        const FLOW_HIGH = 0x04;
-        /// Bit `3` (`0x08`): S-Single-Stage Controller (`0x33/1`) flow control error band exceeded.
-        const FLOW_CONTROL = 0x08;
-        /// Bit `4` (`0x10`): Control valve actuator (`0x32/1`) below low threshold.
-        const VALVE_LOW = 0x10;
-        /// Bit `5` (`0x20`): Control valve actuator (`0x32/1`) above high threshold.
-        const VALVE_HIGH = 0x20;
-    }
-}
-
-define_u8_bitflags! {
-    /// EMFC Device Exception Detail Byte 1 bitflags (CIP Vol. 1 Ed. 3.37 §6-39.9.1 Table 6-39.10).
-    pub struct EmfcDeviceException1 {
-        /// Bit `0` (`0x01`): Upstream pressure sensor (`0x31/2`) reading below low threshold.
-        const PRESSURE_LOW = 0x01;
-        /// Bit `1` (`0x02`): Upstream pressure sensor (`0x31/2`) reading above high threshold.
-        const PRESSURE_HIGH = 0x02;
-        /// Bit `2` (`0x04`): Upstream gas temperature sensor (`0x31/3`) reading below low threshold.
-        const TEMP_LOW = 0x04;
-        /// Bit `3` (`0x08`): Upstream gas temperature sensor (`0x31/3`) reading above high threshold.
-        const TEMP_HIGH = 0x08;
-        /// Bit `4` (`0x10`): Upstream pressure sensor (`0x31/2`) reading invalid (Warning only; `0` in Alarm).
-        const PRESSURE_NOT_READING_VALID = 0x10;
-        /// Bit `5` (`0x20`): Upstream temperature sensor (`0x31/3`) reading invalid (Warning only; `0` in Alarm).
-        const TEMP_NOT_READING_VALID = 0x20;
-    }
-}
-
-/// Product-specific manufacturing fields for constructing an EMFC [`Identity`].
+/// Manufacturing fields for the EMFC Identity object (`0x01/1`).
 ///
-/// Groups the five vendor/product attributes so callers cannot transpose positional
-/// integer arguments; [`identity`] and [`From<ProductIdentity>`] pin `device_type`
-/// to [`DEVICE_TYPE`] (`0x27`).
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ProductIdentity {
-    /// ODVA-assigned Vendor ID.
-    pub vendor_id: u16,
-    /// Vendor-assigned Product Code.
-    pub product_code: u16,
-    /// Major revision byte.
-    pub major_revision: u8,
-    /// Minor revision byte.
-    pub minor_revision: u8,
-    /// Device serial number.
-    pub serial_number: u32,
-}
-
-impl ProductIdentity {
-    /// Converts these manufacturing fields into an [`Identity`] with `device_type = 0x27`.
-    #[must_use]
-    pub const fn into_identity(self) -> Identity {
-        Identity {
-            vendor_id: self.vendor_id,
-            device_type: DEVICE_TYPE,
-            product_code: self.product_code,
-            major_revision: self.major_revision,
-            minor_revision: self.minor_revision,
-            serial_number: self.serial_number,
-        }
-    }
-}
-
-impl From<ProductIdentity> for Identity {
-    fn from(product: ProductIdentity) -> Self {
-        product.into_identity()
-    }
-}
+/// [`identity`] and [`ProductIdentity::into_identity`] set the product's device
+/// type to [`DEVICE_TYPE`] at compile time.
+pub type ProductIdentity = cip_semiconductor_objects::ProductIdentity<DEVICE_TYPE>;
 
 /// Constructs an EMFC [`Identity`] with `device_type` pinned to [`DEVICE_TYPE`] (`0x27`).
 #[must_use]
@@ -341,13 +186,19 @@ pub const fn identity(product: ProductIdentity) -> Identity {
 
 /// [`Device`] specialized for an [`Emfc`] profile application.
 ///
-/// Defaults `IO_CAP` to `32` bytes (covering all standard EMFC assemblies up to `17` bytes and
-/// common vendor assemblies). Applications with larger vendor assemblies can specify a higher
-/// `IO_CAP` explicitly (for example, `255`).
+/// `EXP_CAP` reserves `7..=65535` bytes for explicit messages (default 64).
+/// `IO_CAP` reserves `16..=255` bytes for each I/O image (default 32). The largest
+/// EMFC assembly implemented here is input 18 at 14 bytes. Choose a larger
+/// capacity if required by a vendor assembly. See [`Device::new`].
 pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: usize = 32> =
     Device<Emfc<A>, S, EXP_CAP, IO_CAP>;
 
-/// Constructs an [`EmfcDevice`] hosting an [`Emfc`] object dictionary with locked `capabilities`.
+/// Creates an [`EmfcDevice`] with the supplied application and fixed capabilities.
+///
+/// Start with [`DeviceCapabilities::emfc`] for the controller profile. The
+/// constructor uses the identity in `config` as supplied. Use [`identity`] to
+/// set its device type. To configure Poll, call [`Device::select_poll`] before
+/// allocation using [`DEFAULT_POLL_PAIR`] or a supported alternative.
 #[inline]
 #[must_use]
 pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP: usize>(
@@ -358,7 +209,30 @@ pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP:
     Device::new(config, Emfc::with_capabilities(app, capabilities))
 }
 
-/// Initializes an [`EmfcDevice`] directly in caller-owned [`MaybeUninit`] storage.
+/// Initializes an [`EmfcDevice`] in caller-owned [`MaybeUninit`] storage.
+///
+/// The returned reference borrows `slot`. Reusing a slot does not run the
+/// previous device's destructor. See [`Device::init_in_place`] for capacity
+/// constraints and how the transport is initialized.
+///
+/// # Examples
+///
+/// ```
+/// use core::mem::MaybeUninit;
+/// use devicenet_emfc::{DeviceCapabilities, DeviceConfig, EmfcDevice, NoStorage,
+///                     SemiconductorDevice, init_device_in_place};
+///
+/// // Keep 128 bytes for explicit messages and use the default I/O capacity.
+/// type Node<A> = EmfcDevice<A, NoStorage, 128>;
+///
+/// fn boot<A: SemiconductorDevice>(
+///     slot: &mut MaybeUninit<Node<A>>,
+///     config: DeviceConfig,
+///     app: A,
+/// ) -> &mut Node<A> {
+///     init_device_in_place(slot, config, app, DeviceCapabilities::emfc())
+/// }
+/// ```
 #[inline]
 #[must_use]
 pub fn init_device_in_place<

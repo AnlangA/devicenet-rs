@@ -23,6 +23,18 @@ pub enum ProfileKind {
 }
 
 impl ProfileKind {
+    /// CIP Identity attribute 2 for this flow controller profile.
+    ///
+    /// The MFC and EMFC profiles have distinct device types even when a
+    /// product enables the same optional classes on both.
+    #[must_use]
+    pub const fn device_type(self) -> u16 {
+        match self {
+            Self::Mfc => 0x1a,
+            Self::Emfc => 0x27,
+        }
+    }
+
     /// Default capabilities for the corresponding controller in Tables 6-29.1 and 6-39.1.
     #[must_use]
     pub const fn default_capabilities(self) -> crate::DeviceCapabilities {
@@ -613,6 +625,25 @@ impl GasCalibrationEntry {
 }
 
 /// Zero-heap S-Gas Calibration (`0x34`) instance record for multi-instance devices.
+///
+/// Store entries with distinct, nonzero IDs. IDs can be sparse. The same
+/// records can back [`visit_gas_slots`], [`read_gas_slot_attribute`] and
+/// [`write_gas_slot_attribute`].
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), devicenet_core::CipError> {
+/// use cip_semiconductor_objects::{GasCalibrationSlot, encode_gas_calibration_list};
+///
+/// let slots = [GasCalibrationSlot::new(2, 13, 1), GasCalibrationSlot::new(9, 4, 1)];
+/// let mut bytes = [0; 14];
+/// let n = encode_gas_calibration_list(&slots, &mut bytes)?;
+/// assert_eq!(n, 14);
+/// assert_eq!(bytes, [2, 0, 2, 0, 13, 0, 1, 0, 9, 0, 4, 0, 1, 0]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct GasCalibrationSlot {
     /// 1-based S-Gas Calibration (`0x34`) instance ID.

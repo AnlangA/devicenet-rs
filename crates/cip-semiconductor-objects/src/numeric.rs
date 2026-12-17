@@ -5,6 +5,7 @@
 //! little-endian `INT`/`REAL` scalar codecs.
 
 use core::fmt;
+use core::num::NonZeroU8;
 
 #[cfg(test)]
 use devicenet_core::Request;
@@ -117,7 +118,7 @@ pub(crate) struct NumericState {
     /// `[0]=(0x31,1), [1]=(0x31,2), [2]=(0x31,3), [3]=(0x32,1), [4]=(0x33,1)`.
     formats: [Option<DataType>; 5],
     /// Active standard-assembly numeric format and open-connection reference count.
-    standard_io: Option<(DataType, u8)>,
+    standard_io: Option<(DataType, NonZeroU8)>,
     /// Open pure-vendor or untyped I/O connection count (does not lock `INT`/`REAL`).
     untyped_io: u8,
 }
@@ -238,48 +239,40 @@ impl NumericState {
         if let Some(fmt) = self.active_io_format() {
             return Ok(fmt);
         }
-        let mut saw_int = false;
-        let mut saw_real = false;
+        let mut format = DataType::Real;
+        // Probe every active slot, including those after the first INT,
+        // so a later backend error still reaches the caller.
         for (class, instance) in Self::ALL_SLOTS {
-            if !Self::slot_active(class, instance, capabilities, profile) {
-                continue;
-            }
-            match self.current(device, capabilities, class, instance)? {
-                DataType::Int => saw_int = true,
-                DataType::Real => saw_real = true,
+            if Self::slot_active(class, instance, capabilities, profile)
+                && self.current(device, capabilities, class, instance)? == DataType::Int
+            {
+                format = DataType::Int;
             }
         }
-        match (saw_int, saw_real) {
-            (false, true) => Ok(DataType::Real),
-            (_, false) | (true, true) => Ok(DataType::Int),
-        }
+        Ok(format)
     }
 
-    pub(crate) const fn validate_io_open(self, binding: AssemblyBinding) -> Result<(), CipError> {
-        if let (Some(requested), Some((active, _))) = (binding.format, self.standard_io)
-            && active as u8 != requested as u8
-        {
-            return Err(CipError::ObjectStateConflict);
+    /// Computes a candidate in RAM. Commit it only after persistence succeeds.
+    /// A missing lock and a live lock have distinct representations, so a
+    /// standard format can never be paired with zero active connections.
+    pub(crate) fn with_io_open(mut self, binding: AssemblyBinding) -> Result<Self, CipError> {
+        if let Some(requested) = binding.format {
+            let next = match self.standard_io {
+                Some((active, _)) if active != requested => {
+                    return Err(CipError::ObjectStateConflict);
+                }
+                Some((_, count)) => count.checked_add(1).ok_or(CipError::ResourceUnavailable)?,
+                None => NonZeroU8::MIN,
+            };
+            self.standard_io = Some((requested, next));
+            self.formats.fill(Some(requested));
+        } else {
+            self.untyped_io = self
+                .untyped_io
+                .checked_add(1)
+                .ok_or(CipError::ResourceUnavailable)?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn on_io_open(&mut self, binding: AssemblyBinding) -> Result<(), CipError> {
-        self.validate_io_open(binding)?;
-        match binding.format {
-            Some(fmt) => {
-                let next_count = match self.standard_io {
-                    Some((_, count)) => count.saturating_add(1),
-                    None => 1,
-                };
-                self.standard_io = Some((fmt, next_count));
-                self.formats = [Some(fmt); 5];
-            }
-            None => {
-                self.untyped_io = self.untyped_io.saturating_add(1);
-            }
-        }
-        Ok(())
+        Ok(self)
     }
 
     pub(crate) fn sync_nv<D: SemiconductorDevice + ?Sized>(
@@ -414,11 +407,8 @@ impl NumericState {
                 if let Some((active, count)) = self.standard_io
                     && active == fmt
                 {
-                    if count <= 1 {
-                        self.standard_io = None;
-                    } else {
-                        self.standard_io = Some((active, count - 1));
-                    }
+                    self.standard_io =
+                        NonZeroU8::new(count.get() - 1).map(|remaining| (active, remaining));
                 }
             }
             None => {
@@ -772,7 +762,7 @@ mod tests {
             format: None,
             mapping: IoMapping::EMPTY,
         };
-        num.on_io_open(untyped).unwrap();
+        num = num.with_io_open(untyped).unwrap();
         assert!(num.has_io(), "untyped I/O marks has_io");
         assert_eq!(num.active_io_format(), None);
         assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Int));
@@ -790,10 +780,10 @@ mod tests {
         )
         .unwrap();
 
-        num.on_io_open(int_bind).unwrap();
+        num = num.with_io_open(int_bind).unwrap();
         assert_eq!(num.active_io_format(), Some(DataType::Int));
         assert_eq!(
-            num.validate_io_open(real_bind),
+            num.with_io_open(real_bind).map(|_| ()),
             Err(CipError::ObjectStateConflict)
         );
 
@@ -801,7 +791,7 @@ mod tests {
         num.on_io_close(Some(DataType::Int));
         assert!(num.has_io(), "untyped I/O is still open");
         assert_eq!(num.active_io_format(), None);
-        assert_eq!(num.validate_io_open(real_bind), Ok(()));
+        assert_eq!(num.with_io_open(real_bind).map(|_| ()), Ok(()));
 
         num.on_io_close(None);
         assert!(!num.has_io(), "all connections closed");
@@ -860,7 +850,7 @@ mod tests {
             ProfileKind::Emfc,
         )
         .unwrap();
-        num.on_io_open(binding).unwrap();
+        num = num.with_io_open(binding).unwrap();
         assert_eq!(
             num.active_representation(&dev, caps, ProfileKind::Emfc)
                 .unwrap(),
@@ -899,7 +889,7 @@ mod tests {
             ProfileKind::Emfc,
         )
         .unwrap();
-        num.on_io_open(real_binding).unwrap();
+        num = num.with_io_open(real_binding).unwrap();
         NumericState::sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real).unwrap();
 
         for (class, inst) in [(0x31, 1), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)] {
@@ -934,7 +924,7 @@ mod tests {
             ProfileKind::Emfc,
         )
         .unwrap();
-        num.on_io_open(int_binding).unwrap();
+        num = num.with_io_open(int_binding).unwrap();
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Int);
         assert_eq!(num.current(&dev, caps, 0x32, 1).unwrap(), DataType::Int);
         assert_eq!(num.current(&dev, caps, 0x33, 1).unwrap(), DataType::Int);

@@ -4,6 +4,19 @@
 //! Semiconductor Flow Controller profiles (CIP Vol. 1 Ed. 3.37 §5A-5, §5A-35..§5A-39,
 //! §6-29 MFC `0x1A`, and §6-39 EMFC `0x27`).
 //!
+//! # Choosing an API
+//!
+//! Implement [`SemiconductorDevice`] on the application that owns the process
+//! values. Use [`FlowController`] to select a default MFC or EMFC configuration,
+//! or [`FlowControllerProfile`] to manage connection events directly.
+//! [`AssemblyLayout::supported`] and [`visit_profile_classes`] enumerate the
+//! product's standard objects without creating a device.
+//!
+//! For offline descriptors, [`ProfileKind::device_type`] identifies the
+//! controller type and [`ProductIdentity`] holds the manufacturing data.
+//! [`MfcDeviceException`], [`EmfcDeviceException0`] and [`EmfcDeviceException1`]
+//! describe the profile-specific bytes of [`ExceptionDetail`].
+//!
 //! # Architecture
 //!
 //! - [`SemiconductorDevice`]: Device trait providing:
@@ -89,7 +102,7 @@
 //! }
 //!
 //! let mut profile =
-//!     FlowControllerProfile::<_, 1>::new(SimpleMfc { setpoint: 500 }, DeviceCapabilities::mfc());
+//!     FlowControllerProfile::<_, 1>::new(SimpleMfc { setpoint: 500 }, DeviceCapabilities::mfc().without_real());
 //! let mut buf = [0u8; 8];
 //! let len = profile.dispatch(Request::get_attribute(0x04, 2, 3), &mut buf)?;
 //! assert_eq!(&buf[..len], &[0x00, 0xF4, 0x01]);
@@ -108,6 +121,7 @@ use devicenet_core::{AssemblyEndpoint, CipError, IoMapping, ObjectPath, ResetKin
 mod assembly;
 mod controller;
 mod numeric;
+mod product;
 mod profile;
 pub mod protocol;
 mod standard;
@@ -120,6 +134,9 @@ pub use assembly::{
 };
 pub use controller::FlowController;
 pub use numeric::DataType;
+pub use product::{
+    EmfcDeviceException0, EmfcDeviceException1, MfcDeviceException, ProductIdentity,
+};
 pub use profile::{FlowControllerProfile, visit_profile_classes};
 pub use standard::{
     ExceptionDetail, GasCalibrationEntry, GasCalibrationSlot, GasFullScale, ProfileKind, ShortText,
@@ -174,6 +191,19 @@ protocol::define_u8_bitflags! {
 /// controller. EMFC also requires at least one Gas Calibration instance.
 /// Explicitly reduced capabilities are useful for custom devices and testing
 /// but do not represent a complete controller profile.
+///
+/// [`Default`] selects [`Self::mfc`]. Enable only the capabilities implemented
+/// by the application hooks. Combining flags does not install those hooks.
+///
+/// # Examples
+///
+/// ```
+/// use cip_semiconductor_objects::DeviceCapabilities;
+///
+/// let caps = DeviceCapabilities::mfc().with_gas_calibration();
+/// assert!(caps.supports_actuator() && caps.supports_gas_calibration());
+/// assert_eq!(DeviceCapabilities::from_bits_truncate(caps.bits()), caps);
+/// ```
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceCapabilities(u8);
@@ -588,8 +618,28 @@ pub enum SensorCalibrationCommand {
 /// Class `0` attributes, and INT/REAL mutual exclusion are implemented once in
 /// [`FlowControllerProfile`]. Static device capabilities are locked when wrapping the
 /// implementation in [`FlowControllerProfile::new`].
+///
+/// # Implementing the application
+///
+/// - [`Self::int_inputs`] and [`Self::apply_int_outputs`] are required. For
+///   [`DeviceCapabilities::REAL`], also implement [`Self::real_inputs`] and
+///   [`Self::apply_real_outputs`]. Both controller defaults include this flag.
+/// - Return measurements from one sampling instant in each [`ProcessInputs`].
+///   For EMFC, include pressure and temperature in [`ProcessInputs::upstream`].
+/// - Validate a complete [`OutputCommand`] before changing hardware. For
+///   [`OutputCommand::OverrideAndSetpoint`], apply both fields together. An
+///   error should leave the previous output image intact.
+/// - Return [`CipError::AttributeNotSupported`] for unimplemented optional
+///   attributes. Return [`CipError::StoreOperationFailure`] if a supported
+///   nonvolatile write fails. The profile can then abort the open and recover
+///   previous settings.
+///
+/// See [`FlowController`] for a minimal implementation and
+/// [`VendorAssemblySpec`] for a custom process image.
 pub trait SemiconductorDevice {
     /// Device product name reported via CIP Identity (`0x01/1/7`).
+    ///
+    /// Use at most 32 UTF-8 bytes, matching the Identity object's short name.
     #[expect(
         clippy::unnecessary_literal_bound,
         reason = "implementors such as FFI ProductInfo borrow dynamically stored names from self"
@@ -712,13 +762,19 @@ pub trait SemiconductorDevice {
 
     /// Declares optional validated vendor-specific Assembly (`0x04`, instances `100..=199`)
     /// descriptors.
+    ///
+    /// Return a stable table while an I/O binding is active. Use unique instance
+    /// IDs across both directions. Lookup uses the first descriptor for each ID
+    /// and the class instance count includes each ID once.
     fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
         &[]
     }
 
     /// Reads the raw wire image of a vendor-specific Assembly (`0x04`, `100..=199`).
     ///
-    /// `output.len()` is guaranteed to equal the descriptor's declared `byte_len`.
+    /// The profile passes exactly [`VendorAssemblySpec::byte_len_usize`] bytes.
+    /// Fill the entire slice and return its length, including for readback of
+    /// a consumed image through `Get_Attribute_Single`.
     ///
     /// # Errors
     ///
