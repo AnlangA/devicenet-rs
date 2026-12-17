@@ -1,0 +1,3 @@
+# Match rustfmt's Unix newlines even when Git enables core.autocrlf.
+*.rs text eol=lf
+rustfmt.toml text eol=lf
