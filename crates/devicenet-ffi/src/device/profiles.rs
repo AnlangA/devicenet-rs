@@ -326,6 +326,19 @@ impl fmt::Debug for DnStandardValue {
     }
 }
 
+/// Construct tagged values for a standard attribute callback. Use the typed
+/// constructors so the tag agrees with the active field.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_ffi::{DnStandardValue, DN_STANDARD_REAL, DN_STANDARD_TEXT};
+/// let name = DnStandardValue::new_text("N2")?;
+/// assert_eq!((name.kind, name.len), (DN_STANDARD_TEXT, 2));
+/// assert_eq!(DnStandardValue::new_real(1.5)?.kind, DN_STANDARD_REAL);
+/// assert!(DnStandardValue::new_real(f32::NAN).is_err());
+/// # Ok::<(), devicenet_core::CipError>(())
+/// ```
 impl DnStandardValue {
     /// Returns a zero-initialized [`DnStandardValue`] with `kind == DN_STANDARD_UNSET`.
     #[must_use]
@@ -691,7 +704,13 @@ pub type DnGasCalibrationVisitFn =
 /// Callback enumerating S-Gas Calibration (`0x34`) slots for `0x34/0/0x4B` (`Get_All_Instances`).
 ///
 /// Call `visit(visit_ctx, &entry)` once per active calibration slot and return
-/// `DN_CIP_STATUS_SUCCESS` (`0`).
+/// `DN_CIP_STATUS_SUCCESS` (`0`). This list also drives instance lookups and
+/// attributes 3 and 4. An empty enumeration means there are no instances.
+/// With no callback, the profile falls back to instance 1.
+///
+/// Call the visitor synchronously and serially with the supplied context.
+/// Never retain the visitor or its context. Each entry must be readable and
+/// initialized for the duration of the visitor call.
 pub type DnVisitGasCalibrationsFn = Option<
     unsafe extern "C" fn(
         ctx: *mut c_void,
@@ -774,6 +793,10 @@ pub type DnApplyRealOutputsFn = Option<
     unsafe extern "C" fn(ctx: *mut c_void, update: *const DnRealOutputUpdate) -> DnCipStatus,
 >;
 /// Callback reading an optional standard S-series (`0x30..=0x34`) attribute.
+///
+/// On success initialize `kind` and the corresponding active union field.
+/// For text or bytes also set `len` and initialize exactly that prefix. Unused
+/// union bytes and padding are ignored. Do not retain the output pointer.
 pub type DnReadStandardFn = Option<
     unsafe extern "C" fn(
         ctx: *mut c_void,
@@ -782,6 +805,9 @@ pub type DnReadStandardFn = Option<
     ) -> DnCipStatus,
 >;
 /// Callback writing an optional standard S-series (`0x30..=0x34`) attribute.
+///
+/// Inspect `kind` before reading the matching union field. The borrowed
+/// pointer expires at return. Report failure before committing any partial update.
 pub type DnWriteStandardFn = Option<
     unsafe extern "C" fn(
         ctx: *mut c_void,
@@ -801,9 +827,6 @@ pub type DnSupervisorIoStateFn = Option<unsafe extern "C" fn(ctx: *mut c_void, n
 /// Callback executing an S-Analog Sensor (`0x31`) `Zero_Adjust` or `Gain_Adjust` calibration command.
 pub type DnCalibrateSensorFn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, cmd: *const DnSensorCalibration) -> DnCipStatus>;
-
-pub(crate) type RawApplyIntOutputsFn =
-    unsafe extern "C" fn(ctx: *mut c_void, update: *const DnIntOutputUpdate) -> DnCipStatus;
 
 #[cfg(feature = "custom-objects")]
 const VENDOR_SPEC_PLACEHOLDER: VendorAssemblySpec =
@@ -913,29 +936,6 @@ impl VendorAssemblyTable {
     }
 }
 
-pub(crate) fn validate_capabilities<R, W>(
-    raw_caps: DnProfileCaps,
-    read_real: Option<R>,
-    apply_real: Option<W>,
-) -> Result<DeviceCapabilities, DnStatus> {
-    if raw_caps & !DN_PROFILE_CAP_VALID_MASK != 0 {
-        return Err(DN_INVALID);
-    }
-    let has_real = match (read_real, apply_real) {
-        (Some(_), Some(_)) => true,
-        (None, None) => false,
-        (Some(_), None) | (None, Some(_)) => return Err(DN_INVALID),
-    };
-    if (raw_caps & DN_PROFILE_CAP_REAL) != 0 && !has_real {
-        return Err(DN_INVALID);
-    }
-    let mut caps = DeviceCapabilities::from_bits_truncate(raw_caps);
-    if has_real {
-        caps = caps.with_real();
-    }
-    Ok(caps)
-}
-
 pub(crate) fn cip_status_result(code: DnCipStatus) -> Result<(), CipError> {
     if code == 0 {
         Ok(())
@@ -944,52 +944,39 @@ pub(crate) fn cip_status_result(code: DnCipStatus) -> Result<(), CipError> {
     }
 }
 
-pub(crate) fn ensure_finite_flow(raw: &DnFlowRealInputs) -> Result<(), CipError> {
-    if raw.flow.is_finite() && raw.setpoint.is_finite() && raw.valve.is_finite() {
-        Ok(())
-    } else {
-        Err(CipError::InvalidAttributeValue)
+/// Validates the override code before passing a flow snapshot to the profile.
+impl TryFrom<DnFlowIntInputs> for IntInputs {
+    type Error = CipError;
+
+    fn try_from(raw: DnFlowIntInputs) -> Result<Self, Self::Error> {
+        Ok(Self {
+            status: ExceptionStatus::from_bits(raw.status),
+            flow: raw.flow,
+            setpoint: raw.setpoint,
+            valve: raw.valve,
+            override_mode: ValveOverride::try_from(raw.override_mode)?,
+            upstream: None,
+        })
     }
 }
 
-pub(crate) fn decode_flow_int(raw: DnFlowIntInputs) -> Result<IntInputs, CipError> {
-    Ok(IntInputs {
-        status: ExceptionStatus::from_bits(raw.status),
-        flow: raw.flow,
-        setpoint: raw.setpoint,
-        valve: raw.valve,
-        override_mode: ValveOverride::try_from(raw.override_mode)?,
-        upstream: None,
-    })
-}
+/// Rejects non-finite sensor or actuator data and invalid override codes.
+impl TryFrom<DnFlowRealInputs> for RealInputs {
+    type Error = CipError;
 
-pub(crate) fn decode_flow_real(raw: DnFlowRealInputs) -> Result<RealInputs, CipError> {
-    ensure_finite_flow(&raw)?;
-    Ok(RealInputs {
-        status: ExceptionStatus::from_bits(raw.status),
-        flow: raw.flow,
-        setpoint: raw.setpoint,
-        valve: raw.valve,
-        override_mode: ValveOverride::try_from(raw.override_mode)?,
-        upstream: None,
-    })
-}
-
-/// Shared callback dispatch glue used by both MFC and EMFC FFI backends.
-#[derive(Clone, Copy)]
-pub(crate) struct CommonHooks {
-    pub(crate) ctx: *mut c_void,
-    pub(crate) apply_int_outputs: RawApplyIntOutputsFn,
-    pub(crate) apply_real_outputs: DnApplyRealOutputsFn,
-    pub(crate) read_standard: DnReadStandardFn,
-    pub(crate) write_standard: DnWriteStandardFn,
-    pub(crate) visit_gas_calibrations: DnVisitGasCalibrationsFn,
-    pub(crate) supervisor_state: DnSupervisorStateFn,
-    pub(crate) supervisor_command: DnSupervisorCommandFn,
-    pub(crate) supervisor_io_state: DnSupervisorIoStateFn,
-    pub(crate) calibrate_sensor: DnCalibrateSensorFn,
-    #[cfg(feature = "custom-objects")]
-    pub(crate) vendor_assemblies: VendorAssemblyTable,
+    fn try_from(raw: DnFlowRealInputs) -> Result<Self, Self::Error> {
+        if !raw.flow.is_finite() || !raw.setpoint.is_finite() || !raw.valve.is_finite() {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        Ok(Self {
+            status: ExceptionStatus::from_bits(raw.status),
+            flow: raw.flow,
+            setpoint: raw.setpoint,
+            valve: raw.valve,
+            override_mode: ValveOverride::try_from(raw.override_mode)?,
+            upstream: None,
+        })
+    }
 }
 
 struct GasVisitor<'a> {
@@ -1061,61 +1048,152 @@ fn supervisor_event_state(event: SupervisorEvent) -> Option<u8> {
     match event {
         SupervisorEvent::IoOpened => Some(SupervisorState::Executing.as_u8()),
         SupervisorEvent::IoClosed => Some(SupervisorState::Idle.as_u8()),
-        SupervisorEvent::IoDataReceived | _ => None,
+        _ => None,
     }
 }
 
-/// Profile-specific INT/REAL process input reader pair.
-pub(crate) trait ProfileInputReaders {
-    fn read_int(&self, ctx: *mut c_void) -> Result<IntInputs, CipError>;
-    fn read_real(&self, ctx: *mut c_void) -> Result<RealInputs, CipError>;
+/// The two operations of a process representation are registered together.
+/// Only a successfully validated pair can reach a live profile.
+struct ProcessCallbacks<I, O> {
+    read: unsafe extern "C" fn(*mut c_void, *mut I) -> DnCipStatus,
+    apply: unsafe extern "C" fn(*mut c_void, *const O) -> DnCipStatus,
 }
 
-/// Unified `SemiconductorDevice` implementation shared by MFC (`0x1A`) and EMFC (`0x27`) FFI.
-pub(crate) struct ProfileBackend<R> {
-    pub(crate) readers: R,
-    pub(crate) common: CommonHooks,
+impl<I: Default, O> ProcessCallbacks<I, O> {
+    /// # Safety
+    /// The context and callback must belong to the same live registration.
+    /// The callback must not retain the temporary output pointer.
+    unsafe fn read(&self, ctx: *mut c_void) -> Result<I, CipError> {
+        let mut raw = I::default();
+        // SAFETY: The caller supplies the matching registration. The callback
+        // receives a uniquely borrowed, initialized snapshot for this call.
+        let status = unsafe { (self.read)(ctx, &raw mut raw) };
+        cip_status_result(status)?;
+        Ok(raw)
+    }
 }
 
-impl<R: ProfileInputReaders> SemiconductorDevice for ProfileBackend<R> {
+/// The concrete input types bind the C layout at compile time. INT is always
+/// available and REAL has a single presence bit for both callbacks.
+pub(crate) struct ProfileBackend<I, R> {
+    ctx: *mut c_void,
+    int: ProcessCallbacks<I, DnIntOutputUpdate>,
+    real: Option<ProcessCallbacks<R, DnRealOutputUpdate>>,
+    read_standard: DnReadStandardFn,
+    write_standard: DnWriteStandardFn,
+    visit_gas_calibrations: DnVisitGasCalibrationsFn,
+    supervisor_state: DnSupervisorStateFn,
+    supervisor_command: DnSupervisorCommandFn,
+    supervisor_io_state: DnSupervisorIoStateFn,
+    calibrate_sensor: DnCalibrateSensorFn,
+    #[cfg(feature = "custom-objects")]
+    vendor_assemblies: VendorAssemblyTable,
+}
+
+// Keep both public repr(C) definitions explicit for cbindgen. This private
+// adapter checks the common names and the two distinct C callback ABIs.
+macro_rules! bind_profile {
+    ($hooks:ty, $int:ty, $real:ty) => {
+        impl ProfileBackend<$int, $real> {
+            /// # Safety
+            /// Each registered callback and context must remain valid until
+            /// deinitialization. No callback may retain borrowed buffers, unwind
+            /// or transfer control out of the Rust call stack.
+            pub(super) unsafe fn bind(
+                hooks: $hooks,
+            ) -> Result<(Self, DeviceCapabilities), DnStatus> {
+                if hooks.capabilities & !DN_PROFILE_CAP_VALID_MASK != 0 {
+                    return Err(DN_INVALID);
+                }
+                let int = ProcessCallbacks {
+                    read: hooks.read_int_inputs.ok_or(DN_INVALID)?,
+                    apply: hooks.apply_int_outputs.ok_or(DN_INVALID)?,
+                };
+                let mut caps = DeviceCapabilities::from_bits_truncate(hooks.capabilities);
+                let real = match (hooks.read_real_inputs, hooks.apply_real_outputs) {
+                    (Some(read), Some(apply)) => {
+                        caps = caps.with_real();
+                        Some(ProcessCallbacks { read, apply })
+                    }
+                    (None, None) if !caps.supports_real() => None,
+                    _ => return Err(DN_INVALID),
+                };
+                let backend = Self {
+                    ctx: hooks.ctx,
+                    int,
+                    real,
+                    read_standard: hooks.read_standard,
+                    write_standard: hooks.write_standard,
+                    visit_gas_calibrations: hooks.visit_gas_calibrations,
+                    supervisor_state: hooks.supervisor_state,
+                    supervisor_command: hooks.supervisor_command,
+                    supervisor_io_state: hooks.supervisor_io_state,
+                    calibrate_sensor: hooks.calibrate_sensor,
+                    #[cfg(feature = "custom-objects")]
+                    vendor_assemblies: VendorAssemblyTable::default(),
+                };
+                Ok((backend, caps))
+            }
+        }
+    };
+}
+
+#[cfg(feature = "mfc")]
+bind_profile!(super::mfc::DnMfcHooks, DnFlowIntInputs, DnFlowRealInputs);
+#[cfg(feature = "emfc")]
+bind_profile!(
+    super::emfc::DnEmfcHooks,
+    super::emfc::DnEmfcIntInputs,
+    super::emfc::DnEmfcRealInputs
+);
+
+#[cfg(feature = "custom-objects")]
+impl<I, R> ProfileBackend<I, R> {
+    pub(super) fn vendor_table_mut(&mut self) -> &mut VendorAssemblyTable {
+        &mut self.vendor_assemblies
+    }
+}
+
+impl<I, R> SemiconductorDevice for ProfileBackend<I, R>
+where
+    I: Default + TryInto<IntInputs, Error = CipError>,
+    R: Default + TryInto<RealInputs, Error = CipError>,
+{
     fn int_inputs(&self) -> Result<IntInputs, CipError> {
-        self.readers.read_int(self.common.ctx)
+        // SAFETY: bind paired this reader with self.ctx until deinitialization.
+        unsafe { self.int.read(self.ctx) }?.try_into()
     }
 
     fn apply_int_outputs(&mut self, command: IntOutputCommand) -> Result<(), CipError> {
         let raw = DnIntOutputUpdate::from(command);
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `&raw const raw` points to an initialized `DnIntOutputUpdate` for the synchronous call.
-        let status = unsafe { (self.common.apply_int_outputs)(self.common.ctx, &raw const raw) };
+        // SAFETY: bind established the callback lifetime. The update is borrowed
+        // only during this synchronous callback.
+        let status = unsafe { (self.int.apply)(self.ctx, &raw const raw) };
         cip_status_result(status)
     }
 
     fn real_inputs(&self) -> Result<RealInputs, CipError> {
-        self.readers.read_real(self.common.ctx)
+        let real = self.real.as_ref().ok_or(CipError::AttributeNotSupported)?;
+        // SAFETY: bind paired this reader with self.ctx until deinitialization.
+        unsafe { real.read(self.ctx) }?.try_into()
     }
 
     fn apply_real_outputs(&mut self, command: RealOutputCommand) -> Result<(), CipError> {
-        let apply = self
-            .common
-            .apply_real_outputs
-            .ok_or(CipError::AttributeNotSupported)?;
+        let real = self.real.as_ref().ok_or(CipError::AttributeNotSupported)?;
         let raw = DnRealOutputUpdate::from(command);
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
-        // `&raw const raw` points to an initialized `DnRealOutputUpdate` for the synchronous call.
-        let status = unsafe { apply(self.common.ctx, &raw const raw) };
+        // SAFETY: bind established the callback lifetime. The update is borrowed
+        // only during this synchronous callback.
+        let status = unsafe { (real.apply)(self.ctx, &raw const raw) };
         cip_status_result(status)
     }
 
     fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
-        let read = self
-            .common
-            .read_standard
-            .ok_or(CipError::AttributeNotSupported)?;
+        let read = self.read_standard.ok_or(CipError::AttributeNotSupported)?;
         let key = DnStandardKey::try_from(path)?;
         let mut out = MaybeUninit::new(DnStandardValue::zeroed());
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`;
         // `&raw mut out` points to a valid, zero-initialized `MaybeUninit<DnStandardValue>`.
-        let status = unsafe { read(self.common.ctx, key, &raw mut out) };
+        let status = unsafe { read(self.ctx, key, &raw mut out) };
         cip_status_result(status)?;
         // SAFETY: Callback returned `DN_CIP_STATUS_SUCCESS` and wrote `kind` (and active payload);
         // `decode_ptr` reads only the active bytes/fields without touching uninit tail/padding.
@@ -1123,15 +1201,12 @@ impl<R: ProfileInputReaders> SemiconductorDevice for ProfileBackend<R> {
     }
 
     fn write_standard(&mut self, path: ObjectPath, value: StandardValue) -> Result<(), CipError> {
-        let write = self
-            .common
-            .write_standard
-            .ok_or(CipError::AttributeNotSupported)?;
+        let write = self.write_standard.ok_or(CipError::AttributeNotSupported)?;
         let key = DnStandardKey::try_from(path)?;
         let raw = DnStandardValue::try_from(value)?;
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`;
         // `&raw const raw` points to an initialized `DnStandardValue` for the synchronous call.
-        let status = unsafe { write(self.common.ctx, key, &raw const raw) };
+        let status = unsafe { write(self.ctx, key, &raw const raw) };
         cip_status_result(status)
     }
 
@@ -1139,75 +1214,68 @@ impl<R: ProfileInputReaders> SemiconductorDevice for ProfileBackend<R> {
         &self,
         visit: &mut dyn FnMut(GasCalibrationEntry),
     ) -> Result<bool, CipError> {
-        let Some(callback) = self.common.visit_gas_calibrations else {
+        let Some(callback) = self.visit_gas_calibrations else {
             return Ok(false);
         };
         let mut visitor = GasVisitor { sink: visit };
         let visit_ctx = (&raw mut visitor).cast::<c_void>();
-        // SAFETY: `callback` and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // SAFETY: `callback` and `self.ctx` remain valid until `dn_device_deinit`;
         // `visit_ctx` points to the stack-local `sink` fat pointer for this synchronous call.
-        let status = unsafe { callback(self.common.ctx, gas_visit_trampoline, visit_ctx) };
+        let status = unsafe { callback(self.ctx, gas_visit_trampoline, visit_ctx) };
         cip_status_result(status)?;
         Ok(true)
     }
 
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
-        let read = self
-            .common
-            .supervisor_state
-            .ok_or(CipError::ResourceUnavailable)?;
+        let read = self.supervisor_state.ok_or(CipError::ResourceUnavailable)?;
         let mut raw = 0u8;
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`;
         // `&raw mut raw` is a valid local byte for the duration of the synchronous call.
-        let status = unsafe { read(self.common.ctx, &raw mut raw) };
+        let status = unsafe { read(self.ctx, &raw mut raw) };
         cip_status_result(status)?;
         SupervisorState::try_from(raw)
     }
 
     fn supervisor_event(&mut self, event: SupervisorEvent) {
-        if let Some(notify) = self.common.supervisor_io_state
+        if let Some(notify) = self.supervisor_io_state
             && let Some(next) = supervisor_event_state(event)
         {
-            // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`.
-            unsafe { notify(self.common.ctx, next) };
+            // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
+            unsafe { notify(self.ctx, next) };
         }
     }
 
     fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
         let send = self
-            .common
             .supervisor_command
             .ok_or(CipError::ServiceNotSupported)?;
         let (service, test_id, next) = supervisor_command_args(command)?;
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`.
-        let status = unsafe { send(self.common.ctx, service, test_id, next) };
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
+        let status = unsafe { send(self.ctx, service, test_id, next) };
         cip_status_result(status)
     }
 
     fn calibrate_sensor(&mut self, command: SensorCalibrationCommand) -> Result<(), CipError> {
-        let cb = self
-            .common
-            .calibrate_sensor
-            .ok_or(CipError::ServiceNotSupported)?;
+        let cb = self.calibrate_sensor.ok_or(CipError::ServiceNotSupported)?;
         let raw = DnSensorCalibration::try_from(command)?;
-        // SAFETY: Callback pointer and `self.common.ctx` remain valid until `dn_device_deinit`;
+        // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`;
         // `&raw const raw` is a valid initialized `DnSensorCalibration`.
-        let status = unsafe { cb(self.common.ctx, &raw const raw) };
+        let status = unsafe { cb(self.ctx, &raw const raw) };
         cip_status_result(status)
     }
 
     #[cfg(feature = "custom-objects")]
     fn vendor_assemblies(&self) -> &[VendorAssemblySpec] {
-        self.common.vendor_assemblies.as_slice()
+        self.vendor_assemblies.as_slice()
     }
 
     #[cfg(feature = "custom-objects")]
     fn read_vendor_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {
-        self.common.vendor_assemblies.read(instance, output)
+        self.vendor_assemblies.read(instance, output)
     }
 
     #[cfg(feature = "custom-objects")]
     fn write_vendor_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), CipError> {
-        self.common.vendor_assemblies.write(instance, data)
+        self.vendor_assemblies.write(instance, data)
     }
 }

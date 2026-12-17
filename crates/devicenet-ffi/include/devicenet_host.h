@@ -112,11 +112,14 @@
  * Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_host_storage_t)` to
  * [`dn_host_init`], keep at a fixed address while live, and serialize all calls until
  * [`dn_host_deinit`] returns [`DN_OK`].
+ *
+ * Rust callers must use `MaybeUninit::<DnHostStorage>::zeroed()` and pass its
+ * `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+ * remain uninitialized after a failed initialization or deinitialization.
  */
 typedef struct {
   /**
-   * Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-   * read or modify directly while live.
+   * Opaque backing words. After zero-initialization, never read, modify or copy them directly.
    */
   uint64_t words[DN_HOST_STORAGE_WORDS];
 } dn_host_storage_t;
@@ -132,11 +135,14 @@ typedef uint8_t dn_host_state_t;
  * Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_scanner_storage_t)` to
  * [`dn_scanner_init`], keep at a fixed address while live, and serialize all calls until
  * [`dn_scanner_deinit`] returns [`DN_OK`].
+ *
+ * Rust callers must use `MaybeUninit::<DnScannerStorage>::zeroed()` and pass its
+ * `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+ * remain uninitialized after a failed initialization or deinitialization.
  */
 typedef struct {
   /**
-   * Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-   * read or modify directly while live.
+   * Opaque backing words. After zero-initialization, never read, modify or copy them directly.
    */
   uint64_t words[DN_SCANNER_STORAGE_WORDS];
 } dn_scanner_storage_t;
@@ -257,11 +263,14 @@ typedef struct {
  * Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_group2_storage_t)` to
  * [`dn_group2_init`], keep at a fixed address while live, and serialize all calls until
  * [`dn_group2_deinit`] returns [`DN_OK`].
+ *
+ * Rust callers must use `MaybeUninit::<DnGroup2Storage>::zeroed()` and pass its
+ * `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+ * remain uninitialized after a failed initialization or deinitialization.
  */
 typedef struct {
   /**
-   * Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-   * read or modify directly while live.
+   * Opaque backing words. After zero-initialization, never read, modify or copy them directly.
    */
   uint64_t words[DN_GROUP2_STORAGE_WORDS];
 } dn_group2_storage_t;
@@ -313,11 +322,14 @@ typedef struct {
  * Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_ucmm_storage_t)` to
  * [`dn_ucmm_init`], keep at a fixed address while live, and serialize all calls until
  * [`dn_ucmm_deinit`] returns [`DN_OK`].
+ *
+ * Rust callers must use `MaybeUninit::<DnUcmmStorage>::zeroed()` and pass its
+ * `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+ * remain uninitialized after a failed initialization or deinitialization.
  */
 typedef struct {
   /**
-   * Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-   * read or modify directly while live.
+   * Opaque backing words. After zero-initialization, never read, modify or copy them directly.
    */
   uint64_t words[DN_UCMM_STORAGE_WORDS];
 } dn_ucmm_storage_t;
@@ -713,6 +725,10 @@ dn_status_t dn_host_on_frame(dn_host_storage_t *storage, const dn_can_frame_t *f
  * [`DN_INVALID`] if `storage`/`out` is null/misaligned or `token` is non-null and misaligned, or
  * [`DN_STATE`] if `storage` is inactive.
  *
+ * A null `token` is for inspection only. Before submitting a frame to the CAN
+ * driver, obtain both the frame and its token in the same call. Report the
+ * driver's outcome with [`dn_host_tx_complete`] and that exact token.
+ *
  * # Safety
  *
  * - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
@@ -720,7 +736,7 @@ dn_status_t dn_host_on_frame(dn_host_storage_t *storage, const dn_can_frame_t *f
  * - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
  *   on entry).
  * - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
- *   on entry); pass null if completion tokens are not tracked.
+ *   on entry).
  * - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
  *   the call.
  */
@@ -981,6 +997,9 @@ dn_status_t dn_scanner_explicit(dn_scanner_storage_t *s,
  * explicit payload is ready, [`DN_HOST_UNKNOWN`] if `remote` is not managed, [`DN_INVALID`] if
  * `s`/`out_len` is null/misaligned or `remote > 63`, or [`DN_STATE`] if `s` is inactive.
  *
+ * A completed error can also return [`DN_EMPTY`] here. Poll [`dn_scanner_take_response`]
+ * even in that case to consume the error before starting another request to this peer.
+ *
  * # Safety
  *
  * - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
@@ -1231,6 +1250,10 @@ dn_status_t dn_scanner_read_ack(dn_scanner_storage_t *s,
  * `s`/`out` is null/misaligned or `token` is non-null and misaligned, or [`DN_STATE`] if `s` is
  * inactive.
  *
+ * A null `token` is for inspection only. Before submitting a frame to the CAN
+ * driver, obtain both the frame and its token in the same call. Report the
+ * driver's outcome with [`dn_scanner_tx_complete`] and that exact token.
+ *
  * # Safety
  *
  * - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
@@ -1238,7 +1261,7 @@ dn_status_t dn_scanner_read_ack(dn_scanner_storage_t *s,
  * - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
  *   on entry).
  * - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
- *   on entry); pass null if completion tokens are not tracked.
+ *   on entry).
  * - `s`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of the
  *   call.
  */
@@ -1386,6 +1409,10 @@ dn_status_t dn_group2_on_frame(dn_group2_storage_t *storage, const dn_can_frame_
  * [`DN_INVALID`] if `storage`/`out` is null/misaligned or `token` is non-null and misaligned, or
  * [`DN_STATE`] if `storage` is inactive.
  *
+ * A null `token` is for inspection only. Before submitting a frame to the CAN
+ * driver, obtain both the frame and its token in the same call. Report the
+ * driver's outcome with [`dn_group2_tx_complete`] and that exact token.
+ *
  * # Safety
  *
  * - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
@@ -1393,7 +1420,7 @@ dn_status_t dn_group2_on_frame(dn_group2_storage_t *storage, const dn_can_frame_
  * - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
  *   on entry).
  * - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
- *   on entry); pass null if completion tokens are not tracked.
+ *   on entry).
  * - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
  *   the call.
  */
@@ -1514,6 +1541,10 @@ dn_status_t dn_group2_release(dn_group2_storage_t *storage);
  * Writes the payload length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] when no payload
  * result is ready, [`DN_INVALID`] if `storage`/`out_len` is null/misaligned, or [`DN_STATE`] if
  * `storage` is inactive.
+ *
+ * [`DN_EMPTY`] can also mean an admission error, a connection management result,
+ * or a failed transaction is pending. Call [`dn_group2_take_result`] even when
+ * there is no payload length to consume these results and inspect `out->status`.
  *
  * # Safety
  *
@@ -1675,6 +1706,10 @@ dn_status_t dn_ucmm_on_frame(dn_ucmm_storage_t *storage, const dn_can_frame_t *f
  * [`DN_INVALID`] if `storage`/`out` is null/misaligned or `token` is non-null and misaligned, or
  * [`DN_STATE`] if `storage` is inactive.
  *
+ * A null `token` is for inspection only. Before submitting a frame to the CAN
+ * driver, obtain both the frame and its token in the same call. Report the
+ * driver's outcome with [`dn_ucmm_tx_complete`] and that exact token.
+ *
  * # Safety
  *
  * - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
@@ -1682,7 +1717,7 @@ dn_status_t dn_ucmm_on_frame(dn_ucmm_storage_t *storage, const dn_can_frame_t *f
  * - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
  *   on entry).
  * - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
- *   on entry); pass null if completion tokens are not tracked.
+ *   on entry).
  * - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
  *   the call.
  */
@@ -1758,6 +1793,10 @@ dn_status_t dn_ucmm_close(dn_ucmm_storage_t *storage);
  * Writes the payload length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] when no payload
  * result is ready, [`DN_INVALID`] if `storage`/`out_len` is null/misaligned, or [`DN_STATE`] if
  * `storage` is inactive.
+ *
+ * An Open or Close completion and a failed transaction can also return [`DN_EMPTY`]
+ * here. Call [`dn_ucmm_take_result`] even when there is no payload length to
+ * consume these results and inspect `out->status`.
  *
  * # Safety
  *

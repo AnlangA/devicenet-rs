@@ -15,6 +15,11 @@
 //! projections (`&raw const (*slot).state` / `&raw mut (*slot).value`), never as part of a
 //! whole-struct `&mut FfiSlot` borrow, so Stacked/Tree Borrows aliasing invariants remain intact
 //! even when a synchronous C callback attempts a reentrant FFI call.
+//!
+//! The ABI storage type supplies size and alignment only. Rust callers keep it
+//! in `MaybeUninit<S>` and pass raw pointers. Writing a typed payload may leave
+//! padding uninitialized. A failed initializer and `deinit` restore the tag,
+//! without initializing the remainder of the backing words.
 
 use crate::{DN_BUSY, DN_INVALID, DN_OK, DN_STATE, DnStatus, valid};
 use core::{
@@ -139,26 +144,6 @@ impl<T, const LIVE_TAG: u32> FfiSlot<T, LIVE_TAG> {
                 guard.finish(UNINITIALIZED);
                 status
             }
-        }
-    }
-
-    /// Initializes `storage` in place with an infallible `MaybeUninit` initializer.
-    ///
-    /// # Safety
-    ///
-    /// Same storage preconditions as [`Self::try_init_in_place`].
-    #[cfg(feature = "host")]
-    pub(crate) unsafe fn init_in_place<S>(
-        storage: *mut S,
-        storage_bytes: usize,
-        init: impl FnOnce(&mut MaybeUninit<T>) -> &mut T,
-    ) -> DnStatus {
-        // SAFETY: Returning `&mut T` proves `init` initialized `slot` before returning `Ok(())`.
-        unsafe {
-            Self::try_init_in_place(storage, storage_bytes, |slot| {
-                let _initialized = init(slot);
-                Ok(())
-            })
         }
     }
 

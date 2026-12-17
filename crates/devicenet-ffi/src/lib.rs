@@ -3,10 +3,91 @@
 //! This crate exposes a zero-heap, synchronous C ABI backed by `devicenet-core`,
 //! `devicenet-device`, `cip-semiconductor-objects`, `devicenet-mfc`, `devicenet-emfc`, and
 //! `devicenet-host`. All seven public C headers under `include/` are auto-generated directly from
-//! this crate via `scripts/gen-headers.ps1` (`cbindgen`, zero hand-maintained drift). Every ABI
-//! struct field and `extern "C"` function signature uses fixed-width integer typedefs (no bare C
-//! `enum` parameters or struct fields), guaranteeing byte-identical layout across `x86_64`,
-//! Cortex-M0, Cortex-M4F, and ARM Compiler 6 (`-fshort-enums`).
+//! this crate via `scripts/gen-headers.ps1`. Protocol fields use fixed-width integer
+//! types, so `-fshort-enums` does not change their representation. Pointer size,
+//! `size_t`, alignment and padding follow the target ABI. Compile the headers and
+//! the library for the same target and enable matching features.
+//!
+//! # Calling the ABI from Rust
+//!
+//! Opaque handles are caller-owned bytes. Use `MaybeUninit::zeroed()` before
+//! the first call, keep one stable pointer until deinitialization and never
+//! interpret the handle as an initialized array of words. The slot guard
+//! detects synchronous reentry. It provides no synchronization between threads
+//! or interrupt handlers. Callback arguments are borrowed for one call only.
+//!
+//! ## Read the local Identity object (feature `device`)
+//!
+//! The local dispatch API is usable before network admission. Here the
+//! returned two-byte value is the vendor ID in CIP little-endian order.
+//!
+//! ```
+//! # #[cfg(feature = "device")]
+//! # {
+//! use core::{mem::MaybeUninit, ptr};
+//! use devicenet_ffi::{
+//!     DN_DEVICE_STORAGE_BYTES, DN_OK, DnDeviceConfig, DnDeviceStorage, DnRequest,
+//!     dn_device_init, dn_device_dispatch, dn_device_deinit,
+//! };
+//!
+//! let mut storage = MaybeUninit::<DnDeviceStorage>::zeroed();
+//! let device = storage.as_mut_ptr();
+//! let config = DnDeviceConfig {
+//!     vendor_id: 0x1234, product_code: 1, serial_number: 7, major_revision: 1,
+//!     mac_id: 2, ..DnDeviceConfig::default()
+//! };
+//! let request = DnRequest {
+//!     class_id: 1, instance_id: 1, attribute_id: 1,
+//!     service: 0x0e, has_attribute: 1,
+//! };
+//! let mut out = [0_u8; 2];
+//! let mut written = 0;
+//! // SAFETY: Storage stays at a fixed address, all accesses are serialized,
+//! // and request, output and byte count are disjoint. No driver TX is in flight.
+//! unsafe {
+//!     assert_eq!(dn_device_init(device, DN_DEVICE_STORAGE_BYTES,
+//!         &raw const config, 0x0c, ptr::null()), DN_OK);
+//!     assert_eq!(dn_device_dispatch(device, &raw const request, ptr::null(), 0,
+//!         out.as_mut_ptr(), out.len(), &raw mut written), DN_OK);
+//!     assert_eq!(written, 2);
+//!     assert_eq!(u16::from_le_bytes(out), config.vendor_id);
+//!     assert_eq!(dn_device_deinit(device), DN_OK);
+//! }
+//! # }
+//! ```
+//!
+//! ## Complete a Node Ping transmission (feature `host`)
+//!
+//! Simulate a successful driver transmission for a Node Ping from MAC 7 to MAC 42.
+//!
+//! ```
+//! # #[cfg(feature = "host")]
+//! # {
+//! use core::mem::MaybeUninit;
+//! use devicenet_ffi::{
+//!     DN_HOST_STORAGE_BYTES, DN_HOST_WAITING, DN_OK, DnCanFrame, DnHostStorage,
+//!     dn_host_add, dn_host_deinit, dn_host_init, dn_host_pending_tx,
+//!     dn_host_set_link_online, dn_host_status, dn_host_tx_complete,
+//! };
+//!
+//! let mut storage = MaybeUninit::<DnHostStorage>::zeroed();
+//! let host = storage.as_mut_ptr();
+//! let mut frame = DnCanFrame::default();
+//! let (mut token, mut state) = (0, 0);
+//! // SAFETY: The zeroed storage stays put, calls are serialized, and the
+//! // outputs are disjoint. The simulated driver retires its token before deinit.
+//! unsafe {
+//!     assert_eq!(dn_host_init(host, DN_HOST_STORAGE_BYTES, 7), DN_OK);
+//!     assert_eq!(dn_host_add(host, 42), DN_OK);
+//!     assert_eq!(dn_host_set_link_online(host, 1), DN_OK);
+//!     assert_eq!(dn_host_pending_tx(host, &raw mut frame, &raw mut token), DN_OK);
+//!     assert_eq!(dn_host_tx_complete(host, token, 1), DN_OK);
+//!     assert_eq!(dn_host_status(host, 42, &raw mut state), DN_OK);
+//!     assert_eq!(state, DN_HOST_WAITING);
+//!     assert_eq!(dn_host_deinit(host), DN_OK);
+//! }
+//! # }
+//! ```
 //!
 //! # Generated Header Set (`scripts/gen-headers.ps1`)
 //!
@@ -104,16 +185,20 @@
 //! Every fallible FFI function returns [`DnStatus`] (`dn_status_t`, `int32_t`):
 //!
 //! - [`DN_OK`] (`0`): operation succeeded.
-//! - General FFI errors (`-1..=-6`): [`DN_EMPTY`], [`DN_INVALID`], [`DN_STATE`], [`DN_BUSY`],
+//! - General FFI errors (`-6..=-1`): [`DN_EMPTY`], [`DN_INVALID`], [`DN_STATE`], [`DN_BUSY`],
 //!   [`DN_TOO_SMALL`], [`DN_CONFLICT`].
-//! - Host / Scanner inventory errors (`-16..=-18`): `DN_HOST_DUPLICATE`, `DN_HOST_FULL`,
+//! - Host / Scanner inventory errors (`-18..=-16`): `DN_HOST_DUPLICATE`, `DN_HOST_FULL`,
 //!   `DN_HOST_UNKNOWN`.
-//! - Client / Session / Scanner protocol errors (`-32..=-45`): `DN_COMPETING_CONTROLLER` through
+//! - Client / Session / Scanner protocol errors (`-45..=-32`): `DN_COMPETING_CONTROLLER` through
 //!   `DN_FRAGMENT_REJECTED`.
 //! - Positive values (`0x01..=0xFF`): standard CIP General Status codes (CIP Vol. 1 Appendix B).
 //!
-//! Application callbacks return [`DnCipStatus`] (`dn_cip_status_t`, `uint8_t`): `0x00`
-//! (`DN_CIP_STATUS_SUCCESS`) for success or any standard CIP General Status byte (`0x01..=0xFF`).
+//! Profile callbacks return [`DnCipStatus`] (`uint8_t`). Return `0` for success
+//! or a supported CIP General Status for failure. The profile bridge maps
+//! unmapped codes to `VendorSpecificError` (`0x1F`). Custom class dispatch
+//! preserves raw status bytes. NV callbacks use the separate `DN_NV_*` values.
+//! Check the status before inspecting output parameters. A zero-length
+//! successful response is distinct from [`DN_EMPTY`].
 //!
 //! # Cargo Features and Link-Time Trimming
 //!

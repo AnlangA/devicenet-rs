@@ -18,7 +18,8 @@ use devicenet_core::{TxCompletion, TxOutcome, TxToken};
 /// - If non-null and aligned, `frame` must point to a writable [`DnCanFrame`] (may be uninitialized
 ///   on entry).
 /// - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
-///   on entry); pass null if completion tokens are not tracked.
+///   on entry). A null token is for inspection only. Obtain the token before
+///   submitting the frame and report its outcome with [`dn_device_tx_complete`].
 /// - `device`, `frame`, and (when non-null) `token` must be pairwise disjoint for the duration of
 ///   the call.
 #[unsafe(no_mangle)]

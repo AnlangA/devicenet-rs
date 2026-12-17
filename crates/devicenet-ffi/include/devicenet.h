@@ -173,11 +173,14 @@ typedef int32_t dn_status_t;
  * Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_device_storage_t)` to
  * [`dn_device_init`] (or `dn_mfc_init` / `dn_emfc_init`), keep at a fixed address while live,
  * and serialize all calls until [`dn_device_deinit`] returns [`DN_OK`].
+ *
+ * Rust callers should use `MaybeUninit::<DnDeviceStorage>::zeroed()` and pass
+ * its `as_mut_ptr()`. Do not call `assume_init`. Internal padding may be
+ * uninitialized even after a failed initialization or deinitialization.
  */
 typedef struct {
   /**
-   * Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-   * read or modify directly while live.
+   * Opaque backing words. After zero-initialization never read, modify or copy them directly.
    */
   uint64_t words[DN_DEVICE_STORAGE_WORDS];
 } dn_device_storage_t;
@@ -304,6 +307,10 @@ typedef struct {
 #if defined(DN_ENABLE_DEVICE)
 /**
  * Callback that loads a persisted attribute into `dest[..capacity]` and sets `*written`.
+ *
+ * Return [`DN_NV_NOT_FOUND`] for an absent key or [`DN_NV_ERROR`] for a failed
+ * read. On [`DN_NV_OK`], initialize the first `*written` bytes and keep the
+ * count within `capacity`. Both pointers expire when the callback returns.
  */
 typedef dn_nv_status_t (*dn_nv_load_fn)(void *ctx,
                                         dn_nv_key_t key,
@@ -315,6 +322,9 @@ typedef dn_nv_status_t (*dn_nv_load_fn)(void *ctx,
 #if defined(DN_ENABLE_DEVICE)
 /**
  * Callback that persists `data[..len]` under the given CIP attribute key.
+ *
+ * Return [`DN_NV_OK`] only after committing the value. The input is borrowed
+ * for this call and may be null for zero length.
  */
 typedef dn_nv_status_t (*dn_nv_save_fn)(void *ctx, dn_nv_key_t key, const uint8_t *data, size_t len);
 #endif
@@ -348,6 +358,10 @@ typedef void (*dn_reset_fn)(void *ctx, dn_reset_type_t reset_type);
 #if defined(DN_ENABLE_DEVICE)
 /**
  * Optional device-level persistence, Identity status, and reset hooks (`dn_device_hooks_t`).
+ *
+ * NV callbacks are bound as a pair. The initial load can run synchronously
+ * during initialization or [`dn_device_set_hooks`]. Replacing Identity hooks
+ * does not replace a bound NV context. Keep both contexts valid independently.
  */
 typedef struct {
   /**
@@ -954,8 +968,9 @@ size_t dn_stack_version_len(void);
  *   released by [`dn_device_deinit`]).
  * - If non-null and aligned, `config` (and optional `hooks`) must point to initialized structs
  *   disjoint from `storage` for the duration of the call.
- * - Any non-null callback pointers and `ctx` in `*hooks` must remain valid until replaced or
- *   [`dn_device_deinit`] completes; callbacks run synchronously and must not unwind or `longjmp`.
+ * - Keep callbacks and their contexts valid until replaced or [`dn_device_deinit`] completes.
+ *   NV storage cannot be replaced while live. Callbacks run synchronously, must not
+ *   retain borrowed buffers, and must not unwind or `longjmp`.
  * - Once initialized, `storage` must stay at a fixed address and all calls targeting it must be
  *   externally serialized (including ISR access) until [`dn_device_deinit`] succeeds.
  */
@@ -1555,7 +1570,8 @@ dn_status_t dn_device_set_assemblies(dn_device_storage_t *device,
  * - If non-null and aligned, `frame` must point to a writable [`DnCanFrame`] (may be uninitialized
  *   on entry).
  * - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
- *   on entry); pass null if completion tokens are not tracked.
+ *   on entry). A null token is for inspection only. Obtain the token before
+ *   submitting the frame and report its outcome with [`dn_device_tx_complete`].
  * - `device`, `frame`, and (when non-null) `token` must be pairwise disjoint for the duration of
  *   the call.
  */

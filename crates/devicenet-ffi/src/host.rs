@@ -113,13 +113,18 @@ pub const DN_HOST_NO_RESPONSE: DnHostState = 4;
 /// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_host_storage_t)` to
 /// [`dn_host_init`], keep at a fixed address while live, and serialize all calls until
 /// [`dn_host_deinit`] returns [`DN_OK`].
+///
+/// Rust callers must use `MaybeUninit::<DnHostStorage>::zeroed()` and pass its
+/// `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+/// remain uninitialized after a failed initialization or deinitialization.
 #[repr(C)]
 pub struct DnHostStorage {
-    /// Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-    /// read or modify directly while live.
+    /// Opaque backing words. After zero-initialization, never read, modify or copy them directly.
     pub words: [u64; DN_HOST_STORAGE_WORDS],
 }
 
+/// Debug formatting omits the opaque payload. To observe live state from
+/// Rust, retain the raw storage pointer and use [`dn_host_status`].
 impl fmt::Debug for DnHostStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DnHostStorage").finish_non_exhaustive()
@@ -426,6 +431,10 @@ pub unsafe extern "C" fn dn_host_on_frame(
 /// [`DN_INVALID`] if `storage`/`out` is null/misaligned or `token` is non-null and misaligned, or
 /// [`DN_STATE`] if `storage` is inactive.
 ///
+/// A null `token` is for inspection only. Before submitting a frame to the CAN
+/// driver, obtain both the frame and its token in the same call. Report the
+/// driver's outcome with [`dn_host_tx_complete`] and that exact token.
+///
 /// # Safety
 ///
 /// - `storage` must satisfy the live, fixed-address, externally serialized [`DnHostStorage`]
@@ -433,7 +442,7 @@ pub unsafe extern "C" fn dn_host_on_frame(
 /// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
 ///   on entry).
 /// - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
-///   on entry); pass null if completion tokens are not tracked.
+///   on entry).
 /// - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
 ///   the call.
 #[unsafe(no_mangle)]

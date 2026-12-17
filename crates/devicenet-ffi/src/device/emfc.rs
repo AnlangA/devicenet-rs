@@ -1,13 +1,10 @@
 //! Enhanced Mass Flow Controller (`0x27`) C11 FFI hooks and initialization.
 
-#[cfg(feature = "custom-objects")]
-use super::profiles::VendorAssemblyTable;
 use super::profiles::{
-    CommonHooks, DnApplyIntOutputsFn, DnApplyRealOutputsFn, DnCalibrateSensorFn, DnFlowIntInputs,
+    DnApplyIntOutputsFn, DnApplyRealOutputsFn, DnCalibrateSensorFn, DnFlowIntInputs,
     DnFlowRealInputs, DnProfileCaps, DnReadStandardFn, DnSupervisorCommandFn,
     DnSupervisorIoStateFn, DnSupervisorStateFn, DnVisitGasCalibrationsFn, DnWriteStandardFn,
-    ProfileBackend, ProfileInputReaders, cip_status_result, decode_flow_int, decode_flow_real,
-    validate_capabilities,
+    ProfileBackend,
 };
 use super::{DnDeviceConfig, DnDeviceHooks, DnDeviceStorage, ProfileDictionary, initialize, valid};
 use crate::{DN_INVALID, DnCipStatus, DnStatus};
@@ -57,9 +54,6 @@ pub type DnReadEmfcIntInputsFn =
 /// Callback reading an atomic `REAL` process input snapshot for an EMFC (`0x27`) device.
 pub type DnReadEmfcRealInputsFn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut DnEmfcRealInputs) -> DnCipStatus>;
-
-type RawReadEmfcIntInputsFn =
-    unsafe extern "C" fn(ctx: *mut c_void, out: *mut DnEmfcIntInputs) -> DnCipStatus;
 
 /// Complete application hook table for EMFC (`0x27`) devices (`dn_emfc_hooks_t`).
 ///
@@ -117,37 +111,29 @@ impl Default for DnEmfcHooks {
     }
 }
 
-pub(crate) struct EmfcReaders {
-    read_int: RawReadEmfcIntInputsFn,
-    read_real: DnReadEmfcRealInputsFn,
-}
+/// Converts the flow snapshot and includes both upstream measurements.
+impl TryFrom<DnEmfcIntInputs> for IntInputs {
+    type Error = CipError;
 
-impl ProfileInputReaders for EmfcReaders {
-    fn read_int(&self, ctx: *mut c_void) -> Result<IntInputs, CipError> {
-        let mut raw = DnEmfcIntInputs::default();
-        // SAFETY: Callback pointer and `ctx` remain valid until `dn_device_deinit`;
-        // `&raw mut raw` is a valid initialized local struct for the synchronous call.
-        let status = unsafe { (self.read_int)(ctx, &raw mut raw) };
-        cip_status_result(status)?;
-        let mut inputs = decode_flow_int(raw.base)?;
+    fn try_from(raw: DnEmfcIntInputs) -> Result<Self, Self::Error> {
+        let mut inputs = Self::try_from(raw.base)?;
         inputs.upstream = Some(IntUpstream {
             pressure: raw.pressure,
             temperature: raw.temperature,
         });
         Ok(inputs)
     }
+}
 
-    fn read_real(&self, ctx: *mut c_void) -> Result<RealInputs, CipError> {
-        let read = self.read_real.ok_or(CipError::AttributeNotSupported)?;
-        let mut raw = DnEmfcRealInputs::default();
-        // SAFETY: Callback pointer and `ctx` remain valid until `dn_device_deinit`;
-        // `&raw mut raw` is a valid initialized local struct for the synchronous call.
-        let status = unsafe { read(ctx, &raw mut raw) };
-        cip_status_result(status)?;
+/// Validates all five REAL measurements before exposing a coherent snapshot.
+impl TryFrom<DnEmfcRealInputs> for RealInputs {
+    type Error = CipError;
+
+    fn try_from(raw: DnEmfcRealInputs) -> Result<Self, Self::Error> {
         if !raw.pressure.is_finite() || !raw.temperature.is_finite() {
             return Err(CipError::InvalidAttributeValue);
         }
-        let mut inputs = decode_flow_real(raw.base)?;
+        let mut inputs = Self::try_from(raw.base)?;
         inputs.upstream = Some(RealUpstream {
             pressure: raw.pressure,
             temperature: raw.temperature,
@@ -156,12 +142,15 @@ impl ProfileInputReaders for EmfcReaders {
     }
 }
 
-pub(crate) type EmfcBackend = ProfileBackend<EmfcReaders>;
+pub(crate) type EmfcBackend = ProfileBackend<DnEmfcIntInputs, DnEmfcRealInputs>;
 
 /// Initializes an Enhanced Mass Flow Controller (`0x27`) device in place inside caller storage.
 ///
 /// `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
-/// `profile_hooks` is required and copied by value.
+/// `profile_hooks` is required and copied by value. Provide both INT callbacks.
+/// The two REAL callbacks must be either both present or both absent. Supplying
+/// both enables REAL. The default capability mask requests REAL, so clear
+/// `DN_PROFILE_CAP_REAL` explicitly if the device implements only INT.
 ///
 /// Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
 /// null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
@@ -179,6 +168,9 @@ pub(crate) type EmfcBackend = ProfileBackend<EmfcReaders>;
 /// - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
 ///   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
 ///   not unwind or `longjmp` across FFI.
+/// - Keep `storage` at a fixed address and serialize all access, including
+///   interrupt handlers. Callback input and output pointers are borrowed only
+///   for the call. On success a reader must initialize every field of its snapshot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_emfc_init(
     storage: *mut DnDeviceStorage,
@@ -192,38 +184,11 @@ pub unsafe extern "C" fn dn_emfc_init(
     }
     // SAFETY: `profile_hooks` was validated non-null and aligned and points to initialized `DnEmfcHooks`.
     let hooks = unsafe { profile_hooks.read() };
-    let (Some(read_int), Some(apply_int_outputs)) =
-        (hooks.read_int_inputs, hooks.apply_int_outputs)
-    else {
-        return DN_INVALID;
-    };
-    let caps = match validate_capabilities(
-        hooks.capabilities,
-        hooks.read_real_inputs,
-        hooks.apply_real_outputs,
-    ) {
-        Ok(caps) => caps,
+    // SAFETY: The caller keeps the profile callbacks and context valid for
+    // the device lifetime. bind checks the required and paired operations.
+    let (backend, caps) = match unsafe { EmfcBackend::bind(hooks) } {
+        Ok(bound) => bound,
         Err(status) => return status,
-    };
-    let backend = EmfcBackend {
-        readers: EmfcReaders {
-            read_int,
-            read_real: hooks.read_real_inputs,
-        },
-        common: CommonHooks {
-            ctx: hooks.ctx,
-            apply_int_outputs,
-            apply_real_outputs: hooks.apply_real_outputs,
-            read_standard: hooks.read_standard,
-            write_standard: hooks.write_standard,
-            visit_gas_calibrations: hooks.visit_gas_calibrations,
-            supervisor_state: hooks.supervisor_state,
-            supervisor_command: hooks.supervisor_command,
-            supervisor_io_state: hooks.supervisor_io_state,
-            calibrate_sensor: hooks.calibrate_sensor,
-            #[cfg(feature = "custom-objects")]
-            vendor_assemblies: VendorAssemblyTable::default(),
-        },
     };
     // SAFETY: Caller upholds the `dn_emfc_init` storage, config, and optional device_hooks contract.
     unsafe {

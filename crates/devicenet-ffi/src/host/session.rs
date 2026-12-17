@@ -91,10 +91,13 @@ pub const DN_UCMM_CLOSED: DnUcmmState = 4;
 /// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_group2_storage_t)` to
 /// [`dn_group2_init`], keep at a fixed address while live, and serialize all calls until
 /// [`dn_group2_deinit`] returns [`DN_OK`].
+///
+/// Rust callers must use `MaybeUninit::<DnGroup2Storage>::zeroed()` and pass its
+/// `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+/// remain uninitialized after a failed initialization or deinitialization.
 #[repr(C)]
 pub struct DnGroup2Storage {
-    /// Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-    /// read or modify directly while live.
+    /// Opaque backing words. After zero-initialization, never read, modify or copy them directly.
     pub words: [u64; DN_GROUP2_STORAGE_WORDS],
 }
 
@@ -109,10 +112,13 @@ impl fmt::Debug for DnGroup2Storage {
 /// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_ucmm_storage_t)` to
 /// [`dn_ucmm_init`], keep at a fixed address while live, and serialize all calls until
 /// [`dn_ucmm_deinit`] returns [`DN_OK`].
+///
+/// Rust callers must use `MaybeUninit::<DnUcmmStorage>::zeroed()` and pass its
+/// `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+/// remain uninitialized after a failed initialization or deinitialization.
 #[repr(C)]
 pub struct DnUcmmStorage {
-    /// Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-    /// read or modify directly while live.
+    /// Opaque backing words. After zero-initialization, never read, modify or copy them directly.
     pub words: [u64; DN_UCMM_STORAGE_WORDS],
 }
 
@@ -654,6 +660,10 @@ pub unsafe extern "C" fn dn_group2_on_frame(
 /// [`DN_INVALID`] if `storage`/`out` is null/misaligned or `token` is non-null and misaligned, or
 /// [`DN_STATE`] if `storage` is inactive.
 ///
+/// A null `token` is for inspection only. Before submitting a frame to the CAN
+/// driver, obtain both the frame and its token in the same call. Report the
+/// driver's outcome with [`dn_group2_tx_complete`] and that exact token.
+///
 /// # Safety
 ///
 /// - `storage` must satisfy the live, fixed-address, externally serialized [`DnGroup2Storage`]
@@ -661,7 +671,7 @@ pub unsafe extern "C" fn dn_group2_on_frame(
 /// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
 ///   on entry).
 /// - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
-///   on entry); pass null if completion tokens are not tracked.
+///   on entry).
 /// - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
 ///   the call.
 #[unsafe(no_mangle)]
@@ -919,6 +929,10 @@ pub unsafe extern "C" fn dn_group2_release(storage: *mut DnGroup2Storage) -> DnS
 /// Writes the payload length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] when no payload
 /// result is ready, [`DN_INVALID`] if `storage`/`out_len` is null/misaligned, or [`DN_STATE`] if
 /// `storage` is inactive.
+///
+/// [`DN_EMPTY`] can also mean an admission error, a connection management result,
+/// or a failed transaction is pending. Call [`dn_group2_take_result`] even when
+/// there is no payload length to consume these results and inspect `out->status`.
 ///
 /// # Safety
 ///
@@ -1338,6 +1352,10 @@ pub unsafe extern "C" fn dn_ucmm_on_frame(
 /// [`DN_INVALID`] if `storage`/`out` is null/misaligned or `token` is non-null and misaligned, or
 /// [`DN_STATE`] if `storage` is inactive.
 ///
+/// A null `token` is for inspection only. Before submitting a frame to the CAN
+/// driver, obtain both the frame and its token in the same call. Report the
+/// driver's outcome with [`dn_ucmm_tx_complete`] and that exact token.
+///
 /// # Safety
 ///
 /// - `storage` must satisfy the live, fixed-address, externally serialized [`DnUcmmStorage`]
@@ -1345,7 +1363,7 @@ pub unsafe extern "C" fn dn_ucmm_on_frame(
 /// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
 ///   on entry).
 /// - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
-///   on entry); pass null if completion tokens are not tracked.
+///   on entry).
 /// - `storage`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of
 ///   the call.
 #[unsafe(no_mangle)]
@@ -1490,6 +1508,10 @@ pub unsafe extern "C" fn dn_ucmm_close(storage: *mut DnUcmmStorage) -> DnStatus 
 /// Writes the payload length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] when no payload
 /// result is ready, [`DN_INVALID`] if `storage`/`out_len` is null/misaligned, or [`DN_STATE`] if
 /// `storage` is inactive.
+///
+/// An Open or Close completion and a failed transaction can also return [`DN_EMPTY`]
+/// here. Call [`dn_ucmm_take_result`] even when there is no payload length to
+/// consume these results and inspect `out->status`.
 ///
 /// # Safety
 ///

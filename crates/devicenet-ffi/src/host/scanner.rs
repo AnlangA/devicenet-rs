@@ -63,10 +63,13 @@ const LIVE: u32 = u32::from_le_bytes(*b"DNSC");
 /// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_scanner_storage_t)` to
 /// [`dn_scanner_init`], keep at a fixed address while live, and serialize all calls until
 /// [`dn_scanner_deinit`] returns [`DN_OK`].
+///
+/// Rust callers must use `MaybeUninit::<DnScannerStorage>::zeroed()` and pass its
+/// `as_mut_ptr()`. Never call `assume_init` on this storage. Internal padding may
+/// remain uninitialized after a failed initialization or deinitialization.
 #[repr(C)]
 pub struct DnScannerStorage {
-    /// Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-    /// read or modify directly while live.
+    /// Opaque backing words. After zero-initialization, never read, modify or copy them directly.
     pub words: [u64; DN_SCANNER_STORAGE_WORDS],
 }
 
@@ -278,8 +281,13 @@ pub unsafe extern "C" fn dn_scanner_init(
     let Ok(local) = mac(local) else {
         return DN_INVALID;
     };
-    // SAFETY: Caller upholds the `DnScannerStorage` zero-initialization and serialization contract.
-    unsafe { ScannerSlot::init_in_place(s, bytes, |slot| Scanner::init_in_place(slot, local)) }
+    let init = |slot: &mut core::mem::MaybeUninit<Engine>| {
+        let _scanner = Scanner::init_in_place(slot, local);
+        Ok(())
+    };
+    // SAFETY: The caller supplies zeroed, serialized storage. Scanner::init_in_place
+    // writes the complete Engine into this exact slot before the closure returns Ok.
+    unsafe { ScannerSlot::try_init_in_place(s, bytes, init) }
 }
 
 /// Deinitializes a live `Scanner` instance and marks its storage reusable.
@@ -695,6 +703,9 @@ pub unsafe extern "C" fn dn_scanner_explicit(
 /// Writes the byte length to `*out_len` on [`DN_OK`], or returns [`DN_EMPTY`] if no successful
 /// explicit payload is ready, [`DN_HOST_UNKNOWN`] if `remote` is not managed, [`DN_INVALID`] if
 /// `s`/`out_len` is null/misaligned or `remote > 63`, or [`DN_STATE`] if `s` is inactive.
+///
+/// A completed error can also return [`DN_EMPTY`] here. Poll [`dn_scanner_take_response`]
+/// even in that case to consume the error before starting another request to this peer.
 ///
 /// # Safety
 ///
@@ -1216,6 +1227,10 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
 /// `s`/`out` is null/misaligned or `token` is non-null and misaligned, or [`DN_STATE`] if `s` is
 /// inactive.
 ///
+/// A null `token` is for inspection only. Before submitting a frame to the CAN
+/// driver, obtain both the frame and its token in the same call. Report the
+/// driver's outcome with [`dn_scanner_tx_complete`] and that exact token.
+///
 /// # Safety
 ///
 /// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`]
@@ -1223,7 +1238,7 @@ pub unsafe extern "C" fn dn_scanner_read_ack(
 /// - If non-null and aligned, `out` must point to a writable [`DnCanFrame`] (may be uninitialized
 ///   on entry).
 /// - If non-null and aligned, `token` must point to a writable [`DnTxToken`] (may be uninitialized
-///   on entry); pass null if completion tokens are not tracked.
+///   on entry).
 /// - `s`, `out`, and (when non-null) `token` must be pairwise disjoint for the duration of the
 ///   call.
 #[unsafe(no_mangle)]

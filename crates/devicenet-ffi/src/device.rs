@@ -5,14 +5,11 @@ use crate::{
     DN_NET_ONLINE, DN_OK, DN_STATE, DnBaudRate, DnCanFrame, DnNetState, DnRequest, DnResetType,
     DnStatus, OutputBuffer, read_input_slice, slot::FfiSlot, valid,
 };
-use core::{ffi::c_void, fmt, mem, ptr, slice, str};
-#[cfg(feature = "custom-objects")]
-use devicenet_core::protocol::class_id;
+use core::{ffi::c_void, fmt, mem, num::NonZeroU8, ptr, slice, str};
 use devicenet_core::protocol::{IdentityStatus, identity_status};
 use devicenet_core::{
-    BaudRate, CipError, ExplicitError, Identity, IoAssemblyMap, IoAssemblyPair, IoDirection,
-    IoMapping, MacId, NetworkState, ObjectDictionary, ObjectPath, PredefinedConnection, Request,
-    ResetKind, UcmmBodyFormats,
+    BaudRate, CipError, Identity, IoAssemblyPair, MacId, NetworkState, ObjectPath,
+    PredefinedConnection, Request, ResetKind, UcmmBodyFormats,
 };
 use devicenet_device::{
     BaudSwitchMode, Device, DeviceConfig, DeviceMode, MacSwitchMode, ModuleFaults,
@@ -20,6 +17,8 @@ use devicenet_device::{
 };
 
 mod capabilities;
+mod dictionary;
+use dictionary::{FfiDictionary, ProfileDictionary};
 #[cfg(feature = "custom-objects")]
 mod custom;
 #[cfg(feature = "emfc")]
@@ -178,10 +177,13 @@ const _: () = {
 /// Zero-initialize before first use (`DN_STORAGE_INIT`), pass `sizeof(dn_device_storage_t)` to
 /// [`dn_device_init`] (or `dn_mfc_init` / `dn_emfc_init`), keep at a fixed address while live,
 /// and serialize all calls until [`dn_device_deinit`] returns [`DN_OK`].
+///
+/// Rust callers should use `MaybeUninit::<DnDeviceStorage>::zeroed()` and pass
+/// its `as_mut_ptr()`. Do not call `assume_init`. Internal padding may be
+/// uninitialized even after a failed initialization or deinitialization.
 #[repr(C)]
 pub struct DnDeviceStorage {
-    /// Opaque 8-byte-aligned backing storage; zero-initialize via `DN_STORAGE_INIT` and do not
-    /// read or modify directly while live.
+    /// Opaque backing words. After zero-initialization never read, modify or copy them directly.
     pub words: [u64; DN_DEVICE_STORAGE_WORDS],
 }
 
@@ -284,6 +286,10 @@ pub type DnIdentityStatusFn = Option<unsafe extern "C" fn(ctx: *mut c_void) -> u
 pub type DnResetFn = Option<unsafe extern "C" fn(ctx: *mut c_void, reset_type: DnResetType)>;
 
 /// Optional device-level persistence, Identity status, and reset hooks (`dn_device_hooks_t`).
+///
+/// NV callbacks are bound as a pair. The initial load can run synchronously
+/// during initialization or [`dn_device_set_hooks`]. Replacing Identity hooks
+/// does not replace a bound NV context. Keep both contexts valid independently.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnDeviceHooks {
@@ -332,27 +338,22 @@ impl ProductHooks {
 }
 
 struct ProductInfo {
-    has_name: bool,
     name: [u8; identity_status::MAX_PRODUCT_NAME_LEN],
-    length: u8,
+    length: Option<NonZeroU8>,
     hooks: ProductHooks,
 }
 
 impl ProductInfo {
     const fn empty() -> Self {
         Self {
-            has_name: false,
             name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
-            length: 0,
+            length: None,
             hooks: ProductHooks::empty(),
         }
     }
 
     fn name(&self) -> Option<&str> {
-        if !self.has_name {
-            return None;
-        }
-        let slice = self.name.get(..usize::from(self.length))?;
+        let slice = self.name.get(..usize::from(self.length?.get()))?;
         str::from_utf8(slice).ok()
     }
 
@@ -374,288 +375,36 @@ impl ProductInfo {
     }
 }
 
+#[derive(Default)]
 struct ParsedDeviceHooks {
     nv: Option<persistent::CStorage>,
     product: Option<ProductHooks>,
 }
 
-fn parse_device_hooks(hooks: DnDeviceHooks) -> Result<ParsedDeviceHooks, DnStatus> {
-    if hooks.nv_load.is_some() != hooks.nv_save.is_some() {
-        return Err(DN_INVALID);
-    }
-    if hooks.nv_clear_all.is_some() && hooks.nv_load.is_none() {
-        return Err(DN_INVALID);
-    }
-    let nv = match (hooks.nv_load, hooks.nv_save) {
-        (Some(load), Some(save)) => Some(persistent::CStorage {
-            ctx: hooks.ctx,
-            load,
-            save,
-            clear_all: hooks.nv_clear_all,
-        }),
-        _ => None,
-    };
-    let product = if hooks.identity_status.is_some() || hooks.on_reset.is_some() {
-        Some(ProductHooks {
-            ctx: hooks.ctx,
-            identity_status: hooks.identity_status,
-            on_reset: hooks.on_reset,
-        })
-    } else {
-        None
-    };
-    Ok(ParsedDeviceHooks { nv, product })
-}
+impl TryFrom<DnDeviceHooks> for ParsedDeviceHooks {
+    type Error = DnStatus;
 
-pub(crate) enum ProfileDictionary {
-    #[cfg(feature = "custom-objects")]
-    Generic(custom::GenericAssemblies),
-    #[cfg(not(feature = "custom-objects"))]
-    Generic(devicenet_core::StaticDictionary),
-    #[cfg(feature = "mfc")]
-    Mfc(devicenet_mfc::Mfc<mfc::MfcBackend>),
-    #[cfg(feature = "emfc")]
-    Emfc(devicenet_emfc::Emfc<emfc::EmfcBackend>),
-}
-
-impl ProfileDictionary {
-    #[cfg(feature = "custom-objects")]
-    pub(crate) fn lock_assemblies_for(&mut self, pair: IoAssemblyPair) {
-        #[cfg(not(any(feature = "mfc", feature = "emfc")))]
-        let _ = pair;
-        match self {
-            Self::Generic(assemblies) => assemblies.lock(),
-            #[cfg(feature = "mfc")]
-            Self::Mfc(profile) => {
-                if pair
-                    .produced
-                    .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
-                    || pair
-                        .consumed
-                        .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
-                {
-                    profile.app_mut().common.vendor_assemblies.lock();
-                }
-            }
-            #[cfg(feature = "emfc")]
-            Self::Emfc(profile) => {
-                if pair
-                    .produced
-                    .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
-                    || pair
-                        .consumed
-                        .is_some_and(profiles::VendorAssemblyTable::is_vendor_instance)
-                {
-                    profile.app_mut().common.vendor_assemblies.lock();
-                }
-            }
-        }
-    }
-
-    fn objects(&self) -> &dyn ObjectDictionary {
-        match self {
-            Self::Generic(profile) => profile,
-            #[cfg(feature = "mfc")]
-            Self::Mfc(profile) => profile,
-            #[cfg(feature = "emfc")]
-            Self::Emfc(profile) => profile,
-        }
-    }
-
-    fn objects_mut(&mut self) -> &mut dyn ObjectDictionary {
-        match self {
-            Self::Generic(profile) => profile,
-            #[cfg(feature = "mfc")]
-            Self::Mfc(profile) => profile,
-            #[cfg(feature = "emfc")]
-            Self::Emfc(profile) => profile,
-        }
-    }
-}
-
-pub(crate) struct FfiDictionary {
-    product: ProductInfo,
-    inner: ProfileDictionary,
-    #[cfg(feature = "custom-objects")]
-    custom_classes: custom::CustomClasses,
-    #[cfg(feature = "custom-objects")]
-    custom_attrs: custom::CustomAttributes,
-}
-
-impl FfiDictionary {
-    pub(crate) const fn new(inner: ProfileDictionary) -> Self {
-        Self {
-            product: ProductInfo::empty(),
-            inner,
-            #[cfg(feature = "custom-objects")]
-            custom_classes: custom::CustomClasses::empty(),
-            #[cfg(feature = "custom-objects")]
-            custom_attrs: custom::CustomAttributes::empty(),
-        }
-    }
-
-    // Only the enabled device classes can forward an extension after verifying
-    // the actual live instance (including allocated and dynamic Connections).
-    // DeviceCore rejects a disabled Ack Handler before forwarding anything.
-    // Profile classes own their own instance checks, including sparse gas slots.
-    #[cfg(feature = "custom-objects")]
-    fn check_extension_target(&self, path: ObjectPath) -> Result<(), CipError> {
-        match path.class {
-            class_id::IDENTITY
-            | class_id::MESSAGE_ROUTER
-            | class_id::DEVICENET
-            | class_id::CONNECTION
-            | class_id::ACK_HANDLER => Ok(()),
-            _ => match &self.inner {
-                ProfileDictionary::Generic(assemblies) => {
-                    assemblies.check_instance(path.class, path.instance)
-                }
-                #[cfg(feature = "mfc")]
-                ProfileDictionary::Mfc(profile) => {
-                    profile.profile().check_instance(path.class, path.instance)
-                }
-                #[cfg(feature = "emfc")]
-                ProfileDictionary::Emfc(profile) => {
-                    profile.profile().check_instance(path.class, path.instance)
-                }
-            },
-        }
-    }
-}
-
-impl ObjectDictionary for FfiDictionary {
-    fn supports_io_path_config(&self) -> bool {
-        self.inner.objects().supports_io_path_config()
-    }
-
-    fn resolve_io_assembly_size(
-        &self,
-        instance: u16,
-        direction: IoDirection,
-    ) -> Result<usize, CipError> {
-        self.inner
-            .objects()
-            .resolve_io_assembly_size(instance, direction)
-    }
-
-    fn validate_io_assemblies(&self, pair: IoAssemblyPair) -> Result<(), CipError> {
-        self.inner.objects().validate_io_assemblies(pair)
-    }
-
-    fn io_data_received(&mut self) {
-        self.inner.objects_mut().io_data_received();
-    }
-
-    fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
-        self.inner.objects_mut().io_connection_opened(pair);
-    }
-
-    fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
-        self.inner.objects_mut().try_io_connection_opened(pair)
-    }
-
-    fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
-        self.inner.objects_mut().io_connection_closed(pair);
-    }
-
-    fn product_name(&self) -> &str {
-        self.product
-            .name()
-            .unwrap_or_else(|| self.inner.objects().product_name())
-    }
-
-    fn identity_status(&self) -> IdentityStatus {
-        self.inner
-            .objects()
-            .identity_status()
-            .union(self.product.status())
-            .intersection(IdentityStatus::APPLICATION_MASK)
-    }
-
-    fn reset_application(&mut self, kind: ResetKind) {
-        self.try_reset_application(kind).ok();
-    }
-
-    fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
-        let res = self.inner.objects_mut().try_reset_application(kind);
-        self.product.notify_reset(kind);
-        res
-    }
-
-    fn for_each_class_id(&self, visit: &mut dyn FnMut(u16)) {
-        self.inner.objects().for_each_class_id(visit);
-        #[cfg(feature = "custom-objects")]
-        self.custom_classes.for_each_class_id(visit);
-    }
-
-    #[cfg(feature = "custom-objects")]
-    fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
-        // DeviceCore queries only extensions of its built-ins. Keep this
-        // declaration independent of mutable hardware and C callbacks.
-        self.custom_attrs.find_for_request(path, service).is_some()
-    }
-
-    fn dispatch(
-        &mut self,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        #[cfg(feature = "custom-objects")]
-        if self.custom_classes.contains_class(request.path.class) {
-            // A registered vendor class owns all its services and attributes.
-            return self.custom_classes.dispatch(request, output);
-        }
-        #[cfg(feature = "custom-objects")]
-        if let Some(entry) = self
-            .custom_attrs
-            .find_for_request(request.path, request.service)
-        {
-            self.check_extension_target(request.path)?;
-            return self.custom_attrs.dispatch(entry, request, output);
-        }
-        match &mut self.inner {
-            ProfileDictionary::Generic(profile) => profile.dispatch(request, output),
-            #[cfg(feature = "mfc")]
-            ProfileDictionary::Mfc(profile) => profile.dispatch(request, output),
-            #[cfg(feature = "emfc")]
-            ProfileDictionary::Emfc(profile) => profile.dispatch(request, output),
-        }
-    }
-}
-
-impl IoAssemblyMap for FfiDictionary {
-    fn poll_mapping(&self, pair: IoAssemblyPair) -> Result<IoMapping, CipError> {
-        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
-        let _ = pair;
-        match &self.inner {
-            #[cfg(feature = "custom-objects")]
-            ProfileDictionary::Generic(assemblies) => assemblies.poll_mapping(pair),
-            #[cfg(not(feature = "custom-objects"))]
-            ProfileDictionary::Generic(_) => Err(CipError::ServiceNotSupported),
-            #[cfg(feature = "mfc")]
-            ProfileDictionary::Mfc(profile) => profile.poll_mapping(pair),
-            #[cfg(feature = "emfc")]
-            ProfileDictionary::Emfc(profile) => profile.poll_mapping(pair),
-        }
-    }
-
-    fn predefined_mapping(
-        &self,
-        kind: PredefinedConnection,
-        pair: IoAssemblyPair,
-    ) -> Result<IoMapping, CipError> {
-        #[cfg(not(any(feature = "custom-objects", feature = "mfc", feature = "emfc")))]
-        let _ = (kind, pair);
-        match &self.inner {
-            #[cfg(feature = "custom-objects")]
-            ProfileDictionary::Generic(assemblies) => assemblies.predefined_mapping(kind, pair),
-            #[cfg(not(feature = "custom-objects"))]
-            ProfileDictionary::Generic(_) => Err(CipError::ServiceNotSupported),
-            #[cfg(feature = "mfc")]
-            ProfileDictionary::Mfc(profile) => profile.predefined_mapping(kind, pair),
-            #[cfg(feature = "emfc")]
-            ProfileDictionary::Emfc(profile) => profile.predefined_mapping(kind, pair),
-        }
+    fn try_from(hooks: DnDeviceHooks) -> Result<Self, Self::Error> {
+        let nv = match (hooks.nv_load, hooks.nv_save, hooks.nv_clear_all) {
+            (None, None, None) => None,
+            (Some(load), Some(save), clear_all) => Some(persistent::CStorage {
+                ctx: hooks.ctx,
+                load,
+                save,
+                clear_all,
+            }),
+            _ => return Err(DN_INVALID),
+        };
+        let product = if hooks.identity_status.is_some() || hooks.on_reset.is_some() {
+            Some(ProductHooks {
+                ctx: hooks.ctx,
+                identity_status: hooks.identity_status,
+                on_reset: hooks.on_reset,
+            })
+        } else {
+            None
+        };
+        Ok(Self { nv, product })
     }
 }
 
@@ -773,6 +522,13 @@ fn parse_device_config(config: DnDeviceConfig, device_type: u16) -> Result<Devic
     Ok(dev_cfg)
 }
 
+fn storage_error(error: CipError) -> DnStatus {
+    match error {
+        CipError::ObjectStateConflict => DN_STATE,
+        other => i32::from(other.as_u8()),
+    }
+}
+
 /// Validates configuration and initializes a `DeviceSlot` in place inside caller storage.
 ///
 /// # Safety
@@ -791,14 +547,14 @@ pub(crate) unsafe fn initialize(
         return DN_INVALID;
     }
     let parsed_hooks = if hooks.is_null() {
-        None
+        ParsedDeviceHooks::default()
     } else if !valid(hooks) {
         return DN_INVALID;
     } else {
         // SAFETY: `hooks` was validated non-null and aligned and points to initialized `DnDeviceHooks`.
         let raw = unsafe { hooks.read() };
-        match parse_device_hooks(raw) {
-            Ok(parsed) => Some(parsed),
+        match ParsedDeviceHooks::try_from(raw) {
+            Ok(parsed) => parsed,
             Err(status) => return status,
         }
     };
@@ -808,47 +564,24 @@ pub(crate) unsafe fn initialize(
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
-    let mut initial_product_hooks = None;
-    let mut initial_nv = None;
-    if let Some(parsed) = parsed_hooks {
-        initial_product_hooks = parsed.product;
-        initial_nv = parsed.nv;
-    }
     let init = |slot: &mut mem::MaybeUninit<FfiDevice>| -> Result<(), DnStatus> {
         let mut dictionary = FfiDictionary::new(make_profile());
-        if let Some(product_hooks) = initial_product_hooks {
+        if let Some(product_hooks) = parsed_hooks.product {
             dictionary.product.hooks = product_hooks;
         }
         let device = Device::init_in_place(slot, dev_cfg, dictionary);
         #[cfg(all(any(feature = "group2-only", feature = "ucmm"), feature = "poll"))]
-        if device.mode() != DeviceMode::Local
-            && let Err(status) = bind_profile_default(device)
-        {
-            let _ = device;
-            // SAFETY: `Device::init_in_place` just initialized `slot`.
-            unsafe {
-                slot.assume_init_drop();
-            }
-            return Err(i32::from(status.as_u8()));
+        if device.mode() != DeviceMode::Local {
+            bind_profile_default(device).map_err(|status| i32::from(status.as_u8()))?;
         }
-        if let Some(nv_store) = initial_nv
-            && let Err(err) = device.bind_storage(nv_store)
-        {
-            let _ = device;
-            // SAFETY: `Device::init_in_place` just initialized `slot`.
-            unsafe {
-                slot.assume_init_drop();
-            }
-            return Err(match err {
-                CipError::ObjectStateConflict => DN_STATE,
-                other => i32::from(other.as_u8()),
-            });
+        if let Some(nv_store) = parsed_hooks.nv {
+            device.bind_storage(nv_store).map_err(storage_error)?;
         }
-        let _ = device;
         Ok(())
     };
-    // SAFETY: Caller upholds the zero-initialized, aligned, serialized `DnDeviceStorage` contract.
-    // `init` initializes `slot` in place before returning `Ok(())`, and drops `slot` on `Err(_)`.
+    // SAFETY: The caller supplies serialized, zero-initialized storage. The slot
+    // becomes live only on success. On failure no resources need to be dropped:
+    // DeviceSlot::assert_fits checks !needs_drop::<FfiDevice>() at compile time.
     unsafe { DeviceSlot::try_init_in_place(storage, storage_bytes, init) }
 }
 
@@ -867,8 +600,9 @@ pub(crate) unsafe fn initialize(
 ///   released by [`dn_device_deinit`]).
 /// - If non-null and aligned, `config` (and optional `hooks`) must point to initialized structs
 ///   disjoint from `storage` for the duration of the call.
-/// - Any non-null callback pointers and `ctx` in `*hooks` must remain valid until replaced or
-///   [`dn_device_deinit`] completes; callbacks run synchronously and must not unwind or `longjmp`.
+/// - Keep callbacks and their contexts valid until replaced or [`dn_device_deinit`] completes.
+///   NV storage cannot be replaced while live. Callbacks run synchronously, must not
+///   retain borrowed buffers, and must not unwind or `longjmp`.
 /// - Once initialized, `storage` must stay at a fixed address and all calls targeting it must be
 ///   externally serialized (including ISR access) until [`dn_device_deinit`] succeeds.
 #[unsafe(no_mangle)]
@@ -881,16 +615,14 @@ pub unsafe extern "C" fn dn_device_init(
 ) -> DnStatus {
     // SAFETY: Caller upholds the `dn_device_init` storage, config, and optional hooks contract.
     unsafe {
-        initialize(storage, storage_bytes, config, device_type, hooks, || {
-            #[cfg(feature = "custom-objects")]
-            {
-                ProfileDictionary::Generic(custom::GenericAssemblies::empty())
-            }
-            #[cfg(not(feature = "custom-objects"))]
-            {
-                ProfileDictionary::Generic(devicenet_core::StaticDictionary::new())
-            }
-        })
+        initialize(
+            storage,
+            storage_bytes,
+            config,
+            device_type,
+            hooks,
+            ProfileDictionary::generic,
+        )
     }
 }
 
@@ -942,7 +674,7 @@ pub unsafe extern "C" fn dn_device_set_hooks(
     }
     // SAFETY: `hooks` was validated non-null and aligned and points to an initialized `DnDeviceHooks`.
     let raw = unsafe { hooks.read() };
-    let parsed = match parse_device_hooks(raw) {
+    let parsed = match ParsedDeviceHooks::try_from(raw) {
         Ok(parsed) => parsed,
         Err(status) => return status,
     };
@@ -956,10 +688,8 @@ pub unsafe extern "C" fn dn_device_set_hooks(
                 return DN_STATE;
             }
             if let Some(nv_store) = parsed.nv {
-                match dev.bind_storage(nv_store) {
-                    Ok(()) => {}
-                    Err(CipError::ObjectStateConflict) => return DN_STATE,
-                    Err(err) => return i32::from(err.as_u8()),
+                if let Err(err) = dev.bind_storage(nv_store) {
+                    return storage_error(err);
                 }
                 if let Some(product_hooks) = parsed.product {
                     dev.dictionary_mut().product.hooks = product_hooks;
@@ -995,7 +725,7 @@ pub unsafe extern "C" fn dn_device_set_product_name(
     if name.is_null() || !(1..=identity_status::MAX_PRODUCT_NAME_LEN).contains(&length) {
         return DN_INVALID;
     }
-    let Ok(name_len) = u8::try_from(length) else {
+    let Some(name_len) = u8::try_from(length).ok().and_then(NonZeroU8::new) else {
         return DN_INVALID;
     };
     // SAFETY: `name` is non-null, `length` is in `1..=32`, and caller guarantees `length` readable bytes.
@@ -1003,11 +733,6 @@ pub unsafe extern "C" fn dn_device_set_product_name(
     if str::from_utf8(data).is_err() {
         return DN_INVALID;
     }
-    let mut text = [0u8; identity_status::MAX_PRODUCT_NAME_LEN];
-    let Some(dst) = text.get_mut(..length) else {
-        return DN_INVALID;
-    };
-    dst.copy_from_slice(data);
     // SAFETY: Caller upholds the live, serialized `device` contract.
     unsafe {
         run(device, |dev| {
@@ -1018,9 +743,11 @@ pub unsafe extern "C" fn dn_device_set_product_name(
                 return DN_STATE;
             }
             let product = &mut dev.dictionary_mut().product;
-            product.has_name = true;
-            product.name = text;
-            product.length = name_len;
+            let Some(dst) = product.name.get_mut(..length) else {
+                return DN_INVALID;
+            };
+            dst.copy_from_slice(data);
+            product.length = Some(name_len);
             DN_OK
         })
     }
@@ -1174,7 +901,7 @@ pub unsafe extern "C" fn dn_device_select_predefined(
                 Ok(()) => {
                     #[cfg(feature = "custom-objects")]
                     if kind != PredefinedConnection::Explicit && !pair.is_empty() {
-                        dev.dictionary_mut().inner.lock_assemblies_for(pair);
+                        dev.dictionary_mut().inner.assemblies_mut().lock_for(pair);
                     }
                     DN_OK
                 }
@@ -1211,7 +938,7 @@ pub unsafe extern "C" fn dn_device_select_ack(
                 Ok(()) => {
                     #[cfg(feature = "custom-objects")]
                     if !pair.is_empty() {
-                        dev.dictionary_mut().inner.lock_assemblies_for(pair);
+                        dev.dictionary_mut().inner.assemblies_mut().lock_for(pair);
                     }
                     DN_OK
                 }

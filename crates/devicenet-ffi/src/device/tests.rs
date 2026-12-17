@@ -339,7 +339,7 @@ struct ProfileAppCtx {
 unsafe extern "C" fn read_mfc_int(ctx: *mut c_void, out: *mut mfc::DnMfcIntInputs) -> DnCipStatus {
     // SAFETY: Test binds `ctx` to stack-owned `ProfileAppCtx`.
     let app = unsafe { &*(ctx.cast::<ProfileAppCtx>()) };
-    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe {
         out.write(mfc::DnMfcIntInputs {
             status: 1,
@@ -359,7 +359,7 @@ unsafe extern "C" fn read_emfc_int(
 ) -> DnCipStatus {
     // SAFETY: Test binds `ctx` to stack-owned `ProfileAppCtx`.
     let app = unsafe { &*(ctx.cast::<ProfileAppCtx>()) };
-    // SAFETY: `out` is a valid local struct pointer supplied by `EmfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe {
         out.write(emfc::DnEmfcIntInputs {
             base: profiles::DnFlowIntInputs {
@@ -893,7 +893,7 @@ unsafe extern "C" fn cal_read_emfc_int(
     _ctx: *mut c_void,
     out: *mut emfc::DnEmfcIntInputs,
 ) -> DnCipStatus {
-    // SAFETY: `out` is a valid local struct pointer supplied by `EmfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe {
         out.write(emfc::DnEmfcIntInputs {
             base: profiles::DnFlowIntInputs {
@@ -1627,7 +1627,7 @@ unsafe extern "C" fn faulty_read_int(
     if status != 0 {
         return status;
     }
-    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe {
         out.write(mfc::DnMfcIntInputs {
             status: 0,
@@ -1647,7 +1647,7 @@ unsafe extern "C" fn faulty_read_real(
 ) -> DnCipStatus {
     // SAFETY: Test binds `ctx` to stack-owned `FaultyProfileCtx`.
     let st = unsafe { &*(ctx.cast::<FaultyProfileCtx>()) };
-    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe {
         out.write(mfc::DnMfcRealInputs {
             status: 0,
@@ -1674,6 +1674,89 @@ unsafe extern "C" fn faulty_apply_real(
     _upd: *const profiles::DnRealOutputUpdate,
 ) -> DnCipStatus {
     0
+}
+
+#[cfg(feature = "mfc")]
+#[test]
+fn profile_hook_pairs_reject_partial_registration_and_enable_real_together() {
+    let mut storage = mem::MaybeUninit::<DnDeviceStorage>::zeroed();
+    let device = storage.as_mut_ptr();
+    let config = base_config(7, 0);
+    let ctx = FaultyProfileCtx {
+        int_status: core::cell::Cell::new(0),
+        override_mode: core::cell::Cell::new(0),
+        real_flow: core::cell::Cell::new(3.5),
+    };
+    let int_only = mfc::DnMfcHooks {
+        ctx: (&raw const ctx).cast_mut().cast(),
+        capabilities: 0,
+        read_int_inputs: Some(faulty_read_int),
+        apply_int_outputs: Some(faulty_apply_int),
+        ..mfc::DnMfcHooks::default()
+    };
+    let init = |hooks: &mfc::DnMfcHooks| {
+        // SAFETY: The slot and callback context stay live at fixed addresses,
+        // and the configuration and borrowed hook table are disjoint from both.
+        unsafe {
+            dn_mfc_init(
+                device,
+                DN_DEVICE_STORAGE_BYTES,
+                &raw const config,
+                ptr::null(),
+                hooks,
+            )
+        }
+    };
+
+    for invalid in [
+        mfc::DnMfcHooks {
+            read_int_inputs: None,
+            ..int_only
+        },
+        mfc::DnMfcHooks {
+            apply_int_outputs: None,
+            ..int_only
+        },
+        mfc::DnMfcHooks {
+            capabilities: 0x80,
+            ..int_only
+        },
+        mfc::DnMfcHooks {
+            capabilities: profiles::DN_PROFILE_CAP_REAL,
+            ..int_only
+        },
+        mfc::DnMfcHooks {
+            read_real_inputs: Some(faulty_read_real),
+            ..int_only
+        },
+        mfc::DnMfcHooks {
+            apply_real_outputs: Some(faulty_apply_real),
+            ..int_only
+        },
+    ] {
+        assert_eq!(init(&invalid), DN_INVALID);
+    }
+    let paired = mfc::DnMfcHooks {
+        read_real_inputs: Some(faulty_read_real),
+        apply_real_outputs: Some(faulty_apply_real),
+        ..int_only
+    };
+    assert_eq!(
+        init(&paired),
+        DN_OK,
+        "failed registration must leave the slot reusable"
+    );
+    let mut out = [0u8; 5];
+    // SAFETY: The device is live, all buffers are disjoint, and no TX is in flight.
+    let result = unsafe { dispatch_raw(device, attr_req(0x0e, 4, 14, 3), &[], &mut out) };
+    assert_eq!(result, (DN_OK, 5));
+    assert_eq!(
+        &out[1..],
+        &3.5f32.to_le_bytes(),
+        "REAL pair enables Assembly 14 even without the capability bit"
+    );
+    // SAFETY: The final call is serialized and retires this handle.
+    assert_eq!(unsafe { dn_device_deinit(device) }, DN_OK);
 }
 
 #[cfg(feature = "mfc")]
@@ -3300,7 +3383,7 @@ unsafe extern "C" fn fail_save_mfc_int(
     _ctx: *mut c_void,
     out: *mut mfc::DnMfcIntInputs,
 ) -> DnCipStatus {
-    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe { out.write(mfc::DnMfcIntInputs::default()) };
     0
 }
@@ -3315,7 +3398,7 @@ unsafe extern "C" fn fail_save_emfc_int(
     _ctx: *mut c_void,
     out: *mut emfc::DnEmfcIntInputs,
 ) -> DnCipStatus {
-    // SAFETY: `out` is a valid local struct pointer supplied by `EmfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe { out.write(emfc::DnEmfcIntInputs::default()) };
     0
 }
@@ -3330,7 +3413,7 @@ unsafe extern "C" fn fail_save_mfc_real(
     _ctx: *mut c_void,
     out: *mut mfc::DnMfcRealInputs,
 ) -> DnCipStatus {
-    // SAFETY: `out` is a valid local struct pointer supplied by `MfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe { out.write(mfc::DnMfcRealInputs::default()) };
     0
 }
@@ -3345,7 +3428,7 @@ unsafe extern "C" fn fail_save_emfc_real(
     _ctx: *mut c_void,
     out: *mut emfc::DnEmfcRealInputs,
 ) -> DnCipStatus {
-    // SAFETY: `out` is a valid local struct pointer supplied by `EmfcReaders`.
+    // SAFETY: `out` is a valid local struct pointer supplied by `ProcessCallbacks`.
     unsafe { out.write(emfc::DnEmfcRealInputs::default()) };
     0
 }
@@ -4152,4 +4235,48 @@ fn emfc_custom_attrs_reject_missing_gas_slots_and_sensors() {
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };
     assert_eq!(rc, DN_OK, "EMFC deinit");
+}
+
+#[test]
+fn failed_nv_initialization_releases_the_slot_for_a_fresh_device() {
+    unsafe extern "C" fn fail_load(
+        _: *mut c_void,
+        _: DnNvKey,
+        _: *mut u8,
+        _: usize,
+        _: *mut usize,
+    ) -> DnNvStatus {
+        DN_NV_ERROR
+    }
+    let mut storage = mem::MaybeUninit::<DnDeviceStorage>::zeroed();
+    let device = storage.as_mut_ptr();
+    let config = base_config(4, 0);
+    let mut ctx = NvAndProdCtx::default();
+    let hooks = DnDeviceHooks {
+        nv_load: Some(fail_load),
+        ..nv_only_hooks(&mut ctx)
+    };
+    let init = |hooks: Option<&DnDeviceHooks>| {
+        let raw = hooks.map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: The config and optional hooks are live and disjoint from the
+        // stable, zeroed storage. Reads and updates are serialized.
+        unsafe {
+            dn_device_init(
+                device,
+                DN_DEVICE_STORAGE_BYTES,
+                &raw const config,
+                0x1a,
+                raw,
+            )
+        }
+    };
+    assert_eq!(
+        init(Some(&hooks)),
+        i32::from(CipError::StoreOperationFailure.as_u8())
+    );
+    // SAFETY: The handle has an initialized lifecycle tag after the failed init.
+    assert_eq!(unsafe { dn_device_deinit(device) }, DN_STATE);
+    assert_eq!(init(None), DN_OK);
+    // SAFETY: No CAN transmission is in flight on the newly initialized handle.
+    assert_eq!(unsafe { dn_device_deinit(device) }, DN_OK);
 }

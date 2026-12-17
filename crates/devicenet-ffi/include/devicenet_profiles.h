@@ -451,6 +451,10 @@ typedef struct {
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
  * Callback reading an optional standard S-series (`0x30..=0x34`) attribute.
+ *
+ * On success initialize `kind` and the corresponding active union field.
+ * For text or bytes also set `len` and initialize exactly that prefix. Unused
+ * union bytes and padding are ignored. Do not retain the output pointer.
  */
 typedef dn_cip_status_t (*dn_read_standard_fn)(void *ctx,
                                                dn_standard_key_t key,
@@ -460,6 +464,9 @@ typedef dn_cip_status_t (*dn_read_standard_fn)(void *ctx,
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
  * Callback writing an optional standard S-series (`0x30..=0x34`) attribute.
+ *
+ * Inspect `kind` before reading the matching union field. The borrowed
+ * pointer expires at return. Report failure before committing any partial update.
  */
 typedef dn_cip_status_t (*dn_write_standard_fn)(void *ctx,
                                                 dn_standard_key_t key,
@@ -498,7 +505,13 @@ typedef void (*dn_gas_calibration_visit_fn)(void *visit_ctx, const dn_gas_calibr
  * Callback enumerating S-Gas Calibration (`0x34`) slots for `0x34/0/0x4B` (`Get_All_Instances`).
  *
  * Call `visit(visit_ctx, &entry)` once per active calibration slot and return
- * `DN_CIP_STATUS_SUCCESS` (`0`).
+ * `DN_CIP_STATUS_SUCCESS` (`0`). This list also drives instance lookups and
+ * attributes 3 and 4. An empty enumeration means there are no instances.
+ * With no callback, the profile falls back to instance 1.
+ *
+ * Call the visitor synchronously and serially with the supplied context.
+ * Never retain the visitor or its context. Each entry must be readable and
+ * initialized for the duration of the visitor call.
  */
 typedef dn_cip_status_t (*dn_visit_gas_calibrations_fn)(void *ctx,
                                                         dn_gas_calibration_visit_fn visit,
@@ -778,7 +791,10 @@ extern "C" {
  * Initializes an Enhanced Mass Flow Controller (`0x27`) device in place inside caller storage.
  *
  * `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
- * `profile_hooks` is required and copied by value.
+ * `profile_hooks` is required and copied by value. Provide both INT callbacks.
+ * The two REAL callbacks must be either both present or both absent. Supplying
+ * both enables REAL. The default capability mask requests REAL, so clear
+ * `DN_PROFILE_CAP_REAL` explicitly if the device implements only INT.
  *
  * Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
  * null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
@@ -796,6 +812,9 @@ extern "C" {
  * - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.
+ * - Keep `storage` at a fixed address and serialize all access, including
+ *   interrupt handlers. Callback input and output pointers are borrowed only
+ *   for the call. On success a reader must initialize every field of its snapshot.
  */
 dn_status_t dn_emfc_init(dn_device_storage_t *storage,
                          size_t storage_bytes,
@@ -809,7 +828,10 @@ dn_status_t dn_emfc_init(dn_device_storage_t *storage,
  * Initializes a Mass Flow Controller (`0x1A`) device in place inside caller-owned static storage.
  *
  * `device_hooks` is optional (`NULL` omits NV storage and Identity status/reset hooks).
- * `profile_hooks` is required and copied by value.
+ * `profile_hooks` is required and copied by value. Provide both INT callbacks.
+ * The two REAL callbacks must be either both present or both absent. Supplying
+ * both enables REAL. The default capability mask requests REAL, so clear
+ * `DN_PROFILE_CAP_REAL` explicitly if the device implements only INT.
  *
  * Returns [`DN_OK`](crate::DN_OK) on success, [`DN_INVALID`] if any required pointer is
  * null/misaligned, `storage_bytes < size_of::<DnDeviceStorage>()`, hook or capability fields are
@@ -827,6 +849,9 @@ dn_status_t dn_emfc_init(dn_device_storage_t *storage,
  * - All non-null callback pointers and `ctx` pointers must remain valid until replaced or
  *   [`dn_device_deinit`](crate::dn_device_deinit) completes; callbacks run synchronously and must
  *   not unwind or `longjmp` across FFI.
+ * - Keep `storage` at a fixed address and serialize all access, including
+ *   interrupt handlers. Callback input and output pointers are borrowed only
+ *   for the call. On success a reader must initialize every field of its snapshot.
  */
 dn_status_t dn_mfc_init(dn_device_storage_t *storage,
                         size_t storage_bytes,

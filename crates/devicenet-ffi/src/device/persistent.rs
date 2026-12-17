@@ -28,6 +28,10 @@ pub struct DnNvKey {
 }
 
 /// Callback that loads a persisted attribute into `dest[..capacity]` and sets `*written`.
+///
+/// Return [`DN_NV_NOT_FOUND`] for an absent key or [`DN_NV_ERROR`] for a failed
+/// read. On [`DN_NV_OK`], initialize the first `*written` bytes and keep the
+/// count within `capacity`. Both pointers expire when the callback returns.
 pub type DnNvLoadFn = Option<
     unsafe extern "C" fn(
         ctx: *mut c_void,
@@ -39,6 +43,9 @@ pub type DnNvLoadFn = Option<
 >;
 
 /// Callback that persists `data[..len]` under the given CIP attribute key.
+///
+/// Return [`DN_NV_OK`] only after committing the value. The input is borrowed
+/// for this call and may be null for zero length.
 pub type DnNvSaveFn = Option<
     unsafe extern "C" fn(ctx: *mut c_void, key: DnNvKey, data: *const u8, len: usize) -> DnNvStatus,
 >;

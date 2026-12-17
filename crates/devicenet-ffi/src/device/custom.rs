@@ -15,13 +15,13 @@
 
 #[cfg(any(feature = "mfc", feature = "emfc"))]
 use super::profiles::VendorAssemblyTable;
-use super::{DN_IO_CAPACITY, DnDeviceStorage, ProfileDictionary, run};
+use super::{DN_IO_CAPACITY, DnDeviceStorage, run};
 use crate::{DN_INVALID, DN_OK, DN_STATE, DnCipStatus, DnRequest, DnStatus, valid};
 use core::ffi::c_void;
 use core::num::NonZeroU16;
 use core::{ptr, slice};
 use devicenet_core::classes::{self, AssemblyBackend, AssemblyClass};
-use devicenet_core::protocol::{additional_status, can_id, service};
+use devicenet_core::protocol::{additional_status, service};
 use devicenet_core::{
     AssemblyEndpoint, CipError, ClassSet, ExplicitError, InstanceStats, IoAssemblyMap,
     IoAssemblyPair, IoDirection, IoMapping, NetworkState, ObjectDictionary, ObjectPath,
@@ -284,10 +284,6 @@ impl AssemblyEntry {
     pub(crate) const fn byte_len_usize(self) -> usize {
         self.endpoint.size() as usize
     }
-
-    const fn endpoint(self) -> AssemblyEndpoint {
-        self.endpoint
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +294,54 @@ pub(crate) struct GenericAssemblies {
     read_cb: DnReadAssemblyFn,
     write_cb: DnWriteAssemblyFn,
     locked: bool,
+}
+
+/// Exclusive access to the active registration table. A profile can keep its
+/// standard Poll binding while replacing vendor entries. Generic devices have
+/// a single configurable table and lock it on the first binding.
+pub(super) enum AssemblyTableMut<'a> {
+    Generic(&'a mut GenericAssemblies),
+    #[cfg(any(feature = "mfc", feature = "emfc"))]
+    Vendor(&'a mut VendorAssemblyTable),
+}
+
+impl AssemblyTableMut<'_> {
+    pub(super) fn lock_for(self, pair: IoAssemblyPair) {
+        #[cfg(not(any(feature = "mfc", feature = "emfc")))]
+        let _ = pair;
+        match self {
+            Self::Generic(table) => table.locked = true,
+            #[cfg(any(feature = "mfc", feature = "emfc"))]
+            Self::Vendor(table) => {
+                if [pair.produced, pair.consumed]
+                    .into_iter()
+                    .flatten()
+                    .any(VendorAssemblyTable::is_vendor_instance)
+                {
+                    table.lock();
+                }
+            }
+        }
+    }
+
+    fn replace(self, parsed: GenericAssemblies) -> Result<(), DnStatus> {
+        match self {
+            Self::Generic(table) => {
+                if table.locked {
+                    return Err(DN_STATE);
+                }
+                *table = parsed;
+            }
+            #[cfg(any(feature = "mfc", feature = "emfc"))]
+            Self::Vendor(table) => {
+                if table.is_locked() {
+                    return Err(DN_STATE);
+                }
+                *table = VendorAssemblyTable::try_from_generic(&parsed)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl GenericAssemblies {
@@ -314,14 +358,6 @@ impl GenericAssemblies {
 
     pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    pub(crate) const fn is_locked(&self) -> bool {
-        self.locked
-    }
-
-    pub(crate) fn lock(&mut self) {
-        self.locked = true;
     }
 
     #[cfg(any(feature = "mfc", feature = "emfc"))]
@@ -459,25 +495,7 @@ impl IoAssemblyMap for GenericAssemblies {
         if self.is_empty() {
             return Err(CipError::ServiceNotSupported);
         }
-        let produced = match pair.produced {
-            None => None,
-            Some(id) => Some(
-                self.find(id)
-                    .filter(|entry| entry.direction == IoDirection::Produced)
-                    .ok_or(CipError::InvalidAttributeValue)?
-                    .endpoint(),
-            ),
-        };
-        let consumed = match pair.consumed {
-            None => None,
-            Some(id) => Some(
-                self.find(id)
-                    .filter(|entry| entry.direction == IoDirection::Consumed)
-                    .ok_or(CipError::InvalidAttributeValue)?
-                    .endpoint(),
-            ),
-        };
-        Ok(IoMapping::new(produced, consumed))
+        pair.try_resolve(|id, direction| self.resolve_io_assembly_size(id, direction))
     }
 
     fn predefined_mapping(
@@ -488,29 +506,7 @@ impl IoAssemblyMap for GenericAssemblies {
         if self.is_empty() {
             return Err(CipError::ServiceNotSupported);
         }
-        match kind {
-            PredefinedConnection::Explicit => {
-                if !pair.is_empty() {
-                    return Err(CipError::InvalidParameter);
-                }
-                Ok(IoMapping::EMPTY)
-            }
-            PredefinedConnection::BitStrobe => {
-                let mapping = self.poll_mapping(pair)?;
-                if mapping
-                    .produced
-                    .is_some_and(|ep| usize::from(ep.size()) > can_id::MAX_DLC)
-                    || mapping.consumed.is_some_and(|ep| ep.size() > 1)
-                {
-                    return Err(CipError::InvalidParameter);
-                }
-                Ok(mapping)
-            }
-            PredefinedConnection::Poll
-            | PredefinedConnection::MulticastPoll
-            | PredefinedConnection::ChangeOfState
-            | PredefinedConnection::Cyclic => self.poll_mapping(pair),
-        }
+        kind.resolve_mapping(pair, |pair| self.poll_mapping(pair))
     }
 }
 
@@ -1147,42 +1143,13 @@ pub unsafe extern "C" fn dn_device_set_assemblies(
             ]
             .into_iter()
             .any(|conn| dev.predefined_capability(conn) == PredefinedCapability::Allocatable);
-            match &mut dev.dictionary_mut().inner {
-                ProfileDictionary::Generic(assemblies) => {
-                    if any_io_configured || assemblies.is_locked() {
-                        return DN_STATE;
-                    }
-                    *assemblies = parsed;
-                    DN_OK
-                }
-                #[cfg(feature = "mfc")]
-                ProfileDictionary::Mfc(profile) => {
-                    let vendor = &mut profile.app_mut().common.vendor_assemblies;
-                    if vendor.is_locked() {
-                        return DN_STATE;
-                    }
-                    match VendorAssemblyTable::try_from_generic(&parsed) {
-                        Ok(table) => {
-                            *vendor = table;
-                            DN_OK
-                        }
-                        Err(status) => status,
-                    }
-                }
-                #[cfg(feature = "emfc")]
-                ProfileDictionary::Emfc(profile) => {
-                    let vendor = &mut profile.app_mut().common.vendor_assemblies;
-                    if vendor.is_locked() {
-                        return DN_STATE;
-                    }
-                    match VendorAssemblyTable::try_from_generic(&parsed) {
-                        Ok(table) => {
-                            *vendor = table;
-                            DN_OK
-                        }
-                        Err(status) => status,
-                    }
-                }
+            let table = dev.dictionary_mut().inner.assemblies_mut();
+            if any_io_configured && matches!(table, AssemblyTableMut::Generic(_)) {
+                return DN_STATE;
+            }
+            match table.replace(parsed) {
+                Ok(()) => DN_OK,
+                Err(error) => error,
             }
         })
     }
