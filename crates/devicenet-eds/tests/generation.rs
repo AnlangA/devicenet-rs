@@ -1773,3 +1773,86 @@ fn vendor_parameters_respect_controller_profile_network_access() {
         assert_eq!(mfc.with_vendor_params(&[alias]).validate(), Ok(()));
     }
 }
+
+#[test]
+fn standard_and_vendor_entries_share_contiguous_udint_parameter_ids() {
+    // Vol. 1 Ed. 3.37 §7-3.6.6.1. ParamN need not fit a UINT when the
+    // device does not implement Parameter object instances.
+    let desc = full_emfc_descriptor();
+    let base = render_eds(&desc).unwrap();
+    let standard_count = base.matches("        Param").count();
+    let vendor_count = 65_536 - standard_count;
+    let entries = vec![scalar_param("Vendor", 0xc6, 1, "0"); vendor_count];
+    let output = render_eds(&desc.with_vendor_params(&entries)).unwrap();
+    let ids = output.lines().filter_map(|line| {
+        line.trim()
+            .strip_prefix("Param")?
+            .strip_suffix(" =")?
+            .parse::<u32>()
+            .ok()
+    });
+    assert!(ids.eq(1..=65_536));
+}
+
+#[test]
+fn packed_link_size_and_bytes_share_the_online_epath_codec() {
+    // Vol. 1 Ed. 3.37 Table 7-3.26 and Vol. 3 §§7-6.7 and 7-6.8.
+    let mut param = scalar_param("Test", 0xc7, 2, "42");
+    param.path = (0x04ff, 0xabcd, 0x0cff);
+    let entries = [param];
+    let desc = full_emfc_descriptor()
+        .with_vendor_classes(&[0x04ff])
+        .with_vendor_params(&entries);
+    let output = render_eds(&desc).unwrap();
+    assert!(output.contains(r#"9, "21 FF 04 25 CD AB 31 FF 0C","#));
+}
+
+#[test]
+fn ordered_and_unsorted_tables_generate_the_same_document_without_mutation() {
+    let a = VendorAssemblySpec::try_new(100, IoDirection::Produced, 5).unwrap();
+    let b = VendorAssemblySpec::try_new(117, IoDirection::Consumed, 2).unwrap();
+    let c = VendorAssemblySpec::try_new(199, IoDirection::Produced, 8).unwrap();
+    let sorted = [a, b, c];
+    let unordered = [c, a, b];
+    let desc = full_emfc_descriptor().with_default_poll(Some(199), Some(117));
+    let first = desc
+        .with_vendor_classes(&[0x64, 0x300, 0x4ff])
+        .with_vendor_assemblies(&sorted);
+    let second = desc
+        .with_vendor_classes(&[0x300, 0x4ff, 0x64])
+        .with_vendor_assemblies(&unordered);
+    assert!(first.assemblies().eq(second.assemblies()));
+    assert_eq!(render_eds(&first).unwrap(), render_eds(&second).unwrap());
+    assert_eq!(render_stc(&first).unwrap(), render_stc(&second).unwrap());
+    assert_eq!(second.vendor_assemblies(), &[c, a, b]);
+}
+
+#[test]
+fn validation_precedes_streaming_and_sink_errors_stop_both_writers() {
+    use core::fmt;
+    #[derive(Default)]
+    struct RejectFirstWrite(usize);
+    impl fmt::Write for RejectFirstWrite {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            self.0 += 1;
+            Err(fmt::Error)
+        }
+    }
+    let desc = full_emfc_descriptor();
+    let invalid = desc.with_vendor_classes(&[0x300, 0x300]);
+    let mut sink = RejectFirstWrite::default();
+    let duplicate = Err(Error::DuplicateVendorClass(0x300));
+    assert_eq!(write_eds(&invalid, &mut sink), duplicate);
+    assert_eq!(write_stc_baseline(&invalid, &mut sink), duplicate);
+    assert_eq!(sink.0, 0);
+    assert_eq!(
+        write_eds(&desc, &mut sink as &mut dyn fmt::Write),
+        Err(Error::Fmt)
+    );
+    assert_eq!(sink.0, 1);
+    assert_eq!(
+        write_stc_baseline(&desc, &mut sink as &mut dyn fmt::Write),
+        Err(Error::Fmt)
+    );
+    assert_eq!(sink.0, 2);
+}

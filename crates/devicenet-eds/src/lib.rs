@@ -20,6 +20,9 @@
 //! [`core::fmt::Write`] sink with zero heap allocation and `#![forbid(unsafe_code)]`.
 //! Enabling the default `alloc` feature additionally provides `generate_eds` and
 //! `generate_stc_baseline` returning `alloc::string::String`.
+//! Use `default-features = false` for a target without an allocator.
+//! Both output formats run the same validation before touching their writer.
+//! A sink error can leave a partial document, so publish output only on success.
 //!
 //! # Examples
 //!
@@ -72,7 +75,7 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use cip_semiconductor_objects::protocol::{assembly as semi_assembly, attr::controller, class_id};
 use cip_semiconductor_objects::{
     AssemblyLayout, DEFAULT_POLL_MAPPING, DeviceCapabilities, ProfileKind, VendorAssemblySpec,
-    visit_profile_classes, visit_standard_assemblies,
+    visit_profile_classes,
 };
 use devicenet_core::classes;
 use devicenet_core::protocol::{AllocationChoice, identity_status};
@@ -82,10 +85,10 @@ mod eds;
 mod stc;
 
 /// CIP Device Type code for Mass Flow Controller (`0x1A` = `26`, CIP Vol. 1 §6-29).
-pub const DEVICE_TYPE_MFC: u16 = 0x1A;
+pub const DEVICE_TYPE_MFC: u16 = ProfileKind::Mfc.device_type();
 
 /// CIP Device Type code for Enhanced Mass Flow Controller (`0x27` = `39`, CIP Vol. 1 §6-39).
-pub const DEVICE_TYPE_EMFC: u16 = 0x27;
+pub const DEVICE_TYPE_EMFC: u16 = ProfileKind::Emfc.device_type();
 
 /// Minimum explicit message buffer capacity (`7` bytes, matching `Device` `EXP_CAP >= 7`).
 pub const MIN_EXPLICIT_CAPACITY: u16 = 7;
@@ -639,6 +642,15 @@ pub struct DeviceDescriptor<'a> {
 
 impl<'a> DeviceDescriptor<'a> {
     /// Creates a descriptor for an MFC (`0x1A`) or EMFC (`0x27`) profile.
+    ///
+    /// The initial configuration uses a Group 2 Only device, Explicit and Poll
+    /// connections, input assembly 2, output assembly 7, 125 kbit/s and a
+    /// 64-byte explicit buffer. `Multiple_Service_Packet` is advertised by
+    /// default. Use [`Self::with_multiple_service_packet`] to match the firmware.
+    ///
+    /// The descriptor borrows its names and extension tables. Construction and
+    /// the `with_*` methods are const and defer validation to [`Self::validate`]
+    /// or the writer. No hardware access is performed.
     #[must_use]
     pub const fn new(
         profile: ProfileKind,
@@ -844,7 +856,11 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Attaches validated vendor-specific Assembly (`0x04`, `100..=199`) descriptors.
+    /// Attaches vendor-specific Assembly (`0x04`, `100..=199`) descriptors.
+    ///
+    /// Individual specs are checked by [`VendorAssemblySpec::try_new`].
+    /// [`Self::validate`] rejects duplicate IDs across input and output directions
+    /// and checks each payload against [`Self::io_capacity`].
     #[must_use]
     pub const fn with_vendor_assemblies(mut self, specs: &'a [VendorAssemblySpec]) -> Self {
         self.vendor_assemblies = specs;
@@ -865,6 +881,10 @@ impl<'a> DeviceDescriptor<'a> {
     /// Attaches vendor-specific parameters appended to EDS `[Params]` (CIP Vol. 1 §7-3.6.6).
     /// Controller paths must respect Tables 6-29.13 and 6-39.14, including this
     /// implementation's read-only Process Variable on EMFC.
+    ///
+    /// Entries retain their slice order and follow the standard parameters.
+    /// Each entry is assigned a nonzero `UDINT` identifier. The link path in
+    /// [`VendorParam::path`] is independent of this EDS identifier.
     #[must_use]
     pub const fn with_vendor_params(mut self, params: &'a [VendorParam<'a>]) -> Self {
         self.vendor_params = params;
@@ -872,6 +892,10 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     /// Sets the number of S-Gas Calibration (`0x34`) instances (`1..=N` when enabled).
+    ///
+    /// The STC template assumes contiguous IDs. Match it to the target's gas
+    /// table before testing a device with sparse instance IDs. A zero count is
+    /// valid only with gas calibration disabled.
     #[must_use]
     pub const fn with_gas_calibration_slots(mut self, slots: u16) -> Self {
         self.gas_calibration_slots = slots;
@@ -1081,6 +1105,8 @@ impl<'a> DeviceDescriptor<'a> {
     /// Returns the supported class codes in ascending order for Message Router
     /// `Object_list` (CIP Vol. 1 Ed. 3.37 Table 5A-3.2), including vendor classes.
     ///
+    /// This is an offline view of the configured capabilities. Call [`Self::validate`]
+    /// first to check the vendor ranges and reject duplicate vendor IDs.
     /// The two standard registries overlap in order (Assembly precedes Connection).
     /// The supported standard objects all precede both vendor ranges.
     pub fn class_ids(&self) -> impl Iterator<Item = u16> + '_ {
@@ -1088,7 +1114,7 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     fn ordered_vendor_classes(&self) -> impl Iterator<Item = u16> + '_ {
-        ordered_ids(|visit| self.vendor_classes.iter().copied().for_each(visit))
+        ordered_unique(self.vendor_classes, core::convert::identity)
     }
 
     fn visit_standard_classes(&self, visit: &mut dyn FnMut(u16)) {
@@ -1105,44 +1131,42 @@ impl<'a> DeviceDescriptor<'a> {
         found
     }
 
-    /// Visits every enabled standard and vendor Assembly (`0x04`) descriptor in deterministic
-    /// order (standard assemblies in ascending instance order, followed by vendor assemblies
-    /// in ascending instance order).
-    pub fn for_each_assembly(&self, mut visit: impl FnMut(AssemblyDescriptor)) {
-        visit_standard_assemblies(self.capabilities, self.profile, &mut |layout| {
-            visit(AssemblyDescriptor {
-                instance: layout.instance(),
-                direction: layout.direction(),
-                byte_len: standard_byte_len(layout),
-                standard: Some(layout),
-            });
-        });
-        // Emit vendor assemblies in ascending instance order without allocation.
-        let mut prev_min: Option<u16> = None;
-        loop {
-            let mut next_spec: Option<VendorAssemblySpec> = None;
-            for &spec in self.vendor_assemblies {
-                let id = spec.instance();
-                if let Some(floor) = prev_min
-                    && id <= floor
-                {
-                    continue;
-                }
-                if next_spec.is_none_or(|best| id < best.instance()) {
-                    next_spec = Some(spec);
-                }
-            }
-            let Some(spec) = next_spec else {
-                break;
-            };
-            prev_min = Some(spec.instance());
-            visit(AssemblyDescriptor {
-                instance: spec.instance(),
-                direction: spec.direction(),
-                byte_len: spec.byte_len(),
-                standard: None,
-            });
-        }
+    /// Iterates over supported assemblies in ascending instance order without
+    /// allocating, modifying the vendor table or reading live process data.
+    ///
+    /// The standard layouts precede all vendor instances. Vendor descriptors
+    /// sorted by ID are streamed in linear time. For an unsorted table,
+    /// the iterator selects successive minima to trade time for constant space.
+    /// Call [`Self::validate`] to reject duplicates before publishing a descriptor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cip_semiconductor_objects::DeviceCapabilities;
+    /// use devicenet_core::{Identity, IoDirection};
+    /// use devicenet_eds::{DeviceDescriptor, DEVICE_TYPE_MFC};
+    ///
+    /// let identity = Identity {
+    ///     vendor_id: 1, device_type: DEVICE_TYPE_MFC, product_code: 7,
+    ///     major_revision: 1, minor_revision: 0, serial_number: 42,
+    /// };
+    /// let desc = DeviceDescriptor::mfc(identity, "Flow", "Vendor", DeviceCapabilities::mfc());
+    /// let outputs = desc.assemblies().filter(|a| a.direction == IoDirection::Consumed);
+    /// assert!(outputs.map(|a| a.instance).eq([7, 8, 19, 20]));
+    /// ```
+    pub fn assemblies(&self) -> impl Iterator<Item = AssemblyDescriptor> + '_ {
+        let standard = AssemblyLayout::supported(self.capabilities, self.profile);
+        let vendor = ordered_unique(self.vendor_assemblies, VendorAssemblySpec::instance);
+        standard
+            .map(AssemblyDescriptor::from)
+            .chain(vendor.map(AssemblyDescriptor::from))
+    }
+
+    /// Visits each descriptor in [`Self::assemblies`] order.
+    ///
+    /// Use the iterator directly to stop early or propagate a fallible visitor's error.
+    pub fn for_each_assembly(&self, visit: impl FnMut(AssemblyDescriptor)) {
+        self.assemblies().for_each(visit);
     }
 
     /// Validates all cross-field CIP, `DeviceNet`, EDS, and CT31.5 `.stc` invariants.
@@ -1152,6 +1176,23 @@ impl<'a> DeviceDescriptor<'a> {
     /// Returns [`Error`] describing the first violated invariant (including forbidden `'|'` or
     /// `'"'` characters, mismatched `Identity::device_type`, out-of-range capacities, duplicate
     /// vendor assemblies, or invalid default Poll assembly pairs).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cip_semiconductor_objects::DeviceCapabilities;
+    /// use devicenet_core::Identity;
+    /// use devicenet_eds::{DeviceDescriptor, Error, DEVICE_TYPE_EMFC};
+    ///
+    /// let id = Identity {
+    ///     vendor_id: 1, device_type: DEVICE_TYPE_EMFC, product_code: 7,
+    ///     major_revision: 1, minor_revision: 0, serial_number: 42,
+    /// };
+    /// let desc = DeviceDescriptor::emfc(id, "Flow", "Vendor", DeviceCapabilities::emfc());
+    /// assert_eq!(desc.validate(), Ok(()));
+    /// let invalid = desc.with_vendor_classes(&[0x64, 0x64]);
+    /// assert_eq!(invalid.validate(), Err(Error::DuplicateVendorClass(0x64)));
+    /// ```
     pub fn validate(&self) -> Result<(), Error> {
         self.validate_identity_and_text()?;
         self.validate_network_and_capacities()?;
@@ -1160,7 +1201,7 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     fn validate_identity_and_text(&self) -> Result<(), Error> {
-        let expected_type = expected_device_type(self.profile);
+        let expected_type = self.profile.device_type();
         if self.identity.device_type != expected_type {
             return Err(Error::DeviceTypeMismatch {
                 profile: self.profile,
@@ -1246,40 +1287,32 @@ impl<'a> DeviceDescriptor<'a> {
             }
         }
 
-        // Verify all enabled assemblies fit within io_capacity.
-        let mut size_err: Option<Error> = None;
-        self.for_each_assembly(|asm| {
-            if size_err.is_none() && asm.byte_len > self.io_capacity {
-                size_err = Some(Error::AssemblyExceedsIoCapacity {
-                    instance: asm.instance,
-                    byte_len: asm.byte_len,
-                    io_capacity: self.io_capacity,
-                });
-            }
-        });
-        if let Some(err) = size_err {
-            return Err(err);
+        if let Some(asm) = self
+            .assemblies()
+            .find(|asm| asm.byte_len > self.io_capacity)
+        {
+            return Err(Error::AssemblyExceedsIoCapacity {
+                instance: asm.instance,
+                byte_len: asm.byte_len,
+                io_capacity: self.io_capacity,
+            });
         }
 
-        // Verify default Poll assemblies exist and do not mix INT and REAL.
-        let poll_in = match self.default_poll_input {
-            Some(id) => Some(self.find_assembly(id, IoDirection::Produced).ok_or(
-                Error::UnsupportedDefaultPollAssembly {
-                    direction: IoDirection::Produced,
-                    instance: id,
-                },
-            )?),
-            None => None,
+        let resolve = |instance, direction| {
+            self.find_assembly(instance, direction)
+                .ok_or(Error::UnsupportedDefaultPollAssembly {
+                    direction,
+                    instance,
+                })
         };
-        let poll_out = match self.default_poll_output {
-            Some(id) => Some(self.find_assembly(id, IoDirection::Consumed).ok_or(
-                Error::UnsupportedDefaultPollAssembly {
-                    direction: IoDirection::Consumed,
-                    instance: id,
-                },
-            )?),
-            None => None,
-        };
+        let poll_in = self
+            .default_poll_input
+            .map(|id| resolve(id, IoDirection::Produced))
+            .transpose()?;
+        let poll_out = self
+            .default_poll_output
+            .map(|id| resolve(id, IoDirection::Consumed))
+            .transpose()?;
         if let (Some(in_asm), Some(out_asm)) = (poll_in, poll_out)
             && let (Some(in_std), Some(out_std)) = (in_asm.standard, out_asm.standard)
             && in_std.is_real() != out_std.is_real()
@@ -1307,6 +1340,7 @@ impl<'a> DeviceDescriptor<'a> {
                 return Err(Error::DuplicateVendorClass(class_id));
             }
         }
+        eds::validate_param_count(self)?;
         for param in self.vendor_params {
             validate_text("vendor_param.name", param.name, Some(MAX_PARAM_NAME_LEN))?;
             validate_printable_chars("vendor_param.help", param.help)?;
@@ -1347,45 +1381,89 @@ impl<'a> DeviceDescriptor<'a> {
         instance: u16,
         direction: IoDirection,
     ) -> Option<AssemblyDescriptor> {
-        let mut found = None;
-        self.for_each_assembly(|asm| {
-            if asm.instance == instance && asm.direction == direction {
-                found = Some(asm);
-            }
-        });
-        found
+        // A lookup never needs to sort the entire vendor table.
+        if instance >= VendorAssemblySpec::MIN_INSTANCE {
+            self.vendor_assemblies
+                .iter()
+                .copied()
+                .find(|spec| spec.instance() == instance && spec.direction() == direction)
+                .map(AssemblyDescriptor::from)
+        } else {
+            AssemblyLayout::supported(self.capabilities, self.profile)
+                .find(|layout| layout.instance() == instance && layout.direction() == direction)
+                .map(AssemblyDescriptor::from)
+        }
     }
 
     fn assembly_stats(&self) -> InstanceStats {
-        let mut stats = InstanceStats::default();
-        self.for_each_assembly(|asm| {
-            stats.max = stats.max.max(asm.instance);
-            stats.count += 1;
-        });
-        stats
+        self.assemblies()
+            .fold(InstanceStats::default(), |stats, asm| InstanceStats {
+                max: asm.instance,
+                count: stats.count + 1,
+            })
     }
 }
 
 /// Writes an ODVA `DeviceNet` Vol. 3 Ch. 7 Electronic Data Sheet (`.eds`) to `out`.
 ///
-/// Validates `desc` before emitting any bytes.
+/// This streaming API accepts concrete writers and `&mut dyn core::fmt::Write`
+/// without the `alloc` feature.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if `desc` fails validation or `out` returns [`core::fmt::Error`].
-pub fn write_eds<W: fmt::Write>(desc: &DeviceDescriptor<'_>, out: &mut W) -> Result<(), Error> {
+/// [`DeviceDescriptor::validate`] errors leave `out` untouched. A sink failure
+/// returns [`Error::Fmt`] immediately and may leave a prefix in `out`.
+///
+/// # Examples
+///
+/// Measure the exact output size without storing the document.
+///
+/// ```
+/// use core::fmt;
+/// use cip_semiconductor_objects::DeviceCapabilities;
+/// use devicenet_core::Identity;
+/// use devicenet_eds::{DeviceDescriptor, write_eds, DEVICE_TYPE_MFC};
+///
+/// #[derive(Default)]
+/// struct ByteCount(usize);
+///
+/// impl fmt::Write for ByteCount {
+///     fn write_str(&mut self, s: &str) -> fmt::Result {
+///         self.0 += s.len();
+///         Ok(())
+///     }
+/// }
+///
+/// # fn main() -> Result<(), devicenet_eds::Error> {
+/// let id = Identity {
+///     vendor_id: 1, device_type: DEVICE_TYPE_MFC, product_code: 7,
+///     major_revision: 1, minor_revision: 0, serial_number: 42,
+/// };
+/// let desc = DeviceDescriptor::mfc(id, "Flow", "Vendor", DeviceCapabilities::mfc());
+/// let mut bytes = ByteCount::default();
+/// write_eds(&desc, &mut bytes)?;
+/// assert!(bytes.0 > 0);
+/// # Ok(())
+/// # }
+/// ```
+pub fn write_eds<W: fmt::Write + ?Sized>(
+    desc: &DeviceDescriptor<'_>,
+    out: &mut W,
+) -> Result<(), Error> {
     desc.validate()?;
     eds::write_eds_body(desc, out)
 }
 
 /// Writes a CT31.5-DN Statement of Conformance baseline (`.stc`) to `out`.
 ///
-/// Validates `desc` before emitting any bytes.
+/// This streaming API accepts concrete writers and `&mut dyn core::fmt::Write`
+/// without the `alloc` feature.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if `desc` fails validation or `out` returns [`core::fmt::Error`].
-pub fn write_stc_baseline<W: fmt::Write>(
+/// [`DeviceDescriptor::validate`] errors leave `out` untouched. A sink failure
+/// returns [`Error::Fmt`] immediately and may leave a prefix in `out`.
+pub fn write_stc_baseline<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -1395,9 +1473,11 @@ pub fn write_stc_baseline<W: fmt::Write>(
 
 /// Generates an ODVA `DeviceNet` Vol. 3 Ch. 7 Electronic Data Sheet (`.eds`) as a [`String`].
 ///
+/// Available with the default `alloc` feature.
+///
 /// # Errors
 ///
-/// Returns [`Error`] if `desc` fails validation.
+/// Propagates [`DeviceDescriptor::validate`] errors.
 #[cfg(feature = "alloc")]
 pub fn generate_eds(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
     let mut out = String::new();
@@ -1407,9 +1487,11 @@ pub fn generate_eds(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
 
 /// Generates a CT31.5-DN Statement of Conformance baseline (`.stc`) as a [`String`].
 ///
+/// Available with the default `alloc` feature.
+///
 /// # Errors
 ///
-/// Returns [`Error`] if `desc` fails validation.
+/// Propagates [`DeviceDescriptor::validate`] errors.
 #[cfg(feature = "alloc")]
 pub fn generate_stc_baseline(desc: &DeviceDescriptor<'_>) -> Result<String, Error> {
     let mut out = String::new();
@@ -1417,11 +1499,52 @@ pub fn generate_stc_baseline(desc: &DeviceDescriptor<'_>) -> Result<String, Erro
     Ok(out)
 }
 
-pub(crate) const fn expected_device_type(profile: ProfileKind) -> u16 {
-    match profile {
-        ProfileKind::Mfc => DEVICE_TYPE_MFC,
-        ProfileKind::Emfc => DEVICE_TYPE_EMFC,
+impl From<AssemblyLayout> for AssemblyDescriptor {
+    fn from(layout: AssemblyLayout) -> Self {
+        Self {
+            instance: layout.instance(),
+            direction: layout.direction(),
+            byte_len: standard_byte_len(layout),
+            standard: Some(layout),
+        }
     }
+}
+
+impl From<VendorAssemblySpec> for AssemblyDescriptor {
+    fn from(spec: VendorAssemblySpec) -> Self {
+        Self {
+            instance: spec.instance(),
+            direction: spec.direction(),
+            byte_len: spec.byte_len(),
+            standard: None,
+        }
+    }
+}
+
+// The user may supply a table in read-only flash. Keep the sorted fast path
+// linear and preserve the first entry for a duplicate key before validation.
+fn ordered_unique<'a, T: Copy>(
+    items: &'a [T],
+    key: impl Fn(T) -> u16 + 'a,
+) -> impl Iterator<Item = T> + 'a {
+    let mut sorted = items
+        .is_sorted_by_key(|&item| key(item))
+        .then(|| items.iter().copied());
+    let mut previous = None;
+    core::iter::from_fn(move || {
+        let after_previous = |&item: &T| previous.is_none_or(|prev| key(item) > prev);
+        let next = if let Some(iter) = &mut sorted {
+            iter.find(after_previous)
+        } else {
+            items
+                .iter()
+                .copied()
+                .filter(after_previous)
+                .min_by_key(|&item| key(item))
+        }?;
+        previous = Some(key(next));
+        Some(next)
+    })
 }
 
 // Selection by successive minima keeps streaming independent of the object count,
@@ -1681,7 +1804,7 @@ mod tests {
     #[test]
     fn canonical_standard_sizes_match_assembly_layout_table() {
         let mut count = 0;
-        visit_standard_assemblies(
+        cip_semiconductor_objects::visit_standard_assemblies(
             DeviceCapabilities::emfc(),
             ProfileKind::Emfc,
             &mut |layout| {

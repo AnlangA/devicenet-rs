@@ -25,7 +25,7 @@ const CIP_VOL1_ED: &str = "3.40";
 const DNET_VOL3_ED: &str = "DeviceNet Vol 3, Ed 1.16";
 const FRAG_ACK_TIMEOUT_MS: u16 = 1000;
 
-pub(crate) fn write_stc_body<W: fmt::Write>(
+pub(crate) fn write_stc_body<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -54,7 +54,7 @@ pub(crate) fn write_stc_body<W: fmt::Write>(
     Ok(())
 }
 
-fn write_header_block<W: fmt::Write>(
+fn write_header_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -141,7 +141,7 @@ fn write_header_block<W: fmt::Write>(
     write_header_frag_and_safety(desc, out)
 }
 
-fn write_header_frag_and_safety<W: fmt::Write>(
+fn write_header_frag_and_safety<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -191,7 +191,7 @@ fn write_header_frag_and_safety<W: fmt::Write>(
     Ok(())
 }
 
-fn write_block_id<W: fmt::Write>(out: &mut W, id: u16, suffix: &str) -> Result<(), Error> {
+fn write_block_id<W: fmt::Write + ?Sized>(out: &mut W, id: u16, suffix: &str) -> Result<(), Error> {
     writeln!(
         out,
         "[<{id:02}{suffix}>]--------------------------------------------------"
@@ -199,7 +199,7 @@ fn write_block_id<W: fmt::Write>(out: &mut W, id: u16, suffix: &str) -> Result<(
     Ok(())
 }
 
-fn write_identity_block<W: fmt::Write>(
+fn write_identity_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -234,7 +234,7 @@ fn write_identity_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_message_router_block<W: fmt::Write>(
+fn write_message_router_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -267,7 +267,7 @@ fn write_message_router_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_devicenet_block<W: fmt::Write>(
+fn write_devicenet_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -307,7 +307,7 @@ fn write_devicenet_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_connection_blocks<W: fmt::Write>(
+fn write_connection_blocks<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -361,7 +361,7 @@ fn write_connection_blocks<W: fmt::Write>(
     Ok(())
 }
 
-fn write_ack_handler_block<W: fmt::Write>(out: &mut W) -> Result<(), Error> {
+fn write_ack_handler_block<W: fmt::Write + ?Sized>(out: &mut W) -> Result<(), Error> {
     // Class 0x2B (43) Acknowledge Handler (CIP Vol. 1 §5A-31, CT31.5 CAckObjTest 0x009e80).
     write_block_id(out, classes::ACK_HANDLER.id, "")?;
     writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
@@ -380,7 +380,7 @@ fn write_ack_handler_block<W: fmt::Write>(out: &mut W) -> Result<(), Error> {
     Ok(())
 }
 
-fn write_supervisor_block<W: fmt::Write>(
+fn write_supervisor_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -412,7 +412,7 @@ fn write_supervisor_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_sensor_blocks<W: fmt::Write>(
+fn write_sensor_blocks<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -488,7 +488,7 @@ fn write_sensor_blocks<W: fmt::Write>(
     Ok(())
 }
 
-fn write_actuator_block<W: fmt::Write>(
+fn write_actuator_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -519,7 +519,7 @@ fn write_actuator_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_controller_block<W: fmt::Write>(
+fn write_controller_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -557,7 +557,7 @@ fn write_controller_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_gas_calibration_block<W: fmt::Write>(
+fn write_gas_calibration_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -581,75 +581,42 @@ fn write_gas_calibration_block<W: fmt::Write>(
     Ok(())
 }
 
-fn write_assembly_blocks<W: fmt::Write>(
+fn write_assembly_blocks<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
-    // [<04a>]: Input (device-produced) assemblies.
-    write_block_id(out, classes::ASSEMBLY.id, "a")?;
-    writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
-    writeln!(out, "  CAS        | | | | | | | | | |")?;
-    writeln!(out, "  CAL        | | | | | | | | | |")?;
-    writeln!(out, "  CS         | | |X| | | | | | | | | |")?;
-    writeln!(out, "  CSP        | | | | | | | | | | | | |")?;
-    writeln!(out, "  IAG        | | |X|X| |")?;
-    writeln!(out, "  IAS        | | | | | |")?;
-    writeln!(out, "  IAL        | | | | | |")?;
-    writeln!(out, "  IS         | |X| | | | | | | | |")?;
-    writeln!(out, "  ISP        | | | | | | | | | | |")?;
-    writeln!(out, "  VSA        | |")?;
-    writeln!(out, "  OPT        | | |")?;
-    write!(out, "  OPT        |")?;
-    write_assembly_id_list(desc, IoDirection::Produced, out)?;
-    writeln!(out, "|")?;
-
-    // [<04b>]: Output (device-consumed) assemblies.
-    write_block_id(out, classes::ASSEMBLY.id, "b")?;
-    writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
-    writeln!(out, "  CAS        | | | | | | | | | |")?;
-    writeln!(out, "  CAL        | | | | | | | | | |")?;
-    writeln!(out, "  CS         | | |X| | | | | | | | | |")?;
-    writeln!(out, "  CSP        | | | | | | | | | | | | |")?;
-    writeln!(out, "  IAG        | | |X|X| |")?;
-    writeln!(out, "  IAS        | | |X| | |")?;
-    writeln!(out, "  IAL        | | | | | |")?;
-    writeln!(out, "  IS         | |X|X| | | | | | | |")?;
-    writeln!(out, "  ISP        | | | | | | | | | | |")?;
-    writeln!(out, "  VSA        | |")?;
-    writeln!(out, "  OPT        | | |")?;
-    write!(out, "  OPT        |")?;
-    write_assembly_id_list(desc, IoDirection::Consumed, out)?;
-    writeln!(out, "|")?;
-    Ok(())
-}
-
-fn write_assembly_id_list<W: fmt::Write>(
-    desc: &DeviceDescriptor<'_>,
-    direction: IoDirection,
-    out: &mut W,
-) -> Result<(), Error> {
-    let mut first = true;
-    let mut write_err: Option<Error> = None;
-    desc.for_each_assembly(|asm| {
-        if write_err.is_some() || asm.direction != direction {
-            return;
+    for (direction, suffix, set) in [
+        (IoDirection::Produced, "a", ' '),
+        (IoDirection::Consumed, "b", 'X'),
+    ] {
+        // Table 5A-5.5: Set_Attribute_Single for Data is specific to consumed assemblies.
+        write_block_id(out, classes::ASSEMBLY.id, suffix)?;
+        writeln!(out, "  CAG        |X|X|X| | | | | | |")?;
+        writeln!(out, "  CAS        | | | | | | | | | |")?;
+        writeln!(out, "  CAL        | | | | | | | | | |")?;
+        writeln!(out, "  CS         | | |X| | | | | | | | | |")?;
+        writeln!(out, "  CSP        | | | | | | | | | | | | |")?;
+        writeln!(out, "  IAG        | | |X|X| |")?;
+        writeln!(out, "  IAS        | | |{set}| | |")?;
+        writeln!(out, "  IAL        | | | | | |")?;
+        writeln!(out, "  IS         | |X|{set}| | | | | | | |")?;
+        writeln!(out, "  ISP        | | | | | | | | | | |")?;
+        writeln!(out, "  VSA        | |")?;
+        writeln!(out, "  OPT        | | |")?;
+        write!(out, "  OPT        |")?;
+        let entries = desc.assemblies().filter(|asm| asm.direction == direction);
+        for (index, asm) in entries.enumerate() {
+            if index != 0 {
+                out.write_char(',')?;
+            }
+            write!(out, "{}", asm.instance)?;
         }
-        if !first && let Err(err) = out.write_char(',') {
-            write_err = Some(err.into());
-            return;
-        }
-        first = false;
-        if let Err(err) = write!(out, "{}", asm.instance) {
-            write_err = Some(err.into());
-        }
-    });
-    if let Some(err) = write_err {
-        return Err(err);
+        writeln!(out, "|")?;
     }
     Ok(())
 }
 
-fn write_sequence_1_to<W: fmt::Write>(out: &mut W, count: u16) -> Result<(), Error> {
+fn write_sequence_1_to<W: fmt::Write + ?Sized>(out: &mut W, count: u16) -> Result<(), Error> {
     for i in 1..=count {
         if i > 1 {
             out.write_char(',')?;
@@ -659,7 +626,7 @@ fn write_sequence_1_to<W: fmt::Write>(out: &mut W, count: u16) -> Result<(), Err
     Ok(())
 }
 
-fn write_zero_hex_bytes<W: fmt::Write>(out: &mut W, count: u8) -> Result<(), Error> {
+fn write_zero_hex_bytes<W: fmt::Write + ?Sized>(out: &mut W, count: u8) -> Result<(), Error> {
     if count == 0 {
         out.write_char(' ')?;
         return Ok(());

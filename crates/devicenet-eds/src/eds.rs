@@ -8,11 +8,11 @@ use cip_semiconductor_objects::protocol::{
 };
 use cip_semiconductor_objects::{AssemblyLayout, DeviceCapabilities, ProfileKind};
 use devicenet_core::protocol::{
-    AllocationChoice,
+    AllocationChoice, CipDataType,
     attr::{self, devicenet},
     service,
 };
-use devicenet_core::{BaudRate, ClassDescriptor, InstanceStats, IoDirection, classes};
+use devicenet_core::{BaudRate, ClassDescriptor, InstanceStats, IoDirection, ObjectPath, classes};
 
 use crate::{AssemblyDescriptor, DeviceDescriptor, Error, SettingMechanism, VendorParam};
 
@@ -28,7 +28,7 @@ const BIT_STROBE_MAX_PRODUCED_BYTES: u8 = 8;
 /// Maximum Bit-Strobe consumed payload size (1 byte, Vol. 3 §3-8).
 const BIT_STROBE_MAX_CONSUMED_BYTES: u8 = 1;
 
-pub(crate) fn write_eds_body<W: fmt::Write>(
+pub(crate) fn write_eds_body<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -44,7 +44,10 @@ pub(crate) fn write_eds_body<W: fmt::Write>(
     Ok(())
 }
 
-fn write_header<W: fmt::Write>(desc: &DeviceDescriptor<'_>, out: &mut W) -> Result<(), Error> {
+fn write_header<W: fmt::Write + ?Sized>(
+    desc: &DeviceDescriptor<'_>,
+    out: &mut W,
+) -> Result<(), Error> {
     let profile_label = match desc.profile {
         ProfileKind::Mfc => "Mass Flow Controller (MFC, 0x1A / 26)",
         ProfileKind::Emfc => "Enhanced Mass Flow Controller (EMFC, 0x27 / 39)",
@@ -58,7 +61,7 @@ fn write_header<W: fmt::Write>(desc: &DeviceDescriptor<'_>, out: &mut W) -> Resu
     Ok(())
 }
 
-fn write_file_section<W: fmt::Write>(
+fn write_file_section<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -80,7 +83,7 @@ fn write_file_section<W: fmt::Write>(
     Ok(())
 }
 
-fn write_device_section<W: fmt::Write>(
+fn write_device_section<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -103,7 +106,7 @@ fn write_device_section<W: fmt::Write>(
     Ok(())
 }
 
-fn write_device_classification_section<W: fmt::Write>(out: &mut W) -> Result<(), Error> {
+fn write_device_classification_section<W: fmt::Write + ?Sized>(out: &mut W) -> Result<(), Error> {
     writeln!(out, "[Device Classification]")?;
     writeln!(out, "        Class1 = DeviceNet;")?;
     writeln!(out)?;
@@ -168,7 +171,7 @@ fn resolve_default_io_indices(desc: &DeviceDescriptor<'_>) -> DefaultIoIndices {
     }
 }
 
-fn write_io_mode_headers<W: fmt::Write>(
+fn write_io_mode_headers<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     mask: u16,
     idx: &DefaultIoIndices,
@@ -233,7 +236,7 @@ fn write_io_mode_headers<W: fmt::Write>(
     Ok(())
 }
 
-fn write_io_info_section<W: fmt::Write>(
+fn write_io_info_section<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -245,48 +248,34 @@ fn write_io_info_section<W: fmt::Write>(
     let idx = resolve_default_io_indices(desc);
     write_io_mode_headers(desc, mask, &idx, out)?;
 
-    let mut input_idx = 0u16;
-    let mut write_err: Option<Error> = None;
-    desc.for_each_assembly(|asm| {
-        if write_err.is_some() || asm.direction != IoDirection::Produced {
-            return;
+    for (direction, prefix, limit) in [
+        (
+            IoDirection::Produced,
+            "Input",
+            BIT_STROBE_MAX_PRODUCED_BYTES,
+        ),
+        (
+            IoDirection::Consumed,
+            "Output",
+            BIT_STROBE_MAX_CONSUMED_BYTES,
+        ),
+    ] {
+        let entries = desc.assemblies().filter(|asm| asm.direction == direction);
+        for (index, asm) in (1u16..).zip(entries) {
+            let compat = if asm.byte_len > limit {
+                mask & !EDS_IO_STROBE
+            } else {
+                mask
+            };
+            write_io_entry(out, prefix, index, asm, compat)?;
         }
-        input_idx = input_idx.saturating_add(1);
-        let mut compat = mask;
-        if asm.byte_len > BIT_STROBE_MAX_PRODUCED_BYTES {
-            compat &= !EDS_IO_STROBE;
-        }
-        if let Err(err) = write_io_entry(out, "Input", input_idx, asm, compat) {
-            write_err = Some(err);
-        }
-    });
-    if let Some(err) = write_err {
-        return Err(err);
-    }
-
-    let mut output_idx = 0u16;
-    desc.for_each_assembly(|asm| {
-        if write_err.is_some() || asm.direction != IoDirection::Consumed {
-            return;
-        }
-        output_idx = output_idx.saturating_add(1);
-        let mut compat = mask;
-        if asm.byte_len > BIT_STROBE_MAX_CONSUMED_BYTES {
-            compat &= !EDS_IO_STROBE;
-        }
-        if let Err(err) = write_io_entry(out, "Output", output_idx, asm, compat) {
-            write_err = Some(err);
-        }
-    });
-    if let Some(err) = write_err {
-        return Err(err);
     }
 
     writeln!(out)?;
     Ok(())
 }
 
-fn write_io_entry<W: fmt::Write>(
+fn write_io_entry<W: fmt::Write + ?Sized>(
     out: &mut W,
     prefix: &str,
     index: u16,
@@ -301,8 +290,8 @@ fn write_io_entry<W: fmt::Write>(
     write!(out, "                \"")?;
     write_assembly_name(out, asm)?;
     writeln!(out, "\",")?;
-    let path = Link::assembly(asm.instance);
-    writeln!(out, "                {},", path.len())?;
+    let path = Link::assembly(asm.instance).packed()?;
+    writeln!(out, "                {},", path.len)?;
     writeln!(out, "                \"{path}\",")?;
     write!(out, "                \"")?;
     write_assembly_help(out, asm)?;
@@ -313,7 +302,7 @@ fn write_io_entry<W: fmt::Write>(
 // Vol. 1 Ed. 3.37 Table 7-3.5. The EDS public revision and maximum
 // instance number correspond to class attributes 1 and 2. In these three
 // sections all instances are static, including sparse Assembly IDs.
-fn write_static_class<W: fmt::Write>(
+fn write_static_class<W: fmt::Write + ?Sized>(
     out: &mut W,
     class: ClassDescriptor,
     instances: InstanceStats,
@@ -332,7 +321,7 @@ fn write_static_class<W: fmt::Write>(
     Ok(())
 }
 
-fn write_devicenet_class_section<W: fmt::Write>(
+fn write_devicenet_class_section<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -385,7 +374,7 @@ fn write_devicenet_class_section<W: fmt::Write>(
     Ok(())
 }
 
-fn write_vendor_class_sections<W: fmt::Write>(
+fn write_vendor_class_sections<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -403,7 +392,7 @@ fn write_vendor_class_sections<W: fmt::Write>(
     Ok(())
 }
 
-fn write_params_section<W: fmt::Write>(
+fn write_params_section<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -413,33 +402,21 @@ fn write_params_section<W: fmt::Write>(
     writeln!(out)?;
 
     writeln!(out, "[Params]")?;
-    let mut param_id = 1u16;
-    write_devicenet_params(desc, &mut param_id, out)?;
-    write_switch_params(desc, &mut param_id, out)?;
-    write_supervisor_and_sensor_params(desc, &mut param_id, out)?;
-    write_actuator_and_controller_params(desc, &mut param_id, out)?;
-    write_vendor_params(desc, &mut param_id, out)?;
+    let mut ids = 1..=u32::MAX;
+    for (param, id) in standard_params(desc).zip(&mut ids) {
+        write_standard_param(desc, out, id, param)?;
+    }
+    // Advance IDs only after an entry is available, including at the section boundary.
+    for (param, id) in desc.vendor_params.iter().zip(ids) {
+        write_vendor_param(out, id, param)?;
+    }
     writeln!(out)?;
     Ok(())
 }
 
-fn write_vendor_params<W: fmt::Write>(
-    desc: &DeviceDescriptor<'_>,
-    param_id: &mut u16,
+fn write_vendor_param<W: fmt::Write + ?Sized>(
     out: &mut W,
-) -> Result<(), Error> {
-    for param in desc.vendor_params {
-        write_vendor_param(out, *param_id, param)?;
-        *param_id = param_id
-            .checked_add(1)
-            .ok_or(Error::InvalidVendorParam { name: "param_id" })?;
-    }
-    Ok(())
-}
-
-fn write_vendor_param<W: fmt::Write>(
-    out: &mut W,
-    id: u16,
+    id: u32,
     param: &VendorParam<'_>,
 ) -> Result<(), Error> {
     let descriptor: u16 = if param.access.is_writable() {
@@ -468,11 +445,13 @@ fn write_vendor_param<W: fmt::Write>(
 struct Link(u16, u16, u16);
 
 impl Link {
-    const fn len(self) -> u8 {
-        const fn width(value: u16) -> u8 {
-            if value <= 0xFF { 2 } else { 3 }
-        }
-        width(self.0) + width(self.1) + width(self.2)
+    fn packed(self) -> Result<PackedPath, fmt::Error> {
+        // Three 16-bit logical segments each need one tag and two value bytes.
+        let mut bytes = [0; 9];
+        let len = ObjectPath::attribute(self.0, self.1, self.2)
+            .encode_packed_epath(&mut bytes)
+            .map_err(|_capacity| fmt::Error)?;
+        Ok(PackedPath { bytes, len })
     }
 
     const fn assembly(instance: u16) -> Self {
@@ -492,347 +471,358 @@ impl Link {
     const OVERRIDE: Self = Self(class_id::ACTUATOR, 1, actuator::OVERRIDE);
 }
 
-impl fmt::Display for Link {
+struct PackedPath {
+    bytes: [u8; 9],
+    len: usize,
+}
+
+impl fmt::Display for PackedPath {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fn segment(out: &mut fmt::Formatter<'_>, tag: u8, value: u16) -> fmt::Result {
-            if let Ok(byte) = u8::try_from(value) {
-                write!(out, "{tag:02X} {byte:02X}")
-            } else {
-                let [lo, hi] = value.to_le_bytes();
-                write!(out, "{:02X} {lo:02X} {hi:02X}", tag | 1)
+        for (i, byte) in self.bytes.iter().take(self.len).enumerate() {
+            if i != 0 {
+                out.write_str(" ")?;
             }
+            write!(out, "{byte:02X}")?;
         }
-        segment(out, 0x20, self.0)?;
-        out.write_str(" ")?;
-        segment(out, 0x24, self.1)?;
-        out.write_str(" ")?;
-        segment(out, 0x30, self.2)
+        Ok(())
     }
 }
 
-fn write_param_header<W: fmt::Write>(out: &mut W, id: u16, link: Link) -> Result<(), Error> {
+impl fmt::Display for Link {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.packed()?.fmt(out)
+    }
+}
+
+fn write_param_header<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    id: u32,
+    link: Link,
+) -> Result<(), Error> {
     writeln!(out)?;
     writeln!(out, "        Param{id} =")?;
     writeln!(out, "                0,")?;
-    writeln!(out, "                {}, \"{link}\",", link.len())?;
+    let link = link.packed()?;
+    writeln!(out, "                {}, \"{link}\",", link.len)?;
     Ok(())
 }
 
-fn write_devicenet_params<W: fmt::Write>(
+// CIP Vol. 1 Ed. 3.37 §7-3.6.6.1. No Parameter object instances are
+// advertised here. ParamN therefore uses the full nonzero UDINT range.
+#[derive(Clone, Copy)]
+enum NetworkParam {
+    MacId,
+    BaudRate,
+    BusOffInterrupt,
+    BusOffCounter,
+    MacSwitchChanged,
+    BaudSwitchChanged,
+    MacSwitchValue,
+    BaudSwitchValue,
+}
+
+#[derive(Clone, Copy)]
+enum StandardParam {
+    Network(NetworkParam),
+    DeviceStatus,
+    ExceptionStatus,
+    SensorType(u16),
+    SensorValue(u16),
+    ActiveGas,
+    ActuatorType,
+    Override,
+    ControllerType,
+    Setpoint,
+    ProcessVariable,
+}
+
+// The same stream determines the number of IDs reserved for standard entries
+// during validation and the order in which the writer assigns those IDs.
+fn standard_params(desc: &DeviceDescriptor<'_>) -> impl Iterator<Item = StandardParam> {
+    use NetworkParam as N;
+    use StandardParam as P;
+    let switches = desc.exposes_switch_attributes().then_some([
+        N::MacSwitchChanged,
+        N::BaudSwitchChanged,
+        N::MacSwitchValue,
+        N::BaudSwitchValue,
+    ]);
+    let sensors =
+        (1..=desc.profile.sensors()).flat_map(|id| [P::SensorType(id), P::SensorValue(id)]);
+    let gas = desc
+        .has_standard_class(class_id::GAS_CALIBRATION)
+        .then_some(P::ActiveGas);
+    let actuator = desc
+        .has_standard_class(class_id::ACTUATOR)
+        .then_some([P::ActuatorType, P::Override]);
+    // Tables 6-29.13 and 6-39.14 allow Process Variable on EMFC only.
+    let process = desc
+        .profile
+        .supports_process_variable()
+        .then_some(P::ProcessVariable);
+    [N::MacId, N::BaudRate, N::BusOffInterrupt, N::BusOffCounter]
+        .into_iter()
+        .chain(switches.into_iter().flatten())
+        .map(P::Network)
+        .chain([P::DeviceStatus, P::ExceptionStatus])
+        .chain(sensors)
+        .chain(gas)
+        .chain(actuator.into_iter().flatten())
+        .chain([P::ControllerType, P::Setpoint])
+        .chain(process)
+}
+
+pub(super) fn validate_param_count(desc: &DeviceDescriptor<'_>) -> Result<(), Error> {
+    let invalid = Error::InvalidVendorParam { name: "param_id" };
+    let count = standard_params(desc)
+        .count()
+        .checked_add(desc.vendor_params.len())
+        .ok_or(invalid)?;
+    u32::try_from(count)
+        .map(|_| ())
+        .map_err(|_overflow| invalid)
+}
+
+fn sensor_names(instance: u16) -> (&'static str, &'static str) {
+    match instance {
+        sensor_instance::MASSFLOW => ("Flow Data Type", "Flow Value"),
+        sensor_instance::PRESSURE => ("Press Data Type", "Press Value"),
+        _ => ("Temp Data Type", "Temp Value"),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScalarParam {
+    path: Link,
+    descriptor: u16,
+    data_type: CipDataType,
+    name: &'static str,
+    help: &'static str,
+    bounds: (&'static str, &'static str),
+    default: u8,
+}
+
+impl NetworkParam {
+    fn scalar(self, desc: &DeviceDescriptor<'_>) -> ScalarParam {
+        match self {
+            Self::MacId => ScalarParam {
+                path: Link::device(devicenet::MAC_ID),
+                descriptor: setting_descriptor(desc.mac_setting),
+                data_type: CipDataType::Usint,
+                name: "MAC ID",
+                help: "DeviceNet node address (0..63)",
+                bounds: ("0", "63"),
+                default: desc.out_of_box_mac.get(),
+            },
+            Self::BaudRate => ScalarParam {
+                path: Link::device(devicenet::BAUD_RATE),
+                descriptor: setting_descriptor(desc.baud_setting),
+                data_type: CipDataType::Usint,
+                name: "Baud Rate",
+                help: "DeviceNet CAN bit rate",
+                bounds: {
+                    let (min, max) = supported_baud_bounds(desc.supported_baud_rates);
+                    (baud_code_str(min), baud_code_str(max))
+                },
+                default: desc.default_baud_rate.as_u8(),
+            },
+            Self::BusOffInterrupt => ScalarParam {
+                path: Link::device(devicenet::BOI),
+                descriptor: if desc.boi_access.is_writable() {
+                    0x0000
+                } else {
+                    0x0010
+                },
+                data_type: CipDataType::Bool,
+                name: "Bus-Off Interrupt",
+                help: "Bus-Off behavior: 0=Hold, 1=Auto Reset",
+                bounds: ("0", "1"),
+                default: 0,
+            },
+            Self::BusOffCounter => ScalarParam {
+                path: Link::device(devicenet::BUS_OFF_COUNTER),
+                descriptor: 0x0000,
+                data_type: CipDataType::Usint,
+                name: "Bus-Off Counter",
+                help: "Bus-Off event counter (write resets to 0)",
+                bounds: ("0", "255"),
+                default: 0,
+            },
+            Self::MacSwitchChanged => ScalarParam {
+                path: Link::device(devicenet::MAC_SWITCH_CHANGED),
+                descriptor: 0x0030,
+                data_type: CipDataType::Bool,
+                name: "MAC Switch Changed",
+                help: "Latches 1 when MAC switch changes after power-up",
+                bounds: ("0", "1"),
+                default: 0,
+            },
+            Self::BaudSwitchChanged => ScalarParam {
+                path: Link::device(devicenet::BAUD_SWITCH_CHANGED),
+                descriptor: 0x0030,
+                data_type: CipDataType::Bool,
+                name: "Baud Switch Changed",
+                help: "Latches 1 when Baud switch changes after power-up",
+                bounds: ("0", "1"),
+                default: 0,
+            },
+            Self::MacSwitchValue => ScalarParam {
+                path: Link::device(devicenet::MAC_SWITCH_VALUE),
+                descriptor: 0x0030,
+                data_type: CipDataType::Usint,
+                name: "MAC Switch Value",
+                help: "Live rotary MAC switch reading",
+                bounds: ("0", "99"),
+                default: desc.out_of_box_mac.get(),
+            },
+            // Vol. 3 Ed. 1.16 Table 5-4.3.
+            Self::BaudSwitchValue => ScalarParam {
+                path: Link::device(devicenet::BAUD_SWITCH_VALUE),
+                descriptor: 0x0030,
+                data_type: CipDataType::Usint,
+                name: "Baud Switch Value",
+                help: "Live rotary Baud switch reading",
+                bounds: ("0", "9"),
+                default: desc.default_baud_rate.as_u8(),
+            },
+        }
+    }
+}
+
+fn write_standard_param<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
-    param_id: &mut u16,
     out: &mut W,
+    id: u32,
+    parameter: StandardParam,
 ) -> Result<(), Error> {
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::device(devicenet::MAC_ID),
-        setting_descriptor(desc.mac_setting),
-        0xC6,
-        1,
-        "MAC ID",
-        "DeviceNet node address (0..63)",
-        "0",
-        "63",
-        desc.out_of_box_mac.get(),
-    )?;
-    *param_id += 1;
-
-    let (min_baud, max_baud) = supported_baud_bounds(desc.supported_baud_rates);
-    let baud_param_id = *param_id;
-    write_scalar_param(
-        out,
-        baud_param_id,
-        Link::device(devicenet::BAUD_RATE),
-        setting_descriptor(desc.baud_setting),
-        0xC6,
-        1,
-        "Baud Rate",
-        "DeviceNet CAN bit rate",
-        baud_code_str(min_baud),
-        baud_code_str(max_baud),
-        desc.default_baud_rate.as_u8(),
-    )?;
-    write_baud_enum(out, baud_param_id, desc.supported_baud_rates)?;
-    *param_id += 1;
-
-    let boi_desc = if desc.boi_access.is_writable() {
-        0x0000
-    } else {
-        0x0010
+    let spec = match parameter {
+        StandardParam::SensorType(inst) => {
+            return write_data_type_param(
+                out,
+                id,
+                Link(class_id::SENSOR, inst, sensor::DATA_TYPE),
+                sensor_names(inst).0,
+                desc.capabilities,
+            );
+        }
+        StandardParam::ActuatorType => {
+            return write_data_type_param(
+                out,
+                id,
+                Link(class_id::ACTUATOR, 1, actuator::DATA_TYPE),
+                "Actuator Data Type",
+                desc.capabilities,
+            );
+        }
+        StandardParam::ControllerType => {
+            return write_data_type_param(
+                out,
+                id,
+                Link(class_id::CONTROLLER, 1, controller::DATA_TYPE),
+                "Ctrl Data Type",
+                desc.capabilities,
+            );
+        }
+        StandardParam::ActiveGas => return write_active_gas(out, id, desc.gas_calibration_slots),
+        StandardParam::Network(param) => param.scalar(desc),
+        StandardParam::DeviceStatus => ScalarParam {
+            path: Link(class_id::SUPERVISOR, 1, supervisor::DEVICE_STATUS),
+            descriptor: 0x0030,
+            data_type: CipDataType::Usint,
+            name: "Device Status",
+            help: "S-Device Supervisor state (1..6)",
+            bounds: ("1", "6"),
+            default: 2,
+        },
+        StandardParam::ExceptionStatus => ScalarParam {
+            path: Link::STATUS,
+            descriptor: 0x0030,
+            data_type: CipDataType::Byte,
+            name: "Exception Status",
+            help: "S-Device Supervisor exception status bitmask",
+            bounds: ("0", "255"),
+            default: 0,
+        },
+        StandardParam::SensorValue(inst) => ScalarParam {
+            path: Link::measurement(inst),
+            descriptor: 0x0030,
+            data_type: CipDataType::Int,
+            name: sensor_names(inst).1,
+            help: "Sensor measurement reading",
+            bounds: ("-32768", "32767"),
+            default: 0,
+        },
+        StandardParam::Override => ScalarParam {
+            path: Link::OVERRIDE,
+            descriptor: 0x0000,
+            data_type: CipDataType::Usint,
+            name: "Valve Override",
+            help: "Actuator override mode (0..4)",
+            bounds: ("0", "4"),
+            default: 0,
+        },
+        StandardParam::Setpoint => ScalarParam {
+            path: Link::SETPOINT,
+            descriptor: 0x0000,
+            data_type: CipDataType::Int,
+            name: "Flow Setpoint",
+            help: "Controller flow setpoint",
+            bounds: ("-32768", "32767"),
+            default: 0,
+        },
+        StandardParam::ProcessVariable => ScalarParam {
+            path: Link(class_id::CONTROLLER, 1, controller::PROCESS_VARIABLE),
+            descriptor: 0x0030,
+            data_type: CipDataType::Int,
+            name: "Process Variable",
+            help: "Controller process variable readback",
+            bounds: ("-32768", "32767"),
+            default: 0,
+        },
     };
-    let boi_param_id = *param_id;
-    write_scalar_param(
-        out,
-        boi_param_id,
-        Link::device(devicenet::BOI),
-        boi_desc,
-        0xC1,
-        1,
-        "Bus-Off Interrupt",
-        "Bus-Off behavior: 0=Hold, 1=Auto Reset",
-        "0",
-        "1",
-        0,
-    )?;
-    writeln!(out, "        Enum{boi_param_id} =")?;
-    writeln!(out, "                0, \"Hold\",")?;
-    writeln!(out, "                1, \"Auto Reset\";")?;
-    *param_id += 1;
-
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::device(devicenet::BUS_OFF_COUNTER),
-        0x0000,
-        0xC6,
-        1,
-        "Bus-Off Counter",
-        "Bus-Off event counter (write resets to 0)",
-        "0",
-        "255",
-        0,
-    )?;
-    *param_id += 1;
-    Ok(())
-}
-
-fn write_switch_params<W: fmt::Write>(
-    desc: &DeviceDescriptor<'_>,
-    param_id: &mut u16,
-    out: &mut W,
-) -> Result<(), Error> {
-    if !desc.exposes_switch_attributes() {
-        return Ok(());
-    }
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::device(devicenet::MAC_SWITCH_CHANGED),
-        0x0030,
-        0xC1,
-        1,
-        "MAC Switch Changed",
-        "Latches 1 when MAC switch changes after power-up",
-        "0",
-        "1",
-        0,
-    )?;
-    *param_id += 1;
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::device(devicenet::BAUD_SWITCH_CHANGED),
-        0x0030,
-        0xC1,
-        1,
-        "Baud Switch Changed",
-        "Latches 1 when Baud switch changes after power-up",
-        "0",
-        "1",
-        0,
-    )?;
-    *param_id += 1;
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::device(devicenet::MAC_SWITCH_VALUE),
-        0x0030,
-        0xC6,
-        1,
-        "MAC Switch Value",
-        "Live rotary MAC switch reading",
-        "0",
-        "99",
-        desc.out_of_box_mac.get(),
-    )?;
-    *param_id += 1;
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::device(devicenet::BAUD_SWITCH_VALUE),
-        0x0030,
-        0xC6,
-        1,
-        "Baud Switch Value",
-        "Live rotary Baud switch reading",
-        "0",
-        "9", // Vol. 3 Ed. 1.16 Table 5-4.3, Baud Rate Switch Value.
-        desc.default_baud_rate.as_u8(),
-    )?;
-    *param_id += 1;
-    Ok(())
-}
-
-fn write_supervisor_and_sensor_params<W: fmt::Write>(
-    desc: &DeviceDescriptor<'_>,
-    param_id: &mut u16,
-    out: &mut W,
-) -> Result<(), Error> {
-    write_scalar_param(
-        out,
-        *param_id,
-        Link(class_id::SUPERVISOR, 1, supervisor::DEVICE_STATUS),
-        0x0030,
-        0xC6,
-        1,
-        "Device Status",
-        "S-Device Supervisor state (1..6)",
-        "1",
-        "6",
-        2,
-    )?;
-    *param_id += 1;
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::STATUS,
-        0x0030,
-        0xD1,
-        1,
-        "Exception Status",
-        "S-Device Supervisor exception status bitmask",
-        "0",
-        "255",
-        0,
-    )?;
-    *param_id += 1;
-
-    for inst in 1..=desc.profile.sensors() {
-        let (dt_name, val_name) = match inst {
-            sensor_instance::MASSFLOW => ("Flow Data Type", "Flow Value"),
-            sensor_instance::PRESSURE => ("Press Data Type", "Press Value"),
-            _ => ("Temp Data Type", "Temp Value"),
-        };
-        write_data_type_param(
-            out,
-            *param_id,
-            Link(class_id::SENSOR, inst, sensor::DATA_TYPE),
-            dt_name,
-            desc.capabilities,
-        )?;
-        *param_id += 1;
-        write_scalar_param(
-            out,
-            *param_id,
-            Link::measurement(inst),
-            0x0030,
-            0xC3,
-            2,
-            val_name,
-            "Sensor measurement reading",
-            "-32768",
-            "32767",
-            0,
-        )?;
-        *param_id += 1;
-    }
-
-    if desc.has_standard_class(class_id::GAS_CALIBRATION) {
-        write_param_header(
-            out,
-            *param_id,
-            Link(
-                class_id::SENSOR,
-                sensor_instance::MASSFLOW,
-                sensor::ACTIVE_GAS_CAL_INSTANCE,
-            ),
-        )?;
-        writeln!(out, "                0x0000,")?;
-        writeln!(out, "                0xC7,")?;
-        writeln!(out, "                2,")?;
-        writeln!(out, "                \"Active Gas Inst\",")?;
-        writeln!(out, "                \"\",")?;
-        writeln!(
-            out,
-            "                \"Active S-Gas Calibration instance (1..{})\",",
-            desc.gas_calibration_slots
-        )?;
-        writeln!(out, "                1, {}, 1,", desc.gas_calibration_slots)?;
-        writeln!(out, "                ,,,,")?;
-        writeln!(out, "                ,,,,")?;
-        writeln!(out, "                ;")?;
-        *param_id += 1;
+    write_scalar_param(out, id, spec)?;
+    match parameter {
+        StandardParam::Network(NetworkParam::BaudRate) => {
+            write_baud_enum(out, id, desc.supported_baud_rates)?;
+        }
+        StandardParam::Network(NetworkParam::BusOffInterrupt) => {
+            writeln!(out, "        Enum{id} =")?;
+            writeln!(out, "                0, \"Hold\",")?;
+            writeln!(out, "                1, \"Auto Reset\";")?;
+        }
+        _ => {}
     }
     Ok(())
 }
 
-fn write_actuator_and_controller_params<W: fmt::Write>(
-    desc: &DeviceDescriptor<'_>,
-    param_id: &mut u16,
-    out: &mut W,
-) -> Result<(), Error> {
-    if desc.has_standard_class(class_id::ACTUATOR) {
-        write_data_type_param(
-            out,
-            *param_id,
-            Link(class_id::ACTUATOR, 1, actuator::DATA_TYPE),
-            "Actuator Data Type",
-            desc.capabilities,
-        )?;
-        *param_id += 1;
-        write_scalar_param(
-            out,
-            *param_id,
-            Link::OVERRIDE,
-            0x0000,
-            0xC6,
-            1,
-            "Valve Override",
-            "Actuator override mode (0..4)",
-            "0",
-            "4",
-            0,
-        )?;
-        *param_id += 1;
-    }
+fn write_active_gas<W: fmt::Write + ?Sized>(out: &mut W, id: u32, slots: u16) -> Result<(), Error> {
+    write_param_header(
+        out,
+        id,
+        Link(
+            class_id::SENSOR,
+            sensor_instance::MASSFLOW,
+            sensor::ACTIVE_GAS_CAL_INSTANCE,
+        ),
+    )?;
+    writeln!(out, "                0x0000,")?;
+    writeln!(out, "                0xC7,")?;
+    writeln!(out, "                2,")?;
+    writeln!(out, "                \"Active Gas Inst\",")?;
+    writeln!(out, "                \"\",")?;
+    writeln!(
+        out,
+        "                \"Active S-Gas Calibration instance (1..{slots})\","
+    )?;
+    writeln!(out, "                1, {slots}, 1,")?;
+    writeln!(out, "                ,,,,")?;
+    writeln!(out, "                ,,,,")?;
+    writeln!(out, "                ;")?;
 
-    // S-Single-Stage Controller (0x33/1) summary parameters (Attrs 8 & 9 prohibited).
-    write_data_type_param(
-        out,
-        *param_id,
-        Link(class_id::CONTROLLER, 1, controller::DATA_TYPE),
-        "Ctrl Data Type",
-        desc.capabilities,
-    )?;
-    *param_id += 1;
-    write_scalar_param(
-        out,
-        *param_id,
-        Link::SETPOINT,
-        0x0000,
-        0xC3,
-        2,
-        "Flow Setpoint",
-        "Controller flow setpoint",
-        "-32768",
-        "32767",
-        0,
-    )?;
-    *param_id += 1;
-    // Vol. 1 Ed. 3.37 Tables 6-29.13 / 6-39.14. Do not publish an
-    // addressable Process Variable on MFC even if the backend has this value.
-    if !desc.profile.supports_process_variable() {
-        return Ok(());
-    }
-    write_scalar_param(
-        out,
-        *param_id,
-        Link(class_id::CONTROLLER, 1, controller::PROCESS_VARIABLE),
-        0x0030,
-        0xC3,
-        2,
-        "Process Variable",
-        "Controller process variable readback",
-        "-32768",
-        "32767",
-        0,
-    )?;
-    *param_id += 1;
     Ok(())
 }
 
-fn write_assembly_section<W: fmt::Write>(
+fn write_assembly_section<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
@@ -844,22 +834,14 @@ fn write_assembly_section<W: fmt::Write>(
         format_args!("Assembly Object"),
     )?;
 
-    let mut write_err: Option<Error> = None;
-    desc.for_each_assembly(|asm| {
-        if write_err.is_some() {
-            return;
-        }
-        if let Err(err) = write_assembly_entry(out, asm) {
-            write_err = Some(err);
-        }
-    });
-    if let Some(err) = write_err {
-        return Err(err);
-    }
-    Ok(())
+    desc.assemblies()
+        .try_for_each(|asm| write_assembly_entry(out, asm))
 }
 
-fn write_assembly_entry<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> Result<(), Error> {
+fn write_assembly_entry<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    asm: AssemblyDescriptor,
+) -> Result<(), Error> {
     writeln!(out)?;
     writeln!(out, "        Assem{} =", asm.instance)?;
     write!(out, "                \"")?;
@@ -880,7 +862,10 @@ fn write_assembly_entry<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> 
 
 // CIP Vol. 1 Ed. 3.37 §§6-29.5–6 and 6-39.8. INT and REAL variants differ
 // in numeric width, but refer to the same CIP attributes in the same order.
-fn write_standard_members<W: fmt::Write>(out: &mut W, layout: AssemblyLayout) -> Result<(), Error> {
+fn write_standard_members<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    layout: AssemblyLayout,
+) -> Result<(), Error> {
     let width = if layout.is_real() { 32 } else { 16 };
     let flow = Link::measurement(sensor_instance::MASSFLOW);
     let members: &[(u8, Link)] = match layout {
@@ -915,24 +900,26 @@ fn write_standard_members<W: fmt::Write>(out: &mut W, layout: AssemblyLayout) ->
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "EDS ParamN entry format has fixed CIP Vol. 1 §7-3.6.6 fields"
-)]
-fn write_scalar_param<W: fmt::Write>(
+fn write_scalar_param<W: fmt::Write + ?Sized>(
     out: &mut W,
-    id: u16,
-    epath: Link,
-    descriptor: u16,
-    data_type: u8,
-    byte_len: u8,
-    name: &str,
-    help: &str,
-    min: &str,
-    max: &str,
-    default: u8,
+    id: u32,
+    param: ScalarParam,
 ) -> Result<(), Error> {
-    write_param_header(out, id, epath)?;
+    let ScalarParam {
+        path,
+        descriptor,
+        data_type,
+        name,
+        help,
+        bounds: (min, max),
+        default,
+    } = param;
+    let data_type = data_type.as_u8();
+    let byte_len =
+        crate::expected_cip_type_byte_len(data_type).ok_or(Error::InvalidVendorParam {
+            name: "cip_data_type",
+        })?;
+    write_param_header(out, id, path)?;
     writeln!(out, "                0x{descriptor:04X},")?;
     writeln!(out, "                0x{data_type:02X},")?;
     writeln!(out, "                {byte_len},")?;
@@ -946,9 +933,9 @@ fn write_scalar_param<W: fmt::Write>(
     Ok(())
 }
 
-fn write_data_type_param<W: fmt::Write>(
+fn write_data_type_param<W: fmt::Write + ?Sized>(
     out: &mut W,
-    id: u16,
+    id: u32,
     epath: Link,
     name: &str,
     capabilities: DeviceCapabilities,
@@ -983,9 +970,9 @@ fn write_data_type_param<W: fmt::Write>(
     Ok(())
 }
 
-fn write_baud_enum<W: fmt::Write>(
+fn write_baud_enum<W: fmt::Write + ?Sized>(
     out: &mut W,
-    param_id: u16,
+    param_id: u32,
     rates: crate::SupportedBaudRates,
 ) -> Result<(), Error> {
     let entries = [
@@ -993,25 +980,22 @@ fn write_baud_enum<W: fmt::Write>(
         (BaudRate::Baud250k, "1, \"250 kbps\""),
         (BaudRate::Baud500k, "2, \"500 kbps\""),
     ];
-    let mut total = 0usize;
-    for (rate, _) in entries {
-        if rates.supports(rate) {
-            total += 1;
-        }
-    }
     writeln!(out, "        Enum{param_id} =")?;
-    let mut emitted = 0usize;
-    for (rate, line) in entries {
-        if rates.supports(rate) {
-            emitted += 1;
-            let term = if emitted == total { ';' } else { ',' };
-            writeln!(out, "                {line}{term}")?;
-        }
+    let mut active = entries
+        .into_iter()
+        .filter(|(rate, _)| rates.supports(*rate))
+        .peekable();
+    while let Some((_, line)) = active.next() {
+        let term = if active.peek().is_some() { ',' } else { ';' };
+        writeln!(out, "                {line}{term}")?;
     }
     Ok(())
 }
 
-fn write_assembly_name<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> Result<(), Error> {
+fn write_assembly_name<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    asm: AssemblyDescriptor,
+) -> Result<(), Error> {
     match asm.standard {
         Some(AssemblyLayout::Input2) => out.write_str("Status + Flow")?,
         Some(AssemblyLayout::Input6) => out.write_str("Status+Flow+SP+Override+Valve")?,
@@ -1031,7 +1015,10 @@ fn write_assembly_name<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> R
     Ok(())
 }
 
-fn write_assembly_help<W: fmt::Write>(out: &mut W, asm: AssemblyDescriptor) -> Result<(), Error> {
+fn write_assembly_help<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    asm: AssemblyDescriptor,
+) -> Result<(), Error> {
     match asm.standard {
         Some(AssemblyLayout::Input2) => out.write_str("Asm 2: Status(1B) + INT Flow(2B)")?,
         Some(AssemblyLayout::Input6) => {
