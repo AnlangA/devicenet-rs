@@ -1,7 +1,7 @@
 //! Public configuration, status, and error types for [`super::Scanner`].
 
 use crate::ClientError;
-use crate::io::{AckSizes, IoChannelConfig, IoError};
+use crate::io::IoError;
 use core::fmt;
 
 /// Default delay before probing an offline/failed peer again (ms).
@@ -10,6 +10,22 @@ const DEFAULT_RETRY_MS: u32 = 1_000;
 const DEFAULT_HEARTBEAT_MS: u16 = 1_000;
 
 /// Per-peer timing policy for [`super::Scanner`].
+///
+/// Both fields default to 1,000 ms. [`super::Scanner::add`] validates both
+/// intervals before reserving a peer slot.
+///
+/// # Examples
+///
+/// ```
+/// use devicenet_core::MacId;
+/// use devicenet_host::scanner::{PeerConfig, Scanner, ScannerError};
+///
+/// let mut scanner = Scanner::<1, 0>::new(MacId::try_from(1).unwrap());
+/// let peer = MacId::try_from(2).unwrap();
+/// assert_eq!(scanner.add(peer, PeerConfig::new(0, 500)), Err(ScannerError::Invalid));
+/// assert!(scanner.is_empty());
+/// scanner.add(peer, PeerConfig::new(250, 500)).unwrap();
+/// ```
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct PeerConfig {
     /// Delay before probing a failed node again in milliseconds.
@@ -36,6 +52,10 @@ impl Default for PeerConfig {
 }
 
 /// Discovery and connection lifecycle state of a peer managed by [`super::Scanner`].
+///
+/// The scanner can recover one peer while others stay online. Query
+/// [`super::Scanner::last_error`] for the last fault and [`super::Scanner::io_status`]
+/// for individual channel readiness.
 #[must_use]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -123,10 +143,4 @@ impl From<IoError> for ScannerError {
     fn from(e: IoError) -> Self {
         Self::Io(e)
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ConfiguredChannel {
-    pub(super) config: IoChannelConfig,
-    pub(super) ack_sizes: AckSizes,
 }

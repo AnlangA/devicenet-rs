@@ -18,12 +18,8 @@ use devicenet_core::{
     UcmmResponder,
 };
 
-const LOCAL_EXPLICIT_CAP: usize = 64;
 const LOCAL_EXPLICIT_CAP_U16: u16 = 64;
-const _: () = assert!(
-    LOCAL_EXPLICIT_CAP == LOCAL_EXPLICIT_CAP_U16 as usize,
-    "LOCAL_EXPLICIT_CAP and LOCAL_EXPLICIT_CAP_U16 must match"
-);
+const LOCAL_EXPLICIT_CAP: usize = LOCAL_EXPLICIT_CAP_U16 as usize;
 const DEFAULT_SCANNER_NAME: &str = "DeviceNet scanner";
 const _: () = assert!(
     DEFAULT_SCANNER_NAME.len() <= identity_status::MAX_PRODUCT_NAME_LEN,
@@ -54,6 +50,36 @@ struct LocalObjects {
 }
 
 /// Local UCMM explicit server handling requests addressed to the controller itself.
+///
+/// This endpoint supports one dynamic explicit connection with a 64-byte
+/// message body. It reports Identity, Message Router, `DeviceNet` and Connection
+/// objects. Configure the identity before accepting requests. The scanner
+/// already owns a server, so use this type directly only when composing your
+/// own controller from independent nodes.
+///
+/// # Examples
+///
+/// A configuration tool at MAC 5 requests an explicit connection to MAC 3.
+/// Preserve the token until the driver confirms the CAN transmission.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use devicenet_core::{CanFrame, MacId, Node, TxCompletion, TxOutcome};
+/// use devicenet_host::local::LocalServer;
+///
+/// let mut server = LocalServer::new(MacId::try_from(3)?);
+/// server.set_network_identity(0x1234, 0x5678_abcd);
+/// let open = CanFrame::from_raw(0x785, &[3, 0x4b, 0, 0x32])?;
+/// assert!(server.try_receive(&open)?);
+/// let reply = server.pending_tx().ok_or("missing Open response")?;
+/// assert_eq!(reply.frame.id().raw(), 0x743);
+/// assert_eq!(reply.frame.data(), &[5, 0xcb, 0, 4, 6, 0]);
+/// let token = reply.token;
+/// assert_eq!(server.complete_tx(token, TxOutcome::Sent), TxCompletion::Applied);
+/// assert!(server.pending_tx().is_none());
+/// # Ok(())
+/// # }
+/// ```
 pub struct LocalServer {
     objects: LocalObjects,
     reset_requested: bool,
@@ -107,9 +133,13 @@ impl LocalServer {
 
     /// Sets the controller's CIP Identity Object attributes and product name.
     ///
+    /// Copies `name` as UTF-8 into inline storage. A failed update preserves
+    /// both the previous name and the previous identity.
+    ///
     /// # Errors
     ///
-    /// Returns [`CipError::InvalidAttributeValue`] if `name.len()` exceeds 32 bytes.
+    /// Returns [`CipError::InvalidAttributeValue`] if `name.len()` exceeds
+    /// [`identity_status::MAX_PRODUCT_NAME_LEN`] bytes.
     pub fn configure(&mut self, identity: Identity, name: &str) -> Result<(), CipError> {
         let dst = self
             .objects
@@ -187,12 +217,13 @@ impl LocalServer {
     /// confirmed transmitted.
     #[must_use]
     pub const fn take_reset(&mut self) -> bool {
-        let requested = self.reset_requested;
-        self.reset_requested = false;
-        requested
+        core::mem::replace(&mut self.reset_requested, false)
     }
 
-    /// Keep Identity and Duplicate MAC ID Check parameters synchronized.
+    /// Synchronizes the Vendor ID and Serial Number with Duplicate MAC ID Check.
+    ///
+    /// An unconfigured server receives a default product identity and name.
+    /// After [`Self::configure`], this updates only the two network fields.
     pub fn set_network_identity(&mut self, vendor: u16, serial: u32) {
         if let Some(id) = &mut self.objects.identity {
             id.vendor_id = vendor;
@@ -217,6 +248,8 @@ impl LocalServer {
     /// Resets all connection and buffer state.
     ///
     /// The adapter must withdraw any old driver-owned frame before resetting.
+    /// Identity, baud rate, BOI and the bus-off counter are retained. A driver
+    /// completion using an old token returns [`TxCompletion::Stale`].
     pub fn reset(&mut self) {
         self.objects.connection = UcmmResponder::for_scanner();
         self.fragments.reset();
@@ -236,7 +269,9 @@ impl LocalServer {
 
     /// Process a CAN frame if it targets this controller's UCMM or connected explicit port.
     ///
-    /// `Ok(false)` leaves frames for the scanner's originator and proxy routes.
+    /// `Ok(true)` means this endpoint consumed the frame, including requests
+    /// awaiting more fragments. Pass an `Ok(false)` frame to the scanner's
+    /// originator or proxy routes. [`Node::on_frame`] discards this distinction.
     ///
     /// # Errors
     ///
@@ -264,7 +299,7 @@ impl LocalServer {
         {
             return Ok(false);
         }
-        if self.pending_frame_inner().is_some() {
+        if self.pending_tx().is_some() {
             return Err(ReceiveBusy);
         }
         let was_open = self.objects.connection.is_open();
@@ -408,28 +443,19 @@ impl LocalServer {
         }
     }
 
-    fn pending_frame_inner(&self) -> Option<&CanFrame> {
-        self.management
-            .as_ref()
-            .or(self.retired.as_ref())
-            .or_else(|| self.fragments.pending())
-    }
-
     fn sync_head_tx(&mut self) {
         if let Some(src) = self.head_tx
             && self.pending_frame_for(src).is_some()
         {
             return;
         }
-        self.head_tx = if self.management.is_some() {
-            Some(LocalTxSource::Management)
-        } else if self.retired.is_some() {
-            Some(LocalTxSource::Retired)
-        } else if self.fragments.pending().is_some() {
-            Some(LocalTxSource::Fragments)
-        } else {
-            None
-        };
+        self.head_tx = [
+            LocalTxSource::Management,
+            LocalTxSource::Retired,
+            LocalTxSource::Fragments,
+        ]
+        .into_iter()
+        .find(|&src| self.pending_frame_for(src).is_some());
         if self.head_tx.is_some() {
             self.tx_token = self.tx_token.next();
         }

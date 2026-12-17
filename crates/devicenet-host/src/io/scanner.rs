@@ -21,6 +21,14 @@ enum TxKind {
     Ack,
 }
 
+/// The standalone scheduler only allows resizing a freshly attached channel.
+/// A managed scanner can also configure a staged or recovering channel.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AckUpdate {
+    Attached,
+    Managed,
+}
+
 struct Transmission<const B: usize> {
     slot: usize,
     /// MAC IDs addressed by this frozen shared or unicast production.
@@ -201,33 +209,47 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     }
 
     fn copy_shared_output(&mut self, src_idx: usize, dst_idx: usize) {
-        let (first, second) = if src_idx < dst_idx {
-            let (left, right) = self.channels.split_at_mut(dst_idx);
-            (
-                left.get(src_idx).and_then(ZeroSlot::as_ref),
-                right.first_mut().and_then(ZeroSlot::as_mut),
-            )
-        } else {
-            let (left, right) = self.channels.split_at_mut(src_idx);
-            (
-                right.first().and_then(ZeroSlot::as_ref),
-                left.get_mut(dst_idx).and_then(ZeroSlot::as_mut),
-            )
-        };
-        if let (Some(src), Some(dst)) = (first, second) {
+        if let Ok([src, dst]) = self.channels.get_disjoint_mut([src_idx, dst_idx])
+            && let (Some(src), Some(dst)) = (src.as_ref(), dst.as_mut())
+        {
             dst.output.copy_from(&src.output);
         }
     }
 
-    pub(crate) fn stage_channel(&mut self, cfg: IoChannelConfig) -> Result<(), IoError> {
-        let free_idx = self
-            .channels
+    /// All configured channels, including staged or suspended peers. Allocation,
+    /// connection writes and scheduling use this same order and configuration.
+    pub(crate) fn configurations(&self) -> impl Iterator<Item = &IoChannelConfig> {
+        self.channels
             .iter()
-            .position(ZeroSlot::is_empty)
-            .ok_or(IoError::Full)?;
-        if let Some(slot) = self.channels.get_mut(free_idx) {
-            Channel::insert_staged(slot, cfg);
+            .filter_map(ZeroSlot::as_ref)
+            .map(|ch| &ch.config)
+    }
+
+    /// Copy only the configuration before mutating the scheduler in an indexed loop.
+    pub(crate) fn configuration_at(&self, index: usize) -> Option<IoChannelConfig> {
+        Some(self.channels.get(index)?.as_ref()?.config)
+    }
+
+    pub(crate) fn has_timed_out_io(&self, remote: MacId) -> bool {
+        self.channels
+            .iter()
+            .filter_map(ZeroSlot::as_ref)
+            .any(|ch| ch.config.remote == remote && matches!(ch.state, IoStatus::TimedOut(_)))
+    }
+
+    pub(crate) fn stage_channel(&mut self, cfg: IoChannelConfig) -> Result<(), IoError> {
+        if !cfg.is_valid::<IO_CAP>(self.local) {
+            return Err(IoError::InvalidConfig);
         }
+        if self.configurations().any(|old| old.conflicts(cfg)) {
+            return Err(IoError::Conflict);
+        }
+        let slot = self
+            .channels
+            .iter_mut()
+            .find(|slot| slot.is_empty())
+            .ok_or(IoError::Full)?;
+        Channel::insert_staged(slot, cfg);
         Ok(())
     }
 
@@ -237,39 +259,22 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         kind: IoKind,
         sizes: AckSizes,
     ) -> Result<(), IoError> {
-        let i = self.index(remote, kind)?;
-        if usize::from(sizes.produced) > ACK_CAP.min(IO_CAP)
-            || usize::from(sizes.consumed) > ACK_CAP
-        {
-            return Err(IoError::InvalidSize);
-        }
-        if self.transmitting_to(i) {
-            return Err(IoError::Busy);
-        }
-        let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
-            return Err(IoError::Unknown);
-        };
-        if !ch.config.mode.is_acknowledged() {
-            return Err(IoError::InvalidConfig);
-        }
-        ch.ack_output_size = sizes.produced;
-        ch.ack_input_size = sizes.consumed;
-        ch.ack_output.clear();
-        Ok(())
+        self.set_ack_sizes(remote, kind, sizes, AckUpdate::Managed)
     }
 
-    pub(crate) fn is_staged(&self, remote: MacId, kind: IoKind) -> bool {
-        self.index(remote, kind)
-            .ok()
-            .and_then(|idx| self.channels.get(idx)?.as_ref())
-            .is_some_and(|c| c.flags.get(ChannelFlags::STAGED))
-    }
-
-    pub(crate) fn activate_staged(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
-        let idx = self.index(remote, kind)?;
+    /// Activate a managed slot in place. A resumed peer reuses its image and
+    /// ACK sizes. Only a newly staged member needs the group's shared output.
+    pub(crate) fn activate_channel(&mut self, idx: usize) -> Result<(), IoError> {
         let Some(ch) = self.channels.get(idx).and_then(ZeroSlot::as_ref) else {
             return Err(IoError::Unknown);
         };
+        if !ch.flags.get(ChannelFlags::STAGED) {
+            return if ch.state == IoStatus::Active {
+                Ok(())
+            } else {
+                self.resume_at(idx)
+            };
+        }
         let cfg = ch.config;
         let already_dirty = ch.flags.get(ChannelFlags::DIRTY);
         let shared_peer_idx = if cfg.mode.is_shared() && !already_dirty {
@@ -292,23 +297,19 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         Ok(())
     }
 
-    pub(crate) fn unstage(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
-        let index = self.index(remote, kind)?;
-        let is_staged = self
-            .channels
-            .get(index)
-            .and_then(ZeroSlot::as_ref)
-            .is_some_and(|c| c.flags.get(ChannelFlags::STAGED));
-        if !is_staged {
-            return self.detach(remote, kind);
+    /// Release all channels belonging to a peer, keeping in-flight or
+    /// depended-on slots until a later progress pass can reclaim them.
+    pub(crate) fn remove_channels(&mut self, remote: MacId) -> bool {
+        let mut complete = true;
+        for index in 0..C {
+            if let Some(cfg) = self.configuration_at(index)
+                && cfg.remote == remote
+                && self.detach_at(index, cfg).is_err()
+            {
+                complete = false;
+            }
         }
-        if kind == IoKind::BitStrobe {
-            self.strobe_bits &= !(1u64 << remote.get());
-        }
-        if let Some(slot) = self.channels.get_mut(index) {
-            slot.clear();
-        }
-        Ok(())
+        complete
     }
 
     pub(crate) fn suspend_all_to_staged(&mut self) {
@@ -353,10 +354,16 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// or [`IoError::Conflict`] if other multicast members still depend on this anchor.
     pub fn detach(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
         let index = self.attached_index(remote, kind)?;
+        let cfg = self.configuration_at(index).ok_or(IoError::Unknown)?;
+        self.detach_at(index, cfg)
+    }
+
+    fn detach_at(&mut self, index: usize, cfg: IoChannelConfig) -> Result<(), IoError> {
+        let remote = cfg.remote;
         if self.transmitting_to(index) {
             return Err(IoError::Busy);
         }
-        if kind == IoKind::MulticastPoll
+        if cfg.mode.kind() == IoKind::MulticastPoll
             && self.channels.iter().filter_map(ZeroSlot::as_ref).any(|c| {
                 !c.flags.get(ChannelFlags::STAGED)
                     && c.config.remote != remote
@@ -365,7 +372,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         {
             return Err(IoError::Conflict);
         }
-        if kind == IoKind::BitStrobe {
+        if cfg.mode.kind() == IoKind::BitStrobe {
             self.strobe_bits &= !(1u64 << remote.get());
         }
         if let Some(slot) = self.channels.get_mut(index) {
@@ -385,6 +392,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// channel is already active.
     pub fn resume_established(&mut self, remote: MacId, kind: IoKind) -> Result<(), IoError> {
         let i = self.attached_index(remote, kind)?;
+        self.resume_at(i)
+    }
+
+    fn resume_at(&mut self, i: usize) -> Result<(), IoError> {
         if self.transmitting_to(i) {
             return Err(IoError::Busy);
         }
@@ -519,31 +530,47 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         kind: IoKind,
         sizes: AckSizes,
     ) -> Result<(), IoError> {
-        let i = self.attached_index(remote, kind)?;
+        self.set_ack_sizes(remote, kind, sizes, AckUpdate::Attached)
+    }
+
+    fn set_ack_sizes(
+        &mut self,
+        remote: MacId,
+        kind: IoKind,
+        sizes: AckSizes,
+        update: AckUpdate,
+    ) -> Result<(), IoError> {
+        let i = match update {
+            AckUpdate::Attached => self.attached_index(remote, kind)?,
+            AckUpdate::Managed => self.index(remote, kind)?,
+        };
         if usize::from(sizes.produced) > ACK_CAP.min(IO_CAP)
             || usize::from(sizes.consumed) > ACK_CAP
         {
             return Err(IoError::InvalidSize);
         }
-        if self.transmitting_to(i) {
+        let in_flight = self.transmitting_to(i);
+        let ch = self
+            .channels
+            .get_mut(i)
+            .and_then(ZeroSlot::as_mut)
+            .ok_or(IoError::Unknown)?;
+        // Standalone callers observe a busy mailbox before mode validation.
+        // Managed changes validate the proposed configuration first.
+        if update == AckUpdate::Attached && in_flight {
             return Err(IoError::Busy);
         }
-        let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut) else {
-            return Err(IoError::Unknown);
-        };
         if !ch.config.mode.is_acknowledged() {
             return Err(IoError::InvalidConfig);
         }
-        if ch.flags.get(ChannelFlags::HAS_REPLY_BY)
-            || ch.flags.get(ChannelFlags::RETRY_PENDING)
-            || ch.flags.get(ChannelFlags::ACK_DUE)
-            || ch.input.received
-            || ch.ack_input.received
-        {
+        let busy = match update {
+            AckUpdate::Attached => ch.has_ack_activity(),
+            AckUpdate::Managed => in_flight,
+        };
+        if busy {
             return Err(IoError::Busy);
         }
-        ch.ack_output_size = sizes.produced;
-        ch.ack_input_size = sizes.consumed;
+        ch.ack_sizes = sizes;
         ch.ack_output.clear();
         Ok(())
     }
@@ -563,7 +590,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         if !ch.config.mode.is_acknowledged() {
             return Err(IoError::InvalidConfig);
         }
-        if data.len() > usize::from(ch.ack_output_size) {
+        if data.len() > usize::from(ch.ack_sizes.produced) {
             return Err(IoError::InvalidSize);
         }
         ch.ack_output.store(data);
@@ -686,7 +713,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             tx.image.store(ch.ack_output.as_slice());
             let (frame, fragments) = begin_image(
                 Group2Message::CosCyclicAck.can_id(cfg.remote),
-                ch.ack_output_size,
+                ch.ack_sizes.produced,
                 tx.image.as_slice(),
             );
             tx.frame = frame;
@@ -782,7 +809,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
                 if (ch.flags.get(ChannelFlags::HAS_REPLY_BY)
                     || ch.flags.get(ChannelFlags::RETRY_PENDING)
                     || retry_in_driver)
-                    && ch.ack_input.accept(ch.ack_input_size, frame)
+                    && ch.ack_input.accept(ch.ack_sizes.consumed, frame)
                 {
                     ch.flags.clear(ChannelFlags::HAS_REPLY_BY);
                     ch.flags.clear(ChannelFlags::RETRY_PENDING);
@@ -982,6 +1009,21 @@ mod tests {
     }
 
     #[test]
+    fn link_loss_clears_the_shared_bit_strobe_command() {
+        let mut io = IoScanner::<1, 16>::new(mac(1));
+        let remote = mac(2);
+        io.attach_established(IoChannelConfig::bit_strobe(remote, 2, 50, 40))
+            .unwrap();
+        io.write_bit_strobe(remote, StrobeOutput::Active).unwrap();
+        io.suspend_all_to_staged();
+        // A link-wide outage returns managed channels to their staging slots.
+        io.activate_channel(0).unwrap();
+        io.on_time(0);
+        assert_eq!(io.extended_status(), IdentityExtStatus::IoIdle);
+        assert!(send(&mut io).data().is_empty());
+    }
+
+    #[test]
     fn unacknowledged_and_input_only_cos_allow_zero_reply_timeout() {
         let unack = IoChannelConfig::change_of_state(
             mac(2),
@@ -1034,6 +1076,76 @@ mod tests {
         );
         assert!(!ack_bidir.is_valid::<16>(mac(1)));
         assert!(ack_bidir.with_reply_timeout_ms(50).is_valid::<16>(mac(1)));
+    }
+
+    #[test]
+    fn attached_ack_layout_locks_on_traffic_but_managed_recovery_can_resize() {
+        let mut io = IoScanner::<1, 8, 4>::new(mac(1));
+        let remote = mac(2);
+        let kind = IoKind::ChangeOfState;
+        let cfg = IoChannelConfig::change_of_state(
+            remote,
+            AckPolicy::Acknowledged { retries: 1 },
+            TriggerDirection::Bidirectional,
+            2,
+            2,
+            100,
+        )
+        .with_reply_timeout_ms(40);
+        io.attach_established(cfg).unwrap();
+        io.configure_ack_sizes(remote, kind, AckSizes::EMPTY)
+            .unwrap();
+        let resize = AckSizes {
+            produced: 2,
+            consumed: 1,
+        };
+
+        for flag in [
+            ChannelFlags::HAS_REPLY_BY,
+            ChannelFlags::RETRY_PENDING,
+            ChannelFlags::ACK_DUE,
+        ] {
+            io.channels[0].as_mut().unwrap().flags.set(flag);
+            assert_eq!(
+                io.configure_ack_sizes(remote, kind, resize),
+                Err(IoError::Busy)
+            );
+            io.channels[0].as_mut().unwrap().flags.clear(flag);
+        }
+        let empty = CanFrame::from_raw(0x342, &[]).unwrap();
+        assert!(io.channels[0].as_mut().unwrap().input.accept(2, &empty));
+        assert_eq!(
+            io.configure_ack_sizes(remote, kind, resize),
+            Err(IoError::Busy)
+        );
+        let channel = io.channels[0].as_mut().unwrap();
+        channel.input.reset();
+        assert!(channel.ack_input.accept(0, &empty));
+        assert_eq!(
+            io.configure_ack_sizes(remote, kind, resize),
+            Err(IoError::Busy)
+        );
+        assert_eq!(io.channels[0].as_ref().unwrap().ack_sizes, AckSizes::EMPTY);
+        io.configure_staged_ack_sizes(remote, kind, resize).unwrap();
+        assert_eq!(io.channels[0].as_ref().unwrap().ack_sizes, resize);
+    }
+
+    #[test]
+    fn ack_mode_and_in_flight_errors_keep_their_api_specific_priority() {
+        let mut io = IoScanner::<1, 8>::new(mac(1));
+        let remote = mac(2);
+        io.attach_established(IoChannelConfig::poll(remote, 1, 1, 50, 40))
+            .unwrap();
+        io.on_time(0);
+        assert!(io.pending_tx().is_some());
+        assert_eq!(
+            io.configure_ack_sizes(remote, IoKind::Poll, AckSizes::EMPTY),
+            Err(IoError::Busy)
+        );
+        assert_eq!(
+            io.configure_staged_ack_sizes(remote, IoKind::Poll, AckSizes::EMPTY),
+            Err(IoError::InvalidConfig)
+        );
     }
 
     #[test]

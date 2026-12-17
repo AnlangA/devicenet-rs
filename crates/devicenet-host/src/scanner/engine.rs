@@ -1,19 +1,18 @@
 //! Statically provisioned multi-node `DeviceNet` scanner engine.
 
 use super::helpers::{
-    AckSizeLimits, DYNAMIC_GROUP3_SOURCE_COUNT, DYNAMIC_SOURCE_ID_COUNT, allocation_choice,
-    find_free_source, has_multicast_dependents, is_group_unavailable, next_config_step,
-    validate_ack_sizes_slot, validate_app_explicit, validate_channel_slot,
+    DYNAMIC_GROUP3_SOURCE_COUNT, DYNAMIC_SOURCE_ID_COUNT, find_free_source, is_group_unavailable,
+    next_config_step,
 };
 use super::peer::{Control, ControlStep, Peer, PeerChannel, PeerFlags};
-use super::types::{ConfiguredChannel, PeerConfig, PeerStatus, ScannerError};
+use super::types::{PeerConfig, PeerStatus, ScannerError};
 use crate::io::{
     AckSizes, IoChannelConfig, IoError, IoKind, IoMode, IoScanner, IoStatus, StrobeOutput,
 };
 use crate::local::LocalServer;
 use crate::{ClientError, LinkState, ZeroSlot};
 use core::fmt;
-use devicenet_core::protocol::IdentityStatus;
+use devicenet_core::protocol::{AllocationChoice, IdentityStatus};
 use devicenet_core::{
     CanFrame, DuplicateFrame, Identity, MacId, NetworkAccess, NetworkState, Node, PendingTx,
     ReceiveBusy, Request, TxCompletion, TxOutcome, TxToken,
@@ -55,6 +54,21 @@ struct ActiveWire {
 /// Supports up to `N` peers, `C` I/O channels, `EXP_CAP` explicit message-body bytes per
 /// endpoint, `IO_CAP` I/O image bytes per channel, `T` simultaneous tool connections per
 /// owned Group 2 Only server, and `ACK_CAP` optional COS/Cyclic ACK path bytes.
+///
+/// # Lifecycle
+///
+/// 1. Register peers with [`Self::add`], then call [`Self::configure_io`] for
+///    each desired connection. Explicit-only scanners may use `C = 0`.
+/// 2. Choose [`Self::start_network`] for built-in Duplicate MAC ID checks, or
+///    [`Self::set_link_state`] if another component owns network admission.
+/// 3. Drive [`Node`] on the CAN mailbox. Deliver receive frames and timer
+///    events, then confirm each transmitted frame using its original token.
+/// 4. Check [`Self::status`] for explicit availability and [`Self::io_status`]
+///    for each I/O channel. A multicast member can wait for its group anchor
+///    after the explicit connection has come online.
+///
+/// See [the scanner example](crate::scanner) for discovery and
+/// [`Self::configure_io`] for staging before admission.
 pub struct Scanner<
     const N: usize,
     const C: usize,
@@ -70,7 +84,6 @@ pub struct Scanner<
     network: Option<NetworkAccess>,
     local_server: LocalServer,
     peers: [ZeroSlot<Peer<EXP_CAP, T>>; N],
-    channels: [Option<ConfiguredChannel>; C],
     io: IoScanner<C, IO_CAP, ACK_CAP>,
     reusable_at: [u64; DYNAMIC_SOURCE_ID_COUNT as usize],
     cursor: usize,
@@ -90,7 +103,7 @@ impl<
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let peer_count = self.len();
-        let channel_count = self.channels.iter().flatten().count();
+        let channel_count = self.io.configurations().count();
         f.debug_struct("Scanner")
             .field("local", &self.local)
             .field("now", &self.now)
@@ -119,18 +132,19 @@ impl<
     #[inline]
     #[must_use]
     pub const fn new(local: MacId) -> Self {
+        let mut scanner = Self::offline(local);
+        scanner.io.set_empty_address(local);
+        scanner
+    }
+
+    // Write the I/O scheduler as a constant template, then bind its address
+    // directly in the destination. IoScanner::EMPTY checks both I/O capacities.
+    #[inline]
+    const fn offline(local: MacId) -> Self {
         const {
             assert!(
                 EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
                 "Scanner explicit capacity EXP_CAP must be in 7..=65535"
-            );
-            assert!(
-                IO_CAP <= u16::MAX as usize,
-                "Scanner I/O capacity IO_CAP must be <= 65535"
-            );
-            assert!(
-                ACK_CAP <= u16::MAX as usize,
-                "Scanner ACK capacity ACK_CAP must be <= 65535"
             );
         }
         Self {
@@ -140,9 +154,8 @@ impl<
             reset_requested: false,
             network: None,
             local_server: LocalServer::new(local),
-            peers: Self::EMPTY_PEERS,
-            channels: Self::EMPTY_CHANNELS,
-            io: IoScanner::new(local),
+            peers: [const { ZeroSlot::Empty }; N],
+            io: IoScanner::EMPTY,
             reusable_at: [0; DYNAMIC_SOURCE_ID_COUNT as usize],
             cursor: 0,
             io_turn: true,
@@ -151,43 +164,14 @@ impl<
         }
     }
 
-    const EMPTY_PEERS: [ZeroSlot<Peer<EXP_CAP, T>>; N] = [const { ZeroSlot::Empty }; N];
-    const EMPTY_CHANNELS: [Option<ConfiguredChannel>; C] = [None; C];
-
-    /// Initializes directly into caller-owned [`core::mem::MaybeUninit`] storage.
+    /// Initializes an offline scanner in caller-owned [`core::mem::MaybeUninit`] storage.
+    ///
+    /// Uses the same capacity checks as [`Self::new`]. The returned scanner borrows
+    /// the slot exclusively. Reinitializing it discards all peers and I/O images.
     #[inline(never)]
     #[must_use]
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>, local: MacId) -> &mut Self {
-        const {
-            assert!(
-                EXP_CAP >= 7 && EXP_CAP <= u16::MAX as usize,
-                "Scanner explicit capacity EXP_CAP must be in 7..=65535"
-            );
-            assert!(
-                IO_CAP <= u16::MAX as usize,
-                "Scanner I/O capacity IO_CAP must be <= 65535"
-            );
-            assert!(
-                ACK_CAP <= u16::MAX as usize,
-                "Scanner ACK capacity ACK_CAP must be <= 65535"
-            );
-        }
-        let scanner = slot.write(Self {
-            local,
-            now: 0,
-            link: LinkState::Offline,
-            reset_requested: false,
-            network: None,
-            local_server: LocalServer::new(local),
-            peers: Self::EMPTY_PEERS,
-            channels: Self::EMPTY_CHANNELS,
-            io: IoScanner::EMPTY,
-            reusable_at: [0; DYNAMIC_SOURCE_ID_COUNT as usize],
-            cursor: 0,
-            io_turn: true,
-            wire: None,
-            wire_token: TxToken::from_raw(0),
-        });
+        let scanner = slot.write(Self::offline(local));
         scanner.io.set_empty_address(local);
         scanner
     }
@@ -213,14 +197,10 @@ impl<
     /// Iterates over all registered peers and their current lifecycle statuses.
     #[must_use = "iterators are lazy and do nothing unless consumed"]
     pub fn peers(&self) -> impl Iterator<Item = (MacId, PeerStatus)> + '_ {
-        self.peers.iter().filter_map(ZeroSlot::as_ref).map(|p| {
-            let status = if p.flags.get(PeerFlags::WANT_REMOVE) {
-                PeerStatus::Removing
-            } else {
-                p.status
-            };
-            (p.mac, status)
-        })
+        self.peers
+            .iter()
+            .filter_map(ZeroSlot::as_ref)
+            .map(|p| (p.mac, p.visible_status()))
     }
 
     /// Sets the address of a fresh, unconfigured scanner held in static storage.
@@ -234,7 +214,7 @@ impl<
             || self.network.is_some()
             || self.wire.is_some()
             || self.peers.iter().any(ZeroSlot::is_live)
-            || self.channels.iter().any(Option::is_some)
+            || self.io.configurations().next().is_some()
         {
             return Err(ScannerError::Busy);
         }
@@ -246,10 +226,18 @@ impl<
         Ok(())
     }
 
-    fn index(&self, mac: MacId) -> Result<usize, ScannerError> {
+    fn peer(&self, remote: MacId) -> Option<&Peer<EXP_CAP, T>> {
         self.peers
             .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.mac == mac))
+            .filter_map(ZeroSlot::as_ref)
+            .find(|peer| peer.mac == remote)
+    }
+
+    fn peer_mut(&mut self, remote: MacId) -> Result<&mut Peer<EXP_CAP, T>, ScannerError> {
+        self.peers
+            .iter_mut()
+            .filter_map(ZeroSlot::as_mut)
+            .find(|peer| peer.mac == remote)
             .ok_or(ScannerError::Unknown)
     }
 
@@ -283,7 +271,7 @@ impl<
         if remote == self.local || config.retry_ms == 0 || config.heartbeat_ms == 0 {
             return Err(ScannerError::Invalid);
         }
-        if self.index(remote).is_ok() {
+        if self.peer(remote).is_some() {
             return Err(ScannerError::Duplicate);
         }
         let slot = self
@@ -296,51 +284,93 @@ impl<
         Ok(())
     }
 
-    /// Register a channel before the peer's predefined connection set is allocated.
+    /// Reserves a channel before the peer's predefined connection set is allocated.
+    ///
+    /// The remote peer must be [`Offline`](PeerStatus::Offline),
+    /// [`Discovering`](PeerStatus::Discovering), or [`Recovering`](PeerStatus::Recovering).
+    /// Configuration, staged output images and ACK data survive link loss.
+    /// Bit-Strobe returns to idle with all bits clear. Call [`Self::write_bit_strobe`]
+    /// again to resume sending a bit string. [`Self::io_status`]
+    /// stays `None` until the channel attaches, even though the slot counts
+    /// toward `C`. A failed call leaves all existing channels intact.
+    ///
+    /// # Examples
+    ///
+    /// Stage a Poll output before the first discovery request. A second peer
+    /// fits the peer table but needs another channel slot for its own Poll.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use devicenet_core::MacId;
+    /// use devicenet_host::io::{IoChannelConfig, IoKind};
+    /// use devicenet_host::scanner::{PeerConfig, Scanner, ScannerError};
+    ///
+    /// let mut scanner = Scanner::<2, 1>::new(MacId::try_from(1)?);
+    /// let a = MacId::try_from(2)?;
+    /// let b = MacId::try_from(3)?;
+    /// for peer in [a, b] {
+    ///     scanner.add(peer, PeerConfig::default())?;
+    /// }
+    /// scanner.configure_io(IoChannelConfig::poll(a, 2, 2, 50, 40))?;
+    /// scanner.write_output(a, IoKind::Poll, &[0x12, 0x34])?;
+    /// assert_eq!(scanner.io_status(a, IoKind::Poll), None);
+    /// assert_eq!(scanner.configure_io(IoChannelConfig::poll(b, 2, 2, 50, 40)),
+    ///            Err(ScannerError::Full));
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
     /// Returns [`ScannerError::Unknown`] if `cfg.remote` is not registered,
-    /// [`ScannerError::Busy`] if the peer is already allocating or online,
+    /// [`ScannerError::Busy`] if allocating, configuring, online or being removed,
     /// [`ScannerError::Invalid`] if timing/size limits fail validation,
     /// [`ScannerError::Duplicate`] if `cfg` conflicts with an existing channel,
     /// or [`ScannerError::Full`] if all `C` channel slots are occupied.
     pub fn configure_io(&mut self, cfg: IoChannelConfig) -> Result<(), ScannerError> {
-        let status = self.status(cfg.remote).ok_or(ScannerError::Unknown)?;
-        if !matches!(
-            status,
-            PeerStatus::Offline | PeerStatus::Discovering | PeerStatus::Recovering
-        ) {
-            return Err(ScannerError::Busy);
+        self.require_configurable(cfg.remote)?;
+        // Vol. 1 §§3-4.5.9, 3-4.5.17: the negotiated EPR and PIT are UINTs.
+        if cfg.interval_ms > u32::from(u16::MAX) || cfg.inhibit_ms > u32::from(u16::MAX) {
+            return Err(ScannerError::Invalid);
         }
-        let slot_idx = validate_channel_slot(&self.channels, self.local, IO_CAP, cfg)?;
-        self.io.stage_channel(cfg)?;
-        if let Some(slot) = self.channels.get_mut(slot_idx) {
-            *slot = Some(ConfiguredChannel {
-                config: cfg,
-                ack_sizes: AckSizes::EMPTY,
-            });
+        self.io
+            .stage_channel(cfg)
+            .map_err(Self::configuration_error)
+    }
+
+    fn require_configurable(&self, remote: MacId) -> Result<(), ScannerError> {
+        match self.status(remote).ok_or(ScannerError::Unknown)? {
+            PeerStatus::Offline | PeerStatus::Discovering | PeerStatus::Recovering => Ok(()),
+            _ => Err(ScannerError::Busy),
         }
-        Ok(())
+    }
+
+    fn configuration_error(err: IoError) -> ScannerError {
+        match err {
+            IoError::InvalidConfig | IoError::InvalidSize => ScannerError::Invalid,
+            IoError::Unknown => ScannerError::Unknown,
+            IoError::Conflict => ScannerError::Duplicate,
+            IoError::Full => ScannerError::Full,
+            IoError::Busy => ScannerError::Io(err),
+        }
+    }
+
+    fn peer_channels(&self, remote: MacId) -> impl Iterator<Item = &IoChannelConfig> {
+        self.io
+            .configurations()
+            .filter(move |cfg| cfg.remote == remote)
     }
 
     /// Returns the current lifecycle status for `remote`, if registered.
     #[must_use]
     pub fn status(&self, remote: MacId) -> Option<PeerStatus> {
-        let idx = self.index(remote).ok()?;
-        let p = self.peers.get(idx)?.as_ref()?;
-        Some(if p.flags.get(PeerFlags::WANT_REMOVE) {
-            PeerStatus::Removing
-        } else {
-            p.status
-        })
+        self.peer(remote).map(Peer::visible_status)
     }
 
     /// Returns the most recent [`ClientError`] observed for `remote`, if any.
     #[must_use]
     pub fn last_error(&self, remote: MacId) -> Option<ClientError> {
-        let idx = self.index(remote).ok()?;
-        self.peers.get(idx)?.as_ref()?.fault
+        self.peer(remote)?.fault
     }
 
     /// Manually notify link admission state when not using [`Self::start_network`].
@@ -383,7 +413,7 @@ impl<
         self.select_wire();
     }
 
-    /// Returns the built-in network-access state machine state, if started.
+    /// Returns the state of built-in network admission, or `None` in manual mode.
     #[must_use]
     pub fn network_state(&self) -> Option<NetworkState> {
         self.network.as_ref().map(NetworkAccess::state)
@@ -411,7 +441,12 @@ impl<
             .map_err(|_err| ScannerError::Invalid)
     }
 
-    /// Notify CAN bus-off, withdrawing pending transmissions and taking the link offline.
+    /// Records CAN bus-off once for the current admission attempt or online link.
+    ///
+    /// Withdraw the driver's pending frame before calling. Subsequent completion
+    /// for its token returns [`TxCompletion::Stale`]. Resume managed admission
+    /// with [`Self::reset_network`], or re-admit externally and call
+    /// [`Self::set_link_state`] in manual mode.
     pub fn bus_off(&mut self) {
         // Vol. 3 Ed. 1.16 §2-3.1 Table 2-3.1, §5-4.2.4: only actual CAN bus-off transitions
         // from an active link/admission state increment 0x03/1/4.
@@ -432,7 +467,10 @@ impl<
         self.withdraw_and_go_offline();
     }
 
-    /// Resets the managed network-access state machine after a bus-off or Identity Reset.
+    /// Restarts managed network admission and invalidates any pending transmission.
+    ///
+    /// In manual mode this takes the scanner offline. The peer and channel
+    /// configuration is retained in both modes.
     pub fn reset_network(&mut self) {
         if let Some(n) = &mut self.network {
             n.reset();
@@ -466,7 +504,11 @@ impl<
         self.progress();
     }
 
-    /// Asynchronously release ownership and close the remote endpoint, then remove this entry.
+    /// Requests release of the remote endpoint and its channel slots.
+    ///
+    /// A successful request may complete immediately. Otherwise, keep driving
+    /// [`Node`] while [`Self::status`] reports [`PeerStatus::Removing`]. The
+    /// address and its slots are reusable when [`Self::status`] returns `None`.
     ///
     /// # Errors
     ///
@@ -474,21 +516,31 @@ impl<
     /// [`ScannerError::Io`] (`IoError::Conflict`) if other peers still consume
     /// a multicast poll command anchored at `remote`.
     pub fn remove(&mut self, remote: MacId) -> Result<(), ScannerError> {
-        let i = self.index(remote)?;
+        let peer = self
+            .peers
+            .iter_mut()
+            .filter_map(ZeroSlot::as_mut)
+            .find(|peer| peer.mac == remote)
+            .ok_or(ScannerError::Unknown)?;
         // A multicast group using this peer's CAN address still needs an
         // allocated anchor until its other members have been removed (§3-12).
-        if has_multicast_dependents(&self.channels, remote) {
+        if self
+            .io
+            .configurations()
+            .any(|cfg| cfg.remote != remote && cfg.mode == IoMode::MulticastPoll { group: remote })
+        {
             return Err(ScannerError::Io(IoError::Conflict));
         }
-        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
-            return Err(ScannerError::Unknown);
-        };
-        p.flags.set(PeerFlags::WANT_REMOVE);
+        peer.flags.set(PeerFlags::WANT_REMOVE);
         self.progress();
         Ok(())
     }
 
-    /// Stages the next output payload for an established `(remote, kind)` I/O channel.
+    /// Stages the next output payload for a configured `(remote, kind)` pair.
+    ///
+    /// Call this after [`Self::configure_io`] to supply the first image before
+    /// establishing the connection. All members of a multicast group share
+    /// their output. Updating the image leaves an in-flight command intact.
     ///
     /// For Bit-Strobe members, use [`Self::write_bit_strobe`] and [`Self::set_bit_strobe_idle`].
     ///
@@ -527,7 +579,11 @@ impl<
         self.sync_local_status();
     }
 
-    /// Returns the latest received input payload for `(remote, kind)`, if available.
+    /// Returns the latest complete input payload for `(remote, kind)`.
+    ///
+    /// `None` means no attached channel or no completed input. `Some(&[])`
+    /// means a zero-length input arrived. Check [`Self::io_status`] before
+    /// using a retained image from a suspended or timed-out channel.
     #[must_use]
     pub fn input(&self, remote: MacId, kind: IoKind) -> Option<&[u8]> {
         self.io.input(remote, kind)
@@ -535,41 +591,29 @@ impl<
 
     /// Configures non-default COS/Cyclic ACK payload sizes before peer allocation.
     ///
-    /// Setting `ACK_CAP = 0` selects empty acknowledgements.
+    /// Zero-length ACKs are the default (Vol. 3 §§3-13.3, 3-13.5). Configure
+    /// the channel first with [`Self::configure_io`], then set these limits before
+    /// calling [`Self::write_ack`]. Outgoing ACKs must fit both `IO_CAP` and
+    /// `ACK_CAP`. Incoming ACKs must fit `ACK_CAP`. A successful resize clears
+    /// the outgoing ACK image.
     ///
     /// # Errors
     ///
     /// Returns [`ScannerError::Unknown`] if the peer or channel is unregistered,
-    /// [`ScannerError::Busy`] if the peer is already allocating or online, or
-    /// [`ScannerError::Invalid`] if the channel is unacknowledged or sizes exceed capacity.
+    /// [`ScannerError::Busy`] if allocating, configuring, online or being removed, or
+    /// [`ScannerError::Invalid`] for an unacknowledged channel or excessive sizes,
+    /// or [`ScannerError::Io`] with [`IoError::Busy`] for an in-flight frame
+    /// during recovery. Errors preserve the prior limits and ACK image.
     pub fn configure_ack_sizes(
         &mut self,
         remote: MacId,
         kind: IoKind,
         sizes: AckSizes,
     ) -> Result<(), ScannerError> {
-        let status = self.status(remote).ok_or(ScannerError::Unknown)?;
-        if !matches!(
-            status,
-            PeerStatus::Offline | PeerStatus::Discovering | PeerStatus::Recovering
-        ) {
-            return Err(ScannerError::Busy);
-        }
-        let slot_idx = validate_ack_sizes_slot(
-            &self.channels,
-            remote,
-            kind,
-            AckSizeLimits {
-                sizes,
-                io_cap: IO_CAP,
-                ack_cap: ACK_CAP,
-            },
-        )?;
-        self.io.configure_staged_ack_sizes(remote, kind, sizes)?;
-        if let Some(Some(entry)) = self.channels.get_mut(slot_idx) {
-            entry.ack_sizes = sizes;
-        }
-        Ok(())
+        self.require_configurable(remote)?;
+        self.io
+            .configure_staged_ack_sizes(remote, kind, sizes)
+            .map_err(Self::configuration_error)
     }
 
     /// Stages the outgoing acknowledgement payload for an acknowledged COS/Cyclic channel.
@@ -601,6 +645,11 @@ impl<
 
     /// Submits an application explicit request to an online peer.
     ///
+    /// The request data is encoded during this call. Drive [`Node`] until
+    /// [`Self::take_response`] yields the payload or the transaction error.
+    /// Each peer permits one application request or unconsumed result at a time.
+    /// The scanner owns allocation, release and Connection Delete.
+    ///
     /// # Errors
     ///
     /// Returns [`ScannerError::Unknown`] if `remote` is unregistered,
@@ -609,34 +658,28 @@ impl<
     /// [`ScannerError::Invalid`] for disallowed connection management services, or
     /// [`ScannerError::Protocol`] if encoding or reserving the route fails.
     pub fn explicit(&mut self, remote: MacId, request: Request<'_>) -> Result<(), ScannerError> {
-        let i = self.index(remote)?;
-        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
-            return Err(ScannerError::Unknown);
-        };
-        if !p.is_online() || p.flags.get(PeerFlags::WANT_REMOVE) {
-            return Err(ScannerError::Offline);
-        }
-        if p.control != Control::Idle
-            || p.flags.get(PeerFlags::APP_ACTIVE)
-            || p.has_pending_response()
-        {
-            return Err(ScannerError::Busy);
-        }
-        validate_app_explicit(request)?;
-        p.start_app_explicit(request, self.now)?;
+        let now = self.now;
+        self.peer_mut(remote)?.start_app_explicit(request, now)?;
         self.select_wire();
         Ok(())
     }
 
-    /// Returns the byte length of a pending explicit response for `remote` without consuming it.
+    /// Returns the length of a successful explicit response without consuming it.
+    ///
+    /// A zero-length success returns `Some(0)`. An unknown peer, unfinished
+    /// request and pending error all yield `None`. Use [`Self::take_response`]
+    /// to distinguish them and consume any error.
     #[must_use]
     pub fn peek_response_len(&self, remote: MacId) -> Option<usize> {
-        let i = self.index(remote).ok()?;
-        let p = self.peers.get(i)?.as_ref()?;
-        p.peek_response_len()
+        self.peer(remote)?.peek_response_len()
     }
 
     /// Copies the completed explicit response payload for `remote` into `out`.
+    ///
+    /// Returns `Ok(None)` until a result is available. On `Ok(Some(n))`,
+    /// `out[..n]` contains the service data, excluding the service code. A
+    /// completed result survives peer recovery. Consume it before issuing
+    /// another [`Self::explicit`] request.
     ///
     /// # Errors
     ///
@@ -648,11 +691,7 @@ impl<
         remote: MacId,
         out: &mut [u8],
     ) -> Result<Option<usize>, ScannerError> {
-        let i = self.index(remote)?;
-        let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) else {
-            return Err(ScannerError::Unknown);
-        };
-        p.take_response(out)
+        self.peer_mut(remote)?.take_response(out)
     }
 
     fn retire_source(&mut self, retired: Option<(u8, u64)>) {
@@ -673,89 +712,48 @@ impl<
         self.retire_source(retired);
     }
 
-    fn is_multicast_anchor_ready(&self, cfg: IoChannelConfig) -> bool {
-        match cfg.mode {
-            IoMode::MulticastPoll { group } if group != self.local && group != cfg.remote => {
-                self.io.status(group, IoKind::MulticastPoll).is_some()
-            }
-            _ => true,
-        }
-    }
-
-    fn attach_single_channel(&mut self, entry: ConfiguredChannel) -> Result<(), ClientError> {
-        let cfg = entry.config;
-        match self.io.status(cfg.remote, cfg.mode.kind()) {
-            Some(IoStatus::Active) => {}
-            Some(_) => {
-                self.io
-                    .resume_established(cfg.remote, cfg.mode.kind())
-                    .map_err(|_err| ClientError::Busy)?;
-            }
-            None => {
-                if !self.is_multicast_anchor_ready(cfg) {
-                    return Ok(());
-                }
-                if self.io.is_staged(cfg.remote, cfg.mode.kind()) {
-                    self.io
-                        .activate_staged(cfg.remote, cfg.mode.kind())
-                        .map_err(|_err| ClientError::InvalidRequest)?;
-                } else {
-                    self.io
-                        .attach_established(cfg)
-                        .map_err(|_err| ClientError::InvalidRequest)?;
-                    if !entry.ack_sizes.is_empty()
-                        && self
-                            .io
-                            .configure_ack_sizes(cfg.remote, cfg.mode.kind(), entry.ack_sizes)
-                            .is_err()
-                    {
-                        self.io.detach(cfg.remote, cfg.mode.kind()).ok();
-                        return Err(ClientError::InvalidRequest);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn attach_peer_io(&mut self, mac: MacId) -> Result<(), ClientError> {
         let mut attached_anchor = false;
         for idx in 0..C {
-            let Some(entry) = self.channels.get(idx).and_then(|s| *s) else {
+            let Some(cfg) = self
+                .io
+                .configuration_at(idx)
+                .filter(|cfg| cfg.remote == mac)
+            else {
                 continue;
             };
-            if entry.config.remote != mac {
-                continue;
+            // Vol. 3 §3-12: a group's address must belong to the controller
+            // or to an allocated anchor. Keep early members staged until then.
+            if let IoMode::MulticastPoll { group } = cfg.mode {
+                if group != self.local
+                    && group != mac
+                    && self.io.status(group, IoKind::MulticastPoll).is_none()
+                {
+                    continue;
+                }
+                attached_anchor = group == mac;
             }
-            self.attach_single_channel(entry)?;
-            if entry.config.mode == (IoMode::MulticastPoll { group: mac })
-                && self.io.status(mac, IoKind::MulticastPoll).is_some()
-            {
-                attached_anchor = true;
-            }
+            self.io
+                .activate_channel(idx)
+                .map_err(|_err| ClientError::Busy)?;
         }
         if attached_anchor {
             // Immediately attach any already-online members waiting for this multicast anchor.
             for idx in 0..C {
-                let Some(entry) = self.channels.get(idx).and_then(|s| *s) else {
+                let Some(cfg) = self.io.configuration_at(idx) else {
                     continue;
                 };
-                if entry.config.remote == mac
-                    || entry.config.mode != (IoMode::MulticastPoll { group: mac })
-                {
+                if cfg.remote == mac || cfg.mode != (IoMode::MulticastPoll { group: mac }) {
                     continue;
                 }
                 let member_idx = self.peers.iter().position(|slot| {
-                    slot.as_ref().is_some_and(|p| {
-                        p.mac == entry.config.remote
-                            && p.is_online()
-                            && !p.flags.get(PeerFlags::WANT_REMOVE)
-                    })
+                    slot.as_ref()
+                        .is_some_and(|p| p.mac == cfg.remote && p.is_online())
                 });
                 if let Some(peer_idx) = member_idx
-                    && let Err(err) = self.attach_single_channel(entry)
+                    && self.io.activate_channel(idx).is_err()
                 {
-                    self.recover(peer_idx, err);
+                    self.recover(peer_idx, ClientError::Busy);
                 }
             }
         }
@@ -775,7 +773,11 @@ impl<
             .and_then(ZeroSlot::as_ref)
             .ok_or(ClientError::NotConnected)?
             .mac;
-        let choice = allocation_choice(&self.channels, mac);
+        let choice = self
+            .peer_channels(mac)
+            .fold(AllocationChoice::EMPTY, |choice, cfg| {
+                choice.union(cfg.mode.allocation_choice())
+            });
         // 02/01 reports that this server cannot provide the selected group.
         // Try another group without treating a known UCMM server as Group 2 Only.
         if matches!(op, Control::Open(_))
@@ -810,19 +812,6 @@ impl<
             .and_then(ZeroSlot::as_mut)
             .ok_or(ClientError::NotConnected)?;
         p.handle_control_result(self.local, self.now, op, choice, result)
-    }
-
-    fn has_timed_out_io(&self, mac: MacId) -> bool {
-        self.channels
-            .iter()
-            .flatten()
-            .filter(|entry| entry.config.remote == mac)
-            .any(|entry| {
-                matches!(
-                    self.io.status(mac, entry.config.mode.kind()),
-                    Some(IoStatus::TimedOut(_))
-                )
-            })
     }
 
     fn service_peer(&mut self, i: usize) -> Result<(), ClientError> {
@@ -878,9 +867,8 @@ impl<
                     .as_ref()
                     .ok_or(ClientError::NotConnected)?
                     .instance();
-                if let Some((conn_inst, attribute, value)) =
-                    next_config_step(mac, instance, heartbeat_ms, step, &self.channels)
-                {
+                let next = next_config_step(instance, heartbeat_ms, step, self.peer_channels(mac));
+                if let Some((conn_inst, attribute, value)) = next {
                     if let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut) {
                         p.send_config_attr(conn_inst, attribute, value)?;
                     }
@@ -894,7 +882,7 @@ impl<
                 }
             }
             PeerStatus::OnlineGroup2 | PeerStatus::OnlineUcmm => {
-                if self.has_timed_out_io(mac) {
+                if self.io.has_timed_out_io(mac) {
                     return Err(ClientError::Timeout);
                 }
                 if self.now >= due
@@ -919,28 +907,13 @@ impl<
         {
             return false;
         }
-        let remote = p.mac;
-        let mut busy = false;
-        for slot in &mut self.channels {
-            if let Some(entry) = slot.filter(|e| e.config.remote == remote) {
-                if matches!(
-                    self.io.unstage(remote, entry.config.mode.kind()),
-                    Err(IoError::Busy | IoError::Conflict)
-                ) {
-                    busy = true;
-                } else {
-                    *slot = None;
-                }
-            }
+        if !self.io.remove_channels(p.mac) {
+            return false;
         }
-        if busy {
-            false
-        } else {
-            if let Some(slot) = self.peers.get_mut(i) {
-                slot.clear();
-            }
-            true
+        if let Some(slot) = self.peers.get_mut(i) {
+            slot.clear();
         }
+        true
     }
 
     const fn sync_local_status(&mut self) {
@@ -1221,6 +1194,18 @@ mod tests {
             TxCompletion::Applied
         );
         frame
+    }
+
+    #[test]
+    fn channel_capacity_only_grows_the_embedded_io_scheduler() {
+        let scanner_growth =
+            size_of::<Scanner<4, 8, 128, 32, 2, 16>>() - size_of::<Scanner<4, 0, 128, 32, 2, 16>>();
+        let scheduler_growth =
+            size_of::<IoScanner<8, 32, 16>>() - size_of::<IoScanner<0, 32, 16>>();
+        assert_eq!(
+            scanner_growth, scheduler_growth,
+            "configuration must share the scheduler slots"
+        );
     }
 
     #[test]
@@ -2353,29 +2338,27 @@ mod tests {
             Err(ScannerError::Busy),
             "configure_io must reject a peer in Removing state"
         );
-        assert!(
-            scanner.channels[0].is_none(),
-            "rejected configure_io must not mutate scanner.channels"
-        );
+        assert_eq!(scanner.io.configurations().count(), 0, "no slot reserved");
 
-        // Part B: If IoScanner::stage_channel fails (Full), scanner.channels must stay untouched.
+        // Exercise capacity and overlap through the public API. The same
+        // channel holds its configuration and image before and after allocation.
         let mut atomic = Scanner::<2, 1, 32, 8, 1, 0>::new(mac(1));
         atomic.add(mac(2), PeerConfig::default()).unwrap();
         atomic.add(mac(3), PeerConfig::default()).unwrap();
-        atomic
-            .io
-            .attach_established(IoChannelConfig::poll(mac(2), 2, 2, 50, 50))
-            .unwrap();
-        let overflow_poll = IoChannelConfig::poll(mac(3), 2, 2, 50, 50);
+        let first = IoChannelConfig::poll(mac(2), 2, 2, 50, 50);
+        atomic.configure_io(first).unwrap();
+        assert_eq!(atomic.configure_io(first), Err(ScannerError::Duplicate));
+        let other = IoChannelConfig::poll(mac(3), 2, 2, 50, 50);
+        assert_eq!(atomic.configure_io(other), Err(ScannerError::Full));
+        assert_eq!(atomic.io.configuration_at(0), Some(first));
         assert_eq!(
-            atomic.configure_io(overflow_poll),
-            Err(ScannerError::Io(IoError::Full)),
-            "stage_channel failure must propagate IoError::Full"
+            atomic.write_output(mac(3), IoKind::Poll, &[1]),
+            Err(ScannerError::Io(IoError::Unknown))
         );
-        assert!(
-            atomic.channels[0].is_none(),
-            "failed stage_channel must leave scanner.channels untouched"
-        );
+        atomic.write_output(mac(2), IoKind::Poll, &[0x11]).unwrap();
+        atomic.remove(mac(2)).unwrap();
+        atomic.configure_io(other).unwrap();
+        assert_eq!(atomic.io.configuration_at(0), Some(other));
     }
 
     #[test]
@@ -2449,20 +2432,20 @@ mod tests {
             "configure_ack_sizes must fail with Busy while channel TX is in flight"
         );
         assert_eq!(
-            scanner.channels[0].unwrap().ack_sizes,
-            initial_ack,
-            "failed configure_ack_sizes must not mutate scanner.channels ack_sizes"
+            scanner.write_ack(mac(2), IoKind::ChangeOfState, &[1, 2]),
+            Ok(())
         );
         assert_eq!(
             scanner.write_ack(mac(2), IoKind::ChangeOfState, &[1, 2, 3]),
             Err(ScannerError::Io(IoError::InvalidSize)),
-            "IoScanner ack_output_size must remain 2 bytes"
+            "outgoing ACK size must remain 2 bytes"
         );
     }
 
     #[test]
-    fn attach_single_channel_detaches_on_ack_sizes_failure() {
+    fn staged_ack_limits_are_validated_before_activation_and_do_not_leak_across_reuse() {
         let mut scanner = Scanner::<1, 1, 32, 8, 1, 4>::new(mac(1));
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
         let cos = IoChannelConfig::change_of_state(
             mac(2),
             AckPolicy::Acknowledged { retries: 0 },
@@ -2472,26 +2455,46 @@ mod tests {
             100,
         )
         .with_reply_timeout_ms(50);
-        let bad_entry = ConfiguredChannel {
-            config: cos,
-            ack_sizes: AckSizes {
+        scanner.configure_io(cos).unwrap();
+        let kind = IoKind::ChangeOfState;
+        scanner
+            .configure_ack_sizes(
+                mac(2),
+                kind,
+                AckSizes {
+                    produced: 2,
+                    consumed: 1,
+                },
+            )
+            .unwrap();
+        for invalid in [
+            AckSizes {
                 produced: 5,
                 consumed: 0,
             },
-        };
+            AckSizes {
+                produced: 1,
+                consumed: 5,
+            },
+        ] {
+            assert_eq!(
+                scanner.configure_ack_sizes(mac(2), kind, invalid),
+                Err(ScannerError::Invalid)
+            );
+            assert_eq!(scanner.io_status(mac(2), kind), None);
+            assert_eq!(scanner.write_ack(mac(2), kind, &[1, 2]), Ok(()));
+            assert_eq!(
+                scanner.write_ack(mac(2), kind, &[1, 2, 3]),
+                Err(ScannerError::Io(IoError::InvalidSize))
+            );
+        }
+        scanner.remove(mac(2)).unwrap();
+        scanner.add(mac(2), PeerConfig::default()).unwrap();
+        scanner.configure_io(cos).unwrap();
         assert_eq!(
-            scanner.attach_single_channel(bad_entry),
-            Err(ClientError::InvalidRequest),
-            "oversized ack_sizes must fail attach_single_channel"
-        );
-        assert_eq!(
-            scanner.io.status(mac(2), IoKind::ChangeOfState),
-            None,
-            "failed attach_single_channel must roll back attach_established"
-        );
-        assert!(
-            scanner.io.is_empty(),
-            "rolled-back IoScanner must not retain detached channel"
+            scanner.write_ack(mac(2), kind, &[1]),
+            Err(ScannerError::Io(IoError::InvalidSize)),
+            "reused slot defaults to empty ACKs"
         );
     }
 }

@@ -1,12 +1,11 @@
 //! Protocol helpers, dynamic UCMM source pool, and channel validation for [`super::Scanner`].
 
-use super::types::{ConfiguredChannel, ScannerError};
-use crate::io::{AckSizes, IoChannelConfig, IoKind};
+use super::types::ScannerError;
+use crate::io::IoChannelConfig;
 use crate::session::UcmmSession;
 use crate::{ClientError, UcmmGroupSpec};
 use devicenet_core::protocol::{
-    AllocationChoice, alloc_status, attr, can_id::Group2Message, class_id, connection,
-    general_status, service, ucmm_status,
+    alloc_status, attr, class_id, connection, general_status, service, ucmm_status,
 };
 use devicenet_core::{MacId, ObjectPath, Request};
 
@@ -100,89 +99,13 @@ pub(super) const fn validate_app_explicit(request: Request<'_>) -> Result<(), Sc
     Ok(())
 }
 
-pub(super) fn allocation_choice(
-    channels: &[Option<ConfiguredChannel>],
-    remote: MacId,
-) -> AllocationChoice {
-    channels
-        .iter()
-        .flatten()
-        .filter(|c| c.config.remote == remote)
-        .fold(AllocationChoice::EMPTY, |choice, c| {
-            choice.union(c.config.mode.allocation_choice())
-        })
-}
-
-pub(super) fn has_multicast_dependents(
-    channels: &[Option<ConfiguredChannel>],
-    remote: MacId,
-) -> bool {
-    let anchor_id = Group2Message::MulticastPollCommand.can_id(remote);
-    channels.iter().flatten().any(|entry| {
-        entry.config.remote != remote
-            && entry.config.mode.multicast_consumed_id() == Some(anchor_id)
-    })
-}
-
-pub(super) fn validate_channel_slot(
-    channels: &[Option<ConfiguredChannel>],
-    local: MacId,
-    io_cap: usize,
-    cfg: IoChannelConfig,
-) -> Result<usize, ScannerError> {
-    if cfg.interval_ms > u32::from(u16::MAX)
-        || cfg.inhibit_ms > u32::from(u16::MAX)
-        || !cfg.is_valid_for_capacity(local, io_cap)
-    {
-        return Err(ScannerError::Invalid);
-    }
-    for old in channels.iter().flatten() {
-        if old.config.conflicts(cfg) {
-            return Err(ScannerError::Duplicate);
-        }
-    }
-    channels
-        .iter()
-        .position(Option::is_none)
-        .ok_or(ScannerError::Full)
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct AckSizeLimits {
-    pub(super) sizes: AckSizes,
-    pub(super) io_cap: usize,
-    pub(super) ack_cap: usize,
-}
-
-pub(super) fn validate_ack_sizes_slot(
-    channels: &[Option<ConfiguredChannel>],
-    remote: MacId,
-    kind: IoKind,
-    req: AckSizeLimits,
-) -> Result<usize, ScannerError> {
-    let (idx, entry) = channels
-        .iter()
-        .enumerate()
-        .find_map(|(i, slot)| {
-            slot.filter(|c| c.config.remote == remote && c.config.mode.kind() == kind)
-                .map(|c| (i, c))
-        })
-        .ok_or(ScannerError::Unknown)?;
-    if !entry.config.mode.is_acknowledged()
-        || usize::from(req.sizes.produced) > req.ack_cap.min(req.io_cap)
-        || usize::from(req.sizes.consumed) > req.ack_cap
-    {
-        return Err(ScannerError::Invalid);
-    }
-    Ok(idx)
-}
-
-pub(super) fn next_config_step(
-    mac: MacId,
+/// The connection writes are ordered by scheduler slot. Program explicit EPR
+/// first, then each I/O instance in the order prescribed by its mode.
+pub(super) fn next_config_step<'a>(
     instance: u16,
     heartbeat_ms: u16,
     step: usize,
-    channels: &[Option<ConfiguredChannel>],
+    channels: impl Iterator<Item = &'a IoChannelConfig>,
 ) -> Option<(u16, u16, u16)> {
     if step == 0 {
         return Some((
@@ -192,8 +115,7 @@ pub(super) fn next_config_step(
         ));
     }
     let mut remaining = step - 1;
-    for entry in channels.iter().flatten().filter(|c| c.config.remote == mac) {
-        let ch = entry.config;
+    for ch in channels {
         if let Some(id) = ch.mode.multicast_consumed_id() {
             if remaining == 0 {
                 return Some((

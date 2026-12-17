@@ -1,6 +1,6 @@
 //! In-place I/O image, reassembly receiver, and per-channel runtime state for [`super::IoScanner`].
 
-use super::config::{IoChannelConfig, IoFault, IoMode, IoStatus};
+use super::config::{AckSizes, IoChannelConfig, IoFault, IoMode, IoStatus};
 use devicenet_core::protocol::can_id;
 use devicenet_core::{CanFrame, IoReassembly, MacId};
 
@@ -46,7 +46,7 @@ pub(super) struct Receiver<const B: usize> {
     image: Image<B>,
     partial: [u8; B],
     pub(super) rx: IoReassembly,
-    pub(super) received: bool,
+    received: bool,
 }
 
 impl<const B: usize> Receiver<B> {
@@ -104,6 +104,7 @@ impl ChannelFlags {
     pub(super) const RETRY_PENDING: u8 = 1 << 4;
     pub(super) const ACK_DUE: u8 = 1 << 5;
     pub(super) const STAGED: u8 = 1 << 6;
+    const ACK_PENDING: u8 = Self::HAS_REPLY_BY | Self::RETRY_PENDING | Self::ACK_DUE;
 
     pub(super) const INITIAL: Self = Self(Self::HAS_DUE | Self::DIRTY);
 
@@ -131,8 +132,7 @@ pub(super) struct Channel<const B: usize, const A: usize> {
     pub(super) inhibit_until: u64,
     pub(super) reply_by: u64,
     pub(super) input_by: u64,
-    pub(super) ack_input_size: u16,
-    pub(super) ack_output_size: u16,
+    pub(super) ack_sizes: AckSizes,
     pub(super) state: IoStatus,
     pub(super) retries: u8,
     pub(super) flags: ChannelFlags,
@@ -150,8 +150,7 @@ impl<const B: usize, const A: usize> Channel<B, A> {
         inhibit_until: 0,
         reply_by: 0,
         input_by: 0,
-        ack_input_size: 0,
-        ack_output_size: 0,
+        ack_sizes: AckSizes::EMPTY,
         state: IoStatus::Active,
         retries: 0,
         flags: ChannelFlags::INITIAL,
@@ -208,6 +207,11 @@ impl<const B: usize, const A: usize> Channel<B, A> {
         self.state = IoStatus::Active;
         self.retries = 0;
         self.flags = ChannelFlags(ChannelFlags::STAGED);
+    }
+
+    /// A completed zero-length image counts as received traffic too.
+    pub(super) const fn has_ack_activity(&self) -> bool {
+        self.flags.get(ChannelFlags::ACK_PENDING) || self.input.received || self.ack_input.received
     }
 
     pub(super) const fn due(&self) -> Option<u64> {

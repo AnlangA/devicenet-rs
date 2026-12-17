@@ -1,6 +1,8 @@
 //! Per-peer channel, flags, and lifecycle state machine for [`super::Scanner`].
 
-use super::helpers::{is_reconcile_conflict, open_originator, path, source_cooldown_deadline};
+use super::helpers::{
+    is_reconcile_conflict, open_originator, path, source_cooldown_deadline, validate_app_explicit,
+};
 use super::types::{PeerConfig, PeerStatus, ScannerError};
 use crate::admission::is_competing_open;
 use crate::session::{Group2Session, UcmmSession};
@@ -379,9 +381,18 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         }
     }
 
+    /// Removal is an overlay until the last transaction and I/O frame are retired.
+    pub(super) const fn visible_status(&self) -> PeerStatus {
+        if self.flags.get(PeerFlags::WANT_REMOVE) {
+            PeerStatus::Removing
+        } else {
+            self.status
+        }
+    }
+
     pub(super) const fn is_online(&self) -> bool {
         matches!(
-            self.status,
+            self.visible_status(),
             PeerStatus::OnlineGroup2 | PeerStatus::OnlineUcmm
         )
     }
@@ -413,7 +424,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         request: Request<'_>,
         now: u64,
     ) -> Result<(), ScannerError> {
-        if !self.is_online() || self.flags.get(PeerFlags::WANT_REMOVE) {
+        if !self.is_online() {
             return Err(ScannerError::Offline);
         }
         if self.control != Control::Idle
@@ -422,6 +433,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         {
             return Err(ScannerError::Busy);
         }
+        validate_app_explicit(request)?;
         let result = match self.channel.as_mut() {
             Some(PeerChannel::Group2 { link, side }) => match side.proxy_mut() {
                 Some(proxy) => link
