@@ -1,7 +1,6 @@
 //! Predefined Master/Slave Connection Set allocation, release, and instance deletion
 //! (`DeviceNet` Vol. 3 Ed. 1.16 §3-5, Tables 3-8.8 and 3-8.9).
 
-use super::PredefinedSet;
 #[cfg(any(feature = "cos", feature = "cyclic"))]
 use super::endpoint::AckSuppression;
 #[cfg(any(
@@ -11,7 +10,8 @@ use super::endpoint::AckSuppression;
     feature = "cyclic"
 ))]
 use super::endpoint::IoEndpoint;
-use super::endpoint::{DEFAULT_EPR_MS, Endpoint, Instance2Owner, WatchdogArm};
+use super::endpoint::{DEFAULT_EPR_MS, Endpoint, Instance2Owner, ServerClass, WatchdogArm};
+use super::{PredefinedSet, read_fixed};
 #[cfg(any(feature = "cos", feature = "cyclic"))]
 use devicenet_core::PredefinedConnection as Kind;
 use devicenet_core::protocol::{
@@ -36,13 +36,6 @@ pub(crate) enum AllocationParent {
     Dynamic,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CompanionPlan {
-    NotNeeded,
-    #[cfg(any(feature = "cos", feature = "cyclic"))]
-    Required,
-}
-
 impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn allocation_request(
         &mut self,
@@ -50,12 +43,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         now: u64,
         parent: AllocationParent,
     ) -> Result<(), ExplicitError> {
-        let [raw_choice, allocator] = *data else {
-            return Err(length_status(data.len(), 2));
-        };
+        let [raw_choice, allocator] = read_fixed(data)?;
         let allocator = MacId::new(allocator).ok_or(CipError::InvalidParameter)?;
-        let (choice, companion) = self.validate_allocation(raw_choice, allocator, parent)?;
-        self.commit_allocation(choice, allocator, now, parent, companion);
+        let choice = self.validate_allocation(raw_choice, allocator, parent)?;
+        self.commit_allocation(choice, allocator, now, parent);
         Ok(())
     }
 
@@ -64,12 +55,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         raw_choice: u8,
         allocator: MacId,
         parent: AllocationParent,
-    ) -> Result<(AllocationChoice, CompanionPlan), ExplicitError> {
+    ) -> Result<AllocationChoice, ExplicitError> {
         if self.owner.is_some_and(|owner| owner != allocator) {
             return Err(CipError::ObjectStateConflict
                 .with_additional(alloc_status::ALLOCATED_TO_ANOTHER_MASTER));
         }
-        let choice = check_choice(raw_choice, self.supported_choices())?;
+        // Vol. 3 §§3-5.1.1/3-5.2: ACK suppression is a command, not a
+        // connection. The missing event selection has its own error (09/02).
+        let choice = check_choice(
+            raw_choice,
+            self.supported_choices() | AllocationChoice::ACK_SUPPRESS,
+        )?;
         if choice.contains(AllocationChoice::ACK_SUPPRESS)
             && !choice.intersects(AllocationChoice::EVENT_MASK)
         {
@@ -91,23 +87,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             );
         }
 
-        // Symmetric Poll vs COS/Cyclic Instance 2 conflict rules:
-        // - If Poll (0x02) is requested and Instance 2 is occupied by COS/Cyclic companion -> (0x02, 4).
-        // - If COS/Cyclic is requested without Poll and needs companion Instance 2 while Instance 2 is occupied -> (0x02, 4).
-        // - Input-only COS/Cyclic without ACK consumer is compatible with Poll in both orders.
+        // Vol. 3 §3-5.2 and figures 3-13.1/2: order matters. Adding an event
+        // to an existing Poll preserves it. Adding Poll after an event fails
+        // even if the controller already deleted the companion instance.
         if choice.contains(AllocationChoice::POLL)
-            && self.instance2.endpoint.is_present()
-            && self.instance2.owner != Some(Instance2Owner::Poll)
+            && !present_event.is_empty()
+            && !self.is_poll_owner()
         {
             return Err(
                 CipError::ResourceUnavailable.with_additional(alloc_status::INSTANCE_CONFLICT)
             );
         }
-
-        #[cfg(any(feature = "cos", feature = "cyclic"))]
-        let companion = self.check_event_companion(choice)?;
-        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
-        let companion = CompanionPlan::NotNeeded;
 
         let overlap = choice
             .intersection(self.allocation())
@@ -145,48 +135,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 CipError::InvalidAttributeValue.with_additional(alloc_status::INVALID_CHOICE)
             );
         }
-        Ok((choice, companion))
-    }
-
-    #[cfg(any(feature = "cos", feature = "cyclic"))]
-    fn check_event_companion(
-        &self,
-        choice: AllocationChoice,
-    ) -> Result<CompanionPlan, ExplicitError> {
-        if choice.intersects(AllocationChoice::EVENT_MASK)
-            && !choice.contains(AllocationChoice::POLL)
-        {
-            let kind = if choice.contains(AllocationChoice::COS) {
-                Kind::ChangeOfState
-            } else {
-                Kind::Cyclic
-            };
-            let ack = if choice.contains(AllocationChoice::ACK_SUPPRESS) {
-                AckSuppression::Suppressed
-            } else {
-                AckSuppression::Acknowledged
-            };
-            if self.event_needs_companion(kind, ack) {
-                let same_event_companion = self.producer_kind == Some(kind)
-                    && matches!(
-                        self.instance2.owner,
-                        Some(Instance2Owner::EventCompanion { .. })
-                    );
-                if self.instance2.endpoint.is_present() {
-                    if same_event_companion && self.instance2.endpoint.is_timed_out() {
-                        return Ok(CompanionPlan::Required);
-                    }
-                    if same_event_companion {
-                        return Err(CipError::AlreadyInRequestedMode
-                            .with_additional(alloc_status::ALREADY_ALLOCATED));
-                    }
-                    return Err(CipError::ResourceUnavailable
-                        .with_additional(alloc_status::INSTANCE_CONFLICT));
-                }
-                return Ok(CompanionPlan::Required);
-            }
-        }
-        Ok(CompanionPlan::NotNeeded)
+        Ok(choice)
     }
 
     fn commit_allocation(
@@ -195,7 +144,6 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         allocator: MacId,
         now: u64,
         parent: AllocationParent,
-        companion: CompanionPlan,
     ) {
         self.owner = Some(allocator);
         if choice.contains(AllocationChoice::EXPLICIT) {
@@ -214,18 +162,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
         if choice.contains(AllocationChoice::POLL) {
             self.instance2
-                .allocate(Instance2Owner::Poll, connection::TRANSPORT_EXPLICIT_SERVER);
+                .allocate(Instance2Owner::Poll, ServerClass::Application as u8);
         }
 
         #[cfg(feature = "bit-strobe")]
         if choice.contains(AllocationChoice::BIT_STROBE) {
-            self.strobe.allocate(connection::TRANSPORT_EXPLICIT_SERVER);
+            self.strobe.allocate(ServerClass::Application as u8);
         }
 
         #[cfg(feature = "multicast-poll")]
         if choice.contains(AllocationChoice::MULTICAST_POLL) {
-            self.multicast
-                .allocate(connection::TRANSPORT_EXPLICIT_SERVER);
+            self.multicast.allocate(ServerClass::Application as u8);
             self.multicast_io.reset();
         }
 
@@ -237,11 +184,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             } else {
                 AckSuppression::Acknowledged
             };
-            self.producer_kind = Some(if cos {
+            let kind = if cos {
                 Kind::ChangeOfState
             } else {
                 Kind::Cyclic
-            });
+            };
+            self.producer_kind = Some(kind);
             self.producer_ack = ack;
             let class = match ack {
                 AckSuppression::Suppressed => TRIGGER_CLASS_0,
@@ -252,29 +200,21 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             } else {
                 class
             });
-            if !choice.contains(AllocationChoice::POLL) {
-                if companion == CompanionPlan::Required {
+            if !self.is_poll_owner() {
+                if self.event_needs_companion(kind, ack) {
                     self.instance2.allocate(
                         Instance2Owner::EventCompanion { ack },
                         TRIGGER_EVENT_BASE_MASK | class,
                     );
-                } else if matches!(
-                    self.instance2.owner,
-                    Some(Instance2Owner::EventCompanion { .. })
-                ) && self.instance2.endpoint.is_timed_out()
-                {
+                } else if self.instance2.endpoint.is_timed_out() {
                     self.instance2.reset();
                 }
             }
         }
-        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
-        let _ = companion;
     }
 
     pub(crate) fn release_request(&mut self, data: &[u8]) -> Result<(), ExplicitError> {
-        let [raw_choice] = *data else {
-            return Err(length_status(data.len(), 1));
-        };
+        let [raw_choice] = read_fixed(data)?;
         let choice = check_choice(
             raw_choice,
             self.supported_choices()
@@ -308,7 +248,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             .is_some_and(|kind| choice.contains(kind.allocation_choice()))
         {
             self.producer_ep = IoEndpoint::new();
-            self.producer.reset();
+            self.producer.stop();
             self.producer_kind = None;
             self.producer_ack = AckSuppression::Acknowledged;
             if matches!(
@@ -344,7 +284,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             connection::INSTANCE_COS_CYCLIC => {
                 self.producer_ep = IoEndpoint::new();
-                self.producer.reset();
+                self.producer.stop();
                 if !self.has_event_companion() {
                     self.producer_kind = None;
                     self.producer_ack = AckSuppression::Acknowledged;
@@ -376,12 +316,4 @@ fn check_choice(
         return Err(CipError::ResourceUnavailable.with_additional(alloc_status::UNSUPPORTED_CHOICE));
     }
     Ok(choice)
-}
-
-fn length_status(actual: usize, expected: usize) -> ExplicitError {
-    if actual < expected {
-        CipError::NotEnoughData.into()
-    } else {
-        CipError::TooMuchData.into()
-    }
 }

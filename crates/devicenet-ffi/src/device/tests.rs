@@ -1,13 +1,11 @@
 use super::*;
-#[cfg(any(feature = "mfc", feature = "emfc", feature = "custom-objects"))]
+#[cfg(any(feature = "mfc", feature = "custom-objects"))]
 use crate::DnCipStatus;
-#[cfg(all(
-    feature = "poll",
-    any(feature = "mfc", feature = "emfc", feature = "custom-objects")
-))]
+#[cfg(all(feature = "poll", any(feature = "mfc", feature = "custom-objects")))]
 use crate::protocol_enums::cip::DeviceNetAllocFlag;
 use crate::protocol_enums::cip::{CipGeneralStatusAbi, IdentityResetType};
 use core::ffi::c_void;
+use devicenet_core::ObjectPath;
 #[cfg(all(feature = "emfc", feature = "custom-objects"))]
 use devicenet_core::protocol::{attr, class_id, service};
 
@@ -525,12 +523,89 @@ fn mfc_and_emfc_coexist_with_isolated_contexts_and_reset_kind() {
     assert_eq!(rc, DN_OK, "EMFC deinit");
 }
 
+const HAS_TRANSPORT: bool = cfg!(any(feature = "group2-only", feature = "ucmm"));
+
+fn expected_transport_status() -> DnStatus {
+    if HAS_TRANSPORT {
+        DN_OK
+    } else {
+        i32::from(CipGeneralStatusAbi::ServiceNotSupported as u8)
+    }
+}
+
 const fn expected_initial_net_state() -> DnNetState {
-    if cfg!(any(feature = "group2-only", feature = "ucmm")) {
+    if HAS_TRANSPORT {
         DN_NET_CHECKING
     } else {
         DN_NET_AWAITING_IDENTITY
     }
+}
+
+#[test]
+fn switch_ranges_are_checked_atomically_during_configuration_and_updates() {
+    let mut storage = mem::MaybeUninit::<DnDeviceStorage>::zeroed();
+    let device = storage.as_mut_ptr();
+    let invalid = [(100, 1), (12, 10), (255, 255)];
+    for (mac, baud) in invalid {
+        for mode in [DN_SWITCH_SOFTWARE, DN_SWITCH_HARDWARE] {
+            let cfg = DnDeviceConfig {
+                switches: DnSwitchConfig {
+                    mac_switch_mode: mode,
+                    baud_switch_mode: mode,
+                    mac_switch_value: mac,
+                    baud_switch_value: baud,
+                },
+                ..base_config(10, 0)
+            };
+            // SAFETY: The failed initialization leaves this zeroed slot available.
+            let rc = unsafe {
+                dn_device_init(
+                    device,
+                    DN_DEVICE_STORAGE_BYTES,
+                    &raw const cfg,
+                    0x27,
+                    ptr::null(),
+                )
+            };
+            assert_eq!(
+                rc, DN_INVALID,
+                "invalid initial switch readings ({mac}, {baud})"
+            );
+        }
+    }
+    let cfg = base_config(10, 0);
+    // SAFETY: Storage is zeroed, aligned and disjoint from cfg.
+    let rc = unsafe {
+        dn_device_init(
+            device,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            0x27,
+            ptr::null(),
+        )
+    };
+    assert_eq!(rc, DN_OK, "valid config after rejected initializations");
+    // SAFETY: Live, exclusively accessed device.
+    let rc = unsafe { dn_device_update_hardware_switches(device, 99, 9) };
+    assert_eq!(rc, DN_OK, "upper endpoints are valid switch values");
+    for (mac, baud) in invalid {
+        // SAFETY: Live, exclusively accessed device.
+        let rc = unsafe { dn_device_update_hardware_switches(device, mac, baud) };
+        assert_eq!(rc, DN_INVALID, "invalid runtime readings ({mac}, {baud})");
+    }
+    for (attr, expected) in [(8, 99), (9, 9)] {
+        let mut out = [0];
+        // SAFETY: Live device with disjoint output buffer.
+        let res = unsafe { dispatch_raw(device, attr_req(0x0E, 3, 1, attr), &[], &mut out) };
+        assert_eq!(
+            (res, out),
+            ((DN_OK, 1), [expected]),
+            "failed updates must preserve attribute {attr}"
+        );
+    }
+    // SAFETY: No TX was submitted to a driver.
+    let rc = unsafe { dn_device_deinit(device) };
+    assert_eq!(rc, DN_OK, "deinit");
 }
 
 #[test]
@@ -651,7 +726,7 @@ fn verify_bus_off_counter(s: *mut DnDeviceStorage) {
     // SAFETY: `s` is live and disjoint from `ind`.
     let rc = unsafe { dn_device_indicator_status(s, &raw mut ind) };
     assert_eq!(rc, DN_OK, "indicator after bus_off");
-    let expected_fault = if cfg!(any(feature = "group2-only", feature = "ucmm")) {
+    let expected_fault = if HAS_TRANSPORT {
         DN_NET_FAULT
     } else {
         DN_NET_AWAITING_IDENTITY
@@ -840,7 +915,11 @@ fn software_switch_mode_loads_nv_and_updates_pending_baud_until_reset() {
     // SAFETY: `s` is live.
     let r_baud = unsafe { dn_device_baud_rate(s, &raw mut baud) };
     assert_eq!((r_mac, r_baud), (DN_OK, DN_OK), "post-reset queries");
-    assert_eq!((mac, baud), (10, 0), "reset 1 restores config defaults");
+    assert_eq!(
+        (mac, baud),
+        (63, 0),
+        "software reset 1 restores the out-of-box MAC ID"
+    );
     // SAFETY: `s` is live.
     let rc = unsafe { dn_device_deinit(s) };
     assert_eq!(rc, DN_OK, "deinit");
@@ -1109,6 +1188,8 @@ fn sensor_calibration_12_gas_slots_and_supervisor_services_via_ffi() {
         (0x06, DN_OK, 4),
         (0x07, DN_OK, 2),
         (0x4f, 0x08, 2),
+        (0x05, DN_OK, 1),
+        (0x4c, DN_OK, 1),
     ] {
         // SAFETY: `e` is live.
         let (rc, _) = unsafe { dispatch_raw(e, svc_req(svc, 0x30, 1), &[], &mut out) };
@@ -1119,6 +1200,116 @@ fn sensor_calibration_12_gas_slots_and_supervisor_services_via_ffi() {
     // SAFETY: `e` is live.
     let rc = unsafe { dn_device_deinit(e) };
     assert_eq!(rc, DN_OK, "deinit");
+}
+
+#[cfg(all(
+    feature = "group2-only",
+    feature = "poll",
+    feature = "mfc",
+    feature = "emfc"
+))]
+#[test]
+fn supervisor_io_callback_waits_for_valid_poll_data_and_respects_faults() {
+    use core::cell::Cell;
+
+    type Observer = Cell<(u8, u32)>;
+    unsafe extern "C" fn state(ctx: *mut c_void, out: *mut u8) -> DnCipStatus {
+        // SAFETY: The test registers a live Observer and the caller supplies a writable byte.
+        let observer = unsafe { &*ctx.cast::<Observer>() };
+        // SAFETY: The reader is called with a unique output pointer.
+        unsafe { out.write(observer.get().0) };
+        0
+    }
+    unsafe extern "C" fn notify(ctx: *mut c_void, next: u8) {
+        // SAFETY: The registered Observer outlives the device and is accessed serially.
+        let observer = unsafe { &*ctx.cast::<Observer>() };
+        observer.set((next, observer.get().1 + 1));
+    }
+    unsafe extern "C" fn command(ctx: *mut c_void, _: u8, _: u8, next: u8) -> DnCipStatus {
+        // SAFETY: Same context and lifetime as the I/O observer.
+        unsafe { notify(ctx, next) };
+        0
+    }
+
+    for (has_reader, abort) in [(true, true), (false, true), (false, false)] {
+        let mut storage = mem::MaybeUninit::<DnDeviceStorage>::zeroed();
+        let device = storage.as_mut_ptr();
+        let observer = Observer::new((2, 0));
+        let cfg = base_config(2, 0);
+        let hooks = emfc::DnEmfcHooks {
+            ctx: (&raw const observer).cast_mut().cast(),
+            capabilities: emfc::DN_PROFILE_CAP_EMFC_DEFAULT & !profiles::DN_PROFILE_CAP_REAL,
+            read_int_inputs: Some(cal_read_emfc_int),
+            apply_int_outputs: Some(cal_apply_int),
+            supervisor_state: has_reader.then_some(state),
+            supervisor_command: Some(command),
+            supervisor_io_state: Some(notify),
+            ..emfc::DnEmfcHooks::default()
+        };
+        // SAFETY: Storage is aligned and zeroed. The callbacks use the live observer.
+        let rc = unsafe {
+            dn_emfc_init(
+                device,
+                DN_DEVICE_STORAGE_BYTES,
+                &raw const cfg,
+                ptr::null(),
+                &raw const hooks,
+            )
+        };
+        assert_eq!(rc, DN_OK, "EMFC init");
+        // SAFETY: The device is live and the test simulates driver completions.
+        unsafe { bring_online(device) };
+        let exchange = |id, len, data| {
+            let frame = DnCanFrame { id, len, data };
+            // SAFETY: The device is live and the frame is disjoint.
+            let (response, token) = unsafe { deliver_g2_and_peek_reply(device, frame) };
+            // SAFETY: Complete the transmission using the freshly returned token.
+            let rc = unsafe { dn_device_tx_complete(device, token, 1) };
+            assert_eq!(rc, DN_OK, "reply transmission");
+            response
+        };
+        let alloc = exchange(0x416, 6, [1, 0x4b, 3, 1, 3, 1, 0, 0]);
+        assert_eq!(alloc.data[1], 0xcb, "allocate Explicit + Poll");
+        let epr = exchange(0x414, 7, [1, 0x10, 5, 2, 9, 100, 0, 0]);
+        assert_eq!(epr.data[1], 0x90, "establish Poll");
+        exchange(0x415, 0, [0; 8]);
+        assert_eq!(
+            observer.get(),
+            (2, 0),
+            "opening and idle data must not start execution"
+        );
+        exchange(0x415, 2, [0; 8]);
+        exchange(0x415, 2, [0; 8]);
+        assert_eq!(
+            observer.get(),
+            (4, 1),
+            "only the first valid output starts execution"
+        );
+        let expected = if has_reader {
+            observer.set((5, 1)); // Device entered Abort before connection deletion.
+            (5, 1)
+        } else if abort {
+            // SAFETY: Live device with no borrowed input or output.
+            let (status, _) = unsafe { dispatch_raw(device, svc_req(0x4B, 0x30, 1), &[], &mut []) };
+            assert_eq!(
+                status, DN_OK,
+                "explicit Abort must reach the command callback"
+            );
+            (5, 2)
+        } else {
+            (2, 2)
+        };
+        let release = exchange(0x416, 5, [1, 0x4c, 3, 1, 3, 0, 0, 0]);
+        assert_eq!(release.data[1], 0xcc, "release connections");
+        assert_eq!(
+            observer.get(),
+            expected,
+            "closing only takes an executing device to Idle"
+        );
+        // SAFETY: The simulated driver retired all TX tokens.
+        let rc = unsafe { dn_device_deinit(device) };
+        assert_eq!(rc, DN_OK, "EMFC deinit");
+    }
 }
 
 struct ReentryCtx {
@@ -1496,7 +1687,11 @@ fn verify_emfc_vendor_assembly_registration(s: *mut DnDeviceStorage, st: &mut Ve
     {
         // SAFETY: `s` is live.
         let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 23, 19) };
-        assert_eq!(rc, DN_OK, "selecting standard REAL Poll pair");
+        assert_eq!(
+            rc,
+            expected_transport_status(),
+            "selecting standard REAL Poll pair"
+        );
     }
 
     // SAFETY: Invalid vendor assembly IDs (< 100 or > 199) must be rejected on EMFC.
@@ -1539,12 +1734,17 @@ fn verify_emfc_vendor_assembly_registration(s: *mut DnDeviceStorage, st: &mut Ve
         // SAFETY: `s` is live.
         let rc =
             unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 0x64, 0x65) };
-        assert_eq!(rc, DN_OK, "selecting vendor assemblies for Poll");
+        assert_eq!(
+            rc,
+            expected_transport_status(),
+            "selecting vendor assemblies for Poll"
+        );
         // SAFETY: `s` is live.
         let rc = unsafe { dn_device_set_assemblies(s, &raw const good_asm_hooks) };
         assert_eq!(
-            rc, DN_STATE,
-            "dn_device_set_assemblies must lock after binding vendor assembly"
+            rc,
+            if HAS_TRANSPORT { DN_STATE } else { DN_OK },
+            "only a successful vendor assembly binding locks the table"
         );
     }
 }
@@ -1817,7 +2017,7 @@ fn profile_inputs_propagate_errors_invalid_override_and_non_finite_reals() {
     {
         // SAFETY: `s` is live.
         let rc = unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 14, 19) };
-        assert_eq!(rc, DN_OK, "selecting REAL assemblies");
+        assert_eq!(rc, expected_transport_status(), "selecting REAL assemblies");
     }
     // SAFETY: `s` is live.
     let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0e, 4, 14, 3), &[], &mut out) };
@@ -1851,7 +2051,7 @@ fn cos_sample_period_zero_and_boi_query_behave_consistently() {
     };
     assert_eq!(rc, DN_OK, "init with cos_sample_period_ms = 0");
     let expected_cos_rc = if cfg!(any(feature = "cos", feature = "cyclic")) {
-        DN_OK
+        expected_transport_status()
     } else {
         i32::from(CipGeneralStatusAbi::ServiceNotSupported as u8)
     };
@@ -2432,6 +2632,18 @@ fn verify_custom_object_dispatch(s: *mut DnDeviceStorage, ctx: &mut CustomTestCt
     // SAFETY: `s` is live.
     let (rc, len) = unsafe { dispatch_raw(s, custom_svc, &[], &mut buf) };
     assert_eq!((rc, len, buf[0]), (DN_OK, 1, 0xA5), "0x0300/1 svc 0x4B");
+    let calls = ctx.custom_calls;
+    let reply = DnRequest {
+        service: 0xCB,
+        ..custom_svc
+    };
+    // SAFETY: `s` is live and output storage is separate from the callback context.
+    let (rc, _) = unsafe { dispatch_raw(s, reply, &[], &mut buf) };
+    assert_eq!(
+        (rc, ctx.custom_calls, buf[0]),
+        (DN_INVALID, calls, 0xA5),
+        "a response must not invoke a request callback or clear its output"
+    );
     ctx.return_overflow = true;
     // SAFETY: `s` is live.
     let (rc, _) = unsafe { dispatch_raw(s, attr_req(0x0E, 0x64, 1, 1), &[], &mut buf) };
@@ -2580,12 +2792,17 @@ fn register_and_verify_generic_assemblies(s: *mut DnDeviceStorage, ctx: &mut Cus
         // SAFETY: `s` is live.
         let rc =
             unsafe { dn_device_select_predefined(s, DeviceNetAllocFlag::Poll as u8, 100, 101) };
-        assert_eq!(rc, DN_OK, "generic device Poll selection must succeed");
+        assert_eq!(
+            rc,
+            expected_transport_status(),
+            "generic device Poll selection"
+        );
         // SAFETY: `s` is live.
         let rc = unsafe { dn_device_set_assemblies(s, &raw const asm_hooks) };
         assert_eq!(
-            rc, DN_STATE,
-            "set_assemblies after select_predefined must return DN_STATE"
+            rc,
+            if HAS_TRANSPORT { DN_STATE } else { DN_OK },
+            "only a successful Poll binding locks the generic assembly table"
         );
     }
 }

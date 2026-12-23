@@ -14,7 +14,9 @@ use devicenet_core::{CipError, ObjectPath, ResetKind};
 
 use crate::assembly::AssemblyBinding;
 use crate::protocol::{attr, class_id, limits, sensor_instance};
-use crate::standard::{ProfileKind, StandardValue, SupervisorState, decode_array, decode_usint};
+use crate::standard::{
+    ProfileKind, StandardValue, SupervisorState, decode_array, decode_usint, ensure_supervisor_idle,
+};
 use crate::{DeviceCapabilities, SemiconductorDevice};
 
 /// CIP numeric representation code for S-series `Data_Type` (Attribute `3`).
@@ -121,6 +123,8 @@ pub(crate) struct NumericState {
     standard_io: Option<(DataType, NonZeroU8)>,
     /// Open pure-vendor or untyped I/O connection count (does not lock `INT`/`REAL`).
     untyped_io: u8,
+    /// Last successful transition for applications without a state reader.
+    pub(crate) supervisor: SupervisorState,
 }
 
 impl NumericState {
@@ -138,6 +142,7 @@ impl NumericState {
             formats: [None; 5],
             standard_io: None,
             untyped_io: 0,
+            supervisor: SupervisorState::Idle,
         }
     }
 
@@ -172,21 +177,21 @@ impl NumericState {
         if let Some(fmt) = *slot {
             return Ok(fmt);
         }
-        match device.read_standard(ObjectPath::attribute(
-            class,
-            instance,
-            attr::sensor::DATA_TYPE,
-        )) {
-            Ok(StandardValue::Usint(raw)) => {
-                let fmt = DataType::try_from(raw)?;
-                *slot = Some(fmt);
-                Ok(fmt)
-            }
+        let fmt = Self::load_format(device, class, instance)?.unwrap_or_default();
+        *slot = Some(fmt);
+        Ok(fmt)
+    }
+
+    fn load_format<D: SemiconductorDevice + ?Sized>(
+        device: &D,
+        class: u16,
+        instance: u16,
+    ) -> Result<Option<DataType>, CipError> {
+        let path = ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE);
+        match device.read_standard(path) {
+            Ok(StandardValue::Usint(raw)) => DataType::try_from(raw).map(Some),
             Ok(_) => Err(CipError::InvalidAttributeValue),
-            Err(CipError::AttributeNotSupported | CipError::ResourceUnavailable) => {
-                *slot = Some(DataType::Int);
-                Ok(DataType::Int)
-            }
+            Err(CipError::AttributeNotSupported) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -208,23 +213,19 @@ impl NumericState {
         if self.has_io() {
             return Err(CipError::ObjectStateConflict);
         }
-        match device.supervisor_state() {
-            Ok(SupervisorState::Idle) | Err(CipError::ResourceUnavailable) => {}
-            Ok(_) => return Err(CipError::ObjectStateConflict),
-            Err(err) => return Err(err),
+        ensure_supervisor_idle(device, self.supervisor)?;
+        // Vol. 1 Table 5A-36.2: Data_Type is nonvolatile. Only a value
+        // confirmed by the backend can suppress a write. The cached INT
+        // fallback alone does not establish that an NV slot has been saved.
+        if Self::load_format(device, class, instance)? != Some(fmt) {
+            Self::persist_format(device, class, instance, fmt)?;
         }
-        match device.write_standard(
-            ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
-            StandardValue::Usint(fmt.as_u8()),
-        ) {
-            Ok(()) | Err(CipError::AttributeNotSupported | CipError::ResourceUnavailable) => {
-                if let Some(slot) = self.formats.get_mut(idx) {
-                    *slot = Some(fmt);
-                }
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+        let slot = self
+            .formats
+            .get_mut(idx)
+            .ok_or(CipError::ObjectDoesNotExist)?;
+        *slot = Some(fmt);
+        Ok(())
     }
 
     pub(crate) fn active_representation<D: SemiconductorDevice + ?Sized>(
@@ -275,100 +276,51 @@ impl NumericState {
         Ok(self)
     }
 
-    pub(crate) fn sync_nv<D: SemiconductorDevice + ?Sized>(
+    // AttributeNotSupported identifies an unimplemented optional hook.
+    // ResourceUnavailable, access errors and storage failures must propagate.
+    fn persist_format<D: SemiconductorDevice + ?Sized>(
         device: &mut D,
-        capabilities: DeviceCapabilities,
-        profile: ProfileKind,
-        format: DataType,
-    ) -> Result<(), CipError> {
-        for (class, instance) in Self::ALL_SLOTS {
-            if !Self::slot_active(class, instance, capabilities, profile) {
-                continue;
-            }
-            match device.write_standard(
-                ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
-                StandardValue::Usint(format.as_u8()),
-            ) {
-                Ok(())
-                | Err(
-                    CipError::AttributeNotSupported
-                    | CipError::AttributeNotSettable
-                    | CipError::ObjectDoesNotExist
-                    | CipError::ResourceUnavailable,
-                ) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-
-    fn probe_slot<D: SemiconductorDevice + ?Sized>(
-        self,
-        device: &D,
-        capabilities: DeviceCapabilities,
-        idx: usize,
         class: u16,
         instance: u16,
-    ) -> Option<DataType> {
-        if !capabilities.supports_real() {
-            return Some(DataType::Int);
-        }
-        if let Some(fmt) = self.formats.get(idx).copied().flatten() {
-            return Some(fmt);
-        }
-        match device.read_standard(ObjectPath::attribute(
-            class,
-            instance,
-            attr::sensor::DATA_TYPE,
-        )) {
-            Ok(StandardValue::Usint(raw)) => DataType::from_u8(raw),
-            Err(
-                CipError::AttributeNotSupported
-                | CipError::ObjectDoesNotExist
-                | CipError::ResourceUnavailable,
-            ) => Some(DataType::Int),
-            Ok(_) | Err(_) => None,
+        format: DataType,
+    ) -> Result<bool, CipError> {
+        let path = ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE);
+        match device.write_standard(path, StandardValue::Usint(format.as_u8())) {
+            Ok(()) => Ok(true),
+            Err(CipError::AttributeNotSupported) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
-    pub(crate) fn sync_nv_for_io_open<D: SemiconductorDevice + ?Sized>(
+    pub(crate) fn sync_nv<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &mut D,
         capabilities: DeviceCapabilities,
         profile: ProfileKind,
         target: DataType,
     ) -> Result<(), CipError> {
-        let mut prior = [None; 5];
-        for (idx, (class, instance)) in Self::ALL_SLOTS.into_iter().enumerate() {
-            if Self::slot_active(class, instance, capabilities, profile)
-                && let Some(slot) = prior.get_mut(idx)
-            {
-                *slot = self.probe_slot(device, capabilities, idx, class, instance);
-            }
-        }
-
-        let mut wrote = [false; 5];
-        for (idx, (class, instance)) in Self::ALL_SLOTS.into_iter().enumerate() {
+        // Collect every rollback value before writing. Never use a cached
+        // format to mask an unreadable NV slot. Skip unchanged slots and
+        // leave them out of compensation if a later write fails.
+        let mut prior = self.formats;
+        for (slot, (class, instance)) in prior.iter_mut().zip(Self::ALL_SLOTS) {
             if !Self::slot_active(class, instance, capabilities, profile) {
+                *slot = None;
                 continue;
             }
-            match device.write_standard(
-                ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
-                StandardValue::Usint(target.as_u8()),
-            ) {
-                Ok(()) => {
-                    if let Some(flag) = wrote.get_mut(idx) {
-                        *flag = true;
-                    }
-                }
-                Err(
-                    CipError::AttributeNotSupported
-                    | CipError::AttributeNotSettable
-                    | CipError::ObjectDoesNotExist
-                    | CipError::ResourceUnavailable,
-                ) => {}
+            let stored = Self::load_format(device, class, instance)?;
+            *slot = (stored != Some(target)).then_some(stored.or(*slot).unwrap_or_default());
+        }
+
+        for (idx, (slot, (class, instance))) in prior.iter_mut().zip(Self::ALL_SLOTS).enumerate() {
+            if slot.is_none() {
+                continue;
+            }
+            match Self::persist_format(device, class, instance, target) {
+                Ok(true) => {}
+                Ok(false) => *slot = None,
                 Err(err) => {
-                    self.rollback_nv_writes(device, prior, wrote, idx);
+                    self.rollback_nv_writes(device, &prior, idx);
                     return Err(err);
                 }
             }
@@ -379,24 +331,15 @@ impl NumericState {
     fn rollback_nv_writes<D: SemiconductorDevice + ?Sized>(
         &mut self,
         device: &mut D,
-        prior: [Option<DataType>; 5],
-        wrote: [bool; 5],
-        failed_idx: usize,
+        prior: &[Option<DataType>],
+        failed_index: usize,
     ) {
-        for (idx, (class, instance)) in Self::ALL_SLOTS.into_iter().enumerate().take(failed_idx) {
-            if !wrote.get(idx).copied().unwrap_or(false) {
-                continue;
-            }
-            let restored = prior.get(idx).copied().flatten().filter(|&prev| {
-                device
-                    .write_standard(
-                        ObjectPath::attribute(class, instance, attr::sensor::DATA_TYPE),
-                        StandardValue::Usint(prev.as_u8()),
-                    )
-                    .is_ok()
-            });
-            if let Some(cache) = self.formats.get_mut(idx) {
-                *cache = restored;
+        let slots = self.formats.iter_mut().zip(prior).zip(Self::ALL_SLOTS);
+        for ((cache, old), (class, instance)) in slots.take(failed_index) {
+            if let Some(fmt) = *old {
+                // Invalidate the cache when the backend could not restore the old value.
+                *cache =
+                    (Self::persist_format(device, class, instance, fmt) == Ok(true)).then_some(fmt);
             }
         }
     }
@@ -426,22 +369,19 @@ impl NumericState {
     ) -> Result<(), CipError> {
         self.standard_io = None;
         self.untyped_io = 0;
-
+        self.supervisor = SupervisorState::Idle;
+        device.reset_application(kind);
         match kind {
-            ResetKind::PowerCycle => {
-                device.reset_application(ResetKind::PowerCycle);
-                self.reload_after_power_cycle(device, capabilities, profile);
-                Ok(())
-            }
+            ResetKind::PowerCycle => self.reload_after_power_cycle(device, capabilities, profile),
             ResetKind::RestoreDefaults => {
-                self.formats = [Some(DataType::Int); 5];
-                device.reset_application(ResetKind::RestoreDefaults);
-                Self::sync_nv(device, capabilities, profile, DataType::Int)
-            }
-            _ => {
-                device.reset_application(kind);
+                // The application reset may have erased the backing store.
+                // Re-probe it after errors instead of reporting false defaults.
+                self.formats.fill(None);
+                self.sync_nv(device, capabilities, profile, DataType::Int)?;
+                self.formats.fill(Some(DataType::Int));
                 Ok(())
             }
+            _ => Ok(()),
         }
     }
 
@@ -450,7 +390,8 @@ impl NumericState {
         device: &D,
         capabilities: DeviceCapabilities,
         profile: ProfileKind,
-    ) {
+    ) -> Result<(), CipError> {
+        let mut result = Ok(());
         for (slot, (class, instance)) in self.formats.iter_mut().zip(Self::ALL_SLOTS) {
             if !Self::slot_active(class, instance, capabilities, profile) {
                 continue;
@@ -459,24 +400,18 @@ impl NumericState {
                 *slot = Some(DataType::Int);
                 continue;
             }
-            match device.read_standard(ObjectPath::attribute(
-                class,
-                instance,
-                attr::sensor::DATA_TYPE,
-            )) {
-                Ok(StandardValue::Usint(raw)) => {
-                    *slot = Some(DataType::from_u8(raw).unwrap_or(DataType::Int));
+            *slot = match Self::load_format(device, class, instance) {
+                Ok(Some(fmt)) => Some(fmt),
+                Ok(None) => *slot,
+                Err(error) => {
+                    // Refresh the remaining slots and retry failed reads on
+                    // demand, retaining the first error for the caller.
+                    result = result.and(Err(error));
+                    None
                 }
-                Err(CipError::AttributeNotSupported | CipError::ResourceUnavailable) => {
-                    if slot.is_none() {
-                        *slot = Some(DataType::Int);
-                    }
-                }
-                Ok(_) | Err(_) => {
-                    *slot = Some(DataType::Int);
-                }
-            }
+            };
         }
+        result
     }
 
     #[cfg(test)]
@@ -502,7 +437,7 @@ impl NumericState {
             DataType::Int => device.int_inputs()?.status,
             DataType::Real => device.real_inputs()?.status,
         };
-        write_value(output, &[status.bits()])
+        write_value(output, &[status.for_profile(capabilities).bits()])
     }
 
     pub(crate) fn read_data_type<D: SemiconductorDevice + ?Sized>(
@@ -570,7 +505,9 @@ mod tests {
         supervisor: SupervisorState,
         nv_supported: bool,
         nv_formats: [u8; 5],
-        fail_nv_write: bool,
+        read_error: Option<CipError>,
+        write_error: Option<CipError>,
+        nv_writes: usize,
         nv_reads: core::cell::Cell<usize>,
         last_calibration: Option<SensorCalibrationCommand>,
     }
@@ -583,7 +520,9 @@ mod tests {
                 supervisor: SupervisorState::Idle,
                 nv_supported: false,
                 nv_formats: [DataType::Int.as_u8(); 5],
-                fail_nv_write: false,
+                read_error: None,
+                write_error: None,
+                nv_writes: 0,
                 nv_reads: core::cell::Cell::new(0),
                 last_calibration: None,
             }
@@ -650,6 +589,9 @@ mod tests {
             }
             if path.attribute == Some(3) {
                 self.nv_reads.set(self.nv_reads.get() + 1);
+                if let Some(error) = self.read_error {
+                    return Err(error);
+                }
                 if !self.nv_supported {
                     return Err(CipError::AttributeNotSupported);
                 }
@@ -667,10 +609,11 @@ mod tests {
         ) -> Result<(), CipError> {
             if path.attribute == Some(3) {
                 if !self.nv_supported {
-                    return Err(CipError::ResourceUnavailable);
+                    return Err(CipError::AttributeNotSupported);
                 }
-                if self.fail_nv_write {
-                    return Err(CipError::StoreOperationFailure);
+                self.nv_writes += 1;
+                if let Some(error) = self.write_error {
+                    return Err(error);
                 }
                 if let (Some(idx), StandardValue::Usint(v)) =
                     (Self::nv_slot(path.class, path.instance), value)
@@ -731,7 +674,7 @@ mod tests {
 
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Real);
 
-        dev.fail_nv_write = true;
+        dev.write_error = Some(CipError::StoreOperationFailure);
         assert_eq!(
             num.set_data_type(&mut dev, caps, 0x31, 1, DataType::Int)
                 .unwrap_err(),
@@ -739,7 +682,7 @@ mod tests {
         );
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Real);
 
-        dev.fail_nv_write = false;
+        dev.write_error = None;
         num.try_reset(
             &mut dev,
             caps,
@@ -749,6 +692,79 @@ mod tests {
         .unwrap();
         assert_eq!(dev.nv_formats[0], DataType::Int.as_u8());
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Int);
+    }
+
+    #[test]
+    fn unavailable_data_type_storage_propagates_and_never_commits_ram_or_nv() {
+        let caps = DeviceCapabilities::mfc();
+        let mut dev = MockDevice::with_nv();
+        let mut num = NumericState::new();
+        let err = CipError::ResourceUnavailable;
+        dev.read_error = Some(err);
+        assert_eq!(num.current(&dev, caps, 0x31, 1), Err(err));
+        dev.read_error = None;
+        assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Int));
+
+        // Recheck the backing store even if a previous GET populated the cache.
+        dev.read_error = Some(err);
+        assert_eq!(
+            num.set_data_type(&mut dev, caps, 0x31, 1, DataType::Real),
+            Err(err)
+        );
+        assert_eq!(
+            num.sync_nv(&mut dev, caps, ProfileKind::Mfc, DataType::Real),
+            Err(err)
+        );
+        assert_eq!(dev.nv_writes, 0);
+        dev.read_error = None;
+        dev.write_error = Some(err);
+        assert_eq!(
+            num.set_data_type(&mut dev, caps, 0x31, 1, DataType::Real),
+            Err(err)
+        );
+        assert_eq!(dev.nv_writes, 1);
+        assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Int));
+        assert_eq!(dev.nv_formats, [DataType::Int.as_u8(); 5]);
+        assert_eq!(
+            NumericState::new().current(&dev, caps, 0x31, 1),
+            Ok(DataType::Int)
+        );
+
+        dev.nv_formats[0] = DataType::Real.as_u8();
+        assert_eq!(
+            num.try_reset(&mut dev, caps, ProfileKind::Mfc, ResetKind::RestoreDefaults),
+            Err(err)
+        );
+        assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Real));
+    }
+
+    #[test]
+    fn only_confirmed_nv_values_suppress_writes_including_during_reset() {
+        let caps = DeviceCapabilities::emfc();
+        let mut dev = MockDevice::with_nv();
+        let mut num = NumericState::new();
+        dev.read_error = Some(CipError::AttributeNotSupported);
+        assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Int));
+        num.set_data_type(&mut dev, caps, 0x31, 1, DataType::Int)
+            .unwrap();
+        assert_eq!(dev.nv_writes, 1);
+        dev.read_error = None;
+        num.set_data_type(&mut dev, caps, 0x31, 1, DataType::Int)
+            .unwrap();
+        assert_eq!(dev.nv_writes, 1);
+        dev.nv_formats[3] = DataType::Real.as_u8();
+        num.sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Int)
+            .unwrap();
+        assert_eq!(dev.nv_writes, 2);
+        assert_eq!(dev.nv_formats, [DataType::Int.as_u8(); 5]);
+        num.try_reset(
+            &mut dev,
+            caps,
+            ProfileKind::Emfc,
+            ResetKind::RestoreDefaults,
+        )
+        .unwrap();
+        assert_eq!(dev.nv_writes, 2);
     }
 
     #[test]
@@ -890,7 +906,8 @@ mod tests {
         )
         .unwrap();
         num = num.with_io_open(real_binding).unwrap();
-        NumericState::sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real).unwrap();
+        num.sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real)
+            .unwrap();
 
         for (class, inst) in [(0x31, 1), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)] {
             assert_eq!(
@@ -1175,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_after_power_cycle_clears_stale_real_on_nv_error_or_invalid_byte() {
+    fn power_cycle_reports_failed_slots_and_retries_those_reads_on_demand() {
         struct CorruptNvDevice {
             responses: [Result<StandardValue, CipError>; 5],
         }
@@ -1238,14 +1255,24 @@ mod tests {
             Ok(StandardValue::Usint(DataType::Real.as_u8())),
             Ok(StandardValue::Usint(DataType::Int.as_u8())),
         ];
-        num.try_reset(&mut dev, caps, ProfileKind::Emfc, ResetKind::PowerCycle)
-            .unwrap();
-
-        // Replace responses with valid INT for slot 0..=2 reads? No, slot 0..=2 were reset
-        // to Some(DataType::Int) in RAM, so `current` returns cached Int without reading NV again.
-        assert_eq!(num.current(&dev, caps, 0x31, 1), Ok(DataType::Int));
-        assert_eq!(num.current(&dev, caps, 0x31, 2), Ok(DataType::Int));
-        assert_eq!(num.current(&dev, caps, 0x31, 3), Ok(DataType::Int));
+        assert_eq!(
+            num.try_reset(&mut dev, caps, ProfileKind::Emfc, ResetKind::PowerCycle),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            num.current(&dev, caps, 0x31, 1),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            num.current(&dev, caps, 0x31, 2),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            num.current(&dev, caps, 0x31, 3),
+            Err(CipError::StoreOperationFailure)
+        );
+        dev.responses[2] = Ok(StandardValue::Usint(DataType::Real.as_u8()));
+        assert_eq!(num.current(&dev, caps, 0x31, 3), Ok(DataType::Real));
         assert_eq!(num.current(&dev, caps, 0x32, 1), Ok(DataType::Real));
         assert_eq!(num.current(&dev, caps, 0x33, 1), Ok(DataType::Int));
     }
@@ -1280,41 +1307,35 @@ mod tests {
         }
 
         let caps = DeviceCapabilities::emfc().with_real();
-        let mut optional_absent = SelectiveNvDevice {
-            errors: [
-                Ok(()),
-                Err(CipError::AttributeNotSupported),
-                Err(CipError::AttributeNotSettable),
-                Err(CipError::ObjectDoesNotExist),
-                Err(CipError::ResourceUnavailable),
-            ],
+        let mut num = NumericState::new();
+        let mut device = SelectiveNvDevice {
+            errors: [Err(CipError::AttributeNotSupported); 5],
         };
         assert_eq!(
-            NumericState::sync_nv(
-                &mut optional_absent,
-                caps,
-                ProfileKind::Emfc,
-                DataType::Real
-            ),
+            num.sync_nv(&mut device, caps, ProfileKind::Emfc, DataType::Real),
             Ok(())
         );
-
-        let mut dev = MockDevice::with_nv();
-        dev.fail_nv_write = true;
-        let mut num = NumericState::new();
-        assert_eq!(
-            NumericState::sync_nv(&mut dev, caps, ProfileKind::Emfc, DataType::Real),
-            Err(CipError::StoreOperationFailure)
-        );
-        assert_eq!(
-            num.try_reset(
-                &mut dev,
-                caps,
-                ProfileKind::Emfc,
-                ResetKind::RestoreDefaults,
-            ),
-            Err(CipError::StoreOperationFailure)
-        );
+        for error in [
+            CipError::AttributeNotSettable,
+            CipError::ObjectDoesNotExist,
+            CipError::ResourceUnavailable,
+            CipError::StoreOperationFailure,
+        ] {
+            device.errors[1] = Err(error);
+            assert_eq!(
+                num.sync_nv(&mut device, caps, ProfileKind::Emfc, DataType::Real),
+                Err(error)
+            );
+            assert_eq!(
+                num.try_reset(
+                    &mut device,
+                    caps,
+                    ProfileKind::Emfc,
+                    ResetKind::RestoreDefaults
+                ),
+                Err(error)
+            );
+        }
     }
 
     #[test]

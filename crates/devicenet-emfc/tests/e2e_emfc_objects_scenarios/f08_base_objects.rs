@@ -485,7 +485,8 @@ fn tier2_f08_connection_and_ack_handler_invalid_params() {
 
     // Invalid Poll Connection sizes / watchdog actions / EPR lengths
     assert_eq!(bus.set_attr(0x05, 1, 12, &[0]), Err((0x09, 0xff)));
-    assert_eq!(bus.set_attr(0x05, 2, 7, &[99, 0]), Err((0x0e, 0xff)));
+    assert_eq!(bus.set_attr(0x05, 2, 7, &[99, 0]), Err((0x09, 0xff)));
+    assert_eq!(bus.set_attr(0x05, 2, 7, &[3, 0]), Ok(vec![]));
     assert_eq!(bus.set_attr(0x05, 2, 17, &[10, 0]), Ok(vec![10, 0]));
     assert_eq!(bus.get_attr(0x05, 2, 17), Ok(vec![10, 0]));
     assert_eq!(bus.set_attr(0x05, 2, 9, &[5, 0]), Err((0x09, 17)));

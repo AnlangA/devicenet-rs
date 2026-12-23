@@ -9,16 +9,19 @@ use crate::persistence::NonvolatileStore;
 use crate::predefined::PredefinedSet;
 #[cfg(feature = "ucmm")]
 use crate::transport::CoreTransport;
-use crate::transport::ExplicitOrigin;
+use crate::transport::{ExplicitDispatch, ExplicitOrigin};
 use devicenet_core::FragmentRx;
 use devicenet_core::protocol::{
     additional_status, alloc_status, can_id, class_id, fragment, service,
 };
-#[cfg(feature = "ucmm")]
-use devicenet_core::protocol::{connection, ucmm_status};
 use devicenet_core::{
     CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, MacId, MessageBodyFormat,
-    ObjectDictionary, ObjectPath, ReceiveBusy, Request, TxOutcome,
+    ObjectDictionary, ReceiveBusy, TxOutcome,
+};
+#[cfg(feature = "ucmm")]
+use devicenet_core::{
+    Request,
+    protocol::{connection, ucmm_status},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -149,29 +152,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::ResourceUnavailable
                 .with_additional(alloc_status::G2O_UNSUPPORTED_SERVICE)); // Volume 3 Ed. 1.16 §3-14
         }
-        let Some((class, instance, arguments)) = port.body_format().decode_path(body) else {
-            return Err(CipError::NotEnoughData.into());
-        };
-        if unconnected && (class, instance) != (class_id::DEVICENET, 1) {
+        let request = port.body_format().decode_request_parts(svc, body)?;
+        if unconnected && (request.path.class, request.path.instance) != (class_id::DEVICENET, 1) {
             return Err(CipError::ResourceUnavailable
                 .with_additional(alloc_status::G2O_UNSUPPORTED_SERVICE));
         }
-        let (attribute, data) = match svc {
-            service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE => {
-                let (attribute, data) = arguments.split_first().ok_or(CipError::NotEnoughData)?;
-                (Some(u16::from(*attribute)), data)
-            }
-            _ => (None, arguments),
-        };
-        let request = Request {
-            service: svc,
-            path: ObjectPath {
-                class,
-                instance,
-                attribute,
-            },
-            data,
-        };
         self.dispatch_request(exp_cap, request, output, DispatchOrigin::Wire(port))
     }
 }
@@ -292,17 +277,25 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         let reply_header = (header & fragment::EXPLICIT_XID_BIT) | peer.get();
         let reply_id = can_id::ucmm_response_id(self.core.mac);
 
-        if peer == self.core.mac {
-            self.core.queue_unconnected_reply(
-                reply_id,
-                reply_header,
-                svc,
-                [0; can_id::MAX_DLC],
-                Err(CipError::InvalidParameter.into()),
-            );
-            return Ok(());
-        }
+        let mut bytes = [0u8; can_id::MAX_DLC];
+        let [_, _, output @ ..] = &mut bytes;
+        let result = self.ucmm_service(peer, svc, args, output);
+        self.core
+            .queue_unconnected_reply(reply_id, reply_header, svc, bytes, result);
+        Ok(())
+    }
 
+    #[cfg(feature = "ucmm")]
+    fn ucmm_service(
+        &mut self,
+        peer: MacId,
+        svc: u8,
+        args: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, ExplicitError> {
+        if peer == self.core.mac {
+            return Err(CipError::InvalidParameter.into());
+        }
         if svc == service::UCMM_CLOSE
             && let [low, high] = *args
         {
@@ -310,18 +303,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             if (connection::INSTANCE_EXPLICIT..=connection::INSTANCE_MULTICAST_POLL)
                 .contains(&instance)
             {
-                let result = self.dispatch(
+                return self.dispatch(
                     Request::service(service::DELETE, class_id::CONNECTION, instance, &[]),
                     &mut [],
                 );
-                self.core.queue_unconnected_reply(
-                    reply_id,
-                    reply_header,
-                    svc,
-                    [0; can_id::MAX_DLC],
-                    result,
-                );
-                return Ok(());
             }
         }
 
@@ -334,42 +319,86 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             == Some(can_id::Group2Message::MulticastPollCommand.can_id(self.core.mac));
         #[cfg(not(feature = "multicast-poll"))]
         let multicast = false;
-        let mut bytes = [0u8; can_id::MAX_DLC];
-        let result = if svc == service::UCMM_OPEN
-            && let [_, group_byte] = *args
-            && group_byte >> can_id::UCMM_GROUP_SHIFT == devicenet_core::ExplicitGroup::Two.as_u8()
-            && multicast
+        if svc == service::UCMM_OPEN
+            && let [_, selector] = *args
+            && let Some(group) =
+                devicenet_core::ExplicitGroup::from_select(selector >> can_id::UCMM_GROUP_SHIFT)
         {
-            Err(CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS))
-        } else {
-            let before = self.core.io_bindings();
-            let local_mac = self.core.mac;
-            let CoreTransport::Ucmm(u) = &mut self.core.transport else {
-                return Ok(());
-            };
-            let was_open = u.ucmm.is_open();
-            let res = u.ucmm.management_for(
-                local_mac,
-                peer,
-                svc,
-                args,
-                bytes.get_mut(2..).unwrap_or(&mut []),
-                self.core.now,
-            );
-            if was_open && !u.ucmm.is_open() {
-                u.predefined.dynamic_parent_closed();
+            // A node ping uses an invalid group and must still reach the
+            // responder to receive 20/01, even while the slot is draining.
+            #[cfg(feature = "multiple-service-packet")]
+            if self
+                .core
+                .pending_reply_actions
+                .get(ExplicitOrigin::Ucmm)
+                .closing
+                .is_some()
+            {
+                return Err(
+                    CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_CONNECTIONS)
+                );
             }
-            self.core.bindings_changed(before);
-            #[cfg(any(feature = "cos", feature = "cyclic"))]
-            if was_open && !self.core.transport.dynamic_open() {
-                self.core.synchronize_io();
+            if group == devicenet_core::ExplicitGroup::Two && multicast {
+                return Err(
+                    CipError::ResourceUnavailable.with_additional(ucmm_status::NO_MORE_IDENTIFIERS)
+                );
             }
-            self.reconcile_closed_ports();
-            res
+        }
+        let before = self.core.io_bindings();
+        let CoreTransport::Ucmm(u) = &mut self.core.transport else {
+            return Err(CipError::ServiceNotSupported.into());
         };
-        self.core
-            .queue_unconnected_reply(reply_id, reply_header, svc, bytes, result);
-        Ok(())
+        let was_open = u.ucmm.is_open();
+        let result = u
+            .ucmm
+            .management_for(self.core.mac, peer, svc, args, output, self.core.now);
+        if was_open && !u.ucmm.is_open() {
+            u.predefined.dynamic_parent_closed();
+        }
+        self.core.bindings_changed(before);
+        #[cfg(any(feature = "cos", feature = "cyclic"))]
+        if was_open && !self.core.transport.dynamic_open() {
+            self.core.synchronize_io();
+        }
+        self.reconcile_closed_ports();
+        result
+    }
+
+    // Vol. 3 §§2-9.3, 3-5.4 and CIP §A-4.10. An MSP may release its own
+    // connection. Do not re-open it or refresh its watchdog to finish the reply.
+    #[cfg(feature = "multiple-service-packet")]
+    pub(crate) fn receive_closing_ack(&mut self, frame: &CanFrame) -> Result<bool, ReceiveBusy> {
+        let &[header, control, _status] = frame.data() else {
+            return Ok(false);
+        };
+        if header & fragment::EXPLICIT_FRAG_BIT == 0
+            || control >> fragment::KIND_SHIFT != fragment::KIND_ACK
+        {
+            return Ok(false);
+        }
+        let request = ExplicitRoute::new(frame.id(), header);
+        for origin in [
+            ExplicitOrigin::Predefined,
+            #[cfg(feature = "ucmm")]
+            ExplicitOrigin::Ucmm,
+        ] {
+            let Some(dispatch) = self.core.pending_reply_actions.get(origin).closing else {
+                continue;
+            };
+            if dispatch.request != request {
+                continue;
+            }
+            let port = self.ports.port_mut(origin).ok_or(ReceiveBusy)?;
+            let _ack = port
+                .engine
+                .receive_fragment(frame.data(), dispatch.response)?;
+            if !port.engine.transmitting() {
+                port.reset();
+                self.core.pending_reply_actions.clear_for(origin);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn receive_connected_explicit(
@@ -397,7 +426,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
 
         if fragmented {
-            self.receive_fragmented_explicit(port_kind, bytes, second, route)
+            self.receive_fragmented_explicit(port_kind, frame, second, route)
         } else {
             self.receive_unfragmented_explicit(port_kind, second, args, route)
         }
@@ -406,7 +435,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     fn receive_fragmented_explicit(
         &mut self,
         port_kind: ExplicitPort,
-        bytes: &[u8],
+        frame: &CanFrame,
         control: u8,
         route: ExplicitRoute,
     ) -> Result<(), ReceiveBusy> {
@@ -416,7 +445,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
         let origin = port_kind.origin().ok_or(ReceiveBusy)?;
         let port = self.ports.port_mut(origin).ok_or(ReceiveBusy)?;
-        let rx = port.engine.receive_fragment(bytes, route)?;
+        let rx = port.engine.receive_fragment(frame.data(), route)?;
         #[cfg(feature = "diagnostics")]
         if matches!(
             rx,
@@ -429,7 +458,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         }
         let activity = rx.refreshes_watchdog();
         if rx.completed().is_some() {
-            port.pending_dispatch = Some((port_kind, route));
+            port.pending_dispatch = Some(ExplicitDispatch {
+                kind: port_kind,
+                response: route,
+                #[cfg(feature = "multiple-service-packet")]
+                request: ExplicitRoute::new(frame.id(), *frame.data().first().ok_or(ReceiveBusy)?),
+            });
         }
         if !is_ack
             && port
@@ -493,13 +527,13 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
             port.engine.tx_result(outcome, self.core.now);
             // Vol. 3 Ed. 1.16 §2-9.3. The final fragment must be acknowledged
             // before delivering the complete service to the application.
-            if sent && let Some((port_kind, route)) = port.pending_dispatch.take() {
+            if sent && let Some(dispatch) = port.pending_dispatch.take() {
                 self.core.pending_reply_actions.clear_for(origin);
                 let (input, output) = port.engine.buffers();
                 let len = match input.split_first() {
                     Some((&svc, args)) if svc & service::REPLY_BIT == 0 => self
                         .core
-                        .connected_reply::<EXP_CAP>(port_kind, svc, args, output),
+                        .connected_reply::<EXP_CAP>(dispatch.kind, svc, args, output),
                     None => write_error_reply(
                         output,
                         CipError::NotEnoughData.as_u8(),
@@ -507,7 +541,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                     ),
                     _ => return,
                 };
-                port.engine.finish_response(len, route);
+                port.engine.finish_response(len, dispatch.response);
+                #[cfg(feature = "multiple-service-packet")]
+                if !self.core.transport.port_open(origin) {
+                    self.core.pending_reply_actions.slot_mut(origin).closing = Some(dispatch);
+                }
             }
         }
         self.reconcile_closed_ports();

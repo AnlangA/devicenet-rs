@@ -75,7 +75,8 @@ pub trait AssemblyBackend<C: ?Sized> {
     fn size(entry: &Self::Entry) -> u16;
 
     /// Encodes one coherent snapshot of the Data attribute.
-    /// For a consumed image, return the current output state.
+    /// For a consumed image, return the current output state. The server provides
+    /// exactly [`Self::size`] bytes and requires that length on success.
     ///
     /// # Errors
     /// Returns a buffer or application error if the image cannot be produced.
@@ -151,7 +152,13 @@ impl<C: ?Sized, B: AssemblyBackend<C>> ClassServer<C> for AssemblyClass<B> {
         if request.service == service::SET_ATTRIBUTE_SINGLE {
             return match attribute {
                 attr::assembly::DATA => {
-                    B::write(ctx, entry, request.data)?;
+                    // Table 5A-5.4: Size is the byte length of Data. Reject an
+                    // incomplete or oversized image before invoking the actuator.
+                    match request.data.len().cmp(&usize::from(B::size(&entry))) {
+                        core::cmp::Ordering::Less => return Err(CipError::NotEnoughData.into()),
+                        core::cmp::Ordering::Greater => return Err(CipError::TooMuchData.into()),
+                        core::cmp::Ordering::Equal => B::write(ctx, entry, request.data)?,
+                    }
                     Ok(0)
                 }
                 attr::assembly::SIZE => Err(CipError::AttributeNotSettable.into()),
@@ -162,7 +169,14 @@ impl<C: ?Sized, B: AssemblyBackend<C>> ClassServer<C> for AssemblyClass<B> {
             return Err(CipError::TooMuchData.into());
         }
         match attribute {
-            attr::assembly::DATA => B::read(ctx, entry, output),
+            attr::assembly::DATA => {
+                let size = usize::from(B::size(&entry));
+                let image = output.get_mut(..size).ok_or(CipError::ReplyDataTooLarge)?;
+                if B::read(ctx, entry, image)? != size {
+                    return Err(CipError::ResourceUnavailable.into());
+                }
+                Ok(size)
+            }
             attr::assembly::SIZE => Ok(write_value(output, &B::size(&entry).to_le_bytes())?),
             _ => Err(CipError::AttributeNotSupported.into()),
         }
@@ -179,6 +193,8 @@ mod tests {
     struct Images {
         lookups: Cell<usize>,
         output: u8,
+        reported_len: Option<usize>,
+        read_capacity: Cell<usize>,
     }
 
     struct Layout;
@@ -209,7 +225,9 @@ mod tests {
         }
 
         fn read(ctx: &Images, _: IoDirection, output: &mut [u8]) -> Result<usize, ExplicitError> {
-            Ok(write_value(output, &[ctx.output])?)
+            ctx.read_capacity.set(output.len());
+            let len = write_value(output, &[ctx.output])?;
+            Ok(ctx.reported_len.unwrap_or(len))
         }
 
         fn write(ctx: &mut Images, _: IoDirection, data: &[u8]) -> Result<(), ExplicitError> {
@@ -236,6 +254,35 @@ mod tests {
             Some(Err(CipError::ServiceNotSupported.into()))
         );
         assert_eq!(images.lookups.get(), 0);
+    }
+
+    #[test]
+    fn static_data_matches_size_before_and_after_backend_access() {
+        let mut images = Images::default();
+        let get = Request::get_attribute(4, 2, 3);
+        assert_eq!(
+            Classes::route(&mut images, get, &mut []),
+            Some(Err(CipError::ReplyDataTooLarge.into()))
+        );
+        for len in [0, 2, usize::MAX] {
+            images.reported_len = Some(len);
+            assert_eq!(
+                Classes::route(&mut images, get, &mut [0; 4]),
+                Some(Err(CipError::ResourceUnavailable.into()))
+            );
+        }
+        assert_eq!(images.read_capacity.get(), 1);
+        for (data, error) in [
+            (&[][..], CipError::NotEnoughData),
+            (&[1, 2], CipError::TooMuchData),
+        ] {
+            let set = Request::set_attribute(4, 101, 3, data);
+            assert_eq!(
+                Classes::route(&mut images, set, &mut []),
+                Some(Err(error.into()))
+            );
+        }
+        assert_eq!(images.output, 0);
     }
 
     #[test]

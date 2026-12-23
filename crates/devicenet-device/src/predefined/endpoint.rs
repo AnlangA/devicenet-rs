@@ -4,6 +4,26 @@ use core::num::NonZeroU64;
 use devicenet_core::protocol::{ConnectionState, WatchdogTimeoutAction, connection};
 use devicenet_core::{CanId, IoAssemblyPair, PredefinedConnection as Kind};
 
+// DeviceNet Vol. 3 tables 3-8.4 through 3-8.6 and 3-8.10.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum ServerClass {
+    ConsumeOnly = 0x80,
+    Immediate = 0x82,
+    Application = 0x83,
+}
+
+impl ServerClass {
+    pub(super) const fn from_trigger(trigger: u8) -> Option<Self> {
+        match trigger {
+            0x80 => Some(Self::ConsumeOnly),
+            0x82 => Some(Self::Immediate),
+            0x83 => Some(Self::Application),
+            _ => None,
+        }
+    }
+}
+
 pub(super) const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
 const PRE_CONSUMPTION_MS: u64 = connection::PRE_CONSUMPTION_MS;
 const WATCHDOG_MULTIPLIER: u64 = connection::WATCHDOG_MULTIPLIER;

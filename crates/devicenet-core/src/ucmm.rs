@@ -21,9 +21,7 @@ use core::ops::{BitOr, BitOrAssign};
 
 /// Connection Object instance owned by the UCMM server. IDs `1..=5` are predefined.
 pub const UCMM_INSTANCE: u16 = 6;
-const DEFAULT_EPR_MS: u16 = connection::DEFAULT_EPR_MS;
 const BODY_FORMAT_MASK: u8 = 0x0F;
-const GROUP_SOURCE_ID_MASK: u8 = 0x0F;
 // The device reserves the same five producer slots for Groups 1 and 3.
 // A scanner offers only the last Group 3 slot to its local server.
 const LAST_SERVER_ID: u8 = can_id::GROUP3_MAX_MSG_ID;
@@ -333,15 +331,47 @@ impl MessageIds {
     }
 }
 
+// CIP Vol. 1 Tables 3-4.25 and 3-4.28. A live explicit connection is
+// Established (with or without a timer) or waiting for its last child.
+#[derive(Clone, Copy, Debug)]
+enum Watchdog {
+    Disabled,
+    ExpiresAt(u64),
+    DeferredDelete,
+}
+
+impl Watchdog {
+    fn start(now: u64, epr: u16) -> Self {
+        if epr == 0 {
+            Self::Disabled
+        } else {
+            Self::ExpiresAt(now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(epr)))
+        }
+    }
+
+    const fn state(self) -> ConnectionState {
+        match self {
+            Self::Disabled | Self::ExpiresAt(_) => ConnectionState::Established,
+            Self::DeferredDelete => ConnectionState::DeferredDelete,
+        }
+    }
+
+    const fn deadline(self) -> Option<u64> {
+        match self {
+            Self::ExpiresAt(deadline) => Some(deadline),
+            Self::Disabled | Self::DeferredDelete => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Connection {
     client: MacId,
     ids: MessageIds,
     format: MessageBodyFormat,
-    state: ConnectionState,
     epr: u16,
     timeout_action: WatchdogTimeoutAction,
-    deadline: Option<u64>,
+    watchdog: Watchdog,
 }
 
 impl Connection {
@@ -352,12 +382,6 @@ impl Connection {
             .group
             .identifier(self.client, local, self.ids.client)?;
         Some((produced, consumed))
-    }
-
-    fn touch(&mut self, now: u64) {
-        self.state = ConnectionState::Established;
-        self.deadline = (self.epr != 0)
-            .then(|| now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(self.epr)));
     }
 }
 
@@ -455,7 +479,7 @@ impl UcmmResponder {
     /// Returns the CIP [`ConnectionState`] of the active dynamic connection, if open.
     #[must_use]
     pub fn state(&self) -> Option<ConnectionState> {
-        self.active.as_ref().map(|link| link.state)
+        self.active.as_ref().map(|link| link.watchdog.state())
     }
 
     /// Returns the currently configured set of supported short explicit body formats.
@@ -519,14 +543,13 @@ impl UcmmResponder {
     /// (CIP Vol. 1 Table 3-4.25).
     pub fn on_time_with_children(&mut self, now: u64, children: ChildConnections) {
         if let Some(link) = self.active.as_mut()
-            && let Some(deadline) = link.deadline
+            && let Watchdog::ExpiresAt(deadline) = link.watchdog
             && deadline <= now
         {
             if link.timeout_action == WatchdogTimeoutAction::DeferredDelete
                 && children == ChildConnections::Established
             {
-                link.state = ConnectionState::DeferredDelete;
-                link.deadline = None;
+                link.watchdog = Watchdog::DeferredDelete;
             } else {
                 self.close(deadline);
             }
@@ -537,10 +560,8 @@ impl UcmmResponder {
     /// Closes a dynamic connection in [`ConnectionState::DeferredDelete`] once no
     /// established child I/O connections remain (CIP Vol. 1 Table 3-4.25).
     pub fn reconcile_children(&mut self, now: u64, children: ChildConnections) {
-        if let Some(link) = self.active.as_ref()
-            && link.state == ConnectionState::DeferredDelete
-            && (children == ChildConnections::None
-                || link.timeout_action != WatchdogTimeoutAction::DeferredDelete)
+        if children == ChildConnections::None
+            && self.state() == Some(ConnectionState::DeferredDelete)
         {
             self.close(now);
         }
@@ -552,7 +573,7 @@ impl UcmmResponder {
     /// of zero. Identifier reuse cooldowns do not produce deadlines here.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.active.as_ref().and_then(|link| link.deadline)
+        self.active.as_ref()?.watchdog.deadline()
     }
 
     /// Processes a UCMM Open (`0x4B`) or Close (`0x4C`) management request addressed
@@ -637,18 +658,19 @@ impl UcmmResponder {
         out: &mut [u8],
         now: u64,
     ) -> Result<usize, ExplicitError> {
-        let raw_format = first & BODY_FORMAT_MASK;
-        if raw_format > 4 {
-            return Err(CipError::InvalidParameter.into());
-        }
+        // Table 2-7.5 note 2 mandates 20/01 for a node ping (selector F)
+        // regardless of the preferred body format or available resources.
         let group = ExplicitGroup::from_select(second >> can_id::UCMM_GROUP_SHIFT)
             .ok_or(CipError::InvalidParameter.with_additional(ucmm_status::INVALID_GROUP_SELECT))?;
+        if first & BODY_FORMAT_MASK > 4 {
+            return Err(CipError::InvalidParameter.into());
+        }
         if self.role == ResponderRole::Scanner && group != ExplicitGroup::Three {
             return Err(
                 CipError::ResourceUnavailable.with_additional(ucmm_status::UNSUPPORTED_GROUP)
             );
         }
-        let requested_id = second & GROUP_SOURCE_ID_MASK;
+        let requested_id = second & can_id::GROUP3_SOURCE_MASK;
         if group != ExplicitGroup::Two && requested_id > group.max_id() {
             return Err(CipError::InvalidParameter.with_additional(ucmm_status::INVALID_SOURCE_ID));
         }
@@ -683,12 +705,9 @@ impl UcmmResponder {
             client: peer,
             ids,
             format,
-            state: ConnectionState::Established,
-            epr: DEFAULT_EPR_MS,
+            epr: connection::DEFAULT_EPR_MS,
             timeout_action: WatchdogTimeoutAction::AutoDelete,
-            deadline: Some(
-                now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(DEFAULT_EPR_MS)),
-            ),
+            watchdog: Watchdog::start(now, connection::DEFAULT_EPR_MS),
         });
         Ok(4)
     }
@@ -699,8 +718,8 @@ impl UcmmResponder {
     /// negotiated [`MessageBodyFormat`] when `frame` and `header` belong to the
     /// open connection.
     ///
-    /// Supply `frame.data()[0]` as `header` after checking that the payload
-    /// is nonempty. Matching only checks the CAN identifier and MAC bits.
+    /// Supply the first byte of `frame.data()` as `header`. Matching verifies
+    /// that byte, the CAN identifier and the MAC bits (Vol. 3 §2-7.1.1).
     /// It does not parse the request or refresh the watchdog.
     #[must_use]
     pub fn connected_route(
@@ -713,6 +732,7 @@ impl UcmmResponder {
         let (produced, consumed) = link.port_ids(local)?;
         let client = link.client;
         if frame.id() != consumed
+            || frame.data().first() != Some(&header)
             || (header & can_id::MAC_MASK) != link.ids.group.request_mac(client, local).get()
         {
             return None;
@@ -733,7 +753,7 @@ impl UcmmResponder {
     /// to decide whether a received frame qualifies.
     pub fn touch(&mut self, now: u64) {
         if let Some(link) = &mut self.active {
-            link.touch(now);
+            link.watchdog = Watchdog::start(now, link.epr);
         }
     }
 
@@ -798,24 +818,26 @@ impl UcmmResponder {
         if req.path.instance == 0 {
             return self.class_object(req, out);
         }
-        if req.path.instance != UCMM_INSTANCE || self.active.is_none() {
+        if req.path.instance != UCMM_INSTANCE {
             return Err(CipError::ObjectDoesNotExist);
-        }
-        if req.service == service::DELETE {
-            // Delete the connection instance (Vol. 1 §3-4).
-            if !req.data.is_empty() {
-                return Err(CipError::TooMuchData);
-            }
-            self.close(now);
-            return Ok(0);
         }
         let link = self.active.as_mut().ok_or(CipError::ObjectDoesNotExist)?;
         match req.service {
+            service::DELETE => {
+                if req.path.attribute.is_some() {
+                    return Err(CipError::PathSegmentError);
+                }
+                if !req.data.is_empty() {
+                    return Err(CipError::TooMuchData);
+                }
+                self.close(now);
+                Ok(0)
+            }
             service::GET_ATTRIBUTE_SINGLE => {
                 let (produced_id, consumed_id) =
                     link.port_ids(local).ok_or(CipError::ResourceUnavailable)?;
                 let view = ExplicitConnectionView {
-                    state: link.state,
+                    state: link.watchdog.state(),
                     produced_id,
                     consumed_id,
                     initial_comm_char: match link.ids.group {
@@ -835,15 +857,14 @@ impl UcmmResponder {
                 match change {
                     ExplicitConnectionWrite::ExpectedPacketRate(epr) => {
                         link.epr = epr;
-                        link.touch(now);
+                        // A Set arriving through another port is not Receive_Data
+                        // on this connection (Vol. 1 Table 3-4.28, note 1).
+                        if link.watchdog.state() == ConnectionState::Established {
+                            link.watchdog = Watchdog::start(now, epr);
+                        }
                     }
                     ExplicitConnectionWrite::WatchdogTimeoutAction(action) => {
                         link.timeout_action = action;
-                        if link.state == ConnectionState::DeferredDelete
-                            && action != WatchdogTimeoutAction::DeferredDelete
-                        {
-                            self.close(now);
-                        }
                     }
                 }
                 Ok(written)

@@ -67,7 +67,7 @@ enum DuplicateKind {
 enum Access {
     AwaitingIdentity,
     Sending { stage: CheckStage },
-    Waiting { stage: CheckStage, deadline: u64 },
+    Waiting { stage: CheckStage, sent_at: u64 },
     Online,
     Fault,
 }
@@ -162,10 +162,20 @@ impl NetworkAccess {
         self.reset();
     }
 
-    /// Updates the local MAC ID and restarts duplicate MAC ID admission.
+    /// Restarts duplicate MAC ID admission, even when the MAC ID is unchanged.
     pub fn set_mac(&mut self, mac: MacId) {
         self.mac = mac;
         self.reset();
+    }
+
+    /// Updates the monotonic clock and MAC ID, then restarts admission once.
+    ///
+    /// Even if `mac` is unchanged, this retires the old transmit token and
+    /// starts a new check when the identity is available. Older timestamps
+    /// cannot move the clock backwards.
+    pub fn set_mac_at(&mut self, mac: MacId, now_ms: u64) {
+        self.mac = mac;
+        self.reset_at(now_ms);
     }
 
     /// Returns the current duplicate-MAC admission state.
@@ -193,12 +203,7 @@ impl NetworkAccess {
     /// A configured identity queues the first probe immediately. Otherwise
     /// the attachment remains in [`NetworkState::AwaitingIdentity`].
     pub fn reset(&mut self) {
-        self.tx.clear();
-        if self.identity.is_some() {
-            self.send_check(CheckStage::First);
-        } else {
-            self.access = Access::AwaitingIdentity;
-        }
+        self.send_check(CheckStage::First);
     }
 
     /// Restarts the duplicate-MAC state machine at monotonic time `now_ms` milliseconds.
@@ -224,8 +229,8 @@ impl NetworkAccess {
     /// queue the second probe, but the next wait still starts when it is sent.
     pub fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
-        if let Access::Waiting { stage, deadline } = self.access
-            && self.now >= deadline
+        if let Access::Waiting { stage, sent_at } = self.access
+            && self.now.saturating_sub(sent_at) >= DUPLICATE_WAIT_MS
         {
             match stage {
                 CheckStage::Second => self.access = Access::Online,
@@ -236,10 +241,12 @@ impl NetworkAccess {
 
     /// Returns the absolute monotonic deadline in milliseconds for the current wait.
     /// A queued probe has no deadline until [`TxOutcome::Sent`] is reported.
+    /// A wait beyond the clock's range also returns `None`, preserving the
+    /// minimum wait of one second (Vol. 3 §2-3.2).
     #[must_use]
     pub const fn next_deadline(&self) -> Option<u64> {
         match self.access {
-            Access::Waiting { deadline, .. } => Some(deadline),
+            Access::Waiting { sent_at, .. } => sent_at.checked_add(DUPLICATE_WAIT_MS),
             _ => None,
         }
     }
@@ -267,7 +274,7 @@ impl NetworkAccess {
         {
             self.access = Access::Waiting {
                 stage,
-                deadline: self.now.saturating_add(DUPLICATE_WAIT_MS),
+                sent_at: self.now,
             };
         }
         completion
@@ -342,9 +349,13 @@ impl NetworkAccess {
 
     fn send_check(&mut self, stage: CheckStage) {
         if let Some(frame) = self.duplicate_frame(DuplicateKind::Request) {
+            // Queuing a replacement already invalidates any earlier token.
             self.tx.queue(frame);
+            self.access = Access::Sending { stage };
+        } else {
+            self.tx.clear();
+            self.access = Access::AwaitingIdentity;
         }
-        self.access = Access::Sending { stage };
     }
 
     const fn identifier(&self) -> CanId {
@@ -438,6 +449,57 @@ mod tests {
         assert_eq!(node.state(), NetworkState::Online);
         assert!(node.pending_tx().is_none());
         assert_eq!(node.next_deadline(), None);
+    }
+
+    #[test]
+    fn fresh_admission_retires_old_tokens_even_when_the_address_is_unchanged() {
+        let mut node = node();
+        for (mac, now, deadline) in [(MacId::MAX, 9_000, 10_000), (MacId::MAX, 8_000, 10_000)] {
+            let previous = node.pending_tx().unwrap().token;
+            node.set_mac_at(mac, now);
+            assert_eq!(
+                node.complete_tx(previous, TxOutcome::Sent),
+                TxCompletion::Stale
+            );
+            assert_eq!(node.pending_frame().unwrap().id().raw(), 0x5ff);
+            node.tx_result(TxOutcome::Sent);
+            assert_eq!(node.next_deadline(), Some(deadline));
+            node.reset();
+        }
+    }
+
+    #[test]
+    fn clock_exhaustion_never_shortens_duplicate_detection() {
+        // Vol. 3 §2-3.2. The first full wait fits but the second cannot expire.
+        let mut node = node();
+        node.tx_result_at(TxOutcome::Sent, u64::MAX - 1_000);
+        assert_eq!(node.next_deadline(), Some(u64::MAX));
+        node.on_time(u64::MAX);
+        node.tx_result(TxOutcome::Sent);
+        node.on_time(u64::MAX);
+        assert_eq!(node.state(), NetworkState::Checking);
+        assert_eq!(node.next_deadline(), None);
+    }
+
+    #[test]
+    fn remote_physical_port_does_not_filter_conflicts_or_leak_into_defense() {
+        // Vol. 3 §2-3.3.1. A second physical attachment can share an identity.
+        let mut node = node();
+        let request = CanFrame::from_array(node.identifier(), [0x7f, 5, 0, 4, 3, 2, 1]);
+        node.tx_result(TxOutcome::Sent);
+        node.on_frame(&request).unwrap();
+        assert_eq!(node.state(), NetworkState::CommunicationFault);
+
+        node.reset();
+        bring_online(&mut node);
+        node.on_frame(&request).unwrap();
+        assert_eq!(
+            node.pending_frame().unwrap().data(),
+            [0x80, 5, 0, 4, 3, 2, 1]
+        );
+        let response = CanFrame::from_array(node.identifier(), [0xff, 5, 0, 4, 3, 2, 1]);
+        node.on_frame(&response).unwrap();
+        assert_eq!(node.state(), NetworkState::CommunicationFault);
     }
 
     // Vol. 3 Ed. 1.16 §2-3.2: filter by MAC; request and response both conflict at startup.

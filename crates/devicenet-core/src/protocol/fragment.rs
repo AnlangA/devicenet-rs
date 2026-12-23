@@ -10,6 +10,12 @@ pub const EXPLICIT_HEADER_MASK: u8 = 0x7F;
 pub const EXPLICIT_NO_XID_MASK: u8 = 0xBF;
 /// 6-bit fragment sequence counter mask.
 pub const COUNT_MASK: u8 = 0x3F;
+
+/// Advances only the six count bits, including when passed a full control byte (§2-9.1).
+pub(crate) const fn next_count(control: u8) -> u8 {
+    control.wrapping_add(1) & COUNT_MASK
+}
+
 /// Bit shift for 2-bit fragment kind field (`control >> 6`).
 pub const KIND_SHIFT: u8 = 6;
 
@@ -35,8 +41,9 @@ pub const KIND_ACK_BITS: u8 = KIND_ACK << KIND_SHIFT;
 pub const IO_SINGLE_HEADER: u8 = 0x3F;
 /// Maximum unfragmented explicit body length in bytes (including service byte).
 pub const EXPLICIT_UNFRAG_MAX: usize = 7;
+pub(crate) const EXPLICIT_FRAG_CHUNK_U16: u16 = 6;
 /// Explicit multi-fragment payload bytes per CAN frame.
-pub const EXPLICIT_FRAG_CHUNK: usize = 6;
+pub const EXPLICIT_FRAG_CHUNK: usize = EXPLICIT_FRAG_CHUNK_U16 as usize;
 /// I/O multi-fragment payload bytes per CAN frame.
 pub const IO_FRAG_CHUNK: usize = 7;
 

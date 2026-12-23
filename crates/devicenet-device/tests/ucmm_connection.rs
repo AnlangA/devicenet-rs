@@ -648,3 +648,133 @@ fn ucmm_deferred_delete_closes_when_child_io_watchdog_expires() {
         Err(CipError::ObjectDoesNotExist.into())
     );
 }
+
+#[cfg(feature = "poll")]
+#[test]
+fn predefined_explicit_is_the_parent_even_when_allocation_arrives_over_ucmm() {
+    // Vol. 3 figure 3-5.3, Vol. 1 table 3-4.25. Instance 6 has no child
+    // when the controller also allocated instance 1 in the same request.
+    let mut dev = make_ucmm_poll_device();
+    for (id, request, reply) in [
+        (
+            OPEN_PORT,
+            &[5, 0x4b, 0, 0x30][..],
+            frame(REPLY_PORT, &[0, 0xcb, 0, 0, 6, 0]),
+        ),
+        (0x600, &[5, 0x4b, 3, 1, 3, 1], frame(0x605, &[0, 0xcb, 0])),
+        (0x600, &[5, 0x10, 5, 6, 12, 3], frame(0x605, &[0, 0x90])),
+        (
+            0x600,
+            &[5, 0x10, 5, 6, 9, 100, 0],
+            frame(0x605, &[0, 0x90, 100, 0]),
+        ),
+        (
+            0x600,
+            &[5, 0x10, 5, 2, 9, 100, 0],
+            frame(0x605, &[0, 0x90, 100, 0]),
+        ),
+    ] {
+        dev.on_frame(&frame(id, request)).unwrap();
+        assert_eq!(dev.pending_frame(), Some(&reply));
+        dev.tx_result(TxOutcome::Sent);
+    }
+    dev.on_time(2_400);
+    let mut out = [0u8; 1];
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 6, 1), &mut out),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+    for instance in [1, 2] {
+        assert_eq!(
+            dev.dispatch(Request::get_attribute(5, instance, 1), &mut out),
+            Ok(1)
+        );
+        assert_eq!(out, [3]);
+    }
+}
+
+#[test]
+fn delete_with_an_attribute_never_deletes_the_dynamic_instance() {
+    use devicenet_core::ObjectPath;
+    let mut dev = online();
+    exchange(
+        &mut dev,
+        OPEN_PORT,
+        &[5, 0x4B, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xCB, 0, 0, 6, 0]),
+    );
+    for attr in [0, 1, 9, u16::MAX] {
+        let req = Request::new(9, ObjectPath::attribute(5, 6, attr), &[]);
+        assert_eq!(
+            dev.dispatch(req, &mut []),
+            Err(CipError::PathSegmentError.into())
+        );
+    }
+    exchange(
+        &mut dev,
+        CLIENT_DATA_PORT,
+        &[5, 0x0E, 5, 6, 1],
+        frame(SERVER_DATA_PORT, &[0, 0x8E, 3]),
+    );
+}
+
+#[cfg(feature = "multiple-service-packet")]
+#[test]
+fn self_delete_on_group_three_matches_original_ack_id_and_destination() {
+    // The request MAC (5) and the response MAC (0) differ on Group 3.
+    let mut dev = online();
+    exchange(
+        &mut dev,
+        OPEN_PORT,
+        &[5, 0x4B, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0xCB, 0, 0, 6, 0]),
+    );
+    for (control, bytes) in [
+        (0, &[10, 2, 1, 1, 0, 4][..]),
+        (0x41, &[0, 9, 2, 0x20, 5, 0x24]),
+        (0x82, &[6]),
+    ] {
+        let mut req = vec![0xC5, control];
+        req.extend_from_slice(bytes);
+        exchange(
+            &mut dev,
+            CLIENT_DATA_PORT,
+            &req,
+            frame(SERVER_DATA_PORT, &[0xC0, 0xC0 | (control & 0x3F), 0]),
+        );
+    }
+    assert_eq!(
+        dev.pending_frame(),
+        Some(&frame(SERVER_DATA_PORT, &[0xC0, 0, 0x8A, 1, 0, 4, 0, 0x89]))
+    );
+    dev.tx_result(TxOutcome::Sent);
+    // Another open cannot steal the return path. Node ping must still work.
+    exchange(
+        &mut dev,
+        OPEN_PORT,
+        &[5, 0x4B, 0, 0x34],
+        frame(REPLY_PORT, &[0, 0x94, 2, 2]),
+    );
+    exchange(
+        &mut dev,
+        OPEN_PORT,
+        &[5, 0x4B, 0, 0xF0],
+        frame(REPLY_PORT, &[0, 0x94, 0x20, 1]),
+    );
+    for (id, hdr) in [(0x701, 0xC5), (0x700, 0xC0), (0x700, 0x85)] {
+        dev.on_frame(&frame(id, &[hdr, 0xC0, 0])).unwrap();
+        assert!(dev.pending_frame().is_none());
+    }
+    exchange(
+        &mut dev,
+        CLIENT_DATA_PORT,
+        &[0xC5, 0xC0, 0],
+        frame(SERVER_DATA_PORT, &[0xC0, 0x81, 0, 0, 0]),
+    );
+    dev.on_frame(&frame(CLIENT_DATA_PORT, &[0xC5, 0xC1, 0]))
+        .unwrap();
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 6, 1), &mut [0]),
+        Err(CipError::ObjectDoesNotExist.into())
+    );
+}

@@ -358,6 +358,15 @@ impl Identity {
         if request.path.instance != 1 {
             return Err(CipError::ObjectDoesNotExist);
         }
+        // Instance services cannot target a specific attribute. In particular,
+        // an invalid embedded Reset path must never schedule a device restart.
+        if matches!(
+            request.service,
+            service::GET_ATTRIBUTES_ALL | service::RESET
+        ) && request.path.attribute.is_some()
+        {
+            return Err(CipError::PathSegmentError);
+        }
         if request.service == service::GET_ATTRIBUTES_ALL {
             if !request.data.is_empty() {
                 return Err(CipError::TooMuchData);

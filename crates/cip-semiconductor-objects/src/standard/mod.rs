@@ -12,13 +12,13 @@ mod sensor;
 mod supervisor;
 mod types;
 
+use devicenet_core::objects::write_value;
 use devicenet_core::protocol::{attr as core_attr, service};
 use devicenet_core::{CipError, ClassServer, ExplicitError, ObjectPath, Request};
 
 use crate::numeric::NumericState;
 
-#[cfg(test)]
-use crate::protocol::class_id;
+use crate::protocol::{class_id, limits, sensor_instance};
 use crate::{DeviceCapabilities, SemiconductorDevice};
 #[cfg(test)]
 use devicenet_core::ClassSet;
@@ -171,12 +171,70 @@ pub(crate) fn decode_uint(data: &[u8]) -> Result<u16, CipError> {
 
 pub(super) fn ensure_supervisor_idle<D: SemiconductorDevice + ?Sized>(
     device: &D,
+    fallback: SupervisorState,
 ) -> Result<(), CipError> {
-    match device.supervisor_state() {
-        Ok(SupervisorState::Idle) | Err(CipError::AttributeNotSupported) => Ok(()),
-        Ok(_) => Err(CipError::ObjectStateConflict),
-        Err(err) => Err(err),
+    match fallback.resolve(device)? {
+        SupervisorState::Idle => Ok(()),
+        _ => Err(CipError::ObjectStateConflict),
     }
+}
+
+// Vol. 1 Ed. 3.37 Tables 6-29.11–13, 6-39.1 and 6-39.11–14.
+// Check assigned units from Appendix D, including the gaps in the pressure
+// group. A product can impose tighter restrictions in its application hook.
+fn validate_data_units(path: ObjectPath, units: u16) -> Result<(), CipError> {
+    const COUNTS: u16 = 0x1001;
+    const PERCENT: u16 = 0x1007;
+    let valid = match (path.class, path.instance) {
+        (class_id::SENSOR, sensor_instance::MASSFLOW) => {
+            matches!(units, COUNTS | limits::SCCM..=0x1493)
+        }
+        (class_id::SENSOR, sensor_instance::PRESSURE) => {
+            matches!(units, COUNTS | 0x1300..=0x1312 | 0x1314..=0x1326)
+        }
+        (class_id::SENSOR, sensor_instance::TEMPERATURE) => {
+            // §6-39 assigns temperature to instance 3 without a further
+            // profile limitation. Allow vendor units under §D-2.2 as well.
+            matches!(units, COUNTS | 0x1200..=0x1207 | 0x0800..=0x0fff)
+        }
+        (class_id::ACTUATOR | class_id::CONTROLLER, 1) => {
+            matches!(units, COUNTS | PERCENT | limits::SCCM..=0x1493 | 0x1c00..=0x1c09 | 0x2d00..=0x2d08)
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(CipError::InvalidAttributeValue)
+    }
+}
+
+fn read_data_units<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    path: ObjectPath,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    let units = match device.read_standard(path)? {
+        StandardValue::Uint(units) => units,
+        StandardValue::Bytes(raw) => {
+            decode_uint(raw.as_slice()).map_err(|_length_error| CipError::InvalidAttributeValue)?
+        }
+        _ => return Err(CipError::InvalidAttributeValue),
+    };
+    validate_data_units(path, units)?;
+    write_value(output, &units.to_le_bytes())
+}
+
+fn write_data_units<D: SemiconductorDevice + ?Sized>(
+    device: &mut D,
+    fallback: SupervisorState,
+    path: ObjectPath,
+    data: &[u8],
+) -> Result<usize, CipError> {
+    let units = decode_uint(data)?;
+    ensure_supervisor_idle(device, fallback)?;
+    validate_data_units(path, units)?;
+    write_standard_or_ro(device, path, StandardValue::Uint(units))
 }
 
 // Reject writes to present read-only optional attributes before calling a
@@ -231,6 +289,7 @@ mod tests {
 
     struct TestDevice {
         state: Option<SupervisorState>,
+        state_error: Option<CipError>,
         raw_status_fallback: u8,
         last_diag: Option<u8>,
         slots: [GasCalibrationSlot; 5],
@@ -245,6 +304,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 state: Some(SupervisorState::Idle),
+                state_error: None,
                 raw_status_fallback: 2,
                 last_diag: None,
                 slots: [
@@ -277,7 +337,10 @@ mod tests {
         }
 
         fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
-            self.state.ok_or(CipError::ResourceUnavailable)
+            if let Some(error) = self.state_error {
+                return Err(error);
+            }
+            self.state.ok_or(CipError::AttributeNotSupported)
         }
 
         fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
@@ -630,6 +693,90 @@ mod tests {
     }
 
     #[test]
+    fn fallback_supervisor_state_also_guards_commands_configuration_and_outputs() {
+        let caps = DeviceCapabilities::emfc();
+        let mut dev = TestDevice {
+            state: None,
+            raw_status_fallback: SupervisorState::Abort.as_u8(),
+            ..TestDevice::default()
+        };
+        let mut output = [0; 8];
+        for (request, expected) in [
+            (
+                Request::service(0x06, 0x30, 1, &[]),
+                CipError::ObjectStateConflict,
+            ),
+            (
+                Request::service(0x4b, 0x30, 1, &[]),
+                CipError::AlreadyInRequestedMode,
+            ),
+            (
+                Request::set_attribute(0x31, 1, 3, &[0xca]),
+                CipError::ObjectStateConflict,
+            ),
+            (
+                Request::set_attribute(0x31, 1, 4, &[0, 0x14]),
+                CipError::ObjectStateConflict,
+            ),
+            (
+                Request::set_attribute(0x32, 1, 5, &[1]),
+                CipError::ObjectStateConflict,
+            ),
+            (
+                Request::set_attribute(0x33, 1, 6, &[1, 0]),
+                CipError::DeviceStateConflict,
+            ),
+        ] {
+            assert_eq!(
+                dispatch_standard(&mut dev, caps, ProfileKind::Emfc, request, &mut output),
+                Err(expected),
+                "request {request:?} must observe the same state as 0x30/1/11"
+            );
+        }
+        dev.raw_status_fallback = 99;
+        assert_eq!(
+            dispatch_standard(
+                &mut dev,
+                caps,
+                ProfileKind::Emfc,
+                Request::set_attribute(0x33, 1, 6, &[1, 0]),
+                &mut output
+            ),
+            Err(CipError::InvalidAttributeValue),
+        );
+    }
+
+    #[test]
+    fn unreadable_supervisor_never_uses_an_idle_fallback() {
+        use devicenet_core::{ObjectDictionary, protocol::IdentityStatus};
+
+        let dev = TestDevice {
+            state_error: Some(CipError::ResourceUnavailable),
+            raw_status_fallback: SupervisorState::Idle.as_u8(),
+            ..TestDevice::default()
+        };
+        let mut profile = crate::FlowControllerProfile::<_, 1>::new(dev, DeviceCapabilities::mfc());
+        for request in [
+            Request::get_attribute(0x30, 1, 11),
+            Request::service(0x4B, 0x30, 1, &[]),
+            Request::set_attribute(4, 7, 3, &[1, 0]),
+            Request::set_attribute(0x32, 1, 5, &[1]),
+            Request::set_attribute(0x33, 1, 6, &[1, 0]),
+        ] {
+            assert_eq!(
+                profile.dispatch(request, &mut [0; 2]),
+                Err(CipError::ResourceUnavailable.into())
+            );
+        }
+        assert_eq!(
+            profile.identity_status(),
+            IdentityStatus::MINOR_RECOVERABLE_FAULT
+        );
+        profile.device_mut().state_error = None;
+        assert_eq!(profile.identity_status(), IdentityStatus::EMPTY);
+    }
+
+    #[test]
     fn validates_device_status_fallback_control_mode_safe_state_and_ro_fallback() {
         let caps = DeviceCapabilities::emfc();
         let mut dev = TestDevice::default();
@@ -746,7 +893,7 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert_eq!(&out[..len], &[2, 1, 2, 2, 3, 4, 1, 5]);
+        assert_eq!(&out[..len], &[2, 1, 0, 2, 2, 4, 1, 5]);
         assert!(
             !ExceptionDetail::emfc([0x01, 0x02], [0x03, 0x04], 0x05).is_valid_emfc_bits(),
             "reserved bits should fail validation"

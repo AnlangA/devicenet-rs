@@ -7,18 +7,30 @@ use super::types::{PeerConfig, PeerStatus, ScannerError};
 use crate::admission::is_competing_open;
 use crate::session::{Group2Session, UcmmSession};
 use crate::{ClientError, ExplicitExchange, Group2Proxy, LinkState};
-use devicenet_core::protocol::{AllocationChoice, attr, class_id, service};
+use devicenet_core::protocol::{AllocationChoice, attr, class_id, connection, service};
 use devicenet_core::{CanFrame, MacId, Node, ReceiveBusy, Request};
 
 const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
 
+// A 16/16 Set_Attribute_Single of a UINT has an eight-byte body and must
+// fragment (§§2-7.3, 2-9.3). Keep setup separate from any unread application
+// reply retained through recovery, including when EXP_CAP is only seven.
+type SetupExchange = ExplicitExchange<8>;
+
 pub(super) enum Group2Side<const T: usize, const EXP_CAP: usize> {
-    None,
-    Preserved(ExplicitExchange<EXP_CAP>),
+    Setup {
+        config: SetupExchange,
+        preserved: Option<ExplicitExchange<EXP_CAP>>,
+    },
     Proxy(Group2Proxy<T, EXP_CAP>),
 }
 
 impl<const T: usize, const EXP_CAP: usize> Group2Side<T, EXP_CAP> {
+    const EMPTY: Self = Self::Setup {
+        config: SetupExchange::new(),
+        preserved: None,
+    };
+
     const EMPTY_PROXY: Self = Self::Proxy(Group2Proxy::EMPTY);
 
     fn insert_proxy(
@@ -32,8 +44,8 @@ impl<const T: usize, const EXP_CAP: usize> Group2Side<T, EXP_CAP> {
             return Err(ClientError::InvalidAddress);
         }
         let preserved = match self {
-            Self::Preserved(ex) => Some(core::mem::take(ex)),
-            Self::None | Self::Proxy(_) => None,
+            Self::Setup { preserved, .. } => preserved.take(),
+            Self::Proxy(_) => None,
         };
         *self = const { Self::EMPTY_PROXY };
         if let Self::Proxy(proxy) = self {
@@ -48,30 +60,38 @@ impl<const T: usize, const EXP_CAP: usize> Group2Side<T, EXP_CAP> {
     const fn proxy(&self) -> Option<&Group2Proxy<T, EXP_CAP>> {
         match self {
             Self::Proxy(proxy) if !proxy.is_retired() => Some(proxy),
-            Self::None | Self::Preserved(_) | Self::Proxy(_) => None,
+            Self::Setup { .. } | Self::Proxy(_) => None,
         }
     }
 
     const fn proxy_mut(&mut self) -> Option<&mut Group2Proxy<T, EXP_CAP>> {
         match self {
             Self::Proxy(proxy) if !proxy.is_retired() => Some(proxy),
-            Self::None | Self::Preserved(_) | Self::Proxy(_) => None,
+            Self::Setup { .. } | Self::Proxy(_) => None,
         }
     }
 
     const fn exchange(&self) -> Option<&ExplicitExchange<EXP_CAP>> {
         match self {
-            Self::Preserved(exchange) => Some(exchange),
+            Self::Setup { preserved, .. } => preserved.as_ref(),
             Self::Proxy(proxy) => Some(proxy.local_exchange()),
-            Self::None => None,
         }
     }
 
     const fn exchange_mut(&mut self) -> Option<&mut ExplicitExchange<EXP_CAP>> {
         match self {
-            Self::Preserved(exchange) => Some(exchange),
+            Self::Setup { preserved, .. } => preserved.as_mut(),
             Self::Proxy(proxy) => Some(proxy.local_exchange_mut()),
-            Self::None => None,
+        }
+    }
+
+    fn retire(&mut self) {
+        if let Self::Proxy(proxy) = self {
+            if proxy.local_exchange().has_result() {
+                proxy.retire_for_recovery();
+            } else {
+                *self = const { Self::EMPTY };
+            }
         }
     }
 }
@@ -79,6 +99,7 @@ impl<const T: usize, const EXP_CAP: usize> Group2Side<T, EXP_CAP> {
 pub(super) enum PeerChannel<const EXP_CAP: usize, const T: usize> {
     Ucmm {
         link: UcmmSession,
+        config: SetupExchange,
         exchange: ExplicitExchange<EXP_CAP>,
         preserved: Option<ExplicitExchange<EXP_CAP>>,
     },
@@ -92,13 +113,14 @@ pub(super) enum PeerChannel<const EXP_CAP: usize, const T: usize> {
 impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
     const EMPTY_UCMM: Self = Self::Ucmm {
         link: UcmmSession::PLACEHOLDER,
+        config: SetupExchange::new(),
         exchange: ExplicitExchange::new(),
         preserved: None,
     };
 
     const EMPTY_GROUP2: Self = Self::Group2 {
         link: Group2Session::PLACEHOLDER,
-        side: Group2Side::None,
+        side: Group2Side::EMPTY,
     };
 
     /// Initialize a UCMM channel directly into `slot` from `.rodata` to avoid large stack temporaries.
@@ -129,17 +151,28 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
     ) -> Result<(), ClientError> {
         let link = Group2Session::allocate_set(local, remote, allocation)?;
         *slot = const { Some(Self::EMPTY_GROUP2) };
-        if let Some(Self::Group2 { link: dst, side }) = slot.as_mut() {
+        if let Some(Self::Group2 {
+            link: dst,
+            side:
+                Group2Side::Setup {
+                    preserved: dst_preserved,
+                    ..
+                },
+        }) = slot.as_mut()
+        {
             *dst = link;
-            if let Some(ex) = preserved {
-                *side = Group2Side::Preserved(ex);
-            }
+            *dst_preserved = preserved;
         }
         Ok(())
     }
 
     pub(super) fn control_node(&self) -> Option<&dyn Node> {
         match self {
+            Self::Ucmm { config, .. }
+            | Self::Group2 {
+                side: Group2Side::Setup { config, .. },
+                ..
+            } if config.is_busy() => Some(config),
             Self::Ucmm { link, .. } => Some(link),
             Self::Group2 { link, .. } => Some(link),
             Self::Completed(_) => None,
@@ -148,6 +181,11 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
 
     pub(super) fn control_node_mut(&mut self) -> Option<&mut dyn Node> {
         match self {
+            Self::Ucmm { config, .. }
+            | Self::Group2 {
+                side: Group2Side::Setup { config, .. },
+                ..
+            } if config.is_busy() => Some(config),
             Self::Ucmm { link, .. } => Some(link),
             Self::Group2 { link, .. } => Some(link),
             Self::Completed(_) => None,
@@ -162,8 +200,50 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
         }
     }
 
-    pub(super) fn take_control_result(&mut self) -> Option<Result<(), ClientError>> {
+    fn configure(&mut self, request: Request<'_>) -> Result<(), ClientError> {
         match self {
+            Self::Ucmm { link, config, .. } => {
+                config.on_time(link.now_ms());
+                link.start_exchange(|route| config.start(route, request))
+            }
+            Self::Group2 {
+                link,
+                side: Group2Side::Setup { config, .. },
+            } => {
+                config.on_time(link.now_ms());
+                link.start_exchange(|route| config.start(route, request))
+            }
+            Self::Group2 { .. } | Self::Completed(_) => Err(ClientError::NotConnected),
+        }
+    }
+
+    fn take_control_result(
+        &mut self,
+        control: Control,
+        rates: &mut NegotiatedRates,
+    ) -> Option<Result<(), ClientError>> {
+        let explicit_instance = self.instance();
+        match self {
+            Self::Ucmm { config, .. }
+            | Self::Group2 {
+                side: Group2Side::Setup { config, .. },
+                ..
+            } if config.has_result() => {
+                let mut payload = [0; 2];
+                let result = config.take_response(&mut payload);
+                config.reset();
+                Some(match result {
+                    Ok(Some(len)) => rates.accept_write(
+                        explicit_instance,
+                        control,
+                        payload.get(..len).unwrap_or_default(),
+                    ),
+                    Ok(None) | Err(ClientError::BufferTooSmall { .. }) => {
+                        Err(ClientError::MalformedResponse)
+                    }
+                    Err(error) => Err(error),
+                })
+            }
             Self::Ucmm { link, .. } => link.take_result().map(|r| r.map(|_| ())),
             Self::Group2 { link, .. } => link.take_result().map(|r| r.map(|_| ())),
             Self::Completed(_) => None,
@@ -237,11 +317,88 @@ pub(super) enum Control {
     Idle,
     Open(OpenAttempt),
     Allocate(AllocateStage),
-    SetAttribute,
+    SetAttribute {
+        instance: u16,
+        attribute: u16,
+        requested: u16,
+    },
     Heartbeat,
     Release,
     Close,
     Reconcile,
+}
+
+// Keep the actual server timers separate from the client's requested
+// scheduling intervals. Reconnection must negotiate from the original values.
+struct NegotiatedRates {
+    explicit: u16,
+    // Predefined instances 2..=5, including the optional event companion.
+    // Some(0) is a valid disabled COS heartbeat.
+    io: [Option<u16>; 4],
+    inhibit: u16,
+}
+
+impl NegotiatedRates {
+    const EMPTY: Self = Self {
+        explicit: 0,
+        io: [None; 4],
+        inhibit: 0,
+    };
+
+    fn accept_write(
+        &mut self,
+        explicit_instance: u16,
+        control: Control,
+        data: &[u8],
+    ) -> Result<(), ClientError> {
+        let Control::SetAttribute {
+            instance,
+            attribute,
+            requested,
+        } = control
+        else {
+            return Err(ClientError::MalformedResponse);
+        };
+        if attribute == attr::connection::CONSUMED_CONN_ID {
+            // Ordinary Set_Attribute_Single success has no response data.
+            return if data.is_empty() {
+                Ok(())
+            } else {
+                Err(ClientError::MalformedResponse)
+            };
+        }
+        // Vol. 1 §§3-4.5.9 and 3-4.5.17: EPR and PIT are UINTs and may
+        // round up to the server's clock resolution. Zero stays disabled.
+        let [lo, hi] = *data else {
+            return Err(ClientError::MalformedResponse);
+        };
+        let actual = u16::from_le_bytes([lo, hi]);
+        if actual < requested || (requested == 0 && actual != 0) {
+            return Err(ClientError::MalformedResponse);
+        }
+        if attribute == attr::connection::PRODUCED_INHIBIT_TIME {
+            self.inhibit = actual;
+        } else if instance == explicit_instance {
+            self.explicit = actual;
+        } else {
+            if instance == connection::INSTANCE_COS_CYCLIC && actual != 0 && actual < self.inhibit {
+                return Err(ClientError::MalformedResponse);
+            }
+            let index = instance
+                .checked_sub(connection::INSTANCE_POLL)
+                .ok_or(ClientError::MalformedResponse)?;
+            *self
+                .io
+                .get_mut(usize::from(index))
+                .ok_or(ClientError::MalformedResponse)? = Some(actual);
+        }
+        Ok(())
+    }
+
+    fn io_epr(&self, instance: u16) -> Option<u16> {
+        let index = instance.checked_sub(connection::INSTANCE_POLL)?;
+        *self.io.get(usize::from(index))?
+    }
 }
 
 /// Normal control-plane progression outcome (distinguishing clean teardown from faults).
@@ -279,6 +436,7 @@ impl PeerFlags {
 pub(super) struct Peer<const EXP_CAP: usize, const T: usize> {
     pub(super) mac: MacId,
     pub(super) config: PeerConfig,
+    rates: NegotiatedRates,
     pub(super) status: PeerStatus,
     pub(super) control: Control,
     pub(super) channel: Option<PeerChannel<EXP_CAP, T>>,
@@ -299,6 +457,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             retry_ms: 0,
             heartbeat_ms: 0,
         },
+        rates: NegotiatedRates::EMPTY,
         status: PeerStatus::Offline,
         control: Control::Idle,
         channel: None,
@@ -401,6 +560,32 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         self.due = now.saturating_add(self.config.heartbeat_ms as u64);
     }
 
+    pub(super) fn take_control_result(&mut self) -> Option<Result<(), ClientError>> {
+        self.channel
+            .as_mut()?
+            .take_control_result(self.control, &mut self.rates)
+    }
+
+    pub(super) fn negotiated_epr_ms(&self, instance: u16) -> Option<u16> {
+        if instance == self.channel.as_ref()?.instance() {
+            Some(self.rates.explicit)
+        } else {
+            self.rates.io_epr(instance)
+        }
+    }
+
+    pub(super) fn check_input_watchdog(&self, watchdog_ms: u32) -> Result<(), ClientError> {
+        // The timer fires when now >= deadline. A sample due at that exact
+        // deadline cannot be relied upon to arrive before the timer callback.
+        if watchdog_ms != 0
+            && let Some(epr_ms) = self.rates.io_epr(connection::INSTANCE_COS_CYCLIC)
+            && u32::from(epr_ms) >= watchdog_ms
+        {
+            return Err(ClientError::WatchdogConflict { epr_ms });
+        }
+        Ok(())
+    }
+
     pub(super) const fn has_pending_response(&self) -> bool {
         self.pending_error.is_some()
             || match self.channel.as_ref() {
@@ -413,6 +598,9 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
     }
 
     pub(super) fn peek_response_len(&self) -> Option<usize> {
+        if self.pending_error.is_some() {
+            return None;
+        }
         self.channel
             .as_ref()
             .and_then(PeerChannel::exchange)
@@ -436,18 +624,15 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         validate_app_explicit(request)?;
         let result = match self.channel.as_mut() {
             Some(PeerChannel::Group2 { link, side }) => match side.proxy_mut() {
-                Some(proxy) => link
-                    .reserve_route()
-                    .and_then(|r| proxy.start_local_explicit(r, request, now)),
+                Some(proxy) => link.start_exchange(|r| proxy.start_local_explicit(r, request, now)),
                 None => Err(ClientError::NotConnected),
             },
             Some(PeerChannel::Ucmm {
                 link,
                 exchange,
                 preserved: None,
-            }) => link
-                .reserve_route()
-                .and_then(|r| exchange.start(r, request)),
+                ..
+            }) => link.start_exchange(|r| exchange.start(r, request)),
             _ => Err(ClientError::NotConnected),
         };
         result.map_err(ScannerError::from)?;
@@ -474,12 +659,13 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         if matches!(res, Ok(Some(_))) {
             match &mut self.channel {
                 Some(PeerChannel::Completed(_)) => self.clear_channel(),
-                Some(PeerChannel::Ucmm { preserved, .. }) => *preserved = None,
-                Some(PeerChannel::Group2 { side, .. })
-                    if matches!(side, Group2Side::Preserved(_)) =>
-                {
-                    *side = Group2Side::None;
-                }
+                Some(
+                    PeerChannel::Ucmm { preserved, .. }
+                    | PeerChannel::Group2 {
+                        side: Group2Side::Setup { preserved, .. },
+                        ..
+                    },
+                ) => *preserved = None,
                 _ => {}
             }
         }
@@ -493,6 +679,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         now: u64,
     ) -> Result<(), ClientError> {
         let node = open_originator(local, self.mac, source)?;
+        self.rates = NegotiatedRates::EMPTY;
         self.source = source;
         self.flags.clear(PeerFlags::USED_SOURCE);
         self.flags.clear(PeerFlags::OBSERVED_UCMM);
@@ -659,7 +846,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 self.status = PeerStatus::Configuring;
                 self.step = 0;
             }
-            Control::SetAttribute => self.step += 1,
+            Control::SetAttribute { .. } => self.step += 1,
             Control::Heartbeat => {
                 self.heartbeat_due(now);
                 if let Some(proxy) = self.channel.as_mut().and_then(PeerChannel::proxy_mut) {
@@ -682,16 +869,22 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         Ok(ControlStep::Continue)
     }
 
-    /// Cleanly finalize a completed Release/Close teardown without recording a synthetic fault.
-    pub(super) fn finish_close(&mut self, now: u64) -> Option<(u8, u64)> {
+    fn retire_source(&mut self, now: u64) -> Option<(u8, u64)> {
         let retired = if let Some(id) = self.source.take()
             && self.flags.get(PeerFlags::USED_SOURCE)
         {
-            Some((id, source_cooldown_deadline(now, self.config.heartbeat_ms)))
+            let rate = self.rates.explicit.max(self.config.heartbeat_ms);
+            Some((id, source_cooldown_deadline(now, rate)))
         } else {
             None
         };
         self.flags.clear(PeerFlags::USED_SOURCE);
+        retired
+    }
+
+    /// Cleanly finalize a completed Release/Close teardown without recording a synthetic fault.
+    pub(super) fn finish_close(&mut self, now: u64) -> Option<(u8, u64)> {
+        let retired = self.retire_source(now);
         self.flags.clear(PeerFlags::APP_ACTIVE);
         self.clear_channel_preserving_result();
         self.owned = AllocationChoice::EMPTY;
@@ -734,7 +927,14 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             }
             self.heartbeat_due(now);
         }
-        if let Some(proxy) = self.channel.as_ref().and_then(PeerChannel::proxy) {
+        // A collision retires the proxy immediately, so the normal live
+        // proxy accessor can no longer report the event to this scanner.
+        if self.status == PeerStatus::OnlineGroup2
+            && let Some(PeerChannel::Group2 {
+                side: Group2Side::Proxy(proxy),
+                ..
+            }) = &self.channel
+        {
             if proxy.has_duplicate_proxy() {
                 return Err(ClientError::LinkLost);
             }
@@ -754,13 +954,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         }
         self.control = match channel {
             PeerChannel::Group2 { link, side } => {
-                if let Group2Side::Proxy(p) = side
-                    && p.local_exchange().has_result()
-                {
-                    p.retire_for_recovery();
-                } else if !matches!(side, Group2Side::Preserved(_)) {
-                    *side = Group2Side::None;
-                }
+                side.retire();
                 link.release()?;
                 Control::Release
             }
@@ -790,12 +984,16 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         self.channel
             .as_mut()
             .ok_or(ClientError::NotConnected)?
-            .explicit(Request {
+            .configure(Request {
                 service: service::SET_ATTRIBUTE_SINGLE,
                 path: path(class_id::CONNECTION, instance, Some(attribute)),
                 data: &value.to_le_bytes(),
             })?;
-        self.control = Control::SetAttribute;
+        self.control = Control::SetAttribute {
+            instance,
+            attribute,
+            requested: value,
+        };
         Ok(())
     }
 
@@ -862,13 +1060,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             self.fault = Some(error);
         }
         if let Some(PeerChannel::Group2 { side, .. }) = &mut self.channel {
-            if let Group2Side::Proxy(p) = side
-                && p.local_exchange().has_result()
-            {
-                p.retire_for_recovery();
-            } else if !matches!(side, Group2Side::Preserved(_)) {
-                *side = Group2Side::None;
-            }
+            side.retire();
         }
         self.flags.clear(PeerFlags::APP_ACTIVE);
         self.control = Control::Idle;
@@ -909,14 +1101,7 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
                 _ => {}
             }
         }
-        let retired = if let Some(id) = self.source.take()
-            && self.flags.get(PeerFlags::USED_SOURCE)
-        {
-            Some((id, source_cooldown_deadline(now, self.config.heartbeat_ms)))
-        } else {
-            None
-        };
-        self.flags.clear(PeerFlags::USED_SOURCE);
+        let retired = self.retire_source(now);
         self.clear_channel_preserving_result();
         self.owned = AllocationChoice::EMPTY;
         retired
@@ -927,31 +1112,35 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             // §3-15.4.2: competing controller with a lower MAC takes precedence.
             self.flags.set(PeerFlags::CONTESTED);
         }
-        match &mut self.channel {
-            Some(PeerChannel::Ucmm { link, exchange, .. }) => {
+        if let Some(channel) = &mut self.channel {
+            if let PeerChannel::Ucmm { exchange, .. } = channel {
                 exchange.on_frame(frame)?;
-                link.on_frame(frame)?;
+            } else if let Some(proxy) = channel.proxy_mut() {
+                proxy.on_frame(frame)?;
             }
-            Some(PeerChannel::Group2 { link, side }) => {
-                if let Some(proxy) = side.proxy_mut() {
-                    proxy.on_frame(frame)?;
-                }
-                link.on_frame(frame)?;
+            if let Some(control) = channel.control_node_mut() {
+                control.on_frame(frame)?;
             }
-            Some(PeerChannel::Completed(_)) | None => {}
         }
         Ok(())
     }
 
     pub(super) fn on_time(&mut self, now: u64) {
         match &mut self.channel {
-            Some(PeerChannel::Ucmm { link, exchange, .. }) => {
+            Some(PeerChannel::Ucmm {
+                link,
+                exchange,
+                config,
+                ..
+            }) => {
+                config.on_time(now);
                 exchange.on_time(now);
                 link.on_time(now);
             }
             Some(PeerChannel::Group2 { link, side }) => {
-                if let Some(proxy) = side.proxy_mut() {
-                    proxy.on_time(now);
+                match side {
+                    Group2Side::Setup { config, .. } => config.on_time(now),
+                    Group2Side::Proxy(proxy) => proxy.on_time(now),
                 }
                 link.on_time(now);
             }
@@ -980,21 +1169,16 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             }
             _ => None,
         };
-        let (ex_dl, proxy_dl, link_dl) = match &self.channel {
-            Some(PeerChannel::Ucmm { link, exchange, .. }) => {
-                (exchange.next_deadline(), None, link.next_deadline())
-            }
-            Some(PeerChannel::Group2 { link, side }) => (
-                None,
-                side.proxy().and_then(Node::next_deadline),
-                link.next_deadline(),
-            ),
-            Some(PeerChannel::Completed(_)) | None => (None, None, None),
+        let app = match &self.channel {
+            Some(PeerChannel::Ucmm { exchange, .. }) => exchange.next_deadline(),
+            Some(PeerChannel::Group2 { side, .. }) => side.proxy().and_then(Node::next_deadline),
+            Some(PeerChannel::Completed(_)) | None => None,
         };
-        due.into_iter()
-            .chain(ex_dl)
-            .chain(proxy_dl)
-            .chain(link_dl)
-            .min()
+        let control = self
+            .channel
+            .as_ref()
+            .and_then(PeerChannel::control_node)
+            .and_then(Node::next_deadline);
+        due.into_iter().chain(app).chain(control).min()
     }
 }

@@ -1,9 +1,13 @@
 //! One half-duplex Poll exchange (Volume 3 Ed. 1.16 §§2-9.2, 3-11).
 
-use devicenet_core::protocol::{attr, can_id, class_id, fragment};
+use crate::predefined::ServerClass;
+use devicenet_core::protocol::{attr, can_id, class_id};
 use devicenet_core::{
     CanFrame, CanId, IoFragmentRx, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
 };
+
+// One standard profile image fits here even for a 255-byte FFI port.
+const SMALL_IMAGE: usize = 32;
 
 /// Whether an I/O command carried active run data or an idle zero-length trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,9 +17,14 @@ pub(crate) enum IoRunState {
 }
 
 /// Outcome of processing one Poll or Multicast Poll command frame.
+#[derive(Clone, Copy)]
 pub(crate) enum PollRxOutcome {
-    /// Complete command processed; carries the outgoing response frame.
-    Replied(CanFrame),
+    /// Any complete, in-bounds command refreshes the watchdog, including
+    /// a consume-only delivery or an application-level failure.
+    Consumed {
+        response: Option<CanFrame>,
+        event: Option<IoRunState>,
+    },
     /// Valid non-final I/O fragment accepted; awaiting subsequent fragments.
     FragmentProgress,
     /// Malformed unfragmented command or command received while still producing.
@@ -27,7 +36,6 @@ pub(crate) enum PollRxOutcome {
 pub(crate) struct PollIo<const IO_CAP: usize> {
     image: [u8; IO_CAP],
     sequence: Sequence,
-    event: Option<IoRunState>,
 }
 
 enum Sequence {
@@ -49,17 +57,11 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         Self {
             image: [0; IO_CAP],
             sequence: Sequence::Receiving(IoReassembly::new()),
-            event: None,
         }
-    }
-
-    pub(crate) const fn event(&self) -> Option<IoRunState> {
-        self.event
     }
 
     pub(crate) fn reset(&mut self) {
         self.sequence = Sequence::default();
-        self.event = None;
     }
 
     /// The node calls this only with room to queue a reply, so callbacks are
@@ -70,107 +72,127 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         mapping: IoMapping,
         application: &mut D,
         response_id: CanId,
+        class: ServerClass,
     ) -> PollRxOutcome {
-        self.event = None;
         let limit = mapping.consumed.map_or(0, |ep| usize::from(ep.size()));
-        let data = if limit > can_id::MAX_DLC {
+        let (data, spare) = if limit > can_id::MAX_DLC {
             let Sequence::Receiving(rx) = &mut self.sequence else {
                 return PollRxOutcome::Malformed;
             };
-            let Some(buf) = self.image.get_mut(..limit) else {
+            // Assemble at the end so Class 2 can freeze its response in the
+            // unused prefix before the application sees the command.
+            let Some(start) = IO_CAP.checked_sub(limit) else {
                 return PollRxOutcome::Malformed;
             };
+            let (prefix, buf) = self.image.split_at_mut(start);
             match rx.receive_checked(frame, buf) {
-                IoFragmentRx::Complete(assembled) => assembled,
+                IoFragmentRx::Complete(assembled) => (assembled, prefix),
                 IoFragmentRx::Progress => return PollRxOutcome::FragmentProgress,
                 _ => return PollRxOutcome::FragmentError,
             }
         } else if frame.data().len() <= limit {
-            frame.data()
+            (frame.data(), self.image.as_mut_slice())
         } else {
             self.sequence = Sequence::default();
             return PollRxOutcome::Malformed;
         };
-        // Zero-length data is an idle command (Vol. 3 §3-11.2), even when
-        // consumed is None. The endpoint holds the previous output; a nonempty
-        // command must match the application's static layout.
-        let valid = match (data.is_empty(), mapping.consumed) {
-            (true, _) => true,
-            (false, Some(consumed)) if data.len() == limit => {
-                application.dispatch(
-                    Request::set_attribute(
-                        class_id::ASSEMBLY,
-                        consumed.instance(),
-                        attr::assembly::DATA,
-                        data,
-                    ),
-                    &mut [],
-                ) == Ok(0)
+        // The response snapshot shares storage with the completed command.
+        // Class 2 must freeze the response before delivering the command to
+        // the application. Class 3 lets the application validate it first
+        // (Vol. 1 §§3-4.5.3.2/3, Vol. 3 §3-2.1).
+        let (event, len) = match class {
+            ServerClass::ConsumeOnly => {
+                return PollRxOutcome::Consumed {
+                    response: None,
+                    event: apply_command(application, mapping, data),
+                };
             }
-            _ => false,
+            ServerClass::Immediate => {
+                let size = mapping.produced.map_or(0, |ep| usize::from(ep.size()));
+                if size <= spare.len() {
+                    let len = sample_input(application, mapping, spare);
+                    (apply_command(application, mapping, data), len)
+                } else if data.len() != limit {
+                    // Neither an idle nor a short command writes any output.
+                    let event = apply_command(application, mapping, data);
+                    (event, sample_input(application, mapping, &mut self.image))
+                } else if IO_CAP > SMALL_IMAGE && size.min(limit) <= SMALL_IMAGE {
+                    self.immediate_asymmetric(application, mapping, limit)
+                } else {
+                    self.immediate_overlapping(application, mapping, limit)
+                }
+            }
+            ServerClass::Application => {
+                let event = apply_command(application, mapping, data);
+                let len = if event.is_some() {
+                    sample_input(application, mapping, &mut self.image)
+                } else {
+                    0
+                };
+                (event, len)
+            }
         };
+        // Vol. 3 §§3-11.2/3-12.2: unavailable application data yields a
+        // no-data response, with a header if the connection is fragmented.
+        let response = self.start_response(response_id, mapping, len);
+        PollRxOutcome::Consumed { response, event }
+    }
 
-        let produced_len = mapping.produced.map_or(0, |ep| usize::from(ep.size()));
-        if !valid {
-            // Vol. 3 §3-11.2 ("no valid Poll data for the controller"): valid-framing
-            // Poll commands whose application write fails or carry wrong payload length
-            // keep event = None, skip GET, reset fragmentation state, and emit an empty
-            // Poll Response (0-byte or single-fragment [0x3F]) so the EPR watchdog refreshes.
-            self.sequence = Sequence::default();
-            let reply = if produced_len > can_id::MAX_DLC {
-                CanFrame::new(response_id, &[fragment::IO_SINGLE_HEADER]).ok()
-            } else {
-                CanFrame::new(response_id, &[]).ok()
-            };
-            return match reply {
-                Some(frame) => PollRxOutcome::Replied(frame),
-                None => PollRxOutcome::Malformed,
-            };
-        }
-
-        if data.is_empty() {
-            self.event = Some(IoRunState::Idle);
+    // Save one short image when two assemblies overlap in a large buffer.
+    // Keep scratch off the normal Class 3 stack.
+    #[inline(never)]
+    fn immediate_asymmetric(
+        &mut self,
+        application: &mut impl ObjectDictionary,
+        mapping: IoMapping,
+        received: usize,
+    ) -> (Option<IoRunState>, u8) {
+        let mut scratch = [0; SMALL_IMAGE];
+        let (_, command) = self.image.split_at_mut(IO_CAP - received);
+        if let Some(saved) = scratch.get_mut(..received) {
+            saved.copy_from_slice(command);
+            let len = sample_input(application, mapping, &mut self.image);
+            (apply_command(application, mapping, saved), len)
         } else {
-            self.event = Some(IoRunState::Run);
-            application.io_data_received();
+            let len = sample_input(application, mapping, &mut scratch);
+            let event = apply_command(application, mapping, command);
+            let n = usize::from(len);
+            if let (Some(src), Some(dst)) = (scratch.get(..n), self.image.get_mut(..n)) {
+                dst.copy_from_slice(src);
+            }
+            (event, len)
         }
-        let Some(input) = self.image.get_mut(..produced_len) else {
-            self.sequence = Sequence::default();
-            return PollRxOutcome::Malformed;
-        };
-        if let Some(produced) = mapping.produced
-            && application.dispatch(
-                Request::get_attribute(
-                    class_id::ASSEMBLY,
-                    produced.instance(),
-                    attr::assembly::DATA,
-                ),
-                input,
-            ) != Ok(input.len())
+    }
+
+    // The images overlap and neither fits the small scratch buffer, or the
+    // whole port already fits it. Save the command once and sample in place.
+    #[inline(never)]
+    fn immediate_overlapping(
+        &mut self,
+        application: &mut impl ObjectDictionary,
+        mapping: IoMapping,
+        received: usize,
+    ) -> (Option<IoRunState>, u8) {
+        let command = self.image;
+        let len = sample_input(application, mapping, &mut self.image);
+        let event = command
+            .get(IO_CAP - received..)
+            .and_then(|data| apply_command(application, mapping, data));
+        (event, len)
+    }
+
+    fn start_response(&mut self, id: CanId, mapping: IoMapping, len: u8) -> Option<CanFrame> {
+        if mapping
+            .produced
+            .is_some_and(|ep| usize::from(ep.size()) > can_id::MAX_DLC)
         {
-            self.sequence = Sequence::default();
-            return PollRxOutcome::Malformed;
-        }
-        let Ok(len_u8) = u8::try_from(produced_len) else {
-            self.sequence = Sequence::default();
-            return PollRxOutcome::Malformed;
-        };
-        let reply = if produced_len > can_id::MAX_DLC {
             self.sequence = Sequence::Producing {
                 cursor: IoFragmenter::new(),
-                len: len_u8,
+                len,
             };
-            self.next_response(response_id)
+            self.next_response(id)
         } else {
-            let Some(payload) = self.image.get(..usize::from(len_u8)) else {
-                self.sequence = Sequence::default();
-                return PollRxOutcome::Malformed;
-            };
-            CanFrame::new(response_id, payload).ok()
-        };
-        match reply {
-            Some(frame) => PollRxOutcome::Replied(frame),
-            None => PollRxOutcome::Malformed,
+            CanFrame::new(id, self.image.get(..usize::from(len))?).ok()
         }
     }
 
@@ -185,4 +207,51 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         }
         frame
     }
+}
+
+fn apply_command(
+    application: &mut impl ObjectDictionary,
+    mapping: IoMapping,
+    data: &[u8],
+) -> Option<IoRunState> {
+    if data.is_empty() {
+        return Some(IoRunState::Idle);
+    }
+    let consumed = mapping.consumed?;
+    if data.len() != usize::from(consumed.size()) {
+        return None;
+    }
+    let request = Request::set_attribute(
+        class_id::ASSEMBLY,
+        consumed.instance(),
+        attr::assembly::DATA,
+        data,
+    );
+    if application.dispatch(request, &mut []) != Ok(0) {
+        return None;
+    }
+    application.io_data_received();
+    Some(IoRunState::Run)
+}
+
+fn sample_input(
+    application: &mut impl ObjectDictionary,
+    mapping: IoMapping,
+    image: &mut [u8],
+) -> u8 {
+    let Some(produced) = mapping.produced else {
+        return 0;
+    };
+    let Some(input) = image.get_mut(..usize::from(produced.size())) else {
+        return 0;
+    };
+    let request = Request::get_attribute(
+        class_id::ASSEMBLY,
+        produced.instance(),
+        attr::assembly::DATA,
+    );
+    if application.dispatch(request, input) != Ok(input.len()) {
+        return 0;
+    }
+    u8::try_from(input.len()).unwrap_or(0)
 }

@@ -2,6 +2,7 @@
 //! Controller output uses connection 2. See `DeviceNet` Vol. 3 Ed. 1.16 §3-13.
 
 use crate::poll::IoRunState;
+use crate::predefined::read_fixed;
 use devicenet_core::objects::write_value;
 use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment};
 use devicenet_core::{
@@ -130,7 +131,6 @@ pub(crate) struct CosCyclic<const IO_CAP: usize> {
     sent: Image<IO_CAP>,
     sampling: SamplingState<IO_CAP>,
     last_production: u64,
-    last_new: u64,
     heartbeat_at: Option<u64>,
     inhibit_until: u64,
     ack_at: Option<u64>,
@@ -157,7 +157,6 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             sent: Image::EMPTY,
             sampling: SamplingState::new(),
             last_production: 0,
-            last_new: 0,
             heartbeat_at: None,
             inhibit_until: 0,
             ack_at: None,
@@ -175,7 +174,21 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    /// Restore volatile attributes on device initialization (Vol. 1 §5A-31.3).
+    /// The configured data-with-ACK path is part of the application's mapping.
+    pub(crate) fn reset_ack_handler(&mut self) {
+        self.stop();
+        self.ack_ms = DEFAULT_ACK_TIMER_MS;
+        self.retry_limit = DEFAULT_RETRY_LIMIT;
+        self.retry_limit_reached = false;
+    }
+
+    /// Vol. 1 Table 5A-31.7: losing the last connection makes the preinstantiated
+    /// handler inactive. Its attributes and application event latch survive.
+    pub(crate) fn stop(&mut self) {
+        if self.active.is_none() {
+            return;
+        }
         self.generation = self
             .generation
             .wrapping_add(u32::from(self.pending.is_some()));
@@ -183,14 +196,10 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         self.sent.clear();
         self.sampling.reset_preserving_period();
         self.last_production = 0;
-        self.last_new = 0;
         self.heartbeat_at = None;
         self.inhibit_until = 0;
         self.ack_at = None;
-        self.ack_ms = DEFAULT_ACK_TIMER_MS;
-        self.retry_limit = DEFAULT_RETRY_LIMIT;
         self.retries = 0;
-        self.retry_limit_reached = false;
         self.ack_seen = false;
         self.ack_rx.reset();
         self.ack_image.fill(0);
@@ -234,12 +243,6 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         self.generation
     }
 
-    pub(crate) fn stop(&mut self) {
-        let (timer, limit, event) = (self.ack_ms, self.retry_limit, self.retry_limit_reached);
-        self.reset();
-        (self.ack_ms, self.retry_limit, self.retry_limit_reached) = (timer, limit, event);
-    }
-
     pub(crate) fn update(
         &mut self,
         active: Option<Production>,
@@ -248,9 +251,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         application: &mut impl ObjectDictionary,
     ) {
         let Some(config) = active else {
-            if self.active.is_some() {
-                self.stop();
-            }
+            self.stop();
             return;
         };
         let initial = self.reconcile_config(config);
@@ -281,8 +282,8 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             }
             self.last_production = now;
             self.heartbeat_at = deadline(now, config.epr);
+            // Vol. 1 §5A-31.6.3 also starts PIT for acknowledged heartbeats.
             if initial || new_event || !config.ack_suppressed {
-                self.last_new = now;
                 self.inhibit_until = now.saturating_add(u64::from(config.pit));
             }
             self.ack_at = None;
@@ -305,9 +306,13 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         });
         if initial {
             self.stop();
-        } else if self.active != Some(config) {
+        } else if self
+            .active
+            .is_some_and(|previous| previous.epr != config.epr)
+        {
+            // PIT changes only affect the next production. Preserve the
+            // existing inhibit deadline (Vol. 1 §3-4.5.17).
             self.heartbeat_at = deadline(self.last_production, config.epr);
-            self.inhibit_until = self.last_new.saturating_add(u64::from(config.pit));
         }
         self.active = Some(config);
         initial
@@ -488,14 +493,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     ) -> Result<usize, CipError> {
         match attr {
             attr::ack_handler::ACK_TIMER => {
-                let [lo, hi] = *data else {
-                    return Err(if data.len() < 2 {
-                        CipError::NotEnoughData
-                    } else {
-                        CipError::TooMuchData
-                    });
-                };
-                let ms = u16::from_le_bytes([lo, hi]);
+                let ms = u16::from_le_bytes(read_fixed(data)?);
                 if ms == 0 {
                     return Err(CipError::InvalidAttributeValue);
                 }
@@ -504,19 +502,23 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 Ok(len)
             }
             attr::ack_handler::RETRY_LIMIT => {
-                let [limit] = *data else {
-                    return Err(if data.is_empty() {
-                        CipError::NotEnoughData
-                    } else {
-                        CipError::TooMuchData
-                    });
-                };
+                let [limit] = read_fixed(data)?;
                 self.retry_limit = limit;
                 self.retries = 0;
                 Ok(0)
             }
-            attr::ack_handler::COS_PRODUCING_CONN_INST
-            | attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE
+            attr::ack_handler::COS_PRODUCING_CONN_INST => {
+                // Vol. 1 table 5A-31.3 permits configuration only while the
+                // handler is inactive. Vol. 3 §3-13 fixes the producer at 4.
+                if self.active.is_some_and(|config| !config.ack_suppressed) {
+                    return Err(CipError::AttributeNotSettable);
+                }
+                if u16::from_le_bytes(read_fixed(data)?) != connection::INSTANCE_COS_CYCLIC {
+                    return Err(CipError::InvalidAttributeValue);
+                }
+                Ok(0)
+            }
+            attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE
             | attr::ack_handler::DATA_WITH_ACK_PATH_LIST => Err(CipError::AttributeNotSettable),
             _ => Err(CipError::AttributeNotSupported),
         }
@@ -677,6 +679,40 @@ mod tests {
 
     #[cfg(feature = "cos")]
     #[test]
+    fn changing_pit_preserves_the_running_timer_and_applies_to_the_next_production() {
+        // CIP Vol. 1 §3-4.5.17, including shortening, extending and disabling PIT.
+        for new_pit in [0, 10, 80] {
+            let mut producer = CosCyclic::<16>::new();
+            producer.set_sample_period_ms(0, 0);
+            let mut data = Source::new();
+            let mut cfg = config(PredefinedConnection::ChangeOfState, 1);
+            cfg.ack_suppressed = true;
+            cfg.pit = 40;
+            producer.update(Some(cfg), local(), 0, &mut data);
+            producer.tx_result(TxOutcome::Sent, 0);
+            cfg.pit = new_pit;
+            data.bytes[0] = 1;
+            producer.mark_dirty();
+            producer.update(Some(cfg), local(), 10, &mut data);
+            assert!(producer.pending_tx().is_none());
+            assert_eq!(producer.next_deadline(), Some(40));
+            producer.update(Some(cfg), local(), 40, &mut data);
+            assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[1])));
+            producer.tx_result(TxOutcome::Sent, 40);
+            data.bytes[0] = 2;
+            producer.mark_dirty();
+            producer.update(Some(cfg), local(), 40, &mut data);
+            if new_pit != 0 {
+                let due = 40 + u64::from(new_pit);
+                assert_eq!(producer.next_deadline(), Some(due));
+                producer.update(Some(cfg), local(), due, &mut data);
+            }
+            assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[2])));
+        }
+    }
+
+    #[cfg(feature = "cos")]
+    #[test]
     fn cos_configurable_sample_period_and_dirty_notification() {
         let mut producer = CosCyclic::<16>::new();
         producer.set_sample_period_ms(0, 0);
@@ -814,17 +850,28 @@ mod tests {
         assert_eq!(producer.set_ack_attr(1, &[10, 0], &mut out), Ok(2));
         assert_eq!(out, [10, 0]);
         assert_eq!(producer.set_ack_attr(2, &[0], &mut out), Ok(0));
+        assert_eq!(producer.set_ack_attr(3, &[4, 0], &mut out), Ok(0));
+        assert_eq!(
+            producer.set_ack_attr(3, &[2, 0], &mut out),
+            Err(CipError::InvalidAttributeValue)
+        );
+        let mut cfg = config(PredefinedConnection::ChangeOfState, 1);
+        let mut source = Source::new();
+        producer.update(Some(cfg), local(), 0, &mut source);
         assert_eq!(
             producer.set_ack_attr(3, &[4, 0], &mut out),
             Err(CipError::AttributeNotSettable)
         );
+        cfg.ack_suppressed = true;
+        producer.update(Some(cfg), local(), 1, &mut source);
+        assert_eq!(producer.set_ack_attr(3, &[4, 0], &mut out), Ok(0));
         let mut paths = [0; 12];
         assert_eq!(producer.get_ack_attr(7, &mut paths), Ok(1));
         producer.configure_ack(Some(IoMapping::new(
             AssemblyEndpoint::new(7, 2),
             AssemblyEndpoint::new(0x1234, 4),
         )));
-        producer.reset();
+        producer.reset_ack_handler();
         assert_eq!(producer.get_ack_attr(7, &mut paths), Ok(12));
         assert_eq!(paths, [1, 4, 0, 4, 0x20, 4, 0x25, 0, 0x34, 0x12, 0x30, 3]);
     }

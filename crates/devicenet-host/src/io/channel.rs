@@ -281,6 +281,14 @@ impl<const B: usize, const A: usize> Channel<B, A> {
             } else {
                 self.input.rx.reset();
             }
+            // CIP Vol. 1 §5A-31.6.3: at ACK timeout, prefer new COS
+            // data when the inhibit timer has already expired.
+            if matches!(self.config.mode, IoMode::ChangeOfState { .. })
+                && self.flags.get(ChannelFlags::DIRTY)
+                && self.inhibit_until <= now
+            {
+                return;
+            }
             if self.config.mode.is_acknowledged() && self.retries < self.config.mode.ack_retries() {
                 self.retries += 1;
                 self.flags.set(ChannelFlags::RETRY_PENDING);

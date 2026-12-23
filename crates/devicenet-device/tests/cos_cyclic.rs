@@ -3,7 +3,7 @@
 
 use devicenet_core::{
     AssemblyEndpoint, CanFrame, CipError, ExplicitError, IoMapping, MacId, ObjectDictionary,
-    Request, TxOutcome,
+    Request, ResetKind, TxOutcome,
 };
 use devicenet_device::{
     Device, DeviceConfig, DeviceMode, Identity, NoStorage, PredefinedConnection,
@@ -161,77 +161,64 @@ fn acknowledged_poll_remains_independent_of_ack_suppressed_cos() {
 
 #[cfg(all(feature = "cos", feature = "poll"))]
 #[test]
-fn poll_and_cos_instance2_rules_are_symmetric_in_both_allocation_orders() {
-    // Vol. 3 §3-5.2: Poll + COS sharing companion Instance 2 conflict symmetrically
-    // regardless of whether Poll or COS is allocated first; input-only suppressed COS
-    // is compatible with Poll in both orders.
-    let configure_both = |output_cos: u8| {
-        let mut node = setup(PredefinedConnection::ChangeOfState, 2, output_cos);
-        node.configure_predefined(
-            PredefinedConnection::Poll,
-            IoMapping::new(AssemblyEndpoint::new(44, 3), AssemblyEndpoint::new(43, 2)),
-        )
-        .unwrap();
-        node
-    };
+fn poll_before_cos_keeps_instance_two_and_reverse_order_is_rejected() {
+    // Vol. 3 §3-5.2 and figures 3-13.1/2, including input-only suppressed COS.
+    for (output_cos, cos) in [(2, 0x10), (0, 0x50)] {
+        let configure_both = || {
+            let mut node = setup(PredefinedConnection::ChangeOfState, 2, output_cos);
+            node.configure_predefined(
+                PredefinedConnection::Poll,
+                IoMapping::new(AssemblyEndpoint::new(44, 3), AssemblyEndpoint::new(43, 2)),
+            )
+            .unwrap();
+            node
+        };
+        let mut poll_first = configure_both();
+        explicit(
+            &mut poll_first,
+            0x44e,
+            &[1, 0x4b, 3, 1, 0x03, 1],
+            &[1, 0xcb, 0],
+        );
+        explicit(
+            &mut poll_first,
+            0x44e,
+            &[1, 0x4b, 3, 1, cos, 1],
+            &[1, 0xcb, 0],
+        );
+        explicit(
+            &mut poll_first,
+            0x44c,
+            &[1, 0x0e, 5, 2, 7],
+            &[1, 0x8e, 3, 0],
+        );
+        explicit(
+            &mut poll_first,
+            0x44c,
+            &[1, 0x0e, 5, 4, 7],
+            &[1, 0x8e, 2, 0],
+        );
 
-    // 1) Companion COS (output_cos = 2) conflicts with Poll in BOTH orders.
-    let mut poll_first = configure_both(2);
-    explicit(
-        &mut poll_first,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x03, 1],
-        &[1, 0xcb, 0],
-    );
-    explicit(
-        &mut poll_first,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x10, 1],
-        &[1, 0x94, 0x02, 0x04],
-    );
-
-    let mut cos_first = configure_both(2);
-    explicit(
-        &mut cos_first,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x11, 1],
-        &[1, 0xcb, 0],
-    );
-    explicit(
-        &mut cos_first,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x02, 1],
-        &[1, 0x94, 0x02, 0x04],
-    );
-
-    // 2) Input-only ACK-suppressed COS (output_cos = 0) coexists with Poll in BOTH orders.
-    let mut poll_then_cos = configure_both(0);
-    explicit(
-        &mut poll_then_cos,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x03, 1],
-        &[1, 0xcb, 0],
-    );
-    explicit(
-        &mut poll_then_cos,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x50, 1],
-        &[1, 0xcb, 0],
-    );
-
-    let mut cos_then_poll = configure_both(0);
-    explicit(
-        &mut cos_then_poll,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x51, 1],
-        &[1, 0xcb, 0],
-    );
-    explicit(
-        &mut cos_then_poll,
-        0x44e,
-        &[1, 0x4b, 3, 1, 0x02, 1],
-        &[1, 0xcb, 0],
-    );
+        let mut cos_first = configure_both();
+        explicit(
+            &mut cos_first,
+            0x44e,
+            &[1, 0x4b, 3, 1, 1 | cos, 1],
+            &[1, 0xcb, 0],
+        );
+        explicit(
+            &mut cos_first,
+            0x44e,
+            &[1, 0x4b, 3, 1, 0x02, 1],
+            &[1, 0x94, 0x02, 0x04],
+        );
+        explicit(
+            &mut cos_first,
+            0x44c,
+            &[1, 0x0e, 3, 1, 5],
+            &[1, 0x8e, 1 | cos, 1],
+        );
+    }
 }
 
 #[cfg(feature = "cos")]
@@ -365,6 +352,103 @@ fn deliver(device: &mut Endpoint, id: u16, data: &[u8]) {
 fn explicit(device: &mut Endpoint, id: u16, req: &[u8], response: &[u8]) {
     send(device, id, req);
     deliver(device, 0x44b, response);
+}
+
+fn assert_ack_settings(node: &mut Endpoint, timer: u16, limit: u8) {
+    let mut value = [0; 2];
+    assert_eq!(
+        node.dispatch(Request::get_attribute(0x2b, 1, 1), &mut value),
+        Ok(2),
+        "Acknowledge Timer must be a UINT"
+    );
+    assert_eq!(u16::from_le_bytes(value), timer, "Acknowledge Timer");
+    assert_eq!(
+        node.dispatch(Request::get_attribute(0x2b, 1, 2), &mut value),
+        Ok(1),
+        "Retry Limit must be a USINT"
+    );
+    assert_eq!(value[0], limit, "Retry Limit");
+}
+
+#[test]
+fn closing_a_producer_preserves_the_handler_until_device_reset() {
+    // Vol. 1 §§5A-31.3, 5A-31.6 and Table 5A-31.7. A connection deletion
+    // makes the handler inactive. Reopening must use its configured timer.
+    for kind in [
+        #[cfg(feature = "cos")]
+        PredefinedConnection::ChangeOfState,
+        #[cfg(feature = "cyclic")]
+        PredefinedConnection::Cyclic,
+    ] {
+        let event = kind.as_u8();
+        for (port, request, reply, reallocate) in [
+            (0x44e, &[1, 0x4c, 3, 1, event][..], 0xcc, event),
+            (0x44e, &[1, 0x4c, 3, 1, event | 1], 0xcc, event | 1),
+            (0x44c, &[1, 0x09, 5, 4], 0x89, event),
+        ] {
+            let mut node = setup(kind, 2, 0);
+            explicit(
+                &mut node,
+                0x44e,
+                &[1, 0x4b, 3, 1, event | 1, 1],
+                &[1, 0xcb, 0],
+            );
+            explicit(
+                &mut node,
+                0x44c,
+                &[1, 0x10, 0x2b, 1, 1, 8, 0],
+                &[1, 0x90, 8, 0],
+            );
+            explicit(&mut node, 0x44c, &[1, 0x10, 0x2b, 1, 2, 3], &[1, 0x90]);
+            let activate = |node: &mut Endpoint| {
+                explicit(node, 0x44c, &[1, 0x10, 5, 4, 9, 100, 0], &[1, 0x90, 100, 0]);
+                deliver(node, 0x349, &[0; 2]);
+            };
+            activate(&mut node);
+            for time in [2008, 2016, 2024] {
+                node.on_time(time);
+                deliver(&mut node, 0x349, &[0; 2]);
+            }
+            send(&mut node, 0x44a, &[]);
+            explicit(&mut node, port, request, &[1, reply]);
+            assert_ack_settings(&mut node, 8, 3);
+            assert!(node.take_retry_limit_reached());
+            assert!(!node.take_retry_limit_reached());
+            explicit(
+                &mut node,
+                0x44e,
+                &[1, 0x4b, 3, 1, reallocate, 1],
+                &[1, 0xcb, 0],
+            );
+            activate(&mut node);
+            node.on_time(2031);
+            assert!(node.pending_tx().is_none());
+            node.on_time(2032);
+            deliver(&mut node, 0x349, &[0; 2]);
+            assert!(!node.take_retry_limit_reached());
+            node.reset();
+            assert_ack_settings(&mut node, 16, 1);
+        }
+    }
+}
+
+#[test]
+fn device_resets_restore_the_inactive_ack_handler_defaults() {
+    for reset in [ResetKind::PowerCycle, ResetKind::RestoreDefaults] {
+        let kind = if cfg!(feature = "cos") {
+            PredefinedConnection::ChangeOfState
+        } else {
+            PredefinedConnection::Cyclic
+        };
+        let mut node = setup(kind, 2, 0);
+        node.dispatch(Request::set_attribute(0x2b, 1, 1, &[20, 0]), &mut [0; 2])
+            .unwrap();
+        node.dispatch(Request::set_attribute(0x2b, 1, 2, &[0]), &mut [])
+            .unwrap();
+        assert_ack_settings(&mut node, 20, 0);
+        node.reset_with(reset).unwrap();
+        assert_ack_settings(&mut node, 16, 1);
+    }
 }
 
 #[cfg(feature = "cos")]

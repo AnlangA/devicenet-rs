@@ -1,7 +1,9 @@
 //! Core [`Device`] server state, constructors, getters, configuration, and [`Node`] implementation.
 
 use crate::builtin_objects::DispatchOrigin;
-use crate::config::{DeviceConfig, DeviceMode, IndicatorStatus, ModuleFaults, SwitchMismatches};
+use crate::config::{
+    DeviceConfig, DeviceMode, IndicatorStatus, ModuleFaults, SwitchConfig, SwitchMismatches,
+};
 #[cfg(feature = "diagnostics")]
 use crate::diagnostics::DeviceDiagnostics;
 use crate::persistence::{
@@ -22,7 +24,7 @@ use crate::{NoStorage, assert_exp_cap, assert_io_cap, exp_cap_u16};
 use core::fmt;
 use core::mem::MaybeUninit;
 use devicenet_core::NetworkAccess as Network;
-use devicenet_core::protocol::{AllocationChoice, IdentityStatus};
+use devicenet_core::protocol::{AllocationChoice, IdentityStatus, service};
 use devicenet_core::{
     BaudRate, CanFrame, CipError, DuplicateFrame, ExplicitError, Identity, IoAssemblyMap,
     IoAssemblyPair, IoMapping, MacId, NetworkState, Node, ObjectDictionary, PendingTx,
@@ -41,19 +43,24 @@ pub(crate) enum PortReplyAction {
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingPortReply {
+    pub(crate) action: Option<PortReplyAction>,
+    #[cfg(feature = "multiple-service-packet")]
+    pub(crate) closing: Option<crate::transport::ExplicitDispatch>,
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Default)]
 pub(crate) struct PendingReplyActions {
-    pub(crate) predefined: Option<PortReplyAction>,
+    predefined: PendingPortReply,
     #[cfg(feature = "ucmm")]
-    pub(crate) ucmm: Option<PortReplyAction>,
+    ucmm: PendingPortReply,
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 impl PendingReplyActions {
-    pub(crate) const fn slot_mut(
-        &mut self,
-        origin: ExplicitOrigin,
-    ) -> &mut Option<PortReplyAction> {
+    pub(crate) const fn slot_mut(&mut self, origin: ExplicitOrigin) -> &mut PendingPortReply {
         match origin {
             ExplicitOrigin::Predefined => &mut self.predefined,
             #[cfg(feature = "ucmm")]
@@ -61,16 +68,16 @@ impl PendingReplyActions {
         }
     }
 
-    pub(crate) const fn get(self, origin: ExplicitOrigin) -> Option<PortReplyAction> {
+    pub(crate) const fn get(&self, origin: ExplicitOrigin) -> &PendingPortReply {
         match origin {
-            ExplicitOrigin::Predefined => self.predefined,
+            ExplicitOrigin::Predefined => &self.predefined,
             #[cfg(feature = "ucmm")]
-            ExplicitOrigin::Ucmm => self.ucmm,
+            ExplicitOrigin::Ucmm => &self.ucmm,
         }
     }
 
     pub(crate) fn clear_for(&mut self, origin: ExplicitOrigin) {
-        *self.slot_mut(origin) = None;
+        *self.slot_mut(origin) = PendingPortReply::default();
     }
 
     pub(crate) fn clear_all(&mut self) {
@@ -94,7 +101,6 @@ pub(crate) enum TxSource {
 /// Internal device state disjoint from [`ExplicitPorts`], enabling zero-copy explicit dispatch.
 pub(crate) struct DeviceCore<D, S, const IO_CAP: usize> {
     pub(crate) mac: MacId,
-    pub(crate) default_mac: MacId,
     pub(crate) baud_rate: BaudRate,
     pub(crate) configured_baud_rate: BaudRate,
     pub(crate) switches: HardwareSwitches,
@@ -261,7 +267,6 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
         Self {
             core: DeviceCore {
                 mac: config.mac,
-                default_mac: config.mac,
                 baud_rate: config.baud_rate,
                 configured_baud_rate: config.baud_rate,
                 switches: HardwareSwitches::hardware_locked(config.mac, config.baud_rate),
@@ -681,11 +686,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
             // start its wait. Retire the driver-visible token as well as the network slot.
             self.core.tx_token = self.core.tx_token.next();
             self.core.head_tx = None;
-            if mac_changed {
-                self.core.network.set_mac(self.core.mac);
-            } else {
-                self.core.network.reset_at(self.core.now);
-            }
+            self.core.network.set_mac_at(self.core.mac, self.core.now);
         }
         self.core
             .switches
@@ -707,7 +708,13 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
     /// - Recomputes live mismatch flags (`mac_switch <= 63 && mac_switch != active_mac`,
     ///   `baud_switch <= 2 && baud_switch != active_baud`) without latching so dialing back or
     ///   to PGM clears Identity Bit 8 (`0x0100` `MINOR_RECOVERABLE_FAULT`) immediately.
+    ///
+    /// An invalid sample is ignored as a pair. Use [`SwitchConfig::valid_readings`]
+    /// to detect readings outside Table 5-4.3 before submitting them.
     pub fn update_hardware_switches(&mut self, mac_switch: u8, baud_switch: u8) {
+        if !SwitchConfig::valid_readings(mac_switch, baud_switch) {
+            return;
+        }
         self.core
             .switches
             .update_live(mac_switch, baud_switch, self.core.mac, self.core.baud_rate);
@@ -995,6 +1002,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ///
     /// Returns an [`ExplicitError`] if the addressed class, instance, attribute, service, or
     /// payload is unsupported or conflicts with active I/O state, or if `output` is too small.
+    /// A service code with the response bit set fails with [`CipError::InvalidParameter`]
+    /// before invoking any application callback.
     /// With `multiple-service-packet`, [`CipError::EmbeddedServiceError`] means
     /// at least one embedded service failed. Successful siblings may already
     /// have updated state. Do not retry a batch assuming it was rolled back.
@@ -1003,6 +1012,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
+        if request.service & service::REPLY_BIT != 0 {
+            return Err(CipError::InvalidParameter.into());
+        }
         let prev_frame = self.pending_frame().copied();
         let res = self.core.dispatch_request(
             exp_cap_u16::<EXP_CAP>(),
@@ -1206,6 +1218,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
 
     #[cfg(any(feature = "group2-only", feature = "ucmm"))]
     fn dispatch_online_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
+        #[cfg(feature = "multiple-service-packet")]
+        if self.receive_closing_ack(frame)? {
+            return Ok(());
+        }
         let tx_state = if self.pending_frame().is_some() {
             TxAvailability::Busy
         } else {
@@ -1221,7 +1237,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 #[cfg(feature = "diagnostics")]
                 &mut self.core.diagnostics,
             ) {
-                // Must-fix #1: immediately advance COS/Cyclic producer when ACK unblocks a dirty change.
+                // An ACK can unblock a pending change immediately.
                 self.core.synchronize_io();
                 return Ok(());
             }

@@ -18,7 +18,11 @@ use devicenet_core::{CipError, ObjectPath};
 /// Each failed save must preserve the previous value. Multiple successful
 /// saves during initialization can precede a failure on another key. A
 /// writable store should implement [`Self::clear_all`] so a factory reset
-/// also takes effect on the next boot.
+/// also takes effect on the next boot. After erasing the store, a Type 1
+/// reset explicitly saves the selected MAC and baud in software switch
+/// mode. This distinguishes factory defaults from a first boot with
+/// application-provided startup values. Physical switches are synchronized
+/// separately. Individual save operations may fail after a successful erase.
 ///
 /// # Examples
 ///

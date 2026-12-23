@@ -1,9 +1,6 @@
 //! Multi-peer scheduled scanner and configuration-tool proxy ABI.
 
-use super::{
-    DN_FRAGMENT_REJECTED, DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN, DN_REMOTE_ERROR,
-    session::DnSessionResult,
-};
+use super::{DN_HOST_DUPLICATE, DN_HOST_FULL, DN_HOST_UNKNOWN, session::DnSessionResult};
 use crate::{
     DN_BUSY, DN_CONFLICT, DN_EMPTY, DN_INVALID, DN_NET_AWAITING_IDENTITY, DN_NET_CHECKING,
     DN_NET_FAULT, DN_NET_ONLINE, DN_OK, DN_STATE, DN_TOO_LARGE, DN_TOO_SMALL, DnCanFrame,
@@ -12,9 +9,7 @@ use crate::{
 };
 use core::fmt;
 use devicenet_core::protocol::{connection, identity_status};
-use devicenet_core::{
-    Identity, MacId, NetworkState, Node, ObjectPath, Request, TxCompletion, TxOutcome, TxToken,
-};
+use devicenet_core::{Identity, MacId, NetworkState, Node, TxCompletion, TxOutcome, TxToken};
 use devicenet_host::{
     ClientError, LinkState,
     io::{
@@ -210,11 +205,23 @@ impl DnIoConfig {
 pub struct DnScannerResult {
     /// Payload bytes copied on [`DN_OK`], or required byte count on [`DN_TOO_SMALL`].
     pub length: u16,
-    /// CIP General Status byte on [`DN_REMOTE_ERROR`], or fragment ACK status on
-    /// [`DN_FRAGMENT_REJECTED`].
+    /// CIP General Status byte on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR), or fragment ACK status on
+    /// [`DN_FRAGMENT_REJECTED`](crate::DN_FRAGMENT_REJECTED).
     pub general: u8,
-    /// First CIP Additional Status byte on [`DN_REMOTE_ERROR`] (`0` if absent).
+    /// Additional status on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR) (`0xFF` if absent, Vol. 3 §2-7.3.4).
     pub additional: u8,
+}
+
+impl DnScannerResult {
+    fn protocol_error(error: ClientError) -> (Self, DnStatus) {
+        let session = DnSessionResult::client_error(error);
+        let meta = Self {
+            length: session.length,
+            general: session.general,
+            additional: session.additional,
+        };
+        (meta, session.status)
+    }
 }
 
 fn status(err: ScannerError) -> DnStatus {
@@ -646,7 +653,8 @@ pub unsafe extern "C" fn dn_scanner_read_input(
 /// Queues a connected explicit request to managed peer `remote`.
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`request` is null/misaligned,
-/// `remote > 63`, `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`,
+/// `remote > 63`, `request.service > 0x7F`, `request.has_attribute` is not `0`/`1`,
+/// or `data` is null with `len > 0`,
 /// [`DN_STATE`] if `s` is inactive or `remote` is offline, [`DN_HOST_UNKNOWN`] if `remote` is not
 /// managed, [`DN_BUSY`] if an explicit transaction is already in flight for `remote`, or a
 /// `DN_*` client error (such as [`DN_TOO_LARGE`]).
@@ -670,29 +678,10 @@ pub unsafe extern "C" fn dn_scanner_explicit(
     let Ok(remote) = mac(remote) else {
         return DN_INVALID;
     };
-    if !valid(request) {
-        return DN_INVALID;
-    }
-    // SAFETY: `request` was validated non-null and aligned and points to an initialized `DnRequest`.
-    let r = unsafe { request.read() };
-    let attribute = match r.has_attribute {
-        0 => None,
-        1 => Some(r.attribute_id),
-        _ => return DN_INVALID,
-    };
-    // SAFETY: Caller guarantees `data` is readable for `len` bytes when `len > 0`.
-    let payload = match unsafe { input(data, len) } {
-        Ok(slice) => slice,
+    // SAFETY: The descriptor and payload are readable and disjoint from the scanner.
+    let req = match unsafe { DnRequest::read_from(request, data, usize::from(len)) } {
+        Ok(req) => req,
         Err(err) => return err,
-    };
-    let req = Request {
-        service: r.service,
-        path: ObjectPath {
-            class: r.class_id,
-            instance: r.instance_id,
-            attribute,
-        },
-        data: payload,
     };
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe { engine(s, |e| e.explicit(remote, req).map_err(status)) }
@@ -746,8 +735,8 @@ pub unsafe extern "C" fn dn_scanner_peek_response_len(
 /// response, [`DN_INVALID`] if `s`/`out` is null/misaligned, `remote > 63`, or `data` is null
 /// with `len > 0`, [`DN_STATE`] if `s` is inactive (without modifying `*out` or `data`),
 /// [`DN_HOST_UNKNOWN`] if `remote` is not managed, or a negative `DN_*` protocol error (populating
-/// `out->general`/`out->additional` on [`DN_REMOTE_ERROR`] or `out->general` on
-/// [`DN_FRAGMENT_REJECTED`]).
+/// `out->general`/`out->additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR) or `out->general` on
+/// [`DN_FRAGMENT_REJECTED`](crate::DN_FRAGMENT_REJECTED)).
 ///
 /// # Safety
 ///
@@ -778,62 +767,34 @@ pub unsafe extern "C" fn dn_scanner_take_response(
         Err(err) => return err,
     };
     let op = |e: &mut Engine| {
-        let mut stage = [0u8; DN_SCANNER_EXPLICIT_BYTES];
-        let cap = out_buf.len().min(stage.len());
-        let stage_slice = stage.get_mut(..cap).ok_or(DN_INVALID)?;
-        match e.take_response(remote, stage_slice) {
-            Ok(Some(n)) => {
-                let src = stage.get(..n).ok_or(DN_TOO_LARGE)?;
-                // SAFETY: `n <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
-                let _ = unsafe { out_buf.write_from(src) }?;
-                let meta = DnScannerResult {
-                    length: u16::try_from(n).unwrap_or(u16::MAX),
+        // SAFETY: The caller supplies writable storage disjoint from the scanner and metadata.
+        let dst = unsafe { out_buf.response_prefix(e.peek_response_len(remote)) };
+        let (meta, result) = match e.take_response(remote, dst) {
+            Ok(None) => return Err(DN_EMPTY),
+            Err(ScannerError::Unknown) => return Err(DN_HOST_UNKNOWN),
+            Ok(Some(n)) => (
+                DnScannerResult {
+                    length: u16::try_from(n).map_err(|_err| DN_TOO_LARGE)?,
                     ..DnScannerResult::default()
-                };
-                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-                unsafe { out.write(meta) };
-                Ok(())
-            }
-            Ok(None) => Err(DN_EMPTY),
-            Err(ScannerError::BufferTooSmall { required }) => {
-                let meta = DnScannerResult {
+                },
+                Ok(()),
+            ),
+            Err(ScannerError::BufferTooSmall { required }) => (
+                DnScannerResult {
                     length: required,
                     ..DnScannerResult::default()
-                };
-                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-                unsafe { out.write(meta) };
-                Err(DN_TOO_SMALL)
+                },
+                Err(DN_TOO_SMALL),
+            ),
+            Err(ScannerError::Protocol(error)) => {
+                let (meta, code) = DnScannerResult::protocol_error(error);
+                (meta, Err(code))
             }
-            Err(ScannerError::Unknown) => Err(DN_HOST_UNKNOWN),
-            Err(ScannerError::Protocol(ClientError::Remote(remote_err))) => {
-                let (general, additional) = remote_err.codes();
-                let meta = DnScannerResult {
-                    length: 0,
-                    general,
-                    additional,
-                };
-                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-                unsafe { out.write(meta) };
-                Err(DN_REMOTE_ERROR)
-            }
-            Err(ScannerError::Protocol(ClientError::FragmentRejected {
-                status: frag_status,
-            })) => {
-                let meta = DnScannerResult {
-                    length: 0,
-                    general: frag_status,
-                    additional: 0,
-                };
-                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-                unsafe { out.write(meta) };
-                Err(DN_FRAGMENT_REJECTED)
-            }
-            Err(error) => {
-                // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
-                unsafe { out.write(DnScannerResult::default()) };
-                Err(status(error))
-            }
-        }
+            Err(error) => (DnScannerResult::default(), Err(status(error))),
+        };
+        // SAFETY: `out` is validated, writable, and disjoint from `s` and the payload.
+        unsafe { out.write(meta) };
+        result
     };
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe { engine(s, op) }
@@ -920,8 +881,8 @@ pub unsafe extern "C" fn dn_scanner_next_deadline(
 /// Returns [`DN_EMPTY`] when no error is recorded for `remote`, [`DN_HOST_UNKNOWN`] if `remote`
 /// is not managed, [`DN_INVALID`] if `s`/`out` is null/misaligned or `remote > 63`, [`DN_STATE`]
 /// if `s` is inactive (without touching `*out`), or the negative `DN_*` protocol error code
-/// (populating `out->general`/`out->additional` on [`DN_REMOTE_ERROR`] or `out->general` on
-/// [`DN_FRAGMENT_REJECTED`]).
+/// (populating `out->general`/`out->additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR) or `out->general` on
+/// [`DN_FRAGMENT_REJECTED`](crate::DN_FRAGMENT_REJECTED)).
 ///
 /// # Safety
 ///
@@ -946,27 +907,10 @@ pub unsafe extern "C" fn dn_scanner_last_error(
             return Err(DN_HOST_UNKNOWN);
         }
         let error = e.last_error(remote).ok_or(DN_EMPTY)?;
-        let meta = match error {
-            ClientError::Remote(remote_err) => {
-                let (general, additional) = remote_err.codes();
-                DnScannerResult {
-                    length: 0,
-                    general,
-                    additional,
-                }
-            }
-            ClientError::FragmentRejected {
-                status: frag_status,
-            } => DnScannerResult {
-                length: 0,
-                general: frag_status,
-                additional: 0,
-            },
-            _ => DnScannerResult::default(),
-        };
+        let (meta, code) = DnScannerResult::protocol_error(error);
         // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `s`.
         unsafe { out.write(meta) };
-        Err(status(ScannerError::Protocol(error)))
+        Err(code)
     };
     // SAFETY: Caller upholds the live, serialized `s` contract.
     unsafe { engine(s, op) }
@@ -1378,6 +1322,30 @@ mod tests {
         DnScannerStorage {
             words: [0; DN_SCANNER_STORAGE_BYTES / 8],
         }
+    }
+
+    #[test]
+    fn scanner_error_metadata_preserves_wire_codes() {
+        use devicenet_core::ExplicitError;
+
+        for (general, additional) in [(0x14, 0xFF), (0x09, 0x02), (0xD0, 0x00)] {
+            let remote = ExplicitError::from_codes(general, additional).expect("nonzero status");
+            let (meta, status) = DnScannerResult::protocol_error(ClientError::Remote(remote));
+            assert_eq!(status, crate::DN_REMOTE_ERROR, "remote error status");
+            assert_eq!(
+                (meta.length, meta.general, meta.additional),
+                (0, general, additional),
+                "a missing additional code and a vendor's zero must remain distinct"
+            );
+        }
+        let (meta, status) =
+            DnScannerResult::protocol_error(ClientError::FragmentRejected { status: 0x42 });
+        assert_eq!(status, crate::DN_FRAGMENT_REJECTED, "fragment status");
+        assert_eq!(
+            (meta.length, meta.general, meta.additional),
+            (0, 0x42, 0),
+            "fragment ACK status occupies the general byte"
+        );
     }
 
     #[test]

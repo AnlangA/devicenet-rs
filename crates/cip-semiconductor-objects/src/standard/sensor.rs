@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::types::StandardValue;
-use super::{decode_bool, decode_uint, decode_usint, ensure_supervisor_idle, write_standard_or_ro};
+use super::{decode_bool, decode_uint, decode_usint, write_standard_or_ro};
 
 fn validate_gas_cal_instance<D: SemiconductorDevice + ?Sized>(
     device: &D,
@@ -43,14 +43,11 @@ fn calibration_target(fmt: DataType, data: &[u8]) -> Result<SensorCalibrationVal
     }
 }
 
-fn sensor_value<T: Copy + Default>(
-    inputs: &ProcessInputs<T>,
-    instance: u16,
-) -> Result<T, CipError> {
+fn sensor_value<T: Copy>(inputs: &ProcessInputs<T>, instance: u16) -> Result<T, CipError> {
     match instance {
         sensor_instance::MASSFLOW => Ok(inputs.flow),
-        sensor_instance::PRESSURE => Ok(inputs.upstream.unwrap_or_default().pressure),
-        sensor_instance::TEMPERATURE => Ok(inputs.upstream.unwrap_or_default().temperature),
+        sensor_instance::PRESSURE => Ok(inputs.upstream_sample()?.pressure),
+        sensor_instance::TEMPERATURE => Ok(inputs.upstream_sample()?.temperature),
         _ => Err(CipError::ObjectDoesNotExist),
     }
 }
@@ -137,6 +134,7 @@ impl<C: super::Context> AttributeServer<C> for Sensor {
         let profile = ctx.profile();
         let (device, numeric) = ctx.split();
         match attr_id {
+            attr::sensor::DATA_UNITS => super::read_data_units(device, path, output),
             attr::sensor::DATA_TYPE => numeric.read_data_type(device, capabilities, path, output),
             attr::sensor::VALUE => {
                 match numeric.current(device, capabilities, class_id::SENSOR, instance)? {
@@ -203,9 +201,7 @@ impl<C: super::Context> AttributeServer<C> for Sensor {
                 }
             }
             attr::sensor::DATA_UNITS => {
-                let units = decode_uint(data)?;
-                ensure_supervisor_idle(device)?;
-                write_standard_or_ro(device, path, StandardValue::Uint(units))
+                super::write_data_units(device, numeric.supervisor, path, data)
             }
             attr::sensor::ALARM_ENABLE | attr::sensor::WARNING_ENABLE => {
                 let _ = device.read_standard(path)?;

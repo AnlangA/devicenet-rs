@@ -298,6 +298,21 @@ fn explicit_response_deadline_starts_after_a_successful_transmission() {
 }
 
 #[test]
+fn link_loss_cannot_reopen_a_closed_session_on_the_next_tick() {
+    let mut host = UcmmClient::<16>::open_group3(mac(3), mac(12), 2).unwrap();
+    host.tx_result(TxOutcome::Sent);
+    host.on_frame(&CanFrame::from_raw(0x74c, &[3, 0xcb, 0, 4, 6, 0]).unwrap())
+        .unwrap();
+    host.take_result(&mut []).unwrap();
+    host.explicit(Request::get_attribute(1, 1, 3)).unwrap();
+    host.link_lost();
+    host.on_time(100);
+    assert_eq!(host.state(), UcmmState::Closed);
+    assert_eq!(host.take_result(&mut []), Err(ClientError::LinkLost));
+    assert_eq!(host.close(), Err(ClientError::NotConnected));
+}
+
+#[test]
 fn negotiated_server_source_id_and_body_format_drive_connected_routing() {
     // DeviceNet Vol. 3 Ed. 1.16 §§2-7.2.2 and 2-7.3.1.
     let mut host = UcmmClient::<64>::open_group3(mac(3), mac(12), 2).unwrap();
@@ -316,11 +331,15 @@ fn negotiated_server_source_id_and_body_format_drive_connected_routing() {
     );
     assert_eq!(host.instance(), Some(0x0189));
 
+    assert_eq!(
+        host.explicit(Request::set_attribute(4, 1, 3, &[0; 64])),
+        Err(ClientError::TooLarge)
+    );
     host.explicit(attribute(0x0e, 0x1201, 0x0101, 3, &[]))
         .unwrap();
     let read = *host.pending_frame().unwrap();
     assert_eq!(read.id().raw(), 0x683);
-    assert_eq!(read.data()[0] & 0x3f, 12);
+    assert_eq!(read.data()[0], 0x4c, "failed encoding must not consume XID");
     assert_eq!(&read.data()[1..], [0x0e, 0x01, 0x12, 0x01, 0x01, 3]);
     host.tx_result(TxOutcome::Sent);
     let data = [3 | (read.data()[0] & 0x40), 0x8e, 11];

@@ -8,8 +8,6 @@ use crate::{CanFrame, CanId};
 use core::error::Error;
 use core::fmt;
 
-const IO_FRAG_CHUNK_U16: u16 = 7;
-
 /// Error returned when fragmenting an I/O production snapshot (Vol. 3 Ed. 1.16 §2-9.2).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -122,48 +120,44 @@ impl IoReassembly {
         frame: &CanFrame,
         buffer: &'a mut [u8],
     ) -> IoFragmentRx<'a> {
+        // Every path except a valid partial series resets to waiting for FIRST.
+        let previous = core::mem::take(self);
         let Some((&header, payload)) = frame.data().split_first() else {
-            self.reset();
             return IoFragmentRx::Error;
         };
         if header != fragment::IO_SINGLE_HEADER && payload.is_empty() {
-            self.reset();
             return IoFragmentRx::Error;
         }
         let kind = header >> fragment::KIND_SHIFT;
         let count = header & fragment::COUNT_MASK;
-        if kind == fragment::KIND_FIRST {
-            self.reset();
+        let start = if kind == fragment::KIND_FIRST {
             if count != 0 && count != fragment::IO_SINGLE_HEADER {
                 return IoFragmentRx::Error;
             }
-        } else if kind == fragment::KIND_ACK || self.next != Some(count) {
-            self.reset();
+            0
+        } else if kind == fragment::KIND_ACK || previous.next != Some(count) {
             return IoFragmentRx::Error;
-        }
-        let start = usize::from(self.used);
-        let Some(end) = start.checked_add(payload.len()) else {
-            self.reset();
-            return IoFragmentRx::Error;
+        } else {
+            usize::from(previous.used)
         };
-        let Some(destination) = buffer.get_mut(start..end) else {
-            self.reset();
+        let Some(end) = start.checked_add(payload.len()) else {
             return IoFragmentRx::Error;
         };
         let Ok(used) = u16::try_from(end) else {
-            self.reset();
+            return IoFragmentRx::Error;
+        };
+        let Some(image) = buffer.get_mut(..end) else {
+            return IoFragmentRx::Error;
+        };
+        let Some(destination) = image.get_mut(start..) else {
             return IoFragmentRx::Error;
         };
         destination.copy_from_slice(payload);
         if kind == fragment::KIND_LAST || header == fragment::IO_SINGLE_HEADER {
-            self.reset();
-            return match buffer.get(..end) {
-                Some(data) => IoFragmentRx::Complete(data),
-                None => IoFragmentRx::Error,
-            };
+            return IoFragmentRx::Complete(image);
         }
         self.used = used;
-        self.next = Some((count + 1) & fragment::COUNT_MASK);
+        self.next = Some(fragment::next_count(count));
         IoFragmentRx::Progress
     }
 }
@@ -196,16 +190,11 @@ impl IoReassembly {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct IoFragmenter {
     offset: u16,
+    count: u8,
     done: bool,
-}
-
-impl Default for IoFragmenter {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl IoFragmenter {
@@ -214,6 +203,7 @@ impl IoFragmenter {
     pub const fn new() -> Self {
         Self {
             offset: 0,
+            count: 0,
             done: false,
         }
     }
@@ -246,18 +236,12 @@ impl IoFragmenter {
             return Ok(None);
         };
         let n = remaining.len().min(fragment::IO_FRAG_CHUNK);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "n <= IO_FRAG_CHUNK (7), which always fits in u16"
-        )]
-        let n_u16 = n as u16;
         let last = n == remaining.len();
-        let count = (self.offset / IO_FRAG_CHUNK_U16).to_le_bytes()[0] & fragment::COUNT_MASK;
         let header = match (start == 0, last) {
             (true, true) => fragment::IO_SINGLE_HEADER,
             (true, false) => fragment::KIND_FIRST_BITS,
-            (false, true) => fragment::KIND_LAST_BITS | count,
-            (false, false) => fragment::KIND_MIDDLE_BITS | count,
+            (false, true) => fragment::KIND_LAST_BITS | self.count,
+            (false, false) => fragment::KIND_MIDDLE_BITS | self.count,
         };
         let mut bytes = [0u8; can_id::MAX_DLC];
         let [first, tail @ ..] = &mut bytes;
@@ -267,11 +251,12 @@ impl IoFragmenter {
         }
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "n <= IO_FRAG_CHUNK (7), so n + 1 <= 8 fits in u8"
+            reason = "n <= IO_FRAG_CHUNK (7) always fits in u8"
         )]
-        let dlc = (n + 1) as u8;
-        let frame = CanFrame::from_buf(id, bytes, dlc);
-        self.offset = self.offset.saturating_add(n_u16);
+        let payload_len = n as u8;
+        let frame = CanFrame::from_buf(id, bytes, 1 + payload_len);
+        self.offset += u16::from(payload_len);
+        self.count = fragment::next_count(self.count);
         self.done = last;
         Ok(Some(frame))
     }

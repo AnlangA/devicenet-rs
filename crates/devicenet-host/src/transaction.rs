@@ -44,6 +44,12 @@ pub enum ClientError {
     },
     /// The peer sent a syntactically invalid response frame.
     MalformedResponse,
+    /// The negotiated COS/Cyclic input period leaves no time before the
+    /// configured input watchdog expires. The scanner did not attach I/O.
+    WatchdogConflict {
+        /// Actual Expected Packet Rate reported by Connection instance 4.
+        epr_ms: u16,
+    },
     /// No valid response arrived before the transaction deadline expired.
     Timeout,
     /// Link admission was lost while a transaction was in flight.
@@ -76,6 +82,12 @@ impl fmt::Display for ClientError {
                 write!(f, "explicit fragment rejected (status 0x{status:02x})")
             }
             Self::MalformedResponse => f.write_str("malformed response"),
+            Self::WatchdogConflict { epr_ms } => {
+                write!(
+                    f,
+                    "negotiated EPR of {epr_ms} ms conflicts with input watchdog"
+                )
+            }
             Self::Timeout => f.write_str("transaction timed out"),
             Self::LinkLost => f.write_str("link lost"),
             Self::Remote(err) => write!(f, "remote error: {err}"),

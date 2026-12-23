@@ -21,8 +21,9 @@ pub const MAX_MAC_ID: u8 = super::DEVICENET_MAC_ID_MAX;
 pub const MAC_MASK: u8 = 0x3F;
 /// Maximum 11-bit standard CAN identifier.
 pub const MAX_CAN_ID: u16 = 0x7FF;
+pub(crate) const MAX_DLC_U8: u8 = 8;
 /// Maximum classic CAN frame data length code.
-pub const MAX_DLC: usize = 8;
+pub const MAX_DLC: usize = MAX_DLC_U8 as usize;
 /// Wire sentinel for an unassigned CAN ID in Connection Object attributes `4`/`5`.
 pub const UNASSIGNED: u16 = 0xFFFF;
 
@@ -79,21 +80,21 @@ pub const GROUP3_SOURCE_MASK: u8 = 0x0F;
 /// Bit shift for the 4-bit Group Select nibble in UCMM Open Request/Response byte 3.
 pub const UCMM_GROUP_SHIFT: u8 = 4;
 /// UCMM Response CAN ID base (`Group 3 MsgID 5`).
-pub const UCMM_RESPONSE_BASE: u16 = 0x740;
+pub const UCMM_RESPONSE_BASE: u16 = GROUP3_BASE | (GROUP3_MSG_UCMM_MGMT << GROUP3_MSG_SHIFT);
 /// UCMM Request CAN ID base (`Group 3 MsgID 6`).
-pub const UCMM_REQUEST_BASE: u16 = 0x780;
+pub const UCMM_REQUEST_BASE: u16 = GROUP3_BASE | (GROUP3_MSG_UCMM_REQ << GROUP3_MSG_SHIFT);
 /// Upper 5 bits (`id >> 6`) matching UCMM Request CAN IDs (`0x780..=0x7BF`).
 pub const UCMM_REQUEST_PREFIX: u16 = UCMM_REQUEST_BASE >> GROUP3_MSG_SHIFT;
 /// Inclusive end of UCMM Request CAN ID range.
-pub const UCMM_REQUEST_END: u16 = 0x7BF;
+pub const UCMM_REQUEST_END: u16 = UCMM_REQUEST_BASE | MAC_MASK as u16;
 
-/// Maximum Group 1 message ID (`15`, Vol. 3 Table 2-2.1).
+/// Maximum Group 1 message ID (`15`, Vol. 3 Fig. 2-2.2).
 pub const GROUP1_MAX_MSG_ID: u8 = 15;
-/// Maximum Group 2 dynamic message ID (`5`, Vol. 3 Table 2-2.1).
+/// Maximum Group 2 dynamic message ID (`5`, Vol. 3 Fig. 2-2.3).
 pub const GROUP2_MAX_MSG_ID: u8 = 5;
-/// Maximum Group 3 dynamic message ID (`4`, Vol. 3 Table 2-2.1).
+/// Maximum Group 3 dynamic message ID (`4`, Vol. 3 Fig. 2-2.4).
 pub const GROUP3_MAX_MSG_ID: u8 = 4;
-/// Maximum Group 3 port message ID including UCMM management (`6`; `7` is Group 4).
+/// Maximum Group 3 port message ID including UCMM management (`6`).
 pub const GROUP3_MAX_PORT_ID: u8 = 6;
 
 /// Group 4 CAN ID base (`0x7C0..=0x7EF`, Vol. 3 Fig. 2-2.5).
@@ -130,7 +131,7 @@ impl fmt::Display for InvalidGroup1Message {
 
 impl Error for InvalidGroup1Message {}
 
-/// Predefined Group 1 slave I/O message classes (`DeviceNet` Vol. 3 Ed. 1.16, Table 3-8.1).
+/// Predefined Group 1 device I/O message classes (`DeviceNet` Vol. 3 Ed. 1.16, Fig. 3-7.1).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum Group1Message {
@@ -204,7 +205,7 @@ impl fmt::Display for InvalidGroup2Message {
 
 impl Error for InvalidGroup2Message {}
 
-/// Group 2 message classes (`DeviceNet` Vol. 3 Ed. 1.16, Table 2-2.1).
+/// Predefined Group 2 message classes (`DeviceNet` Vol. 3 Ed. 1.16, Fig. 3-7.1).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum Group2Message {
@@ -327,7 +328,8 @@ pub const fn parse_group2(id: CanId) -> Option<(MacId, Group2Message)> {
 /// Builds an 11-bit Group 3 [`CanId`] (`0x600..=0x7BF`), or `None` if `msg_id > 6`.
 ///
 /// Message IDs `0..=4` address dynamic explicit ports, `5` is UCMM response,
-/// and `6` is UCMM request. Value `7` belongs to Group 4 (`0x7C0..=0x7FF`).
+/// and `6` is UCMM request. Value `7` covers Group 4 (`0x7C0..=0x7EF`)
+/// and the invalid range (`0x7F0..=0x7FF`).
 #[must_use]
 pub const fn group3_id(msg_id: u8, producer: MacId) -> Option<CanId> {
     if msg_id > GROUP3_MAX_PORT_ID {
@@ -422,7 +424,7 @@ mod tests {
 
     #[test]
     fn can_id_codecs_round_trip_entire_11bit_space() {
-        // DeviceNet Vol. 3 Ed. 1.16 §2-2, Table 2-2.1.
+        // DeviceNet Vol. 3 Ed. 1.16 §2-2, Fig. 2-2.1.
         for raw in 0u16..=MAX_CAN_ID {
             let id = CanId::new(raw).expect("11-bit ID");
             let g1 = parse_group1(id);

@@ -233,9 +233,9 @@
 use core::ffi::{CStr, c_char};
 #[cfg(any(feature = "device", feature = "host"))]
 use core::slice;
-#[cfg(any(feature = "device", feature = "host"))]
-use devicenet_core::CanId;
 use devicenet_core::{CanFrame, protocol::can_id};
+#[cfg(any(feature = "device", feature = "host"))]
+use devicenet_core::{CanId, ObjectPath, Request, protocol::service};
 
 /// C-ABI protocol enums and constants (`devicenet_{cip,semiconductor,mfc,emfc}.h`).
 ///
@@ -452,10 +452,50 @@ pub struct DnRequest {
     pub instance_id: u16,
     /// Target CIP Attribute ID; ignored when `has_attribute` is `0`.
     pub attribute_id: u16,
-    /// CIP Service Code (for example `0x0E` `Get_Attribute_Single`, `0x10` `Set_Attribute_Single`).
+    /// CIP request service code (`0x00..=0x7F`). The response bit must be clear.
     pub service: u8,
     /// Whether `attribute_id` is included in the CIP path (`0` = object/instance path, `1` = attribute path).
     pub has_attribute: u8,
+}
+
+#[cfg(any(feature = "device", feature = "host"))]
+impl DnRequest {
+    /// Decodes the common C request descriptor before touching any live handle.
+    ///
+    /// # Safety
+    /// If non-null and aligned, `req` must be readable and initialized. When
+    /// `len > 0`, `data` must be readable and unmodified for lifetime `'a`.
+    unsafe fn read_from<'a>(
+        req: *const Self,
+        data: *const u8,
+        len: usize,
+    ) -> Result<Request<'a>, DnStatus> {
+        if !valid(req) {
+            return Err(DN_INVALID);
+        }
+        // SAFETY: The caller supplies an initialized, aligned descriptor.
+        let req = unsafe { req.read() };
+        // Vol. 3 Table 2-7.3. Never route a response as a local vendor request.
+        if req.service & service::REPLY_BIT != 0 {
+            return Err(DN_INVALID);
+        }
+        let attribute = match req.has_attribute {
+            0 => None,
+            1 => Some(req.attribute_id),
+            _ => return Err(DN_INVALID),
+        };
+        // SAFETY: The payload is readable for 'a under the caller's contract.
+        let data = unsafe { read_input_slice(data, len)? };
+        Ok(Request::new(
+            req.service,
+            ObjectPath {
+                class: req.class_id,
+                instance: req.instance_id,
+                attribute,
+            },
+            data,
+        ))
+    }
 }
 
 /// Maximum classic CAN 2.0A payload length in bytes (`8`).
@@ -559,7 +599,6 @@ pub(crate) unsafe fn read_input_slice<'a>(p: *const u8, len: usize) -> Result<&'
 
 /// Validated, possibly-uninitialized caller output byte buffer (`len == 0` permits null).
 #[cfg(any(feature = "device", feature = "host"))]
-#[derive(Clone, Copy)]
 pub(crate) struct OutputBuffer {
     ptr: *mut u8,
     len: usize,
@@ -582,7 +621,7 @@ impl OutputBuffer {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) const fn len(self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
@@ -611,7 +650,6 @@ impl OutputBuffer {
     /// # Safety
     /// Whenever `self.len > 0`, `self.ptr` must point to `self.len` writable bytes that remain
     /// valid and unaliased for lifetime `'a`.
-    #[cfg(feature = "device")]
     pub(crate) unsafe fn zero_prefix_as_mut_slice<'a>(self, max_bytes: usize) -> &'a mut [u8] {
         let len = self.len.min(max_bytes);
         if len == 0 {
@@ -625,6 +663,19 @@ impl OutputBuffer {
             // SAFETY: The first `len` bytes were just zero-initialized and remain valid for `'a`.
             unsafe { slice::from_raw_parts_mut(self.ptr, len) }
         }
+    }
+
+    /// Initializes only the pending result's exact payload before direct copying.
+    /// An empty slice lets the client report its own short-buffer error without
+    /// modifying the destination or consuming the result.
+    ///
+    /// # Safety
+    /// Same writable and exclusive access requirements as [`Self::zero_prefix_as_mut_slice`].
+    #[cfg(feature = "host")]
+    unsafe fn response_prefix<'a>(self, required: Option<usize>) -> &'a mut [u8] {
+        let len = required.filter(|&n| n <= self.len).unwrap_or(0);
+        // SAFETY: The initialized prefix fits within the exclusive caller buffer.
+        unsafe { self.zero_prefix_as_mut_slice(len) }
     }
 }
 

@@ -8,6 +8,14 @@ mod tests;
 
 pub(crate) use allocation::AllocationParent;
 pub(crate) use endpoint::Bindings;
+#[cfg(any(
+    feature = "poll",
+    feature = "multicast-poll",
+    feature = "bit-strobe",
+    feature = "cos",
+    feature = "cyclic"
+))]
+pub(crate) use endpoint::ServerClass;
 
 #[cfg(any(feature = "cos", feature = "cyclic"))]
 use crate::cos_cyclic::AckConsumeOutcome;
@@ -50,6 +58,17 @@ use endpoint::AckSuppression;
 use endpoint::{DEFAULT_EPR_MS, Endpoint, Instance2Owner, IoEndpoint, IoSlot, WatchdogArm};
 
 const MAX_BIT_STROBE_INPUT_BYTES: u16 = 8;
+
+/// Check the exact CIP service data width before changing connection state.
+pub(crate) fn read_fixed<const N: usize>(data: &[u8]) -> Result<[u8; N], CipError> {
+    data.try_into().map_err(|_width| {
+        if data.len() < N {
+            CipError::NotEnoughData
+        } else {
+            CipError::TooMuchData
+        }
+    })
+}
 
 /// Whether the device's single TX slot can currently accept a synchronous I/O reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,6 +155,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
     }
 
+    /// Release all connections. The preinstantiated ACK Handler has its own
+    /// lifetime (Vol. 3 §3-13 and Vol. 1 Table 5A-31.7).
     pub(crate) fn reset(&mut self) {
         self.owner = None;
         self.dynamic_parent = false;
@@ -155,7 +176,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             self.producer_kind = None;
             self.producer_ack = AckSuppression::Acknowledged;
             self.producer_ep = IoEndpoint::new();
-            self.producer.reset();
+            self.producer.stop();
         }
         self.run_bits = 0;
     }
@@ -439,6 +460,11 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         &mut self.producer
     }
 
+    #[cfg(any(feature = "cos", feature = "cyclic"))]
+    pub(crate) fn reset_ack_handler(&mut self) {
+        self.producer.reset_ack_handler();
+    }
+
     /// Resolve the ACK path using the configured event mode. Before either
     /// event is bound, try each compiled option, retaining the first error.
     #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -471,6 +497,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     #[cfg(any(feature = "cos", feature = "cyclic"))]
     fn event_needs_companion(&self, kind: Kind, ack: AckSuppression) -> bool {
+        // Vol. 3 §3-13: only devices without Poll and without output data
+        // may omit instance 2, even when the event itself is input-only.
+        #[cfg(feature = "poll")]
+        if self.poll_config.is_some() {
+            return true;
+        }
         self.event_config(kind)
             .is_some_and(|cfg| cfg.consumed.is_some())
             || (!ack.is_suppressed()
@@ -545,7 +577,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     pub(crate) fn update_poll_endpoint(
         &mut self,
         direction: IoDirection,
-        endpoint: Option<AssemblyEndpoint>,
+        endpoint: AssemblyEndpoint,
     ) -> Result<(), CipError> {
         if !self.instance_present(connection::INSTANCE_POLL) {
             return Err(CipError::ObjectDoesNotExist);
@@ -556,7 +588,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if self.instance2.endpoint.connection.state != ConnectionState::Configuring {
             return Err(CipError::ObjectStateConflict);
         }
-        if endpoint.is_some_and(|ep| usize::from(ep.size()) > IO_CAP) {
+        if usize::from(endpoint.size()) > IO_CAP {
             return Err(CipError::InvalidAttributeValue);
         }
         #[cfg(feature = "poll")]
@@ -565,8 +597,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 return Err(CipError::ObjectDoesNotExist);
             };
             match direction {
-                IoDirection::Produced => cfg.produced = endpoint,
-                IoDirection::Consumed => cfg.consumed = endpoint,
+                IoDirection::Produced => cfg.produced = Some(endpoint),
+                IoDirection::Consumed => cfg.consumed = Some(endpoint),
             }
             Ok(())
         }
@@ -598,7 +630,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
 
     #[cfg(feature = "ucmm")]
     pub(crate) const fn child_connections(&self) -> devicenet_core::ChildConnections {
-        if self.has_established_io() {
+        // Only a dynamic parent can defer UCMM deletion (Vol. 3 fig. 3-5.3).
+        if self.dynamic_parent && self.has_established_io() {
             devicenet_core::ChildConnections::Established
         } else {
             devicenet_core::ChildConnections::None
@@ -677,11 +710,8 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
-            let producer_was_present = self.producer_ep.is_present();
             self.producer_ep.expire(now);
-            if producer_was_present && !self.producer_ep.is_present() {
-                self.producer.reset();
-            } else if !self.producer_ep.is_established() {
+            if !self.producer_ep.is_established() {
                 self.producer.stop();
             }
             if !self.producer_ep.is_present() && !self.has_event_companion() {
@@ -1020,48 +1050,24 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if tx_state == TxAvailability::Busy {
             return Some(Err(ReceiveBusy));
         }
-        let reply = match self.instance2.io.receive(
+        let result = self.instance2.io.receive(
             frame,
             mapping,
             dict,
             can_id::Group1Message::Poll.can_id(local),
-        ) {
-            PollRxOutcome::Replied(reply) => Some(reply),
-            PollRxOutcome::FragmentProgress => None,
-            PollRxOutcome::Malformed => {
-                #[cfg(feature = "diagnostics")]
-                diag.inc_silent_drop_io_malformed();
-                None
-            }
-            PollRxOutcome::FragmentError => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    diag.inc_io_frag_errors();
-                    diag.inc_silent_drop_io_malformed();
-                }
-                None
-            }
-        };
-        let event = self.instance2.io.event();
-        if reply.is_some() {
-            self.instance2
-                .endpoint
-                .connection
-                .arm(now, WatchdogArm::Refresh);
-        }
+            ServerClass::from_trigger(self.instance2.endpoint.trigger)?,
+        );
+        let (reply, event) = Self::finish_poll_rx(
+            &mut self.instance2.endpoint,
+            result,
+            now,
+            #[cfg(feature = "diagnostics")]
+            diag,
+        );
         if let Some(state) = event {
             self.record_io(Kind::Poll, state);
         }
-        #[cfg(any(feature = "cos", feature = "cyclic"))]
-        let suppressed = matches!(
-            self.instance2.owner,
-            Some(Instance2Owner::EventCompanion {
-                ack: AckSuppression::Suppressed
-            })
-        );
-        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
-        let suppressed = false;
-        Some(Ok(if suppressed { None } else { reply }))
+        Some(Ok(reply))
     }
 
     #[cfg(feature = "bit-strobe")]
@@ -1103,8 +1109,13 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             return Some(Err(ReceiveBusy));
         }
         self.strobe.connection.arm(now, WatchdogArm::Refresh);
-        let reply =
-            crate::predefined_commands::strobe_response(dict, mapping, local, payload.as_ref());
+        let reply = crate::predefined_commands::strobe_response(
+            dict,
+            mapping,
+            local,
+            payload.as_ref(),
+            ServerClass::from_trigger(self.strobe.trigger)?,
+        );
         self.record_strobe_run(payload.as_ref());
         Some(Ok(reply))
     }
@@ -1131,36 +1142,57 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if tx_state == TxAvailability::Busy {
             return Some(Err(ReceiveBusy));
         }
-        let reply = match self.multicast_io.receive(
+        let result = self.multicast_io.receive(
             frame,
             mapping,
             dict,
             can_id::Group1Message::MulticastPoll.can_id(local),
-        ) {
-            PollRxOutcome::Replied(reply) => Some(reply),
-            PollRxOutcome::FragmentProgress => None,
-            PollRxOutcome::Malformed => {
-                #[cfg(feature = "diagnostics")]
-                diag.inc_silent_drop_io_malformed();
-                None
-            }
-            PollRxOutcome::FragmentError => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    diag.inc_io_frag_errors();
-                    diag.inc_silent_drop_io_malformed();
-                }
-                None
-            }
-        };
-        let event = self.multicast_io.event();
-        if reply.is_some() {
-            self.multicast.connection.arm(now, WatchdogArm::Refresh);
-        }
+            ServerClass::from_trigger(self.multicast.trigger)?,
+        );
+        let (reply, event) = Self::finish_poll_rx(
+            &mut self.multicast,
+            result,
+            now,
+            #[cfg(feature = "diagnostics")]
+            diag,
+        );
         if let Some(state) = event {
             self.record_io(Kind::MulticastPoll, state);
         }
         Some(Ok(reply))
+    }
+
+    #[cfg(any(
+        feature = "poll",
+        feature = "multicast-poll",
+        feature = "cos",
+        feature = "cyclic"
+    ))]
+    fn finish_poll_rx(
+        endpoint: &mut IoEndpoint,
+        result: PollRxOutcome,
+        now: u64,
+        #[cfg(feature = "diagnostics")] diag: &mut DeviceDiagnostics,
+    ) -> (Option<CanFrame>, Option<IoRunState>) {
+        match result {
+            PollRxOutcome::Consumed { response, event } => {
+                // Vol. 1 table 3-4.23 notes 2/3: complete valid reception
+                // drives the watchdog independently of application errors.
+                endpoint.connection.arm(now, WatchdogArm::Refresh);
+                return (response, event);
+            }
+            PollRxOutcome::FragmentProgress => {}
+            PollRxOutcome::Malformed | PollRxOutcome::FragmentError => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    if matches!(result, PollRxOutcome::FragmentError) {
+                        diag.inc_io_frag_errors();
+                    }
+                    diag.inc_silent_drop_io_malformed();
+                }
+            }
+        }
+        (None, None)
     }
 
     fn endpoint_ref(&self, instance: u16) -> Option<&IoEndpoint> {

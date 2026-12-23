@@ -11,8 +11,8 @@ use devicenet_core::protocol::{
     class_id, connection, fragment, general_status, service, ucmm_status,
 };
 use devicenet_core::{
-    CanFrame, ExplicitGroup, ExplicitRoute, FragmentRx, MacId, Node, PendingTx, ReceiveBusy,
-    Request, TxCompletion, TxOutcome, TxToken,
+    CanFrame, ExplicitGroup, ExplicitRoute, FragmentRx, FragmentTimerEvent, MacId, Node, PendingTx,
+    ReceiveBusy, Request, TxCompletion, TxOutcome, TxToken,
 };
 
 /// Downstream forwarded explicit response timeout (ms).
@@ -176,6 +176,11 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     }
 
     pub(crate) fn retire_for_recovery(&mut self) {
+        if self.is_local_active() || self.down.has_result() {
+            self.down.link_lost();
+        } else {
+            self.down.reset();
+        }
         self.flags = FLAG_RETIRED | (self.flags & FLAG_DUPLICATE_PROXY);
         self.management = None;
         self.forward = None;
@@ -184,7 +189,6 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         for tool in &mut self.tools {
             *tool = None;
         }
-        self.down.engine_mut().reset();
     }
 
     /// Returns `true` while a forwarded tool transaction occupies the downstream Group 2 port.
@@ -202,6 +206,16 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         self.flags & FLAG_UNCERTAIN != 0
     }
 
+    fn require_local_port(&self) -> Result<(), ClientError> {
+        if self.is_downstream_uncertain() || self.is_retired() {
+            return Err(ClientError::NotConnected);
+        }
+        if self.is_local_active() || self.is_downstream_busy() || self.down.is_busy() {
+            return Err(ClientError::Busy);
+        }
+        Ok(())
+    }
+
     /// Reserve the downstream Group 2 explicit port for a local controller transaction.
     ///
     /// # Errors
@@ -210,12 +224,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     /// still active, or [`ClientError::NotConnected`] if the downstream link is
     /// uncertain and must be re-established.
     pub fn begin_local_transaction(&mut self) -> Result<(), ClientError> {
-        if self.is_downstream_busy() || self.down.is_busy() {
-            return Err(ClientError::Busy);
-        }
-        if self.is_downstream_uncertain() {
-            return Err(ClientError::NotConnected);
-        }
+        self.require_local_port()?;
         if !self.down.has_result() {
             self.down.reset();
             self.last_xid = None;
@@ -237,14 +246,11 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         req: Request<'_>,
         now: u64,
     ) -> Result<(), ClientError> {
-        if self.down.has_result() {
-            return Err(ClientError::Busy);
-        }
-        self.begin_local_transaction()?;
-        if let Err(err) = self.down.start(route, req) {
-            self.end_local_transaction();
-            return Err(err);
-        }
+        self.require_local_port()?;
+        // Retain the last ACK receipt on a local encoding failure.
+        self.down.start(route, req)?;
+        self.last_xid = None;
+        self.flags |= FLAG_LOCAL_ACTIVE;
         self.down.on_time(now);
         self.schedule();
         Ok(())
@@ -318,23 +324,21 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         existing_slot: Option<usize>,
         out: &mut [u8; 8],
     ) -> Result<usize, (u8, u8)> {
+        // A Node Ping (Group Select F) always gets 20/01, including when
+        // the preferred body format is reserved (Table 2-7.5 note 2).
+        let group = ExplicitGroup::from_select(ids >> can_id::UCMM_GROUP_SHIFT).ok_or((
+            general_status::INVALID_PARAMETER,
+            ucmm_status::INVALID_GROUP_SELECT,
+        ))?;
         if (first & 0x0F) > 4 {
             return Err((general_status::INVALID_PARAMETER, additional_status::NONE));
         }
-        let group = ids >> can_id::UCMM_GROUP_SHIFT;
         let source_id = ids & can_id::GROUP3_SOURCE_MASK;
-        if group != ExplicitGroup::Three as u8 {
-            return Err(if group <= 1 {
-                (
-                    general_status::RESOURCE_UNAVAILABLE,
-                    ucmm_status::UNSUPPORTED_GROUP,
-                )
-            } else {
-                (
-                    general_status::INVALID_PARAMETER,
-                    ucmm_status::INVALID_GROUP_SELECT,
-                )
-            });
+        if group != ExplicitGroup::Three {
+            return Err((
+                general_status::RESOURCE_UNAVAILABLE,
+                ucmm_status::UNSUPPORTED_GROUP,
+            ));
         }
         if source_id > ExplicitGroup::Three.max_id() {
             return Err((
@@ -577,7 +581,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         }
     }
 
-    fn schedule(&mut self) {
+    pub(crate) fn schedule(&mut self) {
         if self.is_retired() {
             self.sending = None;
             return;
@@ -785,7 +789,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
     }
 
     fn server_frame(&mut self, frame: &CanFrame) -> Result<(), ReceiveBusy> {
-        if self.is_local_active() || self.down.has_result() {
+        if self.is_local_active() || self.last_xid.is_none() || self.down.has_result() {
             return self.down.on_frame(frame);
         }
         let Some((&header, body)) = frame.data().split_first() else {
@@ -804,18 +808,23 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         }
         let destination = self.forward.as_ref().and_then(|f| f.slot);
         let service = self.forward.as_ref().map(|f| f.service);
-        // After delivering a response, re-ACK only a repeated final
-        // fragment if the previous sender missed its confirmation.
+        // A lost ACK may be a final confirmation or a capacity NACK at
+        // any fragment. The core retains the exact control byte for both.
         if service.is_none()
             && !(header & fragment::EXPLICIT_FRAG_BIT != 0
                 && body.first().is_some_and(|&c| {
-                    c >> fragment::KIND_SHIFT == fragment::KIND_LAST
-                        && self.down.engine().last_rx_receipt() == Some((self.local.get() | xid, c))
+                    self.down.engine().last_rx_receipt() == Some((self.local.get() | xid, c))
                 }))
         {
             return Ok(());
         }
         if header & fragment::EXPLICIT_FRAG_BIT != 0 {
+            if let (Some(expected), [0, actual, ..]) = (service, body)
+                && *actual != expected | service::REPLY_BIT
+                && *actual != service::ERROR_RESPONSE
+            {
+                return Ok(());
+            }
             return self.server_fragmented_frame(frame, xid, destination, service);
         }
         let Some(service) = service else {
@@ -869,23 +878,13 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
         self.clock = self.clock.max(now);
         if self.is_local_active() {
             self.down.on_time(self.clock);
-        } else {
-            let ack_due = self
-                .down
-                .engine()
-                .next_deadline()
-                .is_some_and(|d| self.clock >= d);
-            self.down.engine_mut().on_time(self.clock);
-            if ack_due
-                && self.down.engine().pending().is_none()
-                && self.down.engine().next_deadline().is_none()
-                && let Some(f) = self.forward.take()
-            {
-                if let Some(t) = f.slot.and_then(|s| self.tools.get_mut(s)?.as_mut()) {
-                    t.error(self.server, general_status::CONNECTION_FAILURE);
-                }
-                self.flags |= FLAG_UNCERTAIN;
+        } else if self.down.engine_mut().on_time_checked(self.clock) == FragmentTimerEvent::Aborted
+            && let Some(f) = self.forward.take()
+        {
+            if let Some(t) = f.slot.and_then(|s| self.tools.get_mut(s)?.as_mut()) {
+                t.error(self.server, general_status::CONNECTION_FAILURE);
             }
+            self.flags |= FLAG_UNCERTAIN;
         }
         for slot in 0..T {
             let mut expired = false;
@@ -1162,9 +1161,8 @@ mod tests {
             .on_frame(&CanFrame::from_raw(0x413, &[0x81, 0x00, 0x8e, 1, 2, 3, 4, 5]).unwrap())
             .unwrap();
         assert_eq!(send(&mut proxy).data(), &[0x81, 0xc0, 0x00]);
-        proxy
-            .on_frame(&CanFrame::from_raw(0x413, &[0x81, 0x81, 6, 7, 8, 9, 10, 11]).unwrap())
-            .unwrap();
+        let overflow = CanFrame::from_raw(0x413, &[0x81, 0x41, 6, 7, 8, 9, 10, 11]).unwrap();
+        proxy.on_frame(&overflow).unwrap();
 
         // Proxy must send overflow NACK downstream and immediate ReplyDataTooLarge (0x11) to tool,
         // without marking the downstream connection uncertain.
@@ -1185,6 +1183,9 @@ mod tests {
         assert!(saw_tool_error, "expected ReplyDataTooLarge to tool");
         assert!(!proxy.is_downstream_busy());
         assert!(!proxy.is_downstream_uncertain());
+        proxy.on_frame(&overflow).unwrap();
+        assert_eq!(send(&mut proxy).data(), &[0x81, 0xc1, 1]);
+        assert!(proxy.pending_tx().is_none());
 
         // Subsequent tool request must still succeed over the same healthy downstream port.
         proxy

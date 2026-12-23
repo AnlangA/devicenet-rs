@@ -11,10 +11,7 @@ use crate::protocol::{ActuatorSafeState, attr, class_id};
 use crate::{DeviceCapabilities, IntOutputCommand, RealOutputCommand, ValveOverride};
 
 use super::types::StandardValue;
-use super::{
-    decode_bool, decode_uint, decode_usint, ensure_actuator_writable, ensure_supervisor_idle,
-    write_standard_or_ro,
-};
+use super::{decode_bool, decode_usint, ensure_actuator_writable, write_standard_or_ro};
 
 pub(crate) struct Actuator;
 
@@ -65,6 +62,7 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
         let profile = ctx.profile();
         let (device, numeric) = ctx.split();
         match attr_id {
+            attr::actuator::DATA_UNITS => super::read_data_units(device, path, output),
             attr::actuator::DATA_TYPE => numeric.read_data_type(device, capabilities, path, output),
             attr::actuator::OVERRIDE => {
                 let mode = match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
@@ -99,7 +97,7 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
             attr::actuator::DATA_TYPE => numeric.write_data_type(device, capabilities, path, data),
             attr::actuator::OVERRIDE => {
                 let mode = ValveOverride::try_from(decode_usint(data)?)?;
-                ensure_actuator_writable(device)?;
+                ensure_actuator_writable(device, numeric.supervisor)?;
                 match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
                     DataType::Int => {
                         device.apply_int_outputs(IntOutputCommand::Override(mode))?;
@@ -114,12 +112,12 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
                 match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
                     DataType::Int => {
                         let valve = decode_i16(data)?;
-                        ensure_actuator_writable(device)?;
+                        ensure_actuator_writable(device, numeric.supervisor)?;
                         device.apply_int_outputs(IntOutputCommand::Valve(valve))?;
                     }
                     DataType::Real => {
                         let valve = decode_f32(data)?;
-                        ensure_actuator_writable(device)?;
+                        ensure_actuator_writable(device, numeric.supervisor)?;
                         device.apply_real_outputs(RealOutputCommand::Valve(valve))?;
                     }
                 }
@@ -130,9 +128,7 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
             attr::actuator::STATUS => Err(CipError::AttributeNotSettable),
             attr::SUBCLASS => Err(CipError::AttributeNotSupported),
             attr::actuator::DATA_UNITS => {
-                let units = decode_uint(data)?;
-                ensure_supervisor_idle(device)?;
-                write_standard_or_ro(device, path, StandardValue::Uint(units))
+                super::write_data_units(device, numeric.supervisor, path, data)
             }
             attr::actuator::ALARM_ENABLE | attr::actuator::WARNING_ENABLE => {
                 let _ = device.read_standard(path)?;

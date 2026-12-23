@@ -323,15 +323,19 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     ///   the opposite numeric representation.
     /// - Returns [`CipError::ResourceUnavailable`] if the reference count for
     ///   standard or untyped connections has reached `u8::MAX`.
-    /// - Propagates non-optional persistence errors (such as [`CipError::StoreOperationFailure`])
+    /// - Propagates persistence errors, including [`CipError::ResourceUnavailable`],
     ///   when synchronizing S-series `Data_Type` attributes fails. The profile
     ///   attempts to restore previously written slots and invalidates cached
     ///   values that it could not restore.
     pub fn on_io_open(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
         let binding = self.resolve_binding(pair)?;
         let next = self.numeric.with_io_open(binding)?;
-        if let Some(fmt) = binding.format {
-            self.numeric.sync_nv_for_io_open(
+        // The first standard connection selects the format. Subsequent
+        // compatible connections already share it (Vol. 1 §§6-29.6, 6-39.8.1).
+        if let Some(fmt) = binding.format
+            && self.numeric.active_io_format().is_none()
+        {
+            self.numeric.sync_nv(
                 &mut self.device,
                 self.capabilities,
                 Self::profile_kind(),
@@ -339,8 +343,26 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
             )?;
         }
         self.numeric = next;
-        self.device.supervisor_event(SupervisorEvent::IoOpened);
+        self.notify_supervisor(SupervisorEvent::IoOpened);
         Ok(())
+    }
+
+    fn notify_supervisor(&mut self, event: SupervisorEvent) {
+        // Table 5A-35.12: opening alone never changes state. Lifecycle events
+        // have no error response, so a failed read suppresses the transition.
+        let next = if event == SupervisorEvent::IoOpened {
+            None
+        } else {
+            self.numeric
+                .supervisor
+                .resolve(&self.device)
+                .ok()
+                .and_then(|state| event.target_state(state))
+        };
+        if let Some(target) = next {
+            self.numeric.supervisor = target;
+        }
+        self.device.supervisor_event_with_state(event, next);
     }
 
     /// Closes an active I/O connection, releasing the INT/REAL lock when the last standard
@@ -357,7 +379,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         let was_open = self.numeric.has_io();
         self.numeric.on_io_close(binding.format);
         if was_open && !self.numeric.has_io() {
-            self.device.supervisor_event(SupervisorEvent::IoClosed);
+            self.notify_supervisor(SupervisorEvent::IoClosed);
         }
     }
 }
@@ -383,8 +405,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn io_data_received(&mut self) {
-        self.device
-            .supervisor_event(SupervisorEvent::IoDataReceived);
+        self.notify_supervisor(SupervisorEvent::IoDataReceived);
     }
 
     fn io_connection_opened(&mut self, pair: IoAssemblyPair) {
@@ -405,12 +426,13 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     }
 
     fn identity_status(&self) -> IdentityStatus {
-        match self.device.supervisor_state() {
+        match self.numeric.supervisor.resolve(&self.device) {
             Ok(SupervisorState::SelfTestException | SupervisorState::Abort) => {
                 IdentityStatus::MAJOR_RECOVERABLE_FAULT
             }
             Ok(SupervisorState::CriticalFault) => IdentityStatus::MAJOR_UNRECOVERABLE_FAULT,
-            _ => IdentityStatus::EMPTY,
+            Err(_) => IdentityStatus::MINOR_RECOVERABLE_FAULT,
+            Ok(_) => IdentityStatus::EMPTY,
         }
     }
 
@@ -1048,6 +1070,10 @@ mod tests {
         }
         let before = profile.device().nv_datatype_writes;
         assert_eq!(
+            before, 5,
+            "only the first binding synchronizes the five EMFC slots"
+        );
+        assert_eq!(
             profile.validate_io_assemblies(int),
             Err(CipError::ResourceUnavailable)
         );
@@ -1295,7 +1321,7 @@ mod tests {
     struct MidFailNvDevice {
         inner: DummyController,
         nv_formats: [u8; 5],
-        fail_sensor2: bool,
+        sensor2_error: Option<CipError>,
         fail_rollback: bool,
         sensor1_writes: usize,
     }
@@ -1357,8 +1383,10 @@ mod tests {
                     (Self::slot(path.class, path.instance), &value)
             {
                 let raw = *raw;
-                if idx == 1 && self.fail_sensor2 {
-                    return Err(CipError::StoreOperationFailure);
+                if idx == 1
+                    && let Some(error) = self.sensor2_error
+                {
+                    return Err(error);
                 }
                 if idx == 0 {
                     self.sensor1_writes += 1;
@@ -1374,13 +1402,74 @@ mod tests {
     }
 
     #[test]
+    fn on_io_open_does_not_overwrite_an_unreadable_nv_format() {
+        let caps = DeviceCapabilities::emfc();
+        let mut profile = FlowControllerProfile::<_, 3>::new(
+            MidFailNvDevice {
+                inner: DummyController::new(caps),
+                nv_formats: [0xc3, 0xc3, 0xc3, 0xc3, 0xff],
+                sensor2_error: None,
+                fail_rollback: false,
+                sensor1_writes: 0,
+            },
+            caps,
+        );
+        let pair = IoAssemblyPair::new(Some(14), Some(19));
+        assert_eq!(
+            profile.on_io_open(pair),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(profile.device().sensor1_writes, 0);
+        assert_eq!(profile.device().inner.event_count, 0);
+        assert_eq!(profile.device().nv_formats[4], 0xff);
+        profile.device_mut().nv_formats[4] = 0xc3;
+        assert_eq!(profile.on_io_open(pair), Ok(()));
+        assert_eq!(profile.device().sensor1_writes, 1);
+        assert_eq!(profile.device().nv_formats, [0xca; 5]);
+    }
+
+    #[test]
+    fn busy_second_nv_slot_rolls_back_changed_values_and_skips_equal_slots() {
+        let caps = DeviceCapabilities::emfc();
+        let mut profile = FlowControllerProfile::<_, 3>::new(
+            MidFailNvDevice {
+                inner: DummyController::new(caps),
+                nv_formats: [0xc3; 5],
+                sensor2_error: Some(CipError::ResourceUnavailable),
+                fail_rollback: false,
+                sensor1_writes: 0,
+            },
+            caps,
+        );
+        let pair = IoAssemblyPair::new(Some(14), Some(19));
+        assert_eq!(profile.on_io_open(pair), Err(CipError::ResourceUnavailable));
+        assert_eq!(profile.device().sensor1_writes, 2);
+        assert_eq!(profile.device().nv_formats, [0xc3; 5]);
+        assert_eq!(profile.device().inner.event_count, 0);
+        profile
+            .validate_io_assemblies(IoAssemblyPair::new(Some(2), Some(7)))
+            .unwrap();
+
+        // Both the failed attempt and its compensation skip the first slot.
+        profile.device_mut().nv_formats[0] = 0xca;
+        assert_eq!(profile.on_io_open(pair), Err(CipError::ResourceUnavailable));
+        assert_eq!(profile.device().sensor1_writes, 2);
+        assert_eq!(profile.device().nv_formats[0], 0xca);
+        profile.device_mut().sensor2_error = None;
+        profile.on_io_open(pair).unwrap();
+        assert_eq!(profile.device().sensor1_writes, 2);
+        assert_eq!(profile.device().nv_formats, [0xca; 5]);
+        assert_eq!(profile.device().inner.event_count, 1);
+    }
+
+    #[test]
     fn on_io_open_rolls_back_prior_nv_slots_on_mid_loop_failure() {
         let caps = DeviceCapabilities::emfc().with_real();
         let mut profile = FlowControllerProfile::<_, 3>::new(
             MidFailNvDevice {
                 inner: DummyController::new(caps),
                 nv_formats: [DataType::Int.as_u8(); 5],
-                fail_sensor2: true,
+                sensor2_error: Some(CipError::StoreOperationFailure),
                 fail_rollback: false,
                 sensor1_writes: 0,
             },

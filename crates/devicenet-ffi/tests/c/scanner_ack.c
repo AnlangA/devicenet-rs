@@ -34,7 +34,13 @@ static dn_cip_status_t apply_real(void *ctx, const dn_real_output_update_t *out)
 }
 static dn_cip_status_t format(void *ctx, dn_standard_key_t key, dn_standard_value_t *out) {
     (void)ctx;
-    if (key.attribute_id != 3) return DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
+    if (key.class_id == DN_SEMI_CLASS_SUPERVISOR &&
+        key.attribute_id == DN_SEMI_SUP_ATTR_DEVICE_STATUS) {
+        out->kind = DN_STANDARD_USINT;
+        out->data.usint_val = DN_SEMI_DEV_STATUS_EXECUTING;
+        return DN_CIP_STATUS_SUCCESS;
+    }
+    if (key.attribute_id != 3) return DN_CIP_STATUS_ATTRIBUTE_NOT_SUPPORTED;
     out->kind = DN_STANDARD_USINT;
     out->data.usint_val = 0xc3;
     return DN_CIP_STATUS_SUCCESS;

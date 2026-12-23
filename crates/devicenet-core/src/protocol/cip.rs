@@ -971,10 +971,14 @@ pub mod epath {
     pub const LOGICAL_INSTANCE_8: u8 = 0x24;
     /// 16-bit Logical Instance ID segment header (`0x25`).
     pub const LOGICAL_INSTANCE_16: u8 = 0x25;
+    /// 32-bit Logical Instance ID segment header (`0x26`).
+    pub const LOGICAL_INSTANCE_32: u8 = 0x26;
     /// 8-bit Logical Connection Point segment header (`0x2C`).
     pub const LOGICAL_CONNECTION_POINT_8: u8 = 0x2c;
     /// 16-bit Logical Connection Point segment header (`0x2D`).
     pub const LOGICAL_CONNECTION_POINT_16: u8 = 0x2d;
+    /// 32-bit Logical Connection Point segment header (`0x2E`).
+    pub const LOGICAL_CONNECTION_POINT_32: u8 = 0x2e;
     /// 8-bit Logical Attribute ID segment header (`0x30`).
     pub const LOGICAL_ATTR_8: u8 = 0x30;
     /// 16-bit Logical Attribute ID segment header (`0x31`).

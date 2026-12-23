@@ -3,8 +3,8 @@
 
 #[cfg(any(feature = "cos", feature = "cyclic"))]
 use super::endpoint::Instance2Owner;
-use super::endpoint::{AckSuppression, WatchdogArm};
-use super::{MAX_BIT_STROBE_INPUT_BYTES, PredefinedSet};
+use super::endpoint::{AckSuppression, IoEndpoint, ServerClass, WatchdogArm};
+use super::{MAX_BIT_STROBE_INPUT_BYTES, PredefinedSet, read_fixed};
 use devicenet_core::objects::{
     ExplicitConnectionView, ExplicitConnectionWrite, parse_explicit_connection_set,
     read_explicit_connection_attr, write_value as emit,
@@ -77,9 +77,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
                 Ok(self.get_io_attr(req.path.instance, mapping, mac, attr, out)?)
             }
-            AttrService::Set => {
-                self.set_io_attr(req.path.instance, mapping, attr, req.data, out, now, dict)
-            }
+            AttrService::Set => self.set_io_attr(req, mapping, attr, out, now, dict),
         }
     }
 
@@ -113,7 +111,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 match change {
                     ExplicitConnectionWrite::ExpectedPacketRate(rate) => {
                         self.explicit.rate = rate;
-                        self.touch_explicit(now);
+                        // A local or UCMM write is not a Receive_Data event
+                        // for this port (Vol. 1 tables 3-4.25 and 3-4.28).
+                        self.explicit.arm(now, WatchdogArm::Refresh);
                     }
                     ExplicitConnectionWrite::WatchdogTimeoutAction(action) => {
                         self.explicit.action = action;
@@ -275,20 +275,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper carries instance, resolved IoMapping, attr, payload, out buffer, clock, and dictionary"
-    )]
     fn set_io_attr<D: ObjectDictionary>(
         &mut self,
-        instance: u16,
+        req: Request<'_>,
         mapping: IoMapping,
         attr: u16,
-        data: &[u8],
         out: &mut [u8],
         now: u64,
         dict: &mut D,
     ) -> Result<usize, ExplicitError> {
+        let instance = req.path.instance;
+        let data = req.data;
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         let inst4_suppressed =
             instance == connection::INSTANCE_COS_CYCLIC && self.producer_ack.is_suppressed();
@@ -304,11 +301,15 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             .endpoint_mut(instance)
             .ok_or(CipError::ObjectDoesNotExist)?;
         match attr {
+            attr::connection::TRANSPORT_CLASS_TRIGGER | attr::connection::PRODUCED_CONN_SIZE => {
+                set_io_configuration(endpoint, mapping, attr, data)?;
+                Ok(0)
+            }
             #[cfg(feature = "multicast-poll")]
             attr::connection::CONSUMED_CONN_ID
                 if instance == connection::INSTANCE_MULTICAST_POLL =>
             {
-                let raw_id = read_u16(data)?;
+                let raw_id = u16::from_le_bytes(read_fixed(data)?);
                 let Some(id) = CanId::new(raw_id) else {
                     return Err(CipError::InvalidAttributeValue.into());
                 };
@@ -323,7 +324,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 Ok(0)
             }
             attr::connection::EXPECTED_PACKET_RATE => {
-                let rate = read_u16(data)?;
+                let rate = u16::from_le_bytes(read_fixed(data)?);
                 if rate == 0 && reject_zero_epr {
                     return Err(CipError::InvalidAttributeValue.into());
                 }
@@ -337,14 +338,13 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                     return Err(CipError::InvalidAttributeValue
                         .with_additional(conn_status::PIT_EXCEEDS_EPR));
                 }
-                if endpoint.connection.state == ConnectionState::Configuring {
+                let configuring = endpoint.connection.state == ConnectionState::Configuring;
+                if configuring {
                     validate_assemblies_for_start(dict, mapping.instances())?;
                 }
                 let n = emit(out, data)?;
-                if endpoint.connection.state == ConnectionState::Configuring {
+                let arm_mode = if configuring {
                     dict.try_io_connection_opened(mapping.instances())?;
-                }
-                let arm_mode = if endpoint.connection.state == ConnectionState::Configuring {
                     endpoint.connection.state = ConnectionState::Established;
                     WatchdogArm::Initial
                 } else {
@@ -357,9 +357,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 Ok(n)
             }
             attr::connection::WATCHDOG_TIMEOUT_ACTION => {
-                let [raw] = *data else {
-                    return Err(length_error(data.len(), 1).into());
-                };
+                let [raw] = read_fixed(data)?;
                 let Some(
                     action @ (WatchdogTimeoutAction::TimedOut
                     | WatchdogTimeoutAction::AutoDelete
@@ -372,7 +370,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 Ok(0)
             }
             attr::connection::PRODUCED_INHIBIT_TIME => {
-                let pit = read_u16(data)?;
+                let pit = u16::from_le_bytes(read_fixed(data)?);
                 if endpoint.connection.rate != 0 && pit > endpoint.connection.rate {
                     return Err(CipError::InvalidAttributeValue.into());
                 }
@@ -387,6 +385,45 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             _ => Err(CipError::AttributeNotSupported.into()),
         }
     }
+}
+
+// Vol. 3 table 3-8.10, Vol. 1 §3-4.9. Only Configuring allows these writes.
+// The allocation choice fixes the roles of event clients and Class 0 servers.
+fn set_io_configuration(
+    endpoint: &mut IoEndpoint,
+    mapping: IoMapping,
+    attr: u16,
+    data: &[u8],
+) -> Result<(), CipError> {
+    if endpoint.connection.state != ConnectionState::Configuring {
+        return Err(CipError::ObjectStateConflict);
+    }
+    if attr == attr::connection::TRANSPORT_CLASS_TRIGGER {
+        let configurable = |trigger| {
+            matches!(
+                ServerClass::from_trigger(trigger),
+                Some(ServerClass::Immediate | ServerClass::Application)
+            )
+        };
+        if !configurable(endpoint.trigger) {
+            return Err(CipError::AttributeNotSettable);
+        }
+        let [trigger] = read_fixed(data)?;
+        if !configurable(trigger) {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        endpoint.trigger = trigger;
+    } else {
+        // All mapped Assemblies have fixed layouts. A different size must
+        // be selected through the produced path, never by truncating data.
+        let size = mapping
+            .produced
+            .map_or(0, devicenet_core::AssemblyEndpoint::size);
+        if u16::from_le_bytes(read_fixed(data)?) != size {
+            return Err(CipError::InvalidAttributeValue);
+        }
+    }
+    Ok(())
 }
 
 fn validate_assemblies_for_start<D: ObjectDictionary>(
@@ -430,20 +467,5 @@ const fn produced_io_can_id(
             Ok(can_id::Group1Message::MulticastPoll.can_id(mac).raw())
         }
         _ => Err(CipError::ObjectDoesNotExist),
-    }
-}
-
-fn read_u16(data: &[u8]) -> Result<u16, CipError> {
-    let [lo, hi] = *data else {
-        return Err(length_error(data.len(), 2));
-    };
-    Ok(u16::from_le_bytes([lo, hi]))
-}
-
-const fn length_error(actual: usize, expected: usize) -> CipError {
-    if actual < expected {
-        CipError::NotEnoughData
-    } else {
-        CipError::TooMuchData
     }
 }

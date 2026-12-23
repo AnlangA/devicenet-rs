@@ -65,18 +65,46 @@ enum EpathFormat {
 }
 
 impl EpathFormat {
-    // Vol. 1 Ed. 3.37 §C-1.4.2. A 16-bit logical value follows the segment
-    // header immediately in packed paths and a required zero byte in padded paths.
+    // Vol. 1 §C-1.4.2: the low two bits encode the width, not just bit 0.
+    // Wide logical values in a padded path have a mandatory zero pad byte.
     const fn segment(self, bytes: &[u8]) -> Option<(u8, u16, &[u8])> {
-        match (self, bytes) {
-            (_, [code, value, rest @ ..]) if *code & epath::WIDTH_16_BIT == 0 => {
-                Some((*code, *value as u16, rest))
-            }
-            (Self::Packed, [code, lo, hi, rest @ ..])
-            | (Self::Padded, [code, 0, lo, hi, rest @ ..]) => {
-                Some((*code, u16::from_le_bytes([*lo, *hi]), rest))
+        let Some((&code, rest)) = bytes.split_first() else {
+            return None;
+        };
+        let width = code & 0x03;
+        if width == 0 {
+            return match rest {
+                [value, tail @ ..] => Some((code, *value as u16, tail)),
+                _ => None,
+            };
+        }
+        let ((Self::Packed, value) | (Self::Padded, [0, value @ ..])) = (self, rest) else {
+            return None;
+        };
+        match (width, value) {
+            (1, [lo, hi, tail @ ..]) => Some((code, u16::from_le_bytes([*lo, *hi]), tail)),
+            // The object dictionary uses UINT IDs. Never truncate a high word
+            // and accidentally address a different instance or connection point.
+            (2, [lo, hi, 0, 0, tail @ ..])
+                if matches!(
+                    code,
+                    epath::LOGICAL_INSTANCE_32 | epath::LOGICAL_CONNECTION_POINT_32
+                ) =>
+            {
+                Some((code, u16::from_le_bytes([*lo, *hi]), tail))
             }
             _ => None,
+        }
+    }
+
+    const fn segment_len(self, value: u16) -> usize {
+        if value <= u8::MAX as u16 {
+            2
+        } else {
+            match self {
+                Self::Packed => 3,
+                Self::Padded => 4,
+            }
         }
     }
 }
@@ -137,38 +165,28 @@ impl ObjectPath {
     }
 
     fn encode_epath(self, format: EpathFormat, out: &mut [u8]) -> Result<usize, CipError> {
-        let mut buf = [0u8; 12];
-        let mut len = 0usize;
-
-        let mut push_segment = |base_type: u8, value: u16| {
-            if let Ok(byte) = u8::try_from(value) {
-                if let Some(slot) = buf.get_mut(len..len + 2) {
-                    slot.copy_from_slice(&[base_type, byte]);
-                    len += 2;
-                }
-            } else {
-                let code = base_type | epath::WIDTH_16_BIT;
-                let [lo, hi] = value.to_le_bytes();
-                let bytes: &[u8] = match format {
-                    EpathFormat::Packed => &[code, lo, hi],
-                    EpathFormat::Padded => &[code, 0, lo, hi],
-                };
-                if let Some(slot) = buf.get_mut(len..len + bytes.len()) {
-                    slot.copy_from_slice(bytes);
-                    len += bytes.len();
-                }
-            }
-        };
-
-        push_segment(epath::LOGICAL_CLASS_8, self.class);
-        push_segment(epath::LOGICAL_INSTANCE_8, self.instance);
-        if let Some(attr) = self.attribute {
-            push_segment(epath::LOGICAL_ATTR_8, attr);
-        }
-
-        let dest = out.get_mut(..len).ok_or(CipError::ReplyDataTooLarge)?;
-        if let Some(src) = buf.get(..len) {
-            dest.copy_from_slice(src);
+        let components = [
+            (epath::LOGICAL_CLASS_8, Some(self.class)),
+            (epath::LOGICAL_INSTANCE_8, Some(self.instance)),
+            (epath::LOGICAL_ATTR_8, self.attribute),
+        ];
+        let len = components
+            .iter()
+            .filter_map(|(_, id)| *id)
+            .map(|id| format.segment_len(id))
+            .sum();
+        let mut rest = out.get_mut(..len).ok_or(CipError::ReplyDataTooLarge)?;
+        for (code, value) in components {
+            let Some(id) = value else { continue };
+            let [lo, hi] = id.to_le_bytes();
+            let bytes: &[u8] = match (hi, format) {
+                (0, _) => &[code, lo],
+                (_, EpathFormat::Packed) => &[code | epath::WIDTH_16_BIT, lo, hi],
+                (_, EpathFormat::Padded) => &[code | epath::WIDTH_16_BIT, 0, lo, hi],
+            };
+            let (segment, tail) = rest.split_at_mut(bytes.len());
+            segment.copy_from_slice(bytes);
+            rest = tail;
         }
         Ok(len)
     }
@@ -176,7 +194,9 @@ impl ObjectPath {
     /// Decodes a CIP padded logical EPATH (`Class`, `Instance`, optional `Attribute`).
     ///
     /// Follows CIP Vol. 1 Ed. 3.37 Appendix C §C-1.4.2, accepting 8-bit or 16-bit
-    /// padded logical segments for each component and rejecting trailing bytes.
+    /// padded logical segments and rejecting trailing bytes. A class alone addresses
+    /// instance zero. A 32-bit instance or connection point is accepted when
+    /// representable by this dictionary (`0..=65535`).
     /// An Assembly connection point denotes the corresponding instance's Data
     /// attribute (Vol. 1 §5A-5.3). A connection point must be nonzero and final.
     ///
@@ -209,10 +229,20 @@ impl ObjectPath {
         else {
             return Err(CipError::PathSegmentError);
         };
+        // §C-1.5 permits a path to end immediately after its Class ID.
+        if after_class.is_empty() {
+            return Ok(Self::class(class));
+        }
         let (instance, after_inst) = match format.segment(after_class) {
-            Some((epath::LOGICAL_INSTANCE_8 | epath::LOGICAL_INSTANCE_16, id, rest)) => (id, rest),
             Some((
-                epath::LOGICAL_CONNECTION_POINT_8 | epath::LOGICAL_CONNECTION_POINT_16,
+                epath::LOGICAL_INSTANCE_8 | epath::LOGICAL_INSTANCE_16 | epath::LOGICAL_INSTANCE_32,
+                id,
+                rest,
+            )) => (id, rest),
+            Some((
+                epath::LOGICAL_CONNECTION_POINT_8
+                | epath::LOGICAL_CONNECTION_POINT_16
+                | epath::LOGICAL_CONNECTION_POINT_32,
                 id,
                 [],
             )) if class == class_id::ASSEMBLY && id != 0 => {
@@ -1152,7 +1182,8 @@ mod tests {
             &[0x20, 4, 0x2c, 7, 0x30, 3],
             &[0x20, 4, 0x2d, 0, 7, 0, 0x2c, 1],
             &[0x20, 5, 0x2c, 7],
-            &[0x20, 4, 0x2e, 0, 7, 0, 0, 0],
+            &[0x20, 4, 0x2e, 0, 7, 0, 1, 0],
+            &[0x20, 4, 0x2e, 1, 7, 0, 0, 0],
         ] {
             assert_eq!(
                 ObjectPath::decode_padded_epath(malformed),
@@ -1167,6 +1198,50 @@ mod tests {
         ] {
             assert_eq!(
                 ObjectPath::decode_packed_epath(malformed),
+                Err(CipError::PathSegmentError)
+            );
+        }
+    }
+
+    #[test]
+    fn epath_class_and_wide_logical_segments_respect_type_width_and_padding() {
+        // Vol. 1 §§C-1.4.2 and C-1.5. Only instance IDs and connection
+        // points may use 32-bit widths in this subset of the grammar.
+        assert_eq!(
+            ObjectPath::decode_padded_epath(&[0x20, 1]),
+            Ok(ObjectPath::class(1))
+        );
+        assert_eq!(
+            ObjectPath::decode_packed_epath(&[0x21, 0x34, 0x12]),
+            Ok(ObjectPath::class(0x1234))
+        );
+        let expected = ObjectPath::attribute(4, 0x1234, 3);
+        for (code, suffix) in [(0x26, &[0x30, 3][..]), (0x2E, &[])] {
+            let mut path = [0x20, 4, code, 0, 0x34, 0x12, 0, 0, 0, 0];
+            path[8..8 + suffix.len()].copy_from_slice(suffix);
+            assert_eq!(
+                ObjectPath::decode_padded_epath(&path[..8 + suffix.len()]),
+                Ok(expected)
+            );
+            path.copy_within(4.., 3);
+            assert_eq!(
+                ObjectPath::decode_packed_epath(&path[..7 + suffix.len()]),
+                Ok(expected)
+            );
+            path[6] = 1;
+            assert_eq!(
+                ObjectPath::decode_packed_epath(&path[..7 + suffix.len()]),
+                Err(CipError::PathSegmentError)
+            );
+        }
+        for invalid in [
+            &[0x22, 0, 1, 0, 0, 0][..],
+            &[0x20, 4, 0x24, 1, 0x32, 0, 3, 0, 0, 0],
+            &[0x20, 4, 0x27, 0, 1, 0],
+            &[0x20, 4, 0x26, 0, 1, 0],
+        ] {
+            assert_eq!(
+                ObjectPath::decode_padded_epath(invalid),
                 Err(CipError::PathSegmentError)
             );
         }

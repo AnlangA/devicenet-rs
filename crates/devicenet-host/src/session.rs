@@ -23,6 +23,20 @@ const DEVICENET_CLASS_U8: u8 = u16_to_u8(class_id::DEVICENET);
 const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
 const TOKEN_MASK: u32 = 0x3FFF_FFFF;
 
+// These lean explicit transactions are used only by the scanner control
+// plane. Application requests use ExplicitExchange and have arbitrary data.
+// Vol. 3 §§3-5.1.4, 3-5.3.4: on an existing connection the Allocate
+// format byte is ignored, but it is still present. Release carries no data.
+// The heartbeat reads the Identity Vendor ID (UINT, Vol. 1 §5A-2.3.1.1).
+fn validate_control_reply(svc: u8, data: &[u8]) -> Result<(), ClientError> {
+    match (svc, data) {
+        (service::ALLOCATE_MASTER_SLAVE, [_, _, _])
+        | (service::RELEASE_MASTER_SLAVE, [_, _])
+        | (service::GET_ATTRIBUTE_SINGLE, [_, _, _, _]) => Ok(()),
+        _ => Err(ClientError::MalformedResponse),
+    }
+}
+
 pub(crate) const fn tag_token(tag: u8, token: TxToken) -> TxToken {
     TxToken::from_raw(((tag as u32) << 30) | (token.raw() & TOKEN_MASK))
 }
@@ -46,7 +60,7 @@ pub enum Group2State {
     Allocating,
     /// Predefined connections are allocated; Poll EPR must be configured before polling.
     ConfiguringPoll,
-    /// Explicit and Poll connections are ready for normal traffic.
+    /// Explicit traffic is ready. If allocated, the Poll connection is configured.
     Ready,
     /// Operation outcome or remote ownership is unknown; release or requalify the node.
     Uncertain,
@@ -189,6 +203,31 @@ impl Group2Session {
     pub(crate) fn allocate_default(proof: crate::Group2Prequalified) -> Self {
         let (local, remote) = proof.into_parts();
         let allocation = AllocationChoice::EXPLICIT.union(AllocationChoice::POLL);
+        Self::allocating(local, remote, allocation)
+    }
+
+    #[inline]
+    pub(crate) fn allocate_set(
+        local: MacId,
+        remote: MacId,
+        allocation: AllocationChoice,
+    ) -> Result<Self, ClientError> {
+        // Vol. 3 §3-5.2: COS and Cyclic are exclusive. ACK suppression
+        // modifies one of these choices and is invalid by itself.
+        if !allocation.contains(AllocationChoice::EXPLICIT)
+            || allocation.contains(AllocationChoice::EVENT_MASK)
+            || (allocation.contains(AllocationChoice::ACK_SUPPRESS)
+                && !allocation.intersects(AllocationChoice::EVENT_MASK))
+        {
+            return Err(ClientError::InvalidRequest);
+        }
+        if local == remote {
+            return Err(ClientError::InvalidAddress);
+        }
+        Ok(Self::allocating(local, remote, allocation))
+    }
+
+    fn allocating(local: MacId, remote: MacId, allocation: AllocationChoice) -> Self {
         let frame = CanFrame::from_array(
             Group2Message::UnconnectedRequest.can_id(remote),
             [
@@ -213,44 +252,6 @@ impl Group2Session {
             tx: Some(Transaction::new(Group2Op::Allocate, frame, token)),
             result: None,
         }
-    }
-
-    #[inline]
-    pub(crate) fn allocate_set(
-        local: MacId,
-        remote: MacId,
-        allocation: AllocationChoice,
-    ) -> Result<Self, ClientError> {
-        if !allocation.contains(AllocationChoice::EXPLICIT) {
-            return Err(ClientError::InvalidRequest);
-        }
-        if local == remote {
-            return Err(ClientError::InvalidAddress);
-        }
-        let frame = CanFrame::from_array(
-            Group2Message::UnconnectedRequest.can_id(remote),
-            [
-                local.get(),
-                service::ALLOCATE_MASTER_SLAVE,
-                DEVICENET_CLASS_U8,
-                1,
-                allocation.bits(),
-                local.get(),
-            ],
-        );
-        let token = TxToken::from_raw(1);
-        Ok(Self {
-            local,
-            remote,
-            format: MessageBodyFormat::EightEight,
-            allocation,
-            state: Group2State::Allocating,
-            next_xid: EXPLICIT_XID_BIT,
-            now_ms: 0,
-            tx_token: token,
-            tx: Some(Transaction::new(Group2Op::Allocate, frame, token)),
-            result: None,
-        })
     }
 
     pub(crate) const fn local(&self) -> MacId {
@@ -343,7 +344,12 @@ impl Group2Session {
         Ok(())
     }
 
-    pub(crate) fn reserve_route(&mut self) -> Result<ExchangeRoute, ClientError> {
+    /// Commit the XID only after encoding and staging succeed. A locally
+    /// rejected request must not reuse the last on-wire XID (§2-7.1.1).
+    pub(crate) fn start_exchange(
+        &mut self,
+        start: impl FnOnce(ExchangeRoute) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
         if self.is_busy() {
             return Err(ClientError::Busy);
         }
@@ -354,12 +360,13 @@ impl Group2Session {
             return Err(ClientError::NotConnected);
         }
         let header = self.local.get() | self.next_xid;
-        self.next_xid ^= EXPLICIT_XID_BIT;
-        Ok(ExchangeRoute::new(
+        start(ExchangeRoute::new(
             ExplicitRoute::new(Group2Message::ExplicitRequest.can_id(self.remote), header),
             ExplicitRoute::new(Group2Message::ExplicitResponse.can_id(self.remote), header),
             self.format,
-        ))
+        ))?;
+        self.next_xid ^= EXPLICIT_XID_BIT;
+        Ok(())
     }
 
     pub(crate) fn link_lost(&mut self) {
@@ -406,7 +413,11 @@ impl Group2Session {
                     match data {
                         &[_, _, raw_format] => decode_format(raw_format).map(|format| {
                             self.format = format;
-                            self.state = Group2State::ConfiguringPoll;
+                            self.state = if self.allocation.contains(AllocationChoice::POLL) {
+                                Group2State::ConfiguringPoll
+                            } else {
+                                Group2State::Ready
+                            };
                             Group2MgmtReply::Allocated { format, raw_format }
                         }),
                         _ => Err(ClientError::MalformedResponse),
@@ -416,7 +427,9 @@ impl Group2Session {
                     self.state = Group2State::Closed;
                     Ok(Group2MgmtReply::Released)
                 }
-                Group2Op::Explicit(_) => Ok(Group2MgmtReply::Explicit),
+                Group2Op::Explicit(svc) => {
+                    validate_control_reply(svc, data).map(|()| Group2MgmtReply::Explicit)
+                }
                 Group2Op::Release => {
                     self.state = Group2State::Uncertain;
                     Err(ClientError::MalformedResponse)
@@ -691,7 +704,10 @@ impl UcmmSession {
         Ok(())
     }
 
-    pub(crate) fn reserve_route(&mut self) -> Result<ExchangeRoute, ClientError> {
+    pub(crate) fn start_exchange(
+        &mut self,
+        start: impl FnOnce(ExchangeRoute) -> Result<(), ClientError>,
+    ) -> Result<(), ClientError> {
         if self.is_busy() {
             return Err(ClientError::Busy);
         }
@@ -712,8 +728,9 @@ impl UcmmSession {
             ExplicitRoute::new(response_id, self.local.get() | xid),
             self.format,
         );
+        start(route)?;
         self.next_xid ^= EXPLICIT_XID_BIT;
-        Ok(route)
+        Ok(())
     }
 
     pub(crate) fn link_lost(&mut self) {
@@ -790,7 +807,9 @@ impl UcmmSession {
             }
             _ => match tx.operation {
                 UcmmOp::Open => self.accept_open(data),
-                UcmmOp::Explicit(_) => Ok(UcmmMgmtReply::Explicit),
+                UcmmOp::Explicit(svc) => {
+                    validate_control_reply(svc, data).map(|()| UcmmMgmtReply::Explicit)
+                }
                 UcmmOp::Close if data.len() == 2 => {
                     let instance = self.instance.take().unwrap_or(0);
                     self.state = UcmmState::Closed;

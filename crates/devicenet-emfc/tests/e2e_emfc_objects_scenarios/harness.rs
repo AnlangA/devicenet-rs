@@ -443,13 +443,13 @@ impl SemiconductorDevice for EmfcPlant {
         match (path.class, path.instance, path.attribute) {
             // 0x30 Supervisor standard attributes
             (0x30, 1, Some(3)) => Ok(StandardValue::ShortString(ShortText::try_new("EMFC")?)),
-            (0x30, 1, Some(4)) => Ok(StandardValue::ShortString(ShortText::try_new("E54-0999")?)),
+            (0x30, 1, Some(4)) => Ok(StandardValue::ShortString(ShortText::try_new("E54-0997")?)),
             (0x30, 1, Some(5)) => Ok(StandardValue::ShortString(ShortText::try_new(
                 "BlueDynamics",
             )?)),
             (0x30, 1, Some(6)) => Ok(StandardValue::ShortString(ShortText::try_new("BD-H06")?)),
             (0x30, 1, Some(7)) => Ok(StandardValue::ShortString(ShortText::try_new("1.2.0")?)),
-            (0x30, 1, Some(8)) => Ok(StandardValue::ShortString(ShortText::try_new("HW-RevA")?)),
+            (0x30, 1, Some(8)) => Ok(StandardValue::ShortString(ShortText::try_new("HW-A")?)),
             (0x30, 1, Some(13)) => Ok(StandardValue::ExceptionDetail(s.alarm_detail)),
             (0x30, 1, Some(14)) => Ok(StandardValue::ExceptionDetail(s.warning_detail)),
             (0x30, 1, Some(15)) => Ok(StandardValue::Bool(s.enables.alarm)),

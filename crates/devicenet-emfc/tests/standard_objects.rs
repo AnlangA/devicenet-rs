@@ -82,6 +82,7 @@ fn enhanced_dictionary_routes_supervisor_flow_diagnostics_and_calibration() {
     for (request, expected) in [
         (Request::get_attribute(0x30, 0, 1), &[2, 0][..]),
         (Request::get_attribute(0x30, 1, 3), &b"\x04EMFC"[..]),
+        (Request::get_attribute(0x30, 1, 4), &b"\x08E54-0997"[..]),
         (Request::get_attribute(0x30, 1, 11), &[2][..]),
         (Request::get_attribute(0x31, 1, 99), &[1, 0][..]),
         (Request::get_attribute(0x31, 2, 5), &[1][..]),

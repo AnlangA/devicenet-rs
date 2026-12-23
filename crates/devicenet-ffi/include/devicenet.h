@@ -219,11 +219,11 @@ typedef struct {
    */
   dn_switch_mode_t baud_switch_mode;
   /**
-   * Raw MAC ID switch value (`0..=63` hardware lock, `>= 64` PGM; must be `0` for `DN_SWITCH_DEFAULT`).
+   * MAC ID switch value (`0..=99`). Hardware mode selects PGM at `64..=99`. Default requires zero.
    */
   uint8_t mac_switch_value;
   /**
-   * Raw baud-rate switch value (`0..=2` hardware lock, `>= 3` PGM; must be `0` for `DN_SWITCH_DEFAULT`).
+   * Baud switch value (`0..=9`). Hardware mode selects PGM at `3..=9`. Default requires zero.
    */
   uint8_t baud_switch_value;
 } dn_switch_config_t;
@@ -517,7 +517,7 @@ typedef struct {
    */
   uint16_t attribute_id;
   /**
-   * CIP Service Code (for example `0x0E` `Get_Attribute_Single`, `0x10` `Set_Attribute_Single`).
+   * CIP request service code (`0x00..=0x7F`). The response bit must be clear.
    */
   uint8_t service;
   /**
@@ -866,7 +866,7 @@ typedef uint32_t dn_tx_token_t;
 
 #if defined(DN_ENABLE_DEVICE)
 /**
- * Hardware switches: MAC `0..=63` / Baud `0..=2` lock & sync NV; higher values enter PGM Software (`1`).
+ * Hardware switches: MAC `0..=63` / Baud `0..=2` lock & sync NV. Higher valid readings select PGM (`1`).
  */
 #define DN_SWITCH_HARDWARE 1
 #endif
@@ -1267,6 +1267,9 @@ dn_status_t dn_device_indicator_status(dn_device_storage_t *storage, dn_indicato
 /**
  * Updates live hardware MAC ID and baud-rate rotary/DIP switch readings.
  *
+ * Returns [`DN_INVALID`] without updating either switch for a MAC ID reading
+ * outside `0..=99` or a baud reading outside `0..=9` (Vol. 3 Table 5-4.3).
+ *
  * # Safety
  *
  * - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
@@ -1390,7 +1393,8 @@ dn_status_t dn_device_next_deadline(dn_device_storage_t *storage, uint64_t *dead
  * Returns [`DN_OK`] on success with `*written` set to the number of bytes written into
  * `output[..*written]` (capped at `1024` bytes per local dispatch call; responses exceeding
  * `output_capacity.min(1024)` fail with CIP status `0x11`, `ReplyDataTooLarge`). Returns
- * [`DN_INVALID`] if `storage`, `req`, or `written` is null/misaligned, `req.has_attribute` is
+ * [`DN_INVALID`] if `storage`, `req`, or `written` is null/misaligned, `req.service` is
+ * a response (`0x80..=0xFF`), `req.has_attribute` is
  * not `0`/`1`, or a non-zero buffer has a null pointer or length exceeding `isize::MAX`;
  * [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or `output` if `storage` is inactive or
  * busy; or a positive CIP General Status code (`0x01..=0xFF`, setting `*written = 0`, while

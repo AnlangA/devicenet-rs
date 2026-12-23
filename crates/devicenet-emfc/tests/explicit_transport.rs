@@ -96,7 +96,8 @@ fn a_lost_ack_retransmits_the_original_emfc_sample() {
     plant.temperature.set(0x6655);
     let mut node = online(&plant);
     receive(&mut node, 0x414, &[1, 0x0e, 4, 21, 3]);
-    let first = [0x81, 0, 0x8e, 0xaa, 0x11, 0x22, 0x33, 0x44];
+    // Table 5A-35.4 clears the reserved status bit 3 of the raw 0xaa sample.
+    let first = [0x81, 0, 0x8e, 0xa2, 0x11, 0x22, 0x33, 0x44];
     sent(&mut node, &first);
     assert_eq!(plant.samples.get(), 1);
     plant.temperature.set(0x4321);
@@ -210,7 +211,7 @@ fn reset_and_bus_off_invalidate_an_unacknowledged_transmit() {
     for inject_bus_off in [false, true] {
         let mut node = online(&plant);
         receive(&mut node, 0x414, &[1, 0x0e, 4, 21, 3]);
-        sent(&mut node, &[0x81, 0, 0x8e, 0xaa, 0x11, 0x22, 0x33, 0x44]);
+        sent(&mut node, &[0x81, 0, 0x8e, 0xa2, 0x11, 0x22, 0x33, 0x44]);
         if inject_bus_off {
             node.bus_off();
             assert!(node.pending_frame().is_none(), "bus_off clears pending TX");

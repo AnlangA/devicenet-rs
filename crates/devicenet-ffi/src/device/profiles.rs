@@ -816,13 +816,20 @@ pub type DnWriteStandardFn = Option<
     ) -> DnCipStatus,
 >;
 /// Callback querying the current S-Device Supervisor (`0x30/1/11`) state (`DN_SEMI_DEV_STATUS_*`).
+/// If omitted, `read_standard` may supply Device Status. Without either reader
+/// the profile tracks successful commands and I/O transitions. A read failure
+/// such as `DN_CIP_STATUS_RESOURCE_UNAVAILABLE` inhibits command and output writes.
 pub type DnSupervisorStateFn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, state: *mut u8) -> DnCipStatus>;
 /// Callback executing an S-Device Supervisor (`0x30`) service (`DN_SEMI_SUP_SVC_*`).
+/// `next_state` is the immediate transition from CIP Table 5A-35.12. Report
+/// completion of self-test separately through the supervisor state reader.
 pub type DnSupervisorCommandFn = Option<
     unsafe extern "C" fn(ctx: *mut c_void, service: u8, test_id: u8, next_state: u8) -> DnCipStatus,
 >;
-/// Callback notified when I/O open/close transitions the S-Device Supervisor state (`DN_SEMI_DEV_STATUS_*`).
+/// Callback notified of a transition on first valid I/O data or last close
+/// (`DN_SEMI_DEV_STATUS_*`). Opening a connection does not start execution.
+/// Supply a state reader to account for device-controlled transitions and faults.
 pub type DnSupervisorIoStateFn = Option<unsafe extern "C" fn(ctx: *mut c_void, next_state: u8)>;
 /// Callback executing an S-Analog Sensor (`0x31`) `Zero_Adjust` or `Gain_Adjust` calibration command.
 pub type DnCalibrateSensorFn =
@@ -1010,48 +1017,6 @@ unsafe extern "C" fn gas_visit_trampoline(
     });
 }
 
-fn supervisor_command_args(cmd: SupervisorCommand) -> Result<(u8, u8, u8), CipError> {
-    match cmd {
-        SupervisorCommand::Reset => Ok((
-            s_service::SUPERVISOR_RESET,
-            0,
-            SupervisorState::Idle.as_u8(),
-        )),
-        SupervisorCommand::Start => Ok((
-            s_service::SUPERVISOR_START,
-            0,
-            SupervisorState::Executing.as_u8(),
-        )),
-        SupervisorCommand::Stop => {
-            Ok((s_service::SUPERVISOR_STOP, 0, SupervisorState::Idle.as_u8()))
-        }
-        SupervisorCommand::Abort => Ok((
-            s_service::SUPERVISOR_ABORT,
-            0,
-            SupervisorState::Abort.as_u8(),
-        )),
-        SupervisorCommand::Recover => Ok((
-            s_service::SUPERVISOR_RECOVER,
-            0,
-            SupervisorState::Idle.as_u8(),
-        )),
-        SupervisorCommand::PerformDiagnostics(id) => Ok((
-            s_service::SUPERVISOR_PERFORM_DIAGNOSTICS,
-            id,
-            SupervisorState::SelfTesting.as_u8(),
-        )),
-        _ => Err(CipError::ServiceNotSupported),
-    }
-}
-
-fn supervisor_event_state(event: SupervisorEvent) -> Option<u8> {
-    match event {
-        SupervisorEvent::IoOpened => Some(SupervisorState::Executing.as_u8()),
-        SupervisorEvent::IoClosed => Some(SupervisorState::Idle.as_u8()),
-        _ => None,
-    }
-}
-
 /// The two operations of a process representation are registered together.
 /// Only a successfully validated pair can reach a live profile.
 struct ProcessCallbacks<I, O> {
@@ -1227,7 +1192,9 @@ where
     }
 
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
-        let read = self.supervisor_state.ok_or(CipError::ResourceUnavailable)?;
+        let read = self
+            .supervisor_state
+            .ok_or(CipError::AttributeNotSupported)?;
         let mut raw = 0u8;
         // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`;
         // `&raw mut raw` is a valid local byte for the duration of the synchronous call.
@@ -1236,22 +1203,38 @@ where
         SupervisorState::try_from(raw)
     }
 
-    fn supervisor_event(&mut self, event: SupervisorEvent) {
-        if let Some(notify) = self.supervisor_io_state
-            && let Some(next) = supervisor_event_state(event)
-        {
+    fn supervisor_event_with_state(
+        &mut self,
+        _event: SupervisorEvent,
+        target: Option<SupervisorState>,
+    ) {
+        if let (Some(notify), Some(next)) = (self.supervisor_io_state, target) {
             // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
-            unsafe { notify(self.ctx, next) };
+            unsafe { notify(self.ctx, next.as_u8()) };
         }
     }
 
-    fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
+    fn supervisor_command_with_state(
+        &mut self,
+        command: SupervisorCommand,
+        target: SupervisorState,
+    ) -> Result<(), CipError> {
         let send = self
             .supervisor_command
             .ok_or(CipError::ServiceNotSupported)?;
-        let (service, test_id, next) = supervisor_command_args(command)?;
+        let (service, test_id) = match command {
+            SupervisorCommand::Reset => (s_service::SUPERVISOR_RESET, 0),
+            SupervisorCommand::Start => (s_service::SUPERVISOR_START, 0),
+            SupervisorCommand::Stop => (s_service::SUPERVISOR_STOP, 0),
+            SupervisorCommand::Abort => (s_service::SUPERVISOR_ABORT, 0),
+            SupervisorCommand::Recover => (s_service::SUPERVISOR_RECOVER, 0),
+            SupervisorCommand::PerformDiagnostics(id) => {
+                (s_service::SUPERVISOR_PERFORM_DIAGNOSTICS, id)
+            }
+            _ => return Err(CipError::ServiceNotSupported),
+        };
         // SAFETY: Callback pointer and `self.ctx` remain valid until `dn_device_deinit`.
-        let status = unsafe { send(self.ctx, service, test_id, next) };
+        let status = unsafe { send(self.ctx, service, test_id, target.as_u8()) };
         cip_status_result(status)
     }
 

@@ -11,10 +11,7 @@ use crate::protocol::{ControllerControlMode, ControllerSafeState, attr, class_id
 use crate::{DeviceCapabilities, IntOutputCommand, RealOutputCommand};
 
 use super::types::StandardValue;
-use super::{
-    decode_bool, decode_uint, decode_usint, ensure_output_writable, ensure_supervisor_idle,
-    write_standard_or_ro,
-};
+use super::{decode_bool, decode_usint, ensure_output_writable, write_standard_or_ro};
 
 pub(crate) struct Controller;
 
@@ -65,6 +62,7 @@ impl<C: super::Context> AttributeServer<C> for Controller {
         let profile = ctx.profile();
         let (device, numeric) = ctx.split();
         match attr_id {
+            attr::controller::DATA_UNITS => super::read_data_units(device, path, output),
             attr::controller::DATA_TYPE => {
                 numeric.read_data_type(device, capabilities, path, output)
             }
@@ -112,12 +110,12 @@ impl<C: super::Context> AttributeServer<C> for Controller {
                 match numeric.current(device, capabilities, class_id::CONTROLLER, 1)? {
                     DataType::Int => {
                         let setpoint = decode_i16(data)?;
-                        ensure_output_writable(device)?;
+                        ensure_output_writable(device, numeric.supervisor)?;
                         device.apply_int_outputs(IntOutputCommand::Setpoint(setpoint))?;
                     }
                     DataType::Real => {
                         let setpoint = decode_f32(data)?;
-                        ensure_output_writable(device)?;
+                        ensure_output_writable(device, numeric.supervisor)?;
                         device.apply_real_outputs(RealOutputCommand::Setpoint(setpoint))?;
                     }
                 }
@@ -134,9 +132,7 @@ impl<C: super::Context> AttributeServer<C> for Controller {
             1 | 2 => super::optional_read_only(device, path),
             attr::controller::STATUS => Err(CipError::AttributeNotSettable),
             attr::controller::DATA_UNITS => {
-                let units = decode_uint(data)?;
-                ensure_supervisor_idle(device)?;
-                write_standard_or_ro(device, path, StandardValue::Uint(units))
+                super::write_data_units(device, numeric.supervisor, path, data)
             }
             attr::controller::CONTROL_MODE => {
                 let _ = device.read_standard(path)?;

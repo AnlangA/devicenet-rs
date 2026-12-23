@@ -510,7 +510,7 @@ fn msp_checks_reply_buffer_capacity() {
     let mut dev = make_local_device();
     let mut out = [0u8; 64];
 
-    // Buffer overflow check: every output slice shorter than full reply must return 0x11 ReplyDataTooLarge.
+    // §A-4.10.1: count, offsets and one 4-byte status per service must fit.
     let sub_vendor = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x01];
     let sub_type = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x02];
     let (pkt, pkt_len) = build_msp(&[&sub_vendor, &sub_type]);
@@ -521,23 +521,39 @@ fn msp_checks_reply_buffer_capacity() {
         full_len, 18,
         "2x 2-byte GET replies need 6 + 6 + 6 = 18 bytes"
     );
-    for cap in 0..full_len {
+    for cap in 0..14 {
         assert_eq!(
             dev.dispatch(msp_req(&pkt[..pkt_len]), &mut out[..cap]),
             Err(CipError::ReplyDataTooLarge.into()),
-            "buffer size {cap} < {full_len} must return ReplyDataTooLarge"
+            "capacity {cap} cannot fit both status headers"
         );
+    }
+    for cap in 14..full_len {
+        out.fill(0xAA);
+        assert_eq!(
+            dev.dispatch(msp_req(&pkt[..pkt_len]), &mut out[..cap]),
+            Err(CipError::EmbeddedServiceError.into())
+        );
+        let expected: &[u8] = if cap < 16 {
+            &[2, 0, 6, 0, 10, 0, 0x8E, 0, 0x11, 0, 0x8E, 0, 0x11, 0]
+        } else {
+            &[
+                2, 0, 6, 0, 12, 0, 0x8E, 0, 0, 0, 0x34, 0x12, 0x8E, 0, 0x11, 0,
+            ]
+        };
+        assert_eq!(&out[..expected.len()], expected, "capacity {cap}");
+        assert_eq!(out[cap], 0xAA, "guard byte at capacity {cap}");
     }
 
     // Buffer overflow check for embedded error carrying 1 UINT additional status (needs 6 bytes, not 4).
     let sub_vendor_add = [0x60, 0x02, 0x20, 0x64, 0x24, 0x01];
     let (err_pkt, err_len) = build_msp(&[&sub_vendor_add]);
-    for cap in 0..10 {
+    for cap in 8..10 {
         assert_eq!(
             dev.dispatch(msp_req(&err_pkt[..err_len]), &mut out[..cap]),
-            Err(CipError::ReplyDataTooLarge.into()),
-            "additional-status embedded error needs 10 bytes; cap={cap} must return ReplyDataTooLarge"
+            Err(CipError::EmbeddedServiceError.into())
         );
+        assert_eq!(&out[..8], &[1, 0, 4, 0, 0xE0, 0, 0x11, 0]);
     }
     assert_eq!(
         dev.dispatch(msp_req(&err_pkt[..err_len]), &mut out[..10]),
@@ -913,8 +929,8 @@ fn msp_over_wire_executes_mac_change_and_preserves_reset_priority() {
     );
     assert_eq!(
         dev2.mac().get(),
-        2,
-        "Set MAC_ID following Identity Reset in the same MSP must not clobber pending Reset"
+        7,
+        "Type 0 must apply a successful Set even when Reset was earlier in the packet"
     );
 }
 
@@ -926,6 +942,7 @@ struct TrackStore {
     boi: Option<u8>,
     clears: u32,
     saves: u32,
+    fail_save: Option<u32>,
 }
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
@@ -947,6 +964,9 @@ impl devicenet_device::NonvolatileStore for TrackStore {
     }
     fn save(&mut self, key: ObjectPath, data: &[u8]) -> Result<(), CipError> {
         self.saves += 1;
+        if self.fail_save == Some(self.saves) {
+            return Err(CipError::StoreOperationFailure);
+        }
         let first = *data.first().ok_or(CipError::NotEnoughData)?;
         match (key.class, key.instance, key.attribute) {
             (3, 1, Some(1)) => self.mac = Some(first),
@@ -1070,7 +1090,7 @@ fn msp_set_mac_with_reset0_no_storage_and_reset_precedence() {
     send_wire_msp_for_mac(&mut dev_store, 5, &[&sub_reset_1, &sub_reset_0]);
     assert_eq!(dev_store.storage().unwrap().clears, 1);
     assert!(!dev_store.restart_on_bus_off());
-    assert_eq!(dev_store.mac().get(), 2);
+    assert_eq!(dev_store.mac(), MacId::OUT_OF_BOX);
 }
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
@@ -1082,7 +1102,7 @@ fn msp_restore_defaults_overrides_set_mac_in_either_order_and_rolls_back_on_over
     let sub_set_mac_12 = [0x10, 0x03, 0x20, 0x03, 0x24, 0x01, 0x30, 0x01, 12];
     let sub_reset_1 = [0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x01];
 
-    // [Set MAC_ID(12), Reset(1)] and [Reset(1), Set MAC_ID(12)] both restore default MAC 2.
+    // [Set MAC_ID(12), Reset(1)] and [Reset(1), Set MAC_ID(12)] both restore MAC 63.
     for pair in [
         [&sub_set_mac_12[..], &sub_reset_1[..]],
         [&sub_reset_1[..], &sub_set_mac_12[..]],
@@ -1102,14 +1122,13 @@ fn msp_restore_defaults_overrides_set_mac_in_either_order_and_rolls_back_on_over
 
         send_wire_msp_for_mac(&mut dev, 9, &pair);
         assert_eq!(
-            dev.mac().get(),
-            2,
-            "RestoreDefaults must restore default MAC 2 regardless of Set MAC_ID order"
+            dev.mac(),
+            MacId::OUT_OF_BOX,
+            "RestoreDefaults must restore MAC 63 regardless of Set MAC_ID order"
         );
     }
 
-    // Atomic rollback on ReplyDataTooLarge: Set MAC_ID + Set BAUD + Set BOI followed by
-    // overflowing Identity Product_Name GET must leave NV and RAM untouched.
+    // Without room for all four status headers, no writes may run.
     let mut dev_atomic: Device<StaticDictionary, TrackStore, 64, 16> = Device::new(
         DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity())
             .with_switches(SwitchConfig::software(99, 9)),
@@ -1129,7 +1148,7 @@ fn msp_restore_defaults_overrides_set_mac_in_either_order_and_rolls_back_on_over
     let sub_prod_name = [0x0E, 0x03, 0x20, 0x01, 0x24, 0x01, 0x30, 0x07];
     let (ovf_pkt, ovf_len) =
         build_msp(&[&sub_set_mac_12, &sub_set_baud, &sub_set_boi, &sub_prod_name]);
-    let mut small_out = [0u8; 28];
+    let mut small_out = [0u8; 25];
     assert_eq!(
         dev_atomic.dispatch(msp_req(&ovf_pkt[..ovf_len]), &mut small_out),
         Err(CipError::ReplyDataTooLarge.into())
@@ -1143,6 +1162,20 @@ fn msp_restore_defaults_overrides_set_mac_in_either_order_and_rolls_back_on_over
     assert_eq!(dev_atomic.pending_baud_rate(), BaudRate::Baud125k);
     assert!(!dev_atomic.restart_on_bus_off());
     assert!(!dev_atomic.boi_accessed());
+
+    // With all four headers reserved, an oversized GET cannot abort later writes.
+    let (pkt, len) = build_msp(&[&sub_set_mac_12, &sub_prod_name, &sub_set_baud, &sub_set_boi]);
+    let mut exact = [0; 26];
+    assert_eq!(
+        dev_atomic.dispatch(msp_req(&pkt[..len]), &mut exact),
+        Err(CipError::EmbeddedServiceError.into())
+    );
+    assert_eq!(&exact[14..18], &[0x8E, 0, 0x11, 0]);
+    assert_eq!(&exact[18..], &[0x90, 0, 0, 0, 0x90, 0, 0, 0]);
+    assert_eq!(dev_atomic.mac().get(), 12);
+    assert_eq!(dev_atomic.pending_baud_rate(), BaudRate::Baud500k);
+    assert!(dev_atomic.restart_on_bus_off());
+    assert_eq!(dev_atomic.storage().unwrap().saves, saves_before + 3);
 }
 
 #[cfg(all(
@@ -1251,4 +1284,174 @@ fn msp_routes_predefined_allocate_and_release_services_0x4b_and_0x4c() {
         dev.dispatch(Request::get_attribute(5, 2, 1), &mut local_out),
         Err(CipError::ObjectDoesNotExist.into())
     );
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn msp_reports_each_storage_result_and_reads_only_successful_writes() {
+    use devicenet_device::SwitchConfig;
+
+    let mut dev: Device<_, TrackStore> = Device::new(
+        DeviceConfig::new(MacId::OUT_OF_BOX, test_identity())
+            .with_switches(SwitchConfig::software(99, 9)),
+        StaticDictionary::new(),
+    );
+    dev.bind_storage(TrackStore {
+        baud: Some(0),
+        fail_save: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let set_500 = [0x10, 3, 0x20, 3, 0x24, 1, 0x30, 2, 2];
+    let set_250 = [0x10, 3, 0x20, 3, 0x24, 1, 0x30, 2, 1];
+    let get_rate = [0x0E, 3, 0x20, 3, 0x24, 1, 0x30, 2];
+    let (pkt, len) = build_msp(&[&set_500, &get_rate, &set_250, &get_rate]);
+    let mut out = [0xAA; 28];
+    assert_eq!(
+        dev.dispatch(msp_req(&pkt[..len]), &mut out),
+        Err(CipError::EmbeddedServiceError.into())
+    );
+    assert_eq!(&out[..10], &[4, 0, 10, 0, 14, 0, 19, 0, 23, 0]);
+    assert_eq!(
+        &out[10..14],
+        &[0x90, 0, CipError::StoreOperationFailure.as_u8(), 0]
+    );
+    assert_eq!(&out[14..19], &[0x8E, 0, 0, 0, 0]);
+    assert_eq!(&out[19..], &[0x90, 0, 0, 0, 0x8E, 0, 0, 0, 1]);
+    let store = dev.storage().unwrap();
+    assert_eq!(store.saves, 2);
+    assert_eq!(store.baud, Some(1));
+}
+
+#[cfg(feature = "multiple-service-packet")]
+#[test]
+fn invalid_attribute_paths_cannot_trigger_instance_services() {
+    let mut dev = make_local_device();
+    let mut out = [0; 32];
+    let bad_reset = [0x05, 3, 0x20, 1, 0x24, 1, 0x30, 2, 1];
+    let (pkt, len) = build_msp(&[&bad_reset]);
+    let request = msp_req(&pkt[..len]);
+    let wrong = Request::new(
+        request.service,
+        ObjectPath::attribute(2, 1, 1),
+        request.data,
+    );
+    assert_eq!(
+        dev.dispatch(wrong, &mut out),
+        Err(CipError::PathSegmentError.into())
+    );
+    assert_eq!(
+        dev.dispatch(request, &mut out),
+        Err(CipError::EmbeddedServiceError.into())
+    );
+    assert_eq!(&out[..8], &[1, 0, 4, 0, 0x85, 0, 4, 0]);
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn releasing_the_transport_in_an_msp_preserves_only_its_reply() {
+    // Vol. 3 §§2-9.3 and 3-5.4. The object disappears immediately. A
+    // pending fragmented reply still owns its original ACK route.
+    use devicenet_core::{CanFrame, TxOutcome};
+    for (sub, reply) in [
+        (&[0x4C, 2, 0x20, 3, 0x24, 1, 1][..], 0xCC),
+        (&[0x09, 2, 0x20, 5, 0x24, 1][..], 0x89),
+    ] {
+        let mut dev = make_allocated_g2_device();
+        send_wire_msp_subs(&mut dev, &[sub]);
+        let first = *dev.pending_frame().unwrap();
+        assert_eq!(first.data(), &[0x81, 0, 0x8A, 1, 0, 4, 0, reply]);
+        dev.tx_result(TxOutcome::Sent);
+        assert_eq!(
+            dev.dispatch(Request::get_attribute(5, 1, 1), &mut [0]),
+            Err(CipError::ObjectDoesNotExist.into())
+        );
+        for invalid in [
+            &[0x81, 0xC1, 0][..], // wrong fragment count
+            &[0xC1, 0xC0, 0],     // wrong XID
+            &[0x83, 0xC0, 0],     // wrong MAC
+            &[1, 0x0E, 1, 1, 1],  // ordinary service on a closed connection
+        ] {
+            dev.on_frame(&CanFrame::from_raw(0x414, invalid).unwrap())
+                .unwrap();
+            assert!(dev.pending_frame().is_none());
+        }
+        let allocate = CanFrame::from_raw(0x416, &[3, 0x4B, 3, 1, 1, 3]).unwrap();
+        dev.on_frame(&allocate).unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[3, 0x94, 2, 4]);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_time(3000);
+        assert_eq!(dev.pending_frame(), Some(&first));
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_frame(&CanFrame::from_raw(0x414, &[0x81, 0xC0, 0]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[0x81, 0x81, 0, 0, 0]);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_frame(&CanFrame::from_raw(0x414, &[0x81, 0xC1, 0]).unwrap())
+            .unwrap();
+        assert!(dev.pending_frame().is_none());
+        dev.on_frame(&allocate).unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[3, 0xCB, 0]);
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn a_closing_reply_cannot_leak_its_port_on_failure() {
+    use devicenet_core::{CanFrame, TxOutcome};
+    for nack in [false, true] {
+        let mut dev = make_allocated_g2_device();
+        send_wire_msp_subs(&mut dev, &[&[0x4C, 2, 0x20, 3, 0x24, 1, 1]]);
+        dev.tx_result(TxOutcome::Sent);
+        if nack {
+            dev.on_frame(&CanFrame::from_raw(0x414, &[0x81, 0xC0, 1]).unwrap())
+                .unwrap();
+        } else {
+            dev.on_time(3000);
+            dev.tx_result(TxOutcome::Sent);
+            dev.on_time(4000);
+        }
+        assert!(dev.pending_tx().is_none());
+        dev.on_frame(&CanFrame::from_raw(0x416, &[3, 0x4B, 3, 1, 1, 3]).unwrap())
+            .unwrap();
+        assert_eq!(dev.pending_frame().unwrap().data(), &[3, 0xCB, 0]);
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn embedded_delete_cannot_target_a_connection_attribute() {
+    use devicenet_core::TxOutcome;
+    let mut dev = make_allocated_g2_device();
+    send_wire_msp_subs(&mut dev, &[&[9, 3, 0x20, 5, 0x24, 1, 0x30, 9]]);
+    assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x94, 0x1E, 0xFF]);
+    dev.tx_result(TxOutcome::Sent);
+    let mut state = [0];
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(5, 1, 1), &mut state),
+        Ok(1)
+    );
+    assert_eq!(state, [3]);
+}
+
+#[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
+#[test]
+fn self_release_preserves_deferred_msp_actions_until_the_final_fragment() {
+    use devicenet_core::{CanFrame, NetworkState, TxOutcome};
+    let mut dev = make_allocated_g2_device();
+    let release = [0x4C, 2, 0x20, 3, 0x24, 1, 1];
+    let reset = [5, 2, 0x20, 1, 0x24, 1, 1];
+    send_wire_msp_subs(&mut dev, &[&release, &reset]);
+    for count in 0..2 {
+        assert_eq!(dev.state(), NetworkState::Online);
+        dev.tx_result(TxOutcome::Sent);
+        dev.on_frame(&CanFrame::from_raw(0x414, &[0x81, 0xC0 | count, 0]).unwrap())
+            .unwrap();
+    }
+    assert_eq!(dev.pending_frame().unwrap().data()[1], 0x82);
+    assert_eq!(dev.state(), NetworkState::Online);
+    dev.tx_result(TxOutcome::Sent);
+    assert_eq!(dev.state(), NetworkState::Checking);
+    assert_eq!(dev.mac(), MacId::OUT_OF_BOX);
 }

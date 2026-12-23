@@ -1,7 +1,7 @@
 //! Integration tests for unacknowledged I/O fragmentation (Vol. 3 Ed. 1.16 §2-9.2).
 
 // Volume 3 Ed. 1.16 §2-9.2, figures 2-9.4 and 2-9.6 and tables 2-9.2/3.
-use devicenet_core::{CanFrame, CanId, IoFragmentError, IoFragmenter, IoReassembly};
+use devicenet_core::{CanFrame, CanId, IoFragmentError, IoFragmentRx, IoFragmenter, IoReassembly};
 
 const IO_ID: CanId = CanId::new(0x20a).expect("valid 11-bit test CAN ID");
 
@@ -83,6 +83,41 @@ fn the_six_bit_fragment_count_wraps_without_restarting_the_message() {
 }
 
 #[test]
+fn connection_size_limit_is_enforced_even_with_extra_receive_storage() {
+    let len = usize::from(u16::MAX);
+    let source = vec![0x55; len];
+    let mut image = vec![0; len + 1];
+    let mut tx = IoFragmenter::default();
+    let mut rx = IoReassembly::new();
+    let mut oversized = IoReassembly::new();
+    let mut extra = vec![0; len + 1];
+    let mut delivered = false;
+    while let Some(part) = tx.next_frame(IO_ID, &source).unwrap() {
+        if let IoFragmentRx::Complete(bytes) = rx.receive_checked(&part, &mut image) {
+            assert_eq!(bytes, source);
+            delivered = true;
+            // Only one byte remains at 65535, so a second would overflow the
+            // connection size even if enough local storage is available.
+            let invalid = frame(&[part.data()[0], 0x55, 0x55]);
+            assert_eq!(
+                oversized.receive_checked(&invalid, &mut extra),
+                IoFragmentRx::Error
+            );
+            assert_eq!(
+                oversized.receive_checked(&part, &mut extra),
+                IoFragmentRx::Error
+            );
+        } else {
+            assert_eq!(
+                oversized.receive_checked(&part, &mut extra),
+                IoFragmentRx::Progress
+            );
+        }
+    }
+    assert!(delivered, "maximum-length I/O production must be delivered");
+}
+
+#[test]
 fn single_fragment_accepts_zero_to_seven_bytes_while_empty_multi_fragments_fail() {
     // Vol. 3 Ed. 1.16 Table 2-9.1 Note 1, Fig. 2-9.6 & DeviceNet_PCTS §2.0.2 Steps 36–37.
     let mut rx = IoReassembly::default();
@@ -95,7 +130,7 @@ fn single_fragment_accepts_zero_to_seven_bytes_while_empty_multi_fragments_fail(
         let pkt = frame(&raw[..=len]);
         assert_eq!(
             rx.receive_checked(&pkt, &mut image),
-            devicenet_core::IoFragmentRx::Complete(&raw[1..=len])
+            IoFragmentRx::Complete(&raw[1..=len])
         );
     }
 
@@ -103,16 +138,16 @@ fn single_fragment_accepts_zero_to_seven_bytes_while_empty_multi_fragments_fail(
     for empty_hdr in [0x00u8, 0x41, 0x81] {
         assert_eq!(
             rx.receive_checked(&frame(&[0x00, 1, 2, 3, 4, 5, 6, 7]), &mut image),
-            devicenet_core::IoFragmentRx::Progress
+            IoFragmentRx::Progress
         );
         assert_eq!(
             rx.receive_checked(&frame(&[empty_hdr]), &mut image),
-            devicenet_core::IoFragmentRx::Error
+            IoFragmentRx::Error
         );
         // Prior partial sequence was discarded, so a lone LAST frame must also fail.
         assert_eq!(
             rx.receive_checked(&frame(&[0x81, 8, 9]), &mut image),
-            devicenet_core::IoFragmentRx::Error
+            IoFragmentRx::Error
         );
     }
 }

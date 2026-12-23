@@ -786,8 +786,9 @@ impl NonvolatileStore for CountingStore {
 #[cfg(feature = "group2-only")]
 fn verify_ct71_reboot_and_hw_resync(store: &mut CountingStore, hw_cfg: DeviceConfig) {
     let mut out = [0u8; 4];
-    assert_eq!(store.mac_saves, 1, "only changed boot HW MAC wrote NV");
-    assert_eq!(store.baud_saves, 2, "boot HW baud + SET baud wrote NV");
+    assert_eq!(store.mac_saves, 2, "boot HW MAC and out-of-box MAC");
+    assert_eq!(store.baud_saves, 3, "boot HW baud, SET and out-of-box baud");
+    assert_eq!((store.mac, store.baud), (Some(63), Some(0)));
     store.mac = Some(42);
     store.baud = Some(2);
     let saves_before = (store.mac_saves, store.baud_saves);
@@ -1396,6 +1397,7 @@ fn configuring_poll_with_path_overrides() -> (Device<impl ObjectDictionary>, IoM
                 (IoDirection::Consumed, 106) => Ok(8),
                 (IoDirection::Produced, 0x0105) => Ok(6),
                 (IoDirection::Produced, 200) => Ok(32), // exceeds IO_CAP=16
+                (IoDirection::Produced, 201) => Ok(0),  // invalid fixed Assembly
                 _ => Err(CipError::InvalidAttributeValue),
             }
         }
@@ -1488,8 +1490,20 @@ fn poll_paths_accept_assembly_connection_points_and_return_packed_paths() {
 fn poll_path_config_matrix_and_restore_defaults_recovers_factory_poll_mapping() {
     let (mut dev, factory_poll) = configuring_poll_with_path_overrides();
 
-    // 16-bit logical instance without attribute segment succeeds.
-    let epath_16bit = [0x20, 0x04, 0x25, 0x00, 0x05, 0x01];
+    // Vol. 1 §§3-4.5.14/16 require packed paths on both attributes.
+    let before = dev.poll_mapping();
+    for (attr, padded) in [
+        (14, &[0x20, 4, 0x25, 0, 5, 1][..]),
+        (14, &[0x20, 4, 0x2d, 0, 5, 1]),
+        (16, &[0x20, 4, 0x25, 0, 8, 0, 0x30, 3]),
+    ] {
+        assert_eq!(
+            dev.dispatch(Request::set_attribute(5, 2, attr, padded), &mut []),
+            Err(CipError::InvalidAttributeValue.into())
+        );
+        assert_eq!(dev.poll_mapping(), before);
+    }
+    let epath_16bit = [0x20, 0x04, 0x25, 0x05, 0x01];
     assert_eq!(
         dev.dispatch(Request::set_attribute(5, 2, 14, &epath_16bit), &mut []),
         Ok(0)
@@ -1513,10 +1527,15 @@ fn poll_path_config_matrix_and_restore_defaults_recovers_factory_poll_mapping() 
             CipError::TooMuchData,
         ),
         (&[0x20, 0x04, 0x24, 200], CipError::InvalidAttributeValue),
+        (&[0x20, 0x04, 0x24, 201], CipError::InvalidAttributeValue),
     ] {
         assert_eq!(
             dev.dispatch(Request::set_attribute(5, 2, 14, epath), &mut []),
             Err(expected.into())
+        );
+        assert_eq!(
+            dev.poll_mapping().unwrap().produced,
+            AssemblyEndpoint::new(0x0105, 6)
         );
     }
 
@@ -2119,7 +2138,13 @@ fn pending_reply_action_cleared_on_ack_rejected_and_fragment_abort() {
         }
         assert_eq!(dev.pending_frame().unwrap().data()[1], 0x00);
         dev.tx_result(TxOutcome::Sent);
-        assert!(dev.core.pending_reply_actions.predefined.is_some());
+        assert!(
+            dev.core
+                .pending_reply_actions
+                .get(crate::transport::ExplicitOrigin::Predefined)
+                .action
+                .is_some()
+        );
         dev
     };
 
@@ -2127,7 +2152,13 @@ fn pending_reply_action_cleared_on_ack_rejected_and_fragment_abort() {
     let mut dev1 = setup();
     dev1.on_frame(&CanFrame::from_raw(0x42c, &[0x81, 0xc0, 0x01]).unwrap())
         .unwrap();
-    assert!(dev1.core.pending_reply_actions.predefined.is_none());
+    assert!(
+        dev1.core
+            .pending_reply_actions
+            .get(crate::transport::ExplicitOrigin::Predefined)
+            .action
+            .is_none()
+    );
     assert_eq!(dev1.state(), NetworkState::Online);
 
     // 2. FragmentTimerEvent::Aborted clears pending_reply_actions for that port.
@@ -2136,7 +2167,13 @@ fn pending_reply_action_cleared_on_ack_rejected_and_fragment_abort() {
     assert_eq!(dev2.pending_frame().unwrap().data()[1], 0x00);
     dev2.tx_result(TxOutcome::Sent);
     dev2.on_time(4_000); // Second timeout -> Aborted!
-    assert!(dev2.core.pending_reply_actions.predefined.is_none());
+    assert!(
+        dev2.core
+            .pending_reply_actions
+            .get(crate::transport::ExplicitOrigin::Predefined)
+            .action
+            .is_none()
+    );
     assert_eq!(dev2.state(), NetworkState::Online);
 }
 
@@ -2640,7 +2677,7 @@ fn local_delete_instance4_bumps_tx_token_for_queued_producer_frame() {
     feature = "multiple-service-packet"
 ))]
 #[test]
-fn msp_allocate_with_zero_sub_output_returns_reply_data_too_large_without_leaking_owner() {
+fn msp_allocate_without_payload_space_reports_embedded_failure_without_leaking_owner() {
     use crate::builtin_objects::DispatchOrigin;
     use crate::explicit::ExplicitPort;
 
@@ -2669,9 +2706,10 @@ fn msp_allocate_with_zero_sub_output_returns_reply_data_too_large_without_leakin
             &mut exact_header_out,
             DispatchOrigin::Wire(ExplicitPort::Predefined),
         ),
-        Err(CipError::ReplyDataTooLarge.into()),
-        "MSP 0x4B with zero sub_output must return ReplyDataTooLarge"
+        Err(CipError::EmbeddedServiceError.into()),
+        "the embedded Allocate must fail while its status header still fits"
     );
+    assert_eq!(exact_header_out, [1, 0, 4, 0, 0xCB, 0, 0x11, 0]);
 
     let predefined = dev.core.transport.predefined().unwrap();
     assert_eq!(
@@ -2731,5 +2769,144 @@ fn constructors_agree_on_transport_switches_and_first_token() {
             in_place.pending_frame().is_some(),
             mode != DeviceMode::Local
         );
+    }
+}
+
+#[test]
+fn software_settings_without_a_store_survive_soft_reset_only() {
+    let cfg = test_config(DeviceMode::Local).with_switches(SwitchConfig::software(99, 9));
+    let mut dev: Device<_> = Device::new(cfg, StaticDictionary::new());
+    dev.dispatch(Request::set_attribute(3, 1, 2, &[2]), &mut [])
+        .unwrap();
+    assert_eq!(dev.baud_rate(), BaudRate::Baud250k);
+    assert_eq!(dev.pending_baud_rate(), BaudRate::Baud500k);
+    dev.reset_with(ResetKind::PowerCycle).unwrap();
+    assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
+    assert_eq!(dev.mac(), cfg.mac);
+    dev.reset_with(ResetKind::RestoreDefaults).unwrap();
+    assert_eq!(dev.mac(), MacId::OUT_OF_BOX);
+    assert_eq!(dev.baud_rate(), BaudRate::Baud125k);
+}
+
+#[test]
+fn local_dispatch_rejects_reply_codes_before_routing() {
+    let mut dev: Device<_> = Device::new(test_config(DeviceMode::Local), StaticDictionary::new());
+    for reply in 0x80..=0xFF {
+        assert_eq!(
+            dev.dispatch(Request::service(reply, 0x64, 1, &[]), &mut []),
+            Err(CipError::InvalidParameter.into())
+        );
+    }
+}
+
+#[test]
+fn switch_samples_must_fit_the_devicenet_object_ranges() {
+    let cfg =
+        test_config(DeviceMode::Local).with_switches(SwitchConfig::from_rotary_switches(100, 10));
+    let mut dev: Device<_> = Device::new(cfg, StaticDictionary::new());
+    let mut value = [0];
+    for attr in [8, 9] {
+        assert_eq!(
+            dev.dispatch(get_req(3, 1, attr), &mut value),
+            Err(CipError::ObjectStateConflict.into())
+        );
+    }
+    dev.update_hardware_switches(99, 9);
+    dev.reset_with(ResetKind::PowerCycle).unwrap();
+    for (mac, baud) in [(100, 0), (0, 10), (255, 255)] {
+        assert!(!SwitchConfig::valid_readings(mac, baud));
+        dev.update_hardware_switches(mac, baud);
+        for (attr, expected) in [(6, 0), (7, 0), (8, 99), (9, 9)] {
+            assert_eq!(dev.dispatch(get_req(3, 1, attr), &mut value), Ok(1));
+            assert_eq!(value, [expected]);
+        }
+    }
+}
+
+#[cfg(feature = "group2-only")]
+#[test]
+fn repeated_network_settings_do_not_drop_the_connection_or_rewrite_nv() {
+    let cfg = test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::software(99, 9));
+    let mut device: Device<_, CountingStore> = Device::new(cfg, StaticDictionary::new());
+    device.bind_storage(CountingStore::default()).unwrap();
+    device.tx_result(TxOutcome::Sent);
+    device.on_time(1000);
+    device.tx_result(TxOutcome::Sent);
+    device.on_time(2000);
+    device
+        .on_frame(&CanFrame::from_raw(0x42E, &[1, 0x4B, 3, 1, 1, 1]).unwrap())
+        .unwrap();
+    device.tx_result(TxOutcome::Sent);
+    // The first write must still persist a startup value if the key was absent.
+    for _ in 0..3 {
+        for (attr, value) in [(1, 5), (2, 1)] {
+            let req = CanFrame::from_raw(0x42C, &[1, 0x10, 3, 1, attr, value]).unwrap();
+            device.on_frame(&req).unwrap();
+            assert_eq!(device.pending_frame().unwrap().data(), &[1, 0x90]);
+            device.tx_result(TxOutcome::Sent);
+            assert_eq!(device.state(), NetworkState::Online);
+            assert!(device.indicator_status().has_established_conn);
+        }
+    }
+    let store = device.storage().unwrap();
+    assert_eq!((store.mac_saves, store.baud_saves), (1, 1));
+    assert_eq!((store.mac, store.baud), (Some(5), Some(1)));
+}
+
+#[cfg(feature = "group2-only")]
+#[test]
+fn software_factory_settings_survive_a_cold_boot_after_wire_and_local_reset() {
+    for mode in [DeviceMode::Local, DeviceMode::Group2Only] {
+        let cfg = test_config(mode).with_switches(SwitchConfig::software(99, 9));
+        let mut store = CountingStore {
+            mac: Some(2),
+            baud: Some(2),
+            boi: Some(1),
+            ..Default::default()
+        };
+        {
+            let mut dev: Device<_, &mut CountingStore> = Device::new(cfg, StaticDictionary::new());
+            dev.bind_storage(&mut store).unwrap();
+            assert_eq!(dev.mac().get(), 2);
+            assert_eq!(dev.baud_rate(), BaudRate::Baud500k);
+            if mode == DeviceMode::Local {
+                dev.reset_with(ResetKind::RestoreDefaults).unwrap();
+            } else {
+                dev.tx_result(TxOutcome::Sent);
+                dev.on_time(1000);
+                dev.tx_result(TxOutcome::Sent);
+                dev.on_time(2000);
+                dev.on_frame(&CanFrame::from_raw(0x416, &[1, 0x4B, 3, 1, 1, 1]).unwrap())
+                    .unwrap();
+                dev.tx_result(TxOutcome::Sent);
+                dev.on_frame(&CanFrame::from_raw(0x414, &[1, 5, 1, 1, 1]).unwrap())
+                    .unwrap();
+                assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x85]);
+                dev.tx_result(TxOutcome::Retry);
+                assert_eq!(dev.storage().unwrap().clears, 0);
+                dev.tx_result(TxOutcome::Sent);
+                assert_eq!(dev.pending_frame().unwrap().id().raw(), 0x5FF);
+            }
+            assert_eq!(
+                (dev.mac(), dev.baud_rate()),
+                (MacId::OUT_OF_BOX, BaudRate::Baud125k)
+            );
+        }
+        assert_eq!(
+            (store.mac, store.baud, store.boi),
+            (Some(63), Some(0), None)
+        );
+        let mut fresh: Device<_, &mut CountingStore> = Device::new(cfg, StaticDictionary::new());
+        fresh.bind_storage(&mut store).unwrap();
+        assert_eq!(
+            (fresh.mac(), fresh.baud_rate()),
+            (MacId::OUT_OF_BOX, BaudRate::Baud125k)
+        );
+        fresh.reset_with(ResetKind::PowerCycle).unwrap();
+        assert_eq!(
+            (fresh.mac(), fresh.baud_rate()),
+            (MacId::OUT_OF_BOX, BaudRate::Baud125k)
+        );
+        assert_eq!(fresh.storage().unwrap().clears, 1);
     }
 }

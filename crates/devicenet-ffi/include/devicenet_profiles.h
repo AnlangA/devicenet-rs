@@ -521,6 +521,9 @@ typedef dn_cip_status_t (*dn_visit_gas_calibrations_fn)(void *ctx,
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
  * Callback querying the current S-Device Supervisor (`0x30/1/11`) state (`DN_SEMI_DEV_STATUS_*`).
+ * If omitted, `read_standard` may supply Device Status. Without either reader
+ * the profile tracks successful commands and I/O transitions. A read failure
+ * such as `DN_CIP_STATUS_RESOURCE_UNAVAILABLE` inhibits command and output writes.
  */
 typedef dn_cip_status_t (*dn_supervisor_state_fn)(void *ctx, uint8_t *state);
 #endif
@@ -528,6 +531,8 @@ typedef dn_cip_status_t (*dn_supervisor_state_fn)(void *ctx, uint8_t *state);
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
  * Callback executing an S-Device Supervisor (`0x30`) service (`DN_SEMI_SUP_SVC_*`).
+ * `next_state` is the immediate transition from CIP Table 5A-35.12. Report
+ * completion of self-test separately through the supervisor state reader.
  */
 typedef dn_cip_status_t (*dn_supervisor_command_fn)(void *ctx,
                                                     uint8_t service,
@@ -537,7 +542,9 @@ typedef dn_cip_status_t (*dn_supervisor_command_fn)(void *ctx,
 
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
- * Callback notified when I/O open/close transitions the S-Device Supervisor state (`DN_SEMI_DEV_STATUS_*`).
+ * Callback notified of a transition on first valid I/O data or last close
+ * (`DN_SEMI_DEV_STATUS_*`). Opening a connection does not start execution.
+ * Supply a state reader to account for device-controlled transitions and faults.
  */
 typedef void (*dn_supervisor_io_state_fn)(void *ctx, uint8_t next_state);
 #endif
@@ -635,7 +642,7 @@ typedef struct {
    */
   dn_supervisor_command_fn supervisor_command;
   /**
-   * Optional callback notified when I/O open/close updates S-Device Supervisor state.
+   * Optional callback for S-Device Supervisor transitions on valid I/O or final close.
    */
   dn_supervisor_io_state_fn supervisor_io_state;
   /**
@@ -727,7 +734,7 @@ typedef struct {
    */
   dn_supervisor_command_fn supervisor_command;
   /**
-   * Optional callback notified when I/O open/close updates S-Device Supervisor state.
+   * Optional callback for S-Device Supervisor transitions on valid I/O or final close.
    */
   dn_supervisor_io_state_fn supervisor_io_state;
   /**

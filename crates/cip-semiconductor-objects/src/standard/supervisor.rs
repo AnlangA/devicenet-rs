@@ -8,9 +8,9 @@ use devicenet_core::{
 };
 
 use crate::protocol::{attr, class_id, limits, s_service};
-use crate::{DeviceCapabilities, SemiconductorDevice};
+use crate::{DeviceCapabilities, EmfcDeviceException0, EmfcDeviceException1, SemiconductorDevice};
 
-use super::types::{ExceptionDetail, StandardValue};
+use super::types::{ExceptionDetail, ProfileKind, StandardValue};
 use super::{decode_bool, decode_usint, ensure_empty, write_standard_or_ro};
 
 /// S-Device Supervisor (`0x30/1/11`) state machine states (CIP Vol. 1 §5A-35.3.6 Table 5A-35.3).
@@ -33,6 +33,39 @@ pub enum SupervisorState {
 }
 
 impl SupervisorState {
+    /// Reads the state used by Device Status, output guards and command validation.
+    ///
+    /// Applications can implement the dedicated state hook or provide the
+    /// `Device_Status` USINT through [`SemiconductorDevice::read_standard`].
+    /// Returns `None` if neither source is implemented.
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend failures and rejects a malformed fallback value.
+    pub fn read<D: SemiconductorDevice + ?Sized>(device: &D) -> Result<Option<Self>, CipError> {
+        match device.supervisor_state() {
+            Ok(state) => return Ok(Some(state)),
+            Err(CipError::AttributeNotSupported) => {}
+            Err(err) => return Err(err),
+        }
+        let path = ObjectPath::attribute(class_id::SUPERVISOR, 1, attr::supervisor::DEVICE_STATUS);
+        match device.read_standard(path) {
+            Ok(StandardValue::Usint(raw)) => Self::try_from(raw).map(Some),
+            Ok(_) => Err(CipError::InvalidAttributeValue),
+            Err(CipError::AttributeNotSupported) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Resolve one operation against an authoritative reader, or the last
+    /// committed transition when the application supplies no state reader.
+    pub(crate) fn resolve<D: SemiconductorDevice + ?Sized>(
+        self,
+        device: &D,
+    ) -> Result<Self, CipError> {
+        Ok(Self::read(device)?.unwrap_or(self))
+    }
+
     /// Returns the raw `USINT` supervisor state code (`1..=6`).
     #[must_use]
     pub const fn as_u8(self) -> u8 {
@@ -91,7 +124,7 @@ impl fmt::Display for SupervisorState {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupervisorCommand {
-    /// `Reset` (`0x05`): reset supervisor state machine to power-up self-test or idle.
+    /// `Reset` (`0x05`) restarts the power-up self-test.
     Reset,
     /// `Start` (`0x06`): transition from [`SupervisorState::Idle`] to [`SupervisorState::Executing`].
     Start,
@@ -101,15 +134,44 @@ pub enum SupervisorCommand {
     Abort,
     /// `Perform_Diagnostics` (`0x4E`): run standard (`0`) or vendor (`128..=255`) diagnostic test ID (`1..=63` reserved and `64..=127` undefined in device profile).
     PerformDiagnostics(u8),
-    /// `Recover` (`0x4C`): recover from `Abort`, `SelfTesting`, or `SelfTestException` to `Idle`.
+    /// `Recover` (`0x4C`) exits `Abort` to `Idle` or restarts a self-test.
     Recover,
+}
+
+impl SupervisorCommand {
+    /// Returns the state immediately after accepting this command
+    /// (CIP Vol. 1 Ed. 3.37 Table 5A-35.12). Completing a self-test is a
+    /// separate event. Diagnostics performed in `Abort` preserve that state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::AlreadyInRequestedMode`] for repeated Start,
+    /// Stop or Abort and [`CipError::ObjectStateConflict`] if blocked.
+    pub const fn target_state(self, current: SupervisorState) -> Result<SupervisorState, CipError> {
+        use SupervisorState::{
+            Abort, CriticalFault, Executing, Idle, SelfTestException, SelfTesting,
+        };
+        match (self, current) {
+            (_, CriticalFault) => Err(CipError::ObjectStateConflict),
+            (Self::Start, Executing) | (Self::Stop, Idle) | (Self::Abort, Abort) => {
+                Err(CipError::AlreadyInRequestedMode)
+            }
+            (Self::Start, Idle) => Ok(Executing),
+            (Self::Stop, Executing) | (Self::Recover, Abort) => Ok(Idle),
+            (Self::Abort, Idle | Executing | SelfTesting)
+            | (Self::PerformDiagnostics(_), Abort) => Ok(Abort),
+            (Self::Reset | Self::PerformDiagnostics(_), _)
+            | (Self::Recover, SelfTesting | SelfTestException) => Ok(SelfTesting),
+            _ => Err(CipError::ObjectStateConflict),
+        }
+    }
 }
 
 /// I/O lifecycle notifications delivered to [`SemiconductorDevice::supervisor_event`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupervisorEvent {
-    /// An explicit or predefined I/O connection was opened.
+    /// An I/O connection was opened. Execution begins with the first valid data.
     IoOpened,
     /// Fresh cyclic/poll I/O output data arrived from the scanner.
     IoDataReceived,
@@ -117,15 +179,28 @@ pub enum SupervisorEvent {
     IoClosed,
 }
 
+impl SupervisorEvent {
+    /// Returns the state transition caused by I/O, or `None` for an ignored
+    /// event (CIP Vol. 1 Ed. 3.37 Table 5A-35.12).
+    #[must_use]
+    pub const fn target_state(self, current: SupervisorState) -> Option<SupervisorState> {
+        match (self, current) {
+            (Self::IoDataReceived, SupervisorState::Idle) => Some(SupervisorState::Executing),
+            (Self::IoClosed, SupervisorState::Executing) => Some(SupervisorState::Idle),
+            _ => None,
+        }
+    }
+}
+
 fn check_supervisor_output_writable<D: SemiconductorDevice + ?Sized>(
     device: &D,
+    fallback: SupervisorState,
     conflict: CipError,
 ) -> Result<(), CipError> {
-    match device.supervisor_state() {
-        Ok(state) if state.allows_output_write() => Ok(()),
-        Ok(_) => Err(conflict),
-        Err(CipError::ResourceUnavailable) => Ok(()),
-        Err(err) => Err(err),
+    if fallback.resolve(device)?.allows_output_write() {
+        Ok(())
+    } else {
+        Err(conflict)
     }
 }
 
@@ -137,8 +212,9 @@ fn check_supervisor_output_writable<D: SemiconductorDevice + ?Sized>(
 /// [`ensure_actuator_writable`] (`CipError::ObjectStateConflict`, `0x0C`).
 pub(crate) fn ensure_output_writable<D: SemiconductorDevice + ?Sized>(
     device: &D,
+    fallback: SupervisorState,
 ) -> Result<(), CipError> {
-    check_supervisor_output_writable(device, CipError::DeviceStateConflict)
+    check_supervisor_output_writable(device, fallback, CipError::DeviceStateConflict)
 }
 
 /// Checks Supervisor state before permitting S-Analog Actuator (`0x32/1/5..=6`) writes.
@@ -147,58 +223,91 @@ pub(crate) fn ensure_output_writable<D: SemiconductorDevice + ?Sized>(
 /// [`CipError::ObjectStateConflict`] (`0x0C`) per CIP Vol. 1 §5A-37 & CIP PCTS §4.35.
 pub(crate) fn ensure_actuator_writable<D: SemiconductorDevice + ?Sized>(
     device: &D,
+    fallback: SupervisorState,
 ) -> Result<(), CipError> {
-    check_supervisor_output_writable(device, CipError::ObjectStateConflict)
+    check_supervisor_output_writable(device, fallback, CipError::ObjectStateConflict)
 }
 
-fn validate_supervisor_transition<D: SemiconductorDevice + ?Sized>(
+// Tables 5A-35.2, 6-29.9 and 6-39.9. Product-specific text comes from
+// the device. The controller type and SEMI revision have profile defaults.
+fn read_text<D: SemiconductorDevice + ?Sized>(
     device: &D,
-    command: SupervisorCommand,
-) -> Result<(), CipError> {
-    let state = match device.supervisor_state() {
-        Ok(s) => s,
-        Err(CipError::ResourceUnavailable) => return Ok(()),
+    profile: ProfileKind,
+    path: ObjectPath,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    const REVISION: &[u8] = b"\x08E54-0997";
+    let value = match device.read_standard(path) {
+        Ok(value) => value,
+        Err(CipError::AttributeNotSupported) if path.attribute == Some(3) => {
+            return match profile {
+                ProfileKind::Mfc => write_value(output, b"\x03MFC"),
+                ProfileKind::Emfc => write_value(output, b"\x04EMFC"),
+            };
+        }
+        Err(CipError::AttributeNotSupported) if path.attribute == Some(4) => {
+            return write_value(output, REVISION);
+        }
         Err(err) => return Err(err),
     };
-    match command {
-        SupervisorCommand::Start => match state {
-            SupervisorState::Executing => Err(CipError::AlreadyInRequestedMode),
-            SupervisorState::SelfTesting
-            | SupervisorState::SelfTestException
-            | SupervisorState::Abort
-            | SupervisorState::CriticalFault => Err(CipError::ObjectStateConflict),
-            SupervisorState::Idle => Ok(()),
+    let text = match &value {
+        StandardValue::ShortString(text) => text.as_bytes(),
+        StandardValue::Bytes(raw) => match raw.as_slice() {
+            [len, text @ ..] if usize::from(*len) == text.len() => text,
+            _ => return Err(CipError::InvalidAttributeValue),
         },
-        SupervisorCommand::Stop => match state {
-            SupervisorState::Idle => Err(CipError::AlreadyInRequestedMode),
-            SupervisorState::SelfTesting
-            | SupervisorState::SelfTestException
-            | SupervisorState::Abort
-            | SupervisorState::CriticalFault => Err(CipError::ObjectStateConflict),
-            SupervisorState::Executing => Ok(()),
+        _ => return Err(CipError::InvalidAttributeValue),
+    };
+    let valid = match path.attribute {
+        Some(3) => match profile {
+            ProfileKind::Mfc => matches!(text, b"MFC" | b"MFM"),
+            ProfileKind::Emfc => matches!(text, b"EMFC" | b"EMFM"),
         },
-        SupervisorCommand::Abort => match state {
-            SupervisorState::Abort => Err(CipError::AlreadyInRequestedMode),
-            SupervisorState::SelfTestException | SupervisorState::CriticalFault => {
-                Err(CipError::ObjectStateConflict)
-            }
-            SupervisorState::SelfTesting | SupervisorState::Idle | SupervisorState::Executing => {
-                Ok(())
-            }
-        },
-        SupervisorCommand::Recover => match state {
-            SupervisorState::Idle | SupervisorState::Executing | SupervisorState::CriticalFault => {
-                Err(CipError::ObjectStateConflict)
-            }
-            SupervisorState::Abort
-            | SupervisorState::SelfTesting
-            | SupervisorState::SelfTestException => Ok(()),
-        },
-        SupervisorCommand::Reset | SupervisorCommand::PerformDiagnostics(_) => match state {
-            SupervisorState::CriticalFault => Err(CipError::ObjectStateConflict),
-            _ => Ok(()),
-        },
+        Some(4) => text == b"E54-0997",
+        Some(5 | 6) => text.len() <= 20,
+        Some(7 | 8) => text.len() <= 6,
+        Some(9) => text.len() <= 30,
+        Some(10) => text.len() <= 50,
+        _ => false,
+    };
+    if !valid || !text.is_ascii() {
+        return Err(CipError::InvalidAttributeValue);
     }
+    value.encode(profile, output)
+}
+
+// Vol. 1 Tables 5A-35.5, 6-29.10 and 6-39.10. Both typed and already
+// serialized application values must observe the same reserved bits.
+fn encode_detail(
+    value: &StandardValue,
+    profile: ProfileKind,
+    attribute: u16,
+    output: &mut [u8],
+) -> Result<usize, CipError> {
+    let detail = match value {
+        StandardValue::ExceptionDetail(detail) => *detail,
+        StandardValue::Bytes(raw) => match (profile, raw.as_slice()) {
+            (ProfileKind::Mfc, &[2, c0, c1, 1, d0, 1, manufacturer]) => {
+                ExceptionDetail::mfc([c0, c1], d0, manufacturer)
+            }
+            (ProfileKind::Emfc, &[2, c0, c1, 2, d0, d1, 1, manufacturer]) => {
+                ExceptionDetail::emfc([c0, c1], [d0, d1], manufacturer)
+            }
+            _ => return Err(CipError::InvalidAttributeValue),
+        },
+        _ => return Err(CipError::InvalidAttributeValue),
+    };
+    let mut masked =
+        ExceptionDetail::emfc_masked(detail.common, detail.device, detail.manufacturer);
+    if attribute == attr::supervisor::EXCEPTION_DETAIL_ALARM {
+        // Invalid readings are warning-only. §6-39.9.1 applies the same
+        // mapping to the pressure and temperature sensors as to flow.
+        masked.device[0] &= !EmfcDeviceException0::FLOW_NOT_READING_VALID.bits();
+        masked.device[1] &= !(EmfcDeviceException1::PRESSURE_NOT_READING_VALID
+            | EmfcDeviceException1::TEMP_NOT_READING_VALID)
+            .bits();
+    }
+    masked.encode(profile, output)
 }
 
 pub(crate) struct Supervisor;
@@ -262,9 +371,15 @@ impl<C: super::Context> ClassServer<C> for Supervisor {
                 command
             }
         };
-        let (device, _) = ctx.split();
-        validate_supervisor_transition(device, command)?;
-        device.supervisor_command(command)?;
+        if request.path.attribute.is_some() {
+            return Err(CipError::PathSegmentError.into());
+        }
+        let (device, state) = ctx.split();
+        let current = state.supervisor.resolve(device)?;
+        let target = command.target_state(current)?;
+        device.supervisor_command_with_state(command, target)?;
+        // A rejected command cannot advance the profile's fallback state.
+        state.supervisor = target;
         Ok(0)
     }
 }
@@ -283,20 +398,12 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
         let profile = ctx.profile();
         let (device, numeric) = ctx.split();
         match attr_id {
+            3..=10 => read_text(device, profile, path, output),
             attr::supervisor::EXCEPTION_STATUS => {
                 numeric.read_exception_status(device, capabilities, profile, output)
             }
             attr::supervisor::DEVICE_STATUS => {
-                let state = match device.supervisor_state() {
-                    Ok(s) => s,
-                    Err(CipError::ResourceUnavailable) => match device.read_standard(path) {
-                        Ok(StandardValue::Usint(v)) => SupervisorState::try_from(v)?,
-                        Ok(_) => return Err(CipError::InvalidAttributeValue.into()),
-                        Err(CipError::AttributeNotSupported) => SupervisorState::Idle,
-                        Err(err) => return Err(err.into()),
-                    },
-                    Err(err) => return Err(err.into()),
-                };
+                let state = numeric.supervisor.resolve(device)?;
                 write_value(output, &[state.as_u8()])
             }
             attr::supervisor::EXCEPTION_DETAIL_ALARM
@@ -305,7 +412,7 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
                     return Err(CipError::AttributeNotSupported.into());
                 }
                 match device.read_standard(path) {
-                    Ok(val) => val.encode(profile, output),
+                    Ok(val) => encode_detail(&val, profile, attr_id, output),
                     Err(CipError::AttributeNotSupported) => {
                         ExceptionDetail::default().encode(profile, output)
                     }
@@ -360,6 +467,180 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alarm_and_warning_use_their_defined_detail_bits() {
+        let value =
+            StandardValue::ExceptionDetail(ExceptionDetail::emfc([0xff; 2], [0xff; 2], 0xff));
+        let raw = StandardValue::bytes(&[2, 0xff, 0xff, 2, 0xff, 0xff, 1, 0xff]).unwrap();
+        for value in [&value, &raw] {
+            let mut out = [0; 8];
+            assert_eq!(encode_detail(value, ProfileKind::Emfc, 13, &mut out), Ok(8));
+            assert_eq!(out, [2, 0x5f, 0x7d, 2, 0x3e, 0x0f, 1, 0xff]);
+            assert_eq!(encode_detail(value, ProfileKind::Emfc, 14, &mut out), Ok(8));
+            assert_eq!(out, [2, 0x5f, 0x7d, 2, 0x3f, 0x3f, 1, 0xff]);
+        }
+        let mut out = [0; 7];
+        assert_eq!(encode_detail(&value, ProfileKind::Mfc, 13, &mut out), Ok(7));
+        assert_eq!(out, [2, 0x5f, 0x7d, 1, 0x3e, 1, 0xff]);
+    }
+
+    #[test]
+    fn supervisor_transitions_follow_table_5a_35_12() {
+        use SupervisorCommand::{PerformDiagnostics, Recover, Reset, Start, Stop};
+        use SupervisorEvent::{IoClosed, IoDataReceived, IoOpened};
+        use SupervisorState::{
+            Abort, CriticalFault, Executing, Idle, SelfTestException, SelfTesting,
+        };
+
+        for state in [Idle, Executing, SelfTesting, SelfTestException, Abort] {
+            assert_eq!(Reset.target_state(state), Ok(SelfTesting));
+            assert_eq!(IoOpened.target_state(state), None);
+        }
+        for state in [SelfTesting, SelfTestException, Abort, CriticalFault] {
+            assert_eq!(IoDataReceived.target_state(state), None);
+            assert_eq!(IoClosed.target_state(state), None);
+        }
+        assert_eq!(IoDataReceived.target_state(Idle), Some(Executing));
+        assert_eq!(IoClosed.target_state(Executing), Some(Idle));
+        assert_eq!(Recover.target_state(Abort), Ok(Idle));
+        assert_eq!(Recover.target_state(SelfTestException), Ok(SelfTesting));
+        assert_eq!(Recover.target_state(SelfTesting), Ok(SelfTesting));
+        assert_eq!(PerformDiagnostics(0).target_state(Abort), Ok(Abort));
+        assert_eq!(
+            PerformDiagnostics(0).target_state(Executing),
+            Ok(SelfTesting)
+        );
+        assert_eq!(Start.target_state(Idle), Ok(Executing));
+        assert_eq!(Stop.target_state(Executing), Ok(Idle));
+        assert_eq!(
+            Reset.target_state(CriticalFault),
+            Err(CipError::ObjectStateConflict)
+        );
+    }
+
+    #[derive(Default)]
+    struct CommandOnly {
+        commands: u8,
+        writes: u8,
+        reject: Option<SupervisorCommand>,
+    }
+
+    impl SemiconductorDevice for CommandOnly {
+        fn int_inputs(&self) -> Result<crate::IntInputs, CipError> {
+            Ok(crate::IntInputs::default())
+        }
+
+        fn apply_int_outputs(&mut self, _: crate::IntOutputCommand) -> Result<(), CipError> {
+            self.writes += 1;
+            Ok(())
+        }
+
+        fn supervisor_command(&mut self, command: SupervisorCommand) -> Result<(), CipError> {
+            if Some(command) == self.reject {
+                return Err(CipError::ResourceUnavailable);
+            }
+            self.commands += 1;
+            Ok(())
+        }
+    }
+
+    type Profile = crate::FlowControllerProfile<CommandOnly, 1>;
+
+    fn assert_status(profile: &mut Profile, expected: SupervisorState) {
+        use devicenet_core::ObjectDictionary;
+
+        let mut status = [0];
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x30, 1, 11), &mut status),
+            Ok(1)
+        );
+        assert_eq!(status, [expected.as_u8()]);
+    }
+
+    #[test]
+    fn command_only_profile_commits_only_successful_transitions_and_guards_outputs() {
+        use devicenet_core::{ObjectDictionary, ResetKind, protocol::IdentityStatus};
+
+        let mut profile = Profile::new(CommandOnly::default(), DeviceCapabilities::mfc());
+        let abort = Request::service(s_service::SUPERVISOR_ABORT, 0x30, 1, &[]);
+        let recover = Request::service(s_service::SUPERVISOR_RECOVER, 0x30, 1, &[]);
+        assert_eq!(profile.dispatch(abort, &mut []), Ok(0));
+        assert_status(&mut profile, SupervisorState::Abort);
+        assert_eq!(
+            profile.identity_status(),
+            IdentityStatus::MAJOR_RECOVERABLE_FAULT
+        );
+        profile.device_mut().reject = Some(SupervisorCommand::Recover);
+        for (req, error) in [
+            (abort, CipError::AlreadyInRequestedMode),
+            (
+                Request::new(
+                    s_service::SUPERVISOR_RECOVER,
+                    ObjectPath::attribute(0x30, 1, 11),
+                    &[],
+                ),
+                CipError::PathSegmentError,
+            ),
+            (recover, CipError::ResourceUnavailable),
+            (
+                Request::set_attribute(4, 7, 3, &[1, 0]),
+                CipError::DeviceStateConflict,
+            ),
+            (
+                Request::set_attribute(0x33, 1, 6, &[1, 0]),
+                CipError::DeviceStateConflict,
+            ),
+            (
+                Request::set_attribute(0x32, 1, 5, &[1]),
+                CipError::ObjectStateConflict,
+            ),
+            (
+                Request::set_attribute(0x31, 1, 4, &[0, 0x14]),
+                CipError::ObjectStateConflict,
+            ),
+            (
+                Request::set_attribute(0x31, 1, 3, &[0xca]),
+                CipError::ObjectStateConflict,
+            ),
+        ] {
+            assert_eq!(profile.dispatch(req, &mut []), Err(error.into()), "{req:?}");
+            assert_status(&mut profile, SupervisorState::Abort);
+        }
+        assert_eq!(profile.device().commands, 1);
+        assert_eq!(profile.device().writes, 0);
+        profile.device_mut().reject = None;
+        assert_eq!(profile.dispatch(recover, &mut []), Ok(0));
+        assert_status(&mut profile, SupervisorState::Idle);
+        assert_eq!(profile.write_output_assembly(7, &[1, 0]), Ok(()));
+        assert_eq!(profile.device().writes, 1);
+
+        for kind in [ResetKind::PowerCycle, ResetKind::RestoreDefaults] {
+            assert_eq!(profile.dispatch(abort, &mut []), Ok(0));
+            profile.try_reset_application(kind).unwrap();
+            assert_status(&mut profile, SupervisorState::Idle);
+        }
+    }
+
+    #[test]
+    fn command_only_profile_tracks_io_execution_and_keeps_abort_on_close() {
+        use devicenet_core::{IoAssemblyPair, ObjectDictionary};
+
+        let mut profile = Profile::new(CommandOnly::default(), DeviceCapabilities::mfc());
+        let pair = IoAssemblyPair::new(Some(2), Some(7));
+        for expected in [SupervisorState::Idle, SupervisorState::Abort] {
+            profile.on_io_open(pair).unwrap();
+            assert_status(&mut profile, SupervisorState::Idle);
+            profile.io_data_received();
+            assert_status(&mut profile, SupervisorState::Executing);
+            if expected == SupervisorState::Abort {
+                let abort = Request::service(s_service::SUPERVISOR_ABORT, 0x30, 1, &[]);
+                profile.dispatch(abort, &mut []).unwrap();
+            }
+            profile.on_io_close(pair);
+            assert_status(&mut profile, expected);
+        }
+    }
 
     #[test]
     fn supervisor_state_conversions_round_trip() {

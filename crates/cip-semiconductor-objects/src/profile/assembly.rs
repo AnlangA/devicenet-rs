@@ -87,10 +87,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         output: &mut [u8],
     ) -> Result<usize, CipError> {
         if layout.is_real() {
-            let inputs = self.device.real_inputs()?;
+            let mut inputs = self.device.real_inputs()?;
+            inputs.status = inputs.status.for_profile(self.capabilities);
             encode_real_input_assembly(layout, &inputs, output)
         } else {
-            let inputs = self.device.int_inputs()?;
+            let mut inputs = self.device.int_inputs()?;
+            inputs.status = inputs.status.for_profile(self.capabilities);
             encode_int_input_assembly(layout, &inputs, output)
         }
     }
@@ -112,11 +114,11 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
                 }
                 if layout.is_real() {
                     let command = decode_real_output_assembly(layout, data)?;
-                    ensure_output_writable(&self.device)?;
+                    ensure_output_writable(&self.device, self.numeric.supervisor)?;
                     self.device.apply_real_outputs(command)
                 } else {
                     let command = decode_int_output_assembly(layout, data)?;
-                    ensure_output_writable(&self.device)?;
+                    ensure_output_writable(&self.device, self.numeric.supervisor)?;
                     self.device.apply_int_outputs(command)
                 }
             }
@@ -125,7 +127,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
                     return Err(CipError::AttributeNotSettable);
                 }
                 check_exact_len(data.len(), spec.byte_len_usize())?;
-                ensure_output_writable(&self.device)?;
+                ensure_output_writable(&self.device, self.numeric.supervisor)?;
                 self.device.write_vendor_assembly(spec.instance(), data)
             }
         }
@@ -141,6 +143,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     ///   `instance` is unknown.
     /// - Returns [`CipError::ReplyDataTooLarge`] if `output` is too small.
     /// - Returns [`CipError::InvalidAttributeValue`] if a `REAL` input field is non-finite.
+    /// - Returns [`CipError::ResourceUnavailable`] if Assembly `21` or `23` lacks an upstream sample.
     /// - Propagates application read errors. A vendor callback returning a
     ///   different byte count from the descriptor yields [`CipError::ResourceUnavailable`].
     pub fn read_input_assembly(&self, instance: u16, output: &mut [u8]) -> Result<usize, CipError> {

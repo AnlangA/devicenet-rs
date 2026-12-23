@@ -209,12 +209,69 @@ fn cos_honours_inhibit_and_acknowledges_incoming_data_independently() {
     scan.write_output(mac(9), IoKind::ChangeOfState, &[3])
         .unwrap();
     scan.on_time(30);
-    assert_eq!(scan.pending_frame(), Some(&frame(0x44d, &[2])));
-    scan.on_frame(&frame(0x3c9, &[])).unwrap(); // late ACK while retry is owned
-    assert_eq!(sent(&mut scan), frame(0x44d, &[2]));
-    scan.on_time(40);
+    // §5A-31.6.3: ACK timeout and PIT already elapsed, send the latest data.
     assert_eq!(sent(&mut scan), frame(0x44d, &[3]));
     assert_eq!(scan.input(mac(9), IoKind::ChangeOfState), Some(&[42][..]));
+}
+
+#[test]
+fn cos_retry_during_inhibit_does_not_extend_inhibit_or_heartbeat() {
+    // CIP Vol. 1 §5A-31.6.3. A retry of the old image arms only the ACK timer.
+    let mut scan = IoScanner::<1, 1>::new(mac(1));
+    let cfg = IoChannelConfig::change_of_state(
+        mac(9),
+        AckPolicy::Acknowledged { retries: 1 },
+        TriggerDirection::Bidirectional,
+        1,
+        1,
+        100,
+    )
+    .with_inhibit_ms(30)
+    .with_reply_timeout_ms(20);
+    scan.attach_established(cfg).unwrap();
+    scan.write_output(mac(9), IoKind::ChangeOfState, &[1])
+        .unwrap();
+    scan.on_time(0);
+    assert_eq!(sent(&mut scan), frame(0x44d, &[1]));
+    scan.write_output(mac(9), IoKind::ChangeOfState, &[2])
+        .unwrap();
+    scan.on_time(20);
+    assert_eq!(scan.pending_frame(), Some(&frame(0x44d, &[1])));
+    scan.on_frame(&frame(0x3c9, &[])).unwrap(); // late ACK while retry is owned
+    assert_eq!(sent(&mut scan), frame(0x44d, &[1]));
+    assert_eq!(scan.next_deadline(), Some(30));
+    scan.on_time(30);
+    assert_eq!(sent(&mut scan), frame(0x44d, &[2]));
+    scan.on_time(50);
+    assert_eq!(sent(&mut scan), frame(0x44d, &[2]));
+    scan.on_frame(&frame(0x3c9, &[])).unwrap();
+    assert_eq!(scan.next_deadline(), Some(130));
+}
+
+#[test]
+fn unacknowledged_cos_heartbeat_does_not_block_new_data() {
+    // CIP Vol. 1 §3-4.6.3.
+    let mut scan = IoScanner::<1, 1>::new(mac(1));
+    let cfg = IoChannelConfig::change_of_state(
+        mac(9),
+        AckPolicy::Unacknowledged,
+        TriggerDirection::Bidirectional,
+        1,
+        1,
+        100,
+    )
+    .with_inhibit_ms(30);
+    scan.attach_established(cfg).unwrap();
+    scan.write_output(mac(9), IoKind::ChangeOfState, &[1])
+        .unwrap();
+    for now in [0, 100] {
+        scan.on_time(now);
+        assert_eq!(sent(&mut scan), frame(0x44d, &[1]));
+    }
+    scan.write_output(mac(9), IoKind::ChangeOfState, &[2])
+        .unwrap();
+    scan.on_time(101);
+    assert_eq!(sent(&mut scan), frame(0x44d, &[2]));
 }
 
 #[test]

@@ -306,10 +306,14 @@ impl LocalServer {
         let mut bytes = [0u8; 8];
         let [b0, b1, rest @ ..] = &mut bytes;
         *b0 = (header & EXPLICIT_XID_BIT) | peer.get();
-        let result =
-            self.objects
-                .connection
-                .management(peer, service, data, rest, self.objects.now);
+        let result = self.objects.connection.management_for(
+            self.objects.mac,
+            peer,
+            service,
+            data,
+            rest,
+            self.objects.now,
+        );
         let len = match result {
             Ok(n) => {
                 *b1 = service | service::REPLY_BIT;
@@ -593,6 +597,19 @@ mod tests {
         let open = request(&mut server, 0x785, &[3, 0x4b, 0, 0x32]);
         assert_eq!(open, frame(0x743, &[5, 0xcb, 0, 4, UCMM_INST_U8, 0]));
         server
+    }
+
+    #[test]
+    fn a_self_addressed_open_cannot_create_a_local_session() {
+        let mut server = LocalServer::new(MacId::new(3).unwrap());
+        assert_eq!(
+            request(&mut server, 0x783, &[3, 0x4b, 0, 0x32]),
+            frame(0x743, &[3, 0x94, 0x20, 0xff])
+        );
+        assert_eq!(
+            request(&mut server, 0x785, &[3, 0x4b, 0, 0x32]),
+            frame(0x743, &[5, 0xcb, 0, 4, UCMM_INST_U8, 0])
+        );
     }
 
     #[test]

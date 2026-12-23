@@ -402,6 +402,121 @@ fn group2_admission_proof_and_oversized_poll_rejection_with_real_device() {
 }
 
 #[test]
+fn allocation_rejects_conflicting_choices_and_only_enables_allocated_poll() {
+    // Vol. 3 §3-5.2: COS and Cyclic are mutually exclusive. Standalone ACK
+    // suppression must never be sent. An explicit-only set is already usable.
+    let proof = Group2Prequalified::assume(MacId::new(1).unwrap(), MacId::new(2).unwrap()).unwrap();
+    for invalid in [AllocationChoice::EVENT_MASK, AllocationChoice::ACK_SUPPRESS] {
+        assert!(
+            matches!(
+                Group2Client::<16, 8>::allocate_set(
+                    proof.clone(),
+                    AllocationChoice::EXPLICIT | invalid
+                ),
+                Err(ClientError::InvalidRequest)
+            ),
+            "invalid allocation must fail before transmission"
+        );
+    }
+    let mut host = Group2Client::<16, 8>::allocate_set(proof, AllocationChoice::EXPLICIT).unwrap();
+    assert_eq!(send_one(&mut host), frame(0x416, &[1, 0x4b, 3, 1, 1, 1]));
+    host.on_frame(&frame(0x413, &[1, 0xcb, 0])).unwrap();
+    host.take_result(&mut []).unwrap();
+    assert_eq!(host.state(), Group2State::Ready);
+    assert_eq!(host.configure_poll(10), Err(ClientError::NotConnected));
+    assert_eq!(host.poll(&[]), Err(ClientError::NotConnected));
+    host.explicit(Request::get_attribute(1, 1, 1)).unwrap();
+    assert_eq!(send_one(&mut host).id().raw(), 0x414);
+}
+
+#[test]
+fn poll_requires_epr_uint_and_keeps_sizes_fixed_until_the_response() {
+    let mut host = Group2Client::<16, 8>::allocate_prequalified(
+        MacId::new(1).unwrap(),
+        MacId::new(2).unwrap(),
+    )
+    .unwrap();
+    send_one(&mut host);
+    host.on_frame(&frame(0x413, &[1, 0xcb, 0])).unwrap();
+    host.take_result(&mut []).unwrap();
+    host.configure_poll(10).unwrap();
+    let header = send_one(&mut host).data()[0];
+    host.on_frame(&frame(0x413, &[header, 0x90])).unwrap();
+    assert_eq!(
+        host.take_result(&mut []),
+        Err(ClientError::MalformedResponse)
+    );
+    assert_eq!(host.state(), Group2State::ConfiguringPoll);
+    host.configure_poll(10).unwrap();
+    let header = send_one(&mut host).data()[0];
+    host.on_frame(&frame(0x413, &[header, 0x90, 12, 0]))
+        .unwrap();
+    host.take_result(&mut [0; 2]).unwrap();
+    host.poll(&[]).unwrap();
+    send_one(&mut host);
+    assert_eq!(
+        host.set_poll_sizes(PollSizes::default()),
+        Err(ClientError::Busy)
+    );
+    host.on_frame(&frame(0x3c2, &[1])).unwrap();
+    assert_eq!(
+        host.take_result(&mut [0]),
+        Ok(Some(Group2Outcome::Poll { len: 1 }))
+    );
+}
+
+#[test]
+fn lost_link_with_duplicate_ack_pending_preserves_one_completed_response() {
+    let mut host = attach();
+    host.explicit(Request::get_attribute(1, 1, 7)).unwrap();
+    let hdr = send_one(&mut host).data()[0] | 0x80;
+    host.on_frame(&frame(0x413, &[hdr, 0, 0x8e, 6, 1, 2, 3, 4]))
+        .unwrap();
+    send_one(&mut host);
+    let last = frame(0x413, &[hdr, 0x81, 5, 6]);
+    host.on_frame(&last).unwrap();
+    send_one(&mut host);
+    host.on_frame(&last).unwrap();
+    let token = host.pending_tx().unwrap().token;
+    host.link_lost();
+    assert_eq!(
+        host.complete_tx(token, TxOutcome::Sent),
+        TxCompletion::Stale
+    );
+    assert_eq!(host.state(), Group2State::Closed);
+    let mut buf = [0; 7];
+    assert_eq!(
+        host.take_result(&mut buf),
+        Ok(Some(Group2Outcome::Explicit {
+            service: 0x8e,
+            len: 7
+        }))
+    );
+    assert_eq!(buf, [6, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(host.take_result(&mut buf), Ok(None));
+}
+
+#[test]
+fn rejected_request_does_not_reuse_last_wire_xid() {
+    let mut host = attach();
+    let read = Request::get_attribute(1, 1, 1);
+    host.explicit(read).unwrap();
+    let first = send_one(&mut host);
+    let previous = frame(0x413, &[first.data()[0], 0x8e, 1, 0]);
+    host.on_frame(&previous).unwrap();
+    host.take_result(&mut [0; 2]).unwrap();
+    assert_eq!(
+        host.explicit(Request::set_attribute(4, 1, 3, &[0; 128])),
+        Err(ClientError::TooLarge)
+    );
+    host.explicit(read).unwrap();
+    let second = send_one(&mut host);
+    assert_eq!(first.data()[0] ^ second.data()[0], 0x40);
+    host.on_frame(&previous).unwrap();
+    assert_eq!(host.take_result(&mut [0; 2]), Ok(None));
+}
+
+#[test]
 fn explicit_filters_echo_wrong_target_and_stale_xid_and_preserves_remote_error() {
     // Vol. 3 Ed. 1.16 §§2-7.1.1 and 2-7.3.4.
     let mut host = attach();

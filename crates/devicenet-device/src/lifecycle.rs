@@ -11,7 +11,7 @@ use crate::persistence::{
 use crate::predefined::{Bindings, PredefinedSet};
 use crate::switches::{ActiveBaudMode, ActiveMacMode};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
-use crate::transport::{CoreTransport, ExplicitOrigin, ExplicitPorts};
+use crate::transport::ExplicitOrigin;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::CanFrame;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -126,20 +126,24 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         pending_mac: Option<MacId>,
     ) -> Result<(), CipError> {
         self.clear_core_connections();
+        #[cfg(all(
+            any(feature = "group2-only", feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
+        ))]
+        if let Some(predefined) = self.transport.predefined_mut() {
+            predefined.reset_ack_handler();
+        }
         self.bus_off_counter = 0;
+        let previous_baud_mode = self.switches.baud.mode;
         self.switches.latch_on_reset();
 
         // After clear_all succeeds, the reset is committed. Run all callbacks
         // and restart admission even when a switch or application hook fails.
-        let previous_mac = self.mac;
         let mac_result = self.reset_mac_address(kind, pending_mac);
-        let baud_result = self.reset_baud_rate(kind);
+        let baud_result = self.reset_baud_rate(kind, previous_baud_mode);
         let app_result = self.dictionary.try_reset_application(kind);
         if self.mode() != DeviceMode::Local {
-            if self.mac != previous_mac {
-                self.network.set_mac(self.mac);
-            }
-            self.network.reset_at(self.now);
+            self.network.set_mac_at(self.mac, self.now);
         }
         app_result.and(mac_result).and(baud_result)
     }
@@ -157,7 +161,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 }
             }
             ActiveMacMode::Software if kind == ResetKind::RestoreDefaults => {
-                self.mac = self.default_mac;
+                // Vol. 3 §5-4.2.1: the application's startup address may
+                // differ from the mandatory out-of-box software address.
+                self.mac = MacId::OUT_OF_BOX;
+                // An empty store means "use the application's startup config".
+                // Store the reset value explicitly so a cold boot cannot undo it.
+                if let Some(store) = &mut self.store {
+                    sync_nv_byte_if_changed(store, DEVICENET_MAC, self.mac.get())?;
+                }
             }
             ActiveMacMode::Software => {
                 if let Some(mac) = pending_mac {
@@ -172,7 +183,11 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         Ok(())
     }
 
-    fn reset_baud_rate(&mut self, kind: ResetKind) -> Result<(), CipError> {
+    fn reset_baud_rate(
+        &mut self,
+        kind: ResetKind,
+        previous_mode: ActiveBaudMode,
+    ) -> Result<(), CipError> {
         match self.switches.baud.mode {
             ActiveBaudMode::Hardware { baud, sync_nv } => {
                 self.baud_rate = baud;
@@ -182,17 +197,25 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
                 }
             }
             ActiveBaudMode::Software => {
-                // Vol. 3 Ed. 1.16 §5-4.2.2. Retain the current rates on a
-                // backend failure. A missing setting selects the factory rate.
-                let stored = match (kind, &mut self.store) {
-                    (ResetKind::PowerCycle, Some(store)) => load_nv_byte(store, DEVICENET_BAUD)?,
-                    _ => None,
+                // Vol. 3 §5-4.2.2: apply a software selection on Type 0 reset.
+                // Without a store, the configured rate survives a soft reset.
+                // A newly disabled hardware switch has no software selection.
+                let baud = match (kind, &mut self.store) {
+                    (ResetKind::PowerCycle, Some(store)) => load_nv_byte(store, DEVICENET_BAUD)?
+                        .and_then(BaudRate::from_u8)
+                        .unwrap_or(BaudRate::Baud125k),
+                    (ResetKind::PowerCycle, None) if previous_mode.is_software() => {
+                        self.configured_baud_rate
+                    }
+                    _ => BaudRate::Baud125k,
                 };
-                let baud = stored
-                    .and_then(BaudRate::from_u8)
-                    .unwrap_or(BaudRate::Baud125k);
                 self.configured_baud_rate = baud;
                 self.baud_rate = baud;
+                if kind == ResetKind::RestoreDefaults
+                    && let Some(store) = &mut self.store
+                {
+                    sync_nv_byte_if_changed(store, DEVICENET_BAUD, baud.as_u8())?;
+                }
             }
         }
         Ok(())
@@ -203,8 +226,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         self.mac = new_mac;
         self.switches.refresh_mac_mismatch(new_mac);
         if self.mode() != DeviceMode::Local {
-            self.network.set_mac(new_mac);
-            self.network.reset_at(self.now);
+            self.network.set_mac_at(new_mac, self.now);
         }
     }
 }
@@ -254,6 +276,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// For [`ResetKind::RestoreDefaults`], clears bound nonvolatile storage first, resets
     /// BOI, and restores the initial factory-default Poll [`devicenet_core::IoMapping`]
     /// (CIP Vol. 1 Ed. 3.37 §5A-2.4.1) before reinitializing volatile state.
+    /// Software addressing returns to MAC ID 63 and software baud to 125 kbit/s.
+    /// Hardware selections retain priority (Vol. 3 §§5-4.2.1–2). After erasing
+    /// storage, software selections are saved explicitly for the next cold boot.
+    /// An error saving one selection is reported after applying both in RAM.
     ///
     /// # Errors
     ///
@@ -325,38 +351,32 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 }
                 return;
             }
-            match (&self.core.transport, &mut self.ports) {
-                #[cfg(feature = "group2-only")]
-                (CoreTransport::Group2(predefined), ExplicitPorts::Group2(port))
-                    if !predefined.explicit_available() =>
-                {
-                    port.on_connection_closed();
-                    self.core
-                        .pending_reply_actions
-                        .clear_for(ExplicitOrigin::Predefined);
-                }
+            for origin in [
+                ExplicitOrigin::Predefined,
                 #[cfg(feature = "ucmm")]
-                (
-                    CoreTransport::Ucmm(u),
-                    ExplicitPorts::Ucmm {
-                        predefined: predef_port,
-                        ucmm: ucmm_port,
-                    },
-                ) => {
-                    if !u.predefined.explicit_available() {
-                        predef_port.on_connection_closed();
-                        self.core
-                            .pending_reply_actions
-                            .clear_for(ExplicitOrigin::Predefined);
-                    }
-                    if !u.ucmm.is_open() {
-                        ucmm_port.on_connection_closed();
-                        self.core
-                            .pending_reply_actions
-                            .clear_for(ExplicitOrigin::Ucmm);
-                    }
+                ExplicitOrigin::Ucmm,
+            ] {
+                if self.core.transport.port_open(origin) {
+                    continue;
                 }
-                _ => {}
+                let Some(port) = self.ports.port_mut(origin) else {
+                    continue;
+                };
+                // A Delete/Release embedded in the originating MSP has already
+                // freed its objects. Only that reply may outlive the connection.
+                #[cfg(feature = "multiple-service-packet")]
+                if self
+                    .core
+                    .pending_reply_actions
+                    .get(origin)
+                    .closing
+                    .is_some()
+                    && port.engine.transmitting()
+                {
+                    continue;
+                }
+                port.on_connection_closed();
+                self.core.pending_reply_actions.clear_for(origin);
             }
         }
     }
@@ -403,7 +423,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     ) -> bool {
         const RESET_REPLY: u8 = service::RESET | service::REPLY_BIT;
         const SET_REPLY: u8 = service::SET_ATTRIBUTE_SINGLE | service::REPLY_BIT;
-        let Some(action) = self.core.pending_reply_actions.get(origin) else {
+        let Some(action) = self.core.pending_reply_actions.get(origin).action else {
             return false;
         };
         let data = frame.data();

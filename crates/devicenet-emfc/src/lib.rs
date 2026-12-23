@@ -458,7 +458,7 @@ mod tests {
                 && let Some(idx) = Self::nv_slot(path.class, path.instance)
             {
                 if !self.nv_backed {
-                    return Err(CipError::ResourceUnavailable);
+                    return Err(CipError::AttributeNotSupported);
                 }
                 if self.fail_nv {
                     return Err(CipError::StoreOperationFailure);
@@ -1145,6 +1145,7 @@ mod tests {
         let mut dev_slot = MaybeUninit::<EmfcDevice<TestEmfc, NoStorage, 64, 32>>::uninit();
         let mut app = TestEmfc::new(full_caps);
         app.nv_backed = true;
+        app.nv_data_types.fill(DataType::Real.as_u8());
         let dev = init_device_in_place(&mut dev_slot, cfg, app, full_caps);
         dev.select_poll(DEFAULT_POLL_PAIR).unwrap();
 
@@ -1191,6 +1192,11 @@ mod tests {
         assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 3]);
         dev.tx_result(TxOutcome::Sent);
 
+        // The store must differ from the INT factory value to exercise a failed save.
+        dev.dictionary_mut()
+            .app_mut()
+            .nv_data_types
+            .fill(DataType::Real.as_u8());
         // Reset(1) (RestoreDefaults) propagates StoreOperationFailure via try_reset_application.
         dev.dictionary_mut().app_mut().fail_nv = true;
         assert_eq!(

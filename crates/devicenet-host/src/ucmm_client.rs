@@ -219,8 +219,8 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
         {
             return Err(ClientError::InvalidRequest);
         }
-        let route = self.session.reserve_route()?;
-        self.explicit.start(route, request)?;
+        self.session
+            .start_exchange(|route| self.explicit.start(route, request))?;
         self.explicit.on_time(self.session.now_ms());
         self.sync_head_tx();
         Ok(())
@@ -240,18 +240,18 @@ impl<const EXP_CAP: usize> UcmmClient<EXP_CAP> {
     }
 
     /// Call after the driver withdraws pending transmissions on a lost link.
+    /// Already completed replies remain available via [`Self::take_result`].
     pub fn link_lost(&mut self) {
-        if self.explicit.is_busy() {
-            self.explicit.abort(ClientError::LinkLost);
-        } else {
-            self.explicit.reset();
-        }
+        self.explicit.link_lost();
         self.head_tx = None;
         self.session.link_lost();
     }
 
     fn sync_explicit_state(&mut self) {
-        if self.explicit.has_result() && self.explicit.transport_failure().is_some() {
+        if self.session.state() == UcmmState::Open
+            && self.explicit.has_result()
+            && self.explicit.transport_failure().is_some()
+        {
             self.session.set_uncertain();
         }
     }

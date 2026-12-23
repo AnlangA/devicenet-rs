@@ -119,57 +119,33 @@ impl MessageBodyFormat {
             req.service,
             service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
         );
-        if req.service & service::REPLY_BIT != 0
-            || (is_single_attr && req.path.attribute.is_none())
-            || (!is_single_attr && req.path.attribute.is_some())
-        {
+        if req.service & service::REPLY_BIT != 0 || is_single_attr != req.path.attribute.is_some() {
             return Err(CipError::InvalidParameter);
         }
-        let class_wide = matches!(self, Self::SixteenSixteen | Self::SixteenEight);
-        let instance_wide = matches!(self, Self::SixteenSixteen | Self::EightSixteen);
-        let mut prefix = [0u8; 6];
-        let mut len = 1usize;
-        if let Some(slot) = prefix.first_mut() {
-            *slot = req.service;
-        }
-        for (value, wide) in [
-            (req.path.class, class_wide),
-            (req.path.instance, instance_wide),
-        ] {
-            if wide {
-                let dst = prefix
-                    .get_mut(len..len + 2)
-                    .ok_or(CipError::PathSegmentError)?;
-                dst.copy_from_slice(&value.to_le_bytes());
-                len += 2;
-            } else {
-                let Ok(byte) = u8::try_from(value) else {
-                    return Err(CipError::PathSegmentError);
-                };
-                let slot = prefix.get_mut(len).ok_or(CipError::PathSegmentError)?;
-                *slot = byte;
-                len += 1;
-            }
-        }
-        if let Some(attr) = req.path.attribute {
-            let Ok(byte) = u8::try_from(attr) else {
-                return Err(CipError::PathSegmentError);
-            };
-            let slot = prefix.get_mut(len).ok_or(CipError::PathSegmentError)?;
-            *slot = byte;
-            len += 1;
-        }
-        let end = len
-            .checked_add(req.data.len())
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        let dest = out.get_mut(..end).ok_or(CipError::ReplyDataTooLarge)?;
-        let (head, tail) = dest
-            .split_at_mut_checked(len)
-            .ok_or(CipError::ReplyDataTooLarge)?;
-        let src = prefix.get(..len).ok_or(CipError::ReplyDataTooLarge)?;
-        head.copy_from_slice(src);
-        tail.copy_from_slice(req.data);
-        Ok(end)
+        let [class_lo, class_hi] = req.path.class.to_le_bytes();
+        let [inst_lo, inst_hi] = req.path.instance.to_le_bytes();
+        let prefix: &[u8] = match self {
+            Self::EightEight if class_hi == 0 && inst_hi == 0 => &[req.service, class_lo, inst_lo],
+            Self::EightSixteen if class_hi == 0 => &[req.service, class_lo, inst_lo, inst_hi],
+            Self::SixteenSixteen => &[req.service, class_lo, class_hi, inst_lo, inst_hi],
+            Self::SixteenEight if inst_hi == 0 => &[req.service, class_lo, class_hi, inst_lo],
+            _ => return Err(CipError::PathSegmentError),
+        };
+        let attribute = req
+            .path
+            .attribute
+            .map(u8::try_from)
+            .transpose()
+            .map_err(|_out_of_range| CipError::PathSegmentError)?;
+        let attribute = attribute.as_slice();
+        let len = prefix.len() + attribute.len() + req.data.len();
+        let dest = out.get_mut(..len).ok_or(CipError::ReplyDataTooLarge)?;
+        let (head, rest) = dest.split_at_mut(prefix.len());
+        let (attr, data) = rest.split_at_mut(attribute.len());
+        head.copy_from_slice(prefix);
+        attr.copy_from_slice(attribute);
+        data.copy_from_slice(req.data);
+        Ok(len)
     }
 
     /// Decodes `(class, instance, rest)` from a short explicit body after its service byte.
@@ -219,10 +195,23 @@ impl MessageBodyFormat {
         let &[svc, ref after_service @ ..] = body else {
             return Err(CipError::NotEnoughData);
         };
+        self.decode_request_parts(svc, after_service)
+    }
+
+    /// Decodes a short request when the transport has already read the service byte.
+    ///
+    /// `body` starts with the Class ID. The returned request borrows its arguments
+    /// directly from `body`, as in [`Self::decode_request`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidParameter`] for a reply service code or
+    /// [`CipError::NotEnoughData`] for a truncated path or missing single attribute ID.
+    pub const fn decode_request_parts(self, svc: u8, body: &[u8]) -> Result<Request<'_>, CipError> {
         if svc & service::REPLY_BIT != 0 {
             return Err(CipError::InvalidParameter);
         }
-        let Some((class, instance, args)) = self.decode_path(after_service) else {
+        let Some((class, instance, args)) = self.decode_path(body) else {
             return Err(CipError::NotEnoughData);
         };
         let (attribute, data) = match svc {
@@ -485,6 +474,7 @@ mod tests {
             let len = fmt.encode_request(req, &mut buf).unwrap();
             assert_eq!(buf[0], service);
             assert_eq!(fmt.decode_request(&buf[..len]), Ok(req));
+            assert_eq!(fmt.decode_request_parts(service, &buf[1..len]), Ok(req));
             let (dec_class, dec_instance, rest) = fmt.decode_path(&buf[1..len]).unwrap();
             assert_eq!(dec_class, class);
             assert_eq!(dec_instance, instance);
@@ -494,13 +484,17 @@ mod tests {
             } else {
                 assert_eq!(rest, payload);
             }
+            buf.fill(0xab);
             assert_eq!(
                 fmt.encode_request(req, &mut buf[..len - 1]),
                 Err(CipError::ReplyDataTooLarge)
             );
+            assert_eq!(buf, [0xab; 16]);
         }
+    }
 
-        // Truncated decode_request inputs.
+    #[test]
+    fn short_requests_reject_truncated_paths_and_overwide_ids_without_partial_writes() {
         assert_eq!(
             MessageBodyFormat::EightEight.decode_request(&[]),
             Err(CipError::NotEnoughData)
@@ -533,11 +527,35 @@ mod tests {
             MessageBodyFormat::EightEight.encode_request(missing_attr, &mut [0; 8]),
             Err(CipError::InvalidParameter)
         );
-        let wide_class = Request::get_attribute(0x100, 1, 1);
-        assert_eq!(
-            MessageBodyFormat::EightEight.encode_request(wide_class, &mut [0; 8]),
-            Err(CipError::PathSegmentError)
-        );
+        for (format, req) in [
+            (
+                MessageBodyFormat::EightEight,
+                Request::get_attribute(0x100, 1, 1),
+            ),
+            (
+                MessageBodyFormat::EightEight,
+                Request::get_attribute(1, 0x100, 1),
+            ),
+            (
+                MessageBodyFormat::EightSixteen,
+                Request::get_attribute(0x100, 1, 1),
+            ),
+            (
+                MessageBodyFormat::SixteenEight,
+                Request::get_attribute(1, 0x100, 1),
+            ),
+            (
+                MessageBodyFormat::SixteenSixteen,
+                Request::get_attribute(1, 1, 0x100),
+            ),
+        ] {
+            let mut buf = [0xab; 8];
+            assert_eq!(
+                format.encode_request(req, &mut buf),
+                Err(CipError::PathSegmentError)
+            );
+            assert_eq!(buf, [0xab; 8]);
+        }
     }
 
     #[test]

@@ -26,6 +26,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> ClassServer<Conte
         // instance service. Embedded requests enter the same class set.
         #[cfg(feature = "multiple-service-packet")]
         if request.service == service::MULTIPLE_SERVICE_PACKET {
+            if request.path.attribute.is_some() {
+                return Err(CipError::PathSegmentError.into());
+            }
             return ctx
                 .core
                 .multiple_service_packet(ctx.exp_cap, request, output, ctx.origin);

@@ -45,6 +45,12 @@ fn scanner_reserves_producer_four_and_protects_it_during_the_watchdog_reuse_dela
         })
     );
     assert_eq!(server.connected_route(local, &frame, 0x46), None);
+    // Vol. 3 §2-7.1.1. A cached header from a previous frame cannot validate
+    // a missing header, a different destination or a different XID.
+    for bytes in [&[][..], &[0x46, 0x0e], &[0x07, 0x0e]] {
+        let other = CanFrame::new(frame.id(), bytes).unwrap();
+        assert_eq!(server.connected_route(local, &other, 0x47), None);
+    }
     assert_eq!(
         server.set_body_formats(UcmmBodyFormats::EIGHT_EIGHT),
         Err(CipError::ObjectStateConflict)
@@ -62,6 +68,88 @@ fn scanner_reserves_producer_four_and_protects_it_during_the_watchdog_reuse_dela
         Ok(4)
     );
     assert_eq!(reply[1], 4);
+}
+
+#[test]
+fn node_ping_returns_20_01_without_mutating_an_existing_connection() {
+    // Vol. 3 Table 2-7.5 note 2. Selector F is a ping, even with an
+    // unsupported format, an occupied slot and no success reply buffer.
+    let peer = MacId::MIN;
+    let mut server = UcmmResponder::new();
+    server
+        .management(peer, 0x4b, &[0, 0x30], &mut [0; 4], 0)
+        .unwrap();
+    let deadline = server.next_deadline();
+    for first in [0, 4, 5, 0xff] {
+        assert_eq!(
+            server
+                .management(peer, 0x4b, &[first, 0xff], &mut [], 5_000)
+                .map_err(ExplicitError::codes),
+            Err((0x20, 0x01))
+        );
+        assert_eq!(server.body_format(), Some(MessageBodyFormat::EightEight));
+        assert_eq!(server.next_deadline(), deadline);
+    }
+}
+
+#[test]
+fn writes_from_another_port_do_not_wake_or_delete_a_deferred_connection() {
+    use devicenet_core::ChildConnections;
+    use devicenet_core::protocol::{ConnectionState, attr::connection, class_id, service};
+
+    // Vol. 1 Tables 3-4.25 and 3-4.28. A Set on another port changes the
+    // attributes. Only traffic on this connection can resume its watchdog.
+    let mut server = UcmmResponder::new();
+    let mut out = [0; 4];
+    let local = MacId::MAX;
+    server
+        .management_for(
+            local,
+            MacId::MIN,
+            service::UCMM_OPEN,
+            &[0, 0x30],
+            &mut out,
+            0,
+        )
+        .unwrap();
+    let set = |server: &mut UcmmResponder, attr, value: &[u8], now| {
+        let req = Request::set_attribute(class_id::CONNECTION, UCMM_INSTANCE, attr, value);
+        server.object(local, 64, req, &mut [0; 2], now)
+    };
+    assert_eq!(
+        set(&mut server, connection::WATCHDOG_TIMEOUT_ACTION, &[3], 1),
+        Ok(0)
+    );
+    server.on_time_with_children(10_000, ChildConnections::Established);
+    assert_eq!(server.state(), Some(ConnectionState::DeferredDelete));
+    assert_eq!(
+        set(
+            &mut server,
+            connection::EXPECTED_PACKET_RATE,
+            &[25, 0],
+            10_010
+        ),
+        Ok(2)
+    );
+    assert_eq!(server.state(), Some(ConnectionState::DeferredDelete));
+    assert_eq!(server.next_deadline(), None);
+    assert_eq!(
+        set(
+            &mut server,
+            connection::WATCHDOG_TIMEOUT_ACTION,
+            &[1],
+            10_020
+        ),
+        Ok(0)
+    );
+    server.on_time_with_children(10_500, ChildConnections::Established);
+    assert_eq!(server.state(), Some(ConnectionState::DeferredDelete));
+
+    server.touch(10_600);
+    assert_eq!(server.next_deadline(), Some(10_700));
+    assert_eq!(server.state(), Some(ConnectionState::Established));
+    server.on_time_with_children(10_700, ChildConnections::Established);
+    assert!(!server.is_open(), "the next timeout must use Auto Delete");
 }
 
 #[test]

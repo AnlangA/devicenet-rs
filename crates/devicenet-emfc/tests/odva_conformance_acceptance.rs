@@ -167,7 +167,7 @@ impl Default for AcceptanceApp {
             endpoint_flag: false,
             recipe_id: 7,
             ramp_rate_ms: 250,
-            data_units: [0x1401; 5],
+            data_units: [0x1001; 5],
             sensor_cal_inst: [0; 3],
             gas_slots: [slot1, slot2],
             last_diag: None,
@@ -958,6 +958,18 @@ fn rs03_rs04_gas_full_scale_units_defaults_class0_set_and_subclass() {
         0x1401,
         "GasFullScale::slm must use 0x1401"
     );
+    // §D-2.7 distinguishes SCCM from SLM even for the same REAL magnitude.
+    for (scale, unit) in [
+        (GasFullScale::sccm(50.0), 0x1400u16),
+        (GasFullScale::try_sccm(50.0).unwrap(), 0x1400),
+        (GasFullScale::slm(50.0), 0x1401),
+        (GasFullScale::try_slm(50.0).unwrap(), 0x1401),
+    ] {
+        let mut wire = [0u8; 6];
+        assert_eq!(scale.encode(&mut wire), Ok(6));
+        assert_eq!(wire[..4], 50.0f32.to_le_bytes());
+        assert_eq!(wire[4..], unit.to_le_bytes());
+    }
 
     // RS-04: Calibration_Pressure default 101.32 kPa & GasFullScale::try_new(0.0, 0) accepted.
     assert_eq!(
@@ -1021,7 +1033,7 @@ fn rs03_rs04_gas_full_scale_units_defaults_class0_set_and_subclass() {
 }
 
 #[test]
-fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_1_to_127() {
+fn rs04_data_units_match_the_sensor_or_controller_and_require_idle() {
     let mut dev: EmfcDevice<AcceptanceApp> = new_device(
         DeviceConfig::new(mac(DUT_MAC), test_identity()).with_mode(DeviceMode::Local),
         AcceptanceApp::default(),
@@ -1029,17 +1041,35 @@ fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_1_t
     );
     let mut out = [0u8; 8];
 
-    // Data_Units SET on 0x31..=0x33 succeeds in Idle.
-    let unit_targets = [(0x31u16, 1u16), (0x31, 2), (0x31, 3), (0x32, 1), (0x33, 1)];
-    for &(class, inst) in &unit_targets {
+    // Tables 6-39.1, 6-39.11–14 and Appendix D, with a permissive backend.
+    let unit_targets = [
+        (0x31u16, 1u16, 0x1400u16, 0x1494u16),
+        (0x31, 2, 0x1300, 0x1400),
+        (0x31, 3, 0x1200, 0x1208),
+        (0x32, 1, 0x1007, 0x1100),
+        (0x33, 1, 0x2d00, 0x1300),
+    ];
+    for &(class, inst, unit, invalid) in &unit_targets {
         assert_eq!(
             dev.dispatch(
-                Request::set_attribute(class, inst, 4, &0x1400u16.to_le_bytes()),
+                Request::set_attribute(class, inst, 4, &unit.to_le_bytes()),
                 &mut out
             ),
             Ok(0),
             "Data_Units SET on 0x{class:02X}/{inst}/4 must succeed when Idle"
         );
+        assert_eq!(
+            dev.dispatch(
+                Request::set_attribute(class, inst, 4, &invalid.to_le_bytes()),
+                &mut out
+            ),
+            Err(ExplicitError::from(CipError::InvalidAttributeValue)),
+        );
+        assert_eq!(
+            dev.dispatch(Request::get_attribute(class, inst, 4), &mut out),
+            Ok(2)
+        );
+        assert_eq!(out[..2], unit.to_le_bytes());
     }
 
     // Data_Units SET on 0x31..=0x33 rejects non-Idle supervisor states with 0x0C ObjectStateConflict.
@@ -1050,10 +1080,10 @@ fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_1_t
         SupervisorState::CriticalFault,
     ] {
         dev.dictionary_mut().app_mut().supervisor = non_idle;
-        for &(class, inst) in &unit_targets {
+        for &(class, inst, unit, _) in &unit_targets {
             assert_eq!(
                 dev.dispatch(
-                    Request::set_attribute(class, inst, 4, &0x1401u16.to_le_bytes()),
+                    Request::set_attribute(class, inst, 4, &unit.to_le_bytes()),
                     &mut out
                 ),
                 Err(ExplicitError::from(CipError::ObjectStateConflict)),
@@ -1061,7 +1091,22 @@ fn rs04_data_units_requires_idle_sensor_attr35_rejects_other_sensor_and_diag_1_t
             );
         }
     }
-    dev.dictionary_mut().app_mut().supervisor = SupervisorState::Idle;
+    dev.dictionary_mut().app_mut().data_units[0] = 0x1300;
+    assert_eq!(
+        dev.dispatch(Request::get_attribute(0x31, 1, 4), &mut out),
+        Err(ExplicitError::from(CipError::InvalidAttributeValue)),
+        "an invalid stored unit cannot be advertised by the flow sensor"
+    );
+}
+
+#[test]
+fn rs04_sensor_attr35_rejects_other_sensor_and_diag_1_to_127() {
+    let mut dev: EmfcDevice<AcceptanceApp> = new_device(
+        DeviceConfig::new(mac(DUT_MAC), test_identity()).with_mode(DeviceMode::Local),
+        AcceptanceApp::default(),
+        DeviceCapabilities::emfc(),
+    );
+    let mut out = [0u8; 8];
 
     // 0x31/<inst>/35 rejects another sensor's calibration ID (0x09 InvalidAttributeValue).
     // Slot 1 has valid_sensor_instance = 1; Slot 2 has valid_sensor_instance = 2.

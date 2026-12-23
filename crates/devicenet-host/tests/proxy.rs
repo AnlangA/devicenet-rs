@@ -75,6 +75,8 @@ fn tools_see_the_owned_server_and_distinct_virtual_connections() {
     tx(&mut n, 0x750, &[7, 0x94, 0x20, 2]);
     rx(&mut n, 0x787, &[0x10, 0x4b, 0, 0xf0]);
     tx(&mut n, 0x750, &[7, 0x94, 0x20, 1]);
+    rx(&mut n, 0x787, &[0x10, 0x4b, 0xff, 0xff]);
+    tx(&mut n, 0x750, &[7, 0x94, 0x20, 1]);
 
     rx(&mut n, 0x605, &[0x50, 0x10, 5, 1, 9, 10, 0]);
     tx(&mut n, 0x710, &[0x45, 0x90, 10, 0]);
@@ -107,6 +109,7 @@ fn per_tool_queue_shares_one_explicit_port_with_the_controller() {
     open(&mut n, 5, 0);
     open(&mut n, 6, 1);
     n.begin_local_transaction().unwrap();
+    assert_eq!(n.begin_local_transaction(), Err(ClientError::Busy));
     rx(&mut n, 0x605, &[0x50, 0x0e, 5, 2, 9]);
     rx(&mut n, 0x646, &[0x10, 0x10, 0x31, 1, 1, 7]);
     assert!(
@@ -125,6 +128,11 @@ fn per_tool_queue_shares_one_explicit_port_with_the_controller() {
     );
     assert_eq!(n.begin_local_transaction(), Err(ClientError::Busy));
     tx(&mut n, 0x484, &[0x43, 0x0e, 5, 2, 9]);
+    rx(&mut n, 0x483, &[0xc3, 0, 0x90, 1, 2, 3, 4, 5]);
+    assert!(
+        n.pending_tx().is_none(),
+        "wrong service must not start reassembly"
+    );
     rx(&mut n, 0x483, &[0x03, 0x8e, 10, 0]);
     assert!(
         n.pending_tx().is_none(),

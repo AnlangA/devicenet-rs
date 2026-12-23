@@ -207,7 +207,7 @@ pub const SEMI_DEFAULT_CLASS_REVISION: u16 = 1;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SupervisorService {
-    /// `Reset` (`0x05`): resets the supervisor to its power-up self-test or idle state.
+    /// `Reset` (`0x05`) restarts the supervisor's power-up self-test.
     Reset = 0x05,
     /// `Start` (`0x06`): transitions the device from `Idle` into `Executing`.
     Start = 0x06,
@@ -215,7 +215,7 @@ pub enum SupervisorService {
     Stop = 0x07,
     /// `Abort` (`0x4B`): immediately aborts operation and enters the `Abort` state.
     Abort = 0x4B,
-    /// `Recover` (`0x4C`): clears `Abort`, `SelfTesting`, or `SelfTestException` to `Idle`.
+    /// `Recover` (`0x4C`) exits `Abort` to `Idle` or restarts the self-test.
     Recover = 0x4C,
     /// `Perform_Diagnostics` (`0x4E`): executes the requested diagnostic test ID.
     PerformDiagnostics = 0x4E,
@@ -1482,9 +1482,13 @@ pub mod limits {
     pub const DATA_TYPE_INT: u8 = 0xC3;
     /// CIP elementary data type code for `REAL` (`0xCA`, IEEE-754 single-precision float).
     pub const DATA_TYPE_REAL: u8 = 0xCA;
+    /// Standard cubic centimeters per minute (CIP Vol. 1 Appendix D §D-2.7).
+    pub const SCCM: u16 = 0x1400;
+    /// Standard liters per minute (CIP Vol. 1 Appendix D §D-2.7).
+    pub const SLM: u16 = 0x1401;
     /// Default `Full_Scale` engineering units: CIP Vol. 1 Appendix D §D-2.7 Flow group (`0x14`),
     /// code `0x1401` (`SLM`, standard liters/min).
-    pub const GAS_FULL_SCALE_DEFAULT_UNITS: u16 = 0x1401;
+    pub const GAS_FULL_SCALE_DEFAULT_UNITS: u16 = SLM;
     /// Default `Calibration_Pressure` for S-Gas Calibration (`0x34`) `StdTp` subclass (`101.32` kPa, CIP Vol. 1 Table 5A-39.6).
     pub const GAS_CAL_DEFAULT_PRESSURE_KPA: f32 = 101.32;
     /// Default `Calibration_Temperature` for S-Gas Calibration (`0x34`) `StdTp` subclass (`0.0` °C, CIP Vol. 1 Table 5A-39.6).

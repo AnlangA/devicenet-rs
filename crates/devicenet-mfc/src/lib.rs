@@ -433,7 +433,7 @@ mod tests {
             self.real_setpoint = 0.0;
             self.override_mode = ValveOverride::Normal;
             if kind == ResetKind::RestoreDefaults {
-                self.nv_types = [DataType::Int; 3];
+                // The profile restores Data_Type through the persistence hook.
                 self.nv_units = 0x1001;
             }
         }
@@ -946,7 +946,7 @@ mod tests {
         };
         assert_eq!(&classes[..count], expected_classes);
 
-        // Configure non-default NV parameters: Data_Type = REAL (0xCA) and Sensor Units = 0x2002.
+        // Store REAL and SCCM. Inductance (0x2002) is invalid for flow (Table 6-29.11).
         for class in [0x31, 0x32, 0x33] {
             assert_eq!(
                 dev.dispatch(
@@ -959,6 +959,13 @@ mod tests {
         assert_eq!(
             dev.dispatch(
                 Request::set_attribute(0x31, 1, 4, &0x2002u16.to_le_bytes()),
+                &mut out,
+            ),
+            Err(ExplicitError::from(CipError::InvalidAttributeValue))
+        );
+        assert_eq!(
+            dev.dispatch(
+                Request::set_attribute(0x31, 1, 4, &0x1400u16.to_le_bytes()),
                 &mut out,
             ),
             Ok(0)
@@ -977,7 +984,7 @@ mod tests {
             Err(ExplicitError::from(CipError::InvalidParameter))
         );
 
-        // Type 0 (PowerCycle): retains NV DataType (0xCA), NV Units (0x2002), and BOI (1).
+        // Type 0 (PowerCycle): retains NV DataType (0xCA), NV Units (0x1400), and BOI (1).
         assert_eq!(
             dev.dispatch(Request::service(0x05, 1, 1, &[0]), &mut out),
             Ok(0)
@@ -991,7 +998,7 @@ mod tests {
             0.0f32.to_bits()
         );
         assert_eq!(read_u8(dev, 0x31, 1, 3), DataType::Real.as_u8());
-        assert_eq!(read_u16(dev, 0x31, 1, 4), 0x2002);
+        assert_eq!(read_u16(dev, 0x31, 1, 4), 0x1400);
         assert_eq!(read_u8(dev, 3, 1, 3), 1);
 
         // Type 1 (RestoreDefaults): clears NV store, resets BOI=0, DataType=INT (0xC3), Units=0x1001.
@@ -1146,6 +1153,8 @@ mod tests {
         assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0xcb, 0]);
         dev.tx_result(TxOutcome::Sent);
 
+        // Start from REAL so selecting the INT assembly requires a write.
+        dev.dictionary_mut().app_mut().nv_types.fill(DataType::Real);
         // Inject StoreOperationFailure during Set(0x05/2/9 EPR = 100 ms) -> try_io_connection_opened.
         dev.dictionary_mut().app_mut().fail_nv = true;
         dev.on_frame(&CanFrame::new(msg4, &[1, 0x10, 5, 2, 9, 100, 0]).unwrap())
@@ -1175,6 +1184,8 @@ mod tests {
         assert_eq!(dev.pending_frame().unwrap().data(), &[1, 0x8e, 3]);
         dev.tx_result(TxOutcome::Sent);
 
+        // The store must differ from the INT factory value to exercise a failed save.
+        dev.dictionary_mut().app_mut().nv_types.fill(DataType::Real);
         // Local Reset(1) (RestoreDefaults) propagates StoreOperationFailure via try_reset_application.
         dev.dictionary_mut().app_mut().fail_nv = true;
         assert_eq!(

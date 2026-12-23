@@ -474,7 +474,7 @@ pub(crate) fn encode_int_input_assembly(
             )
         }
         AssemblyLayout::Input21 => {
-            let upstream = inputs.upstream.unwrap_or_default();
+            let upstream = inputs.upstream_sample()?;
             let [f0, f1] = inputs.flow.to_le_bytes();
             let [p0, p1] = upstream.pressure.to_le_bytes();
             let [t0, t1] = upstream.temperature.to_le_bytes();
@@ -546,7 +546,7 @@ pub(crate) fn encode_real_input_assembly(
             )
         }
         AssemblyLayout::Input23 => {
-            let upstream = inputs.upstream.unwrap_or_default();
+            let upstream = inputs.upstream_sample()?;
             if !inputs.flow.is_finite()
                 || !upstream.pressure.is_finite()
                 || !upstream.temperature.is_finite()

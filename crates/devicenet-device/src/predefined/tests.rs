@@ -142,6 +142,13 @@ fn allocation_and_release_are_atomic() {
             .map_err(ExplicitError::codes),
         Err((0x09, 2))
     );
+    for choice in [0x40, 0x41] {
+        assert_eq!(
+            set.allocation_request(&[choice, 4], 0, AllocationParent::Predefined)
+                .map_err(ExplicitError::codes),
+            Err((0x09, 2))
+        );
+    }
     assert_eq!(
         set.allocation_request(&[1, 64], 0, AllocationParent::Predefined)
             .map_err(ExplicitError::codes),
@@ -297,6 +304,43 @@ fn poll_allocation_establishment_timeout_and_reallocation() {
 
 #[cfg(feature = "poll")]
 #[test]
+fn server_trigger_and_fixed_produced_size_follow_configuring_access_rules() {
+    // Vol. 3 table 3-8.10, Vol. 1 §3-4.9.
+    let mut f = Fixture::new();
+    f.allocate(EXPLICIT | POLL, 0).unwrap();
+    f.read(2, 3, &[0x83]);
+    for class in [0x82, 0x83] {
+        assert_eq!(f.access(SET, 2, 3, &[class], &mut [], 0), Ok(0));
+        f.read(2, 3, &[class]);
+    }
+    assert_eq!(f.access(SET, 2, 7, &[3, 0], &mut [], 0), Ok(0));
+    for (attr, data, error) in [
+        (3, &[][..], CipError::NotEnoughData),
+        (3, &[0x82, 0], CipError::TooMuchData),
+        (3, &[0x80], CipError::InvalidAttributeValue),
+        (3, &[0x03], CipError::InvalidAttributeValue),
+        (7, &[2, 0], CipError::InvalidAttributeValue),
+        (7, &[255, 255], CipError::InvalidAttributeValue),
+    ] {
+        assert_eq!(f.access(SET, 2, attr, data, &mut [], 0), Err(error.into()));
+    }
+    f.read(2, 3, &[0x83]);
+    f.read(2, 7, &[3, 0]);
+    f.set_epr(1, 0, 0);
+    f.set_epr(2, 100, 0);
+    for now in [0, 10_000] {
+        f.set.on_time(now);
+        for (attr, data) in [(3, &[0x82][..]), (7, &[3, 0])] {
+            assert_eq!(
+                f.access(SET, 2, attr, data, &mut [], now),
+                Err(CipError::ObjectStateConflict.into())
+            );
+        }
+    }
+}
+
+#[cfg(feature = "poll")]
+#[test]
 fn deferred_explicit_reopens_on_activity_and_expires_with_last_child() {
     let mut f = Fixture::new();
     f.allocate(3, 0).unwrap();
@@ -305,9 +349,14 @@ fn deferred_explicit_reopens_on_activity_and_expires_with_last_child() {
     f.set.on_time(10_000);
     assert_eq!(f.set.allocation().bits(), POLL);
     assert!(f.set.explicit_available());
-    f.set.touch_explicit(10_001);
+    // Vol. 1 table 3-4.28: writes from outside the port do not resume it.
+    f.set_epr(1, 100, 10_001);
+    f.read(1, 1, &[ConnectionState::DeferredDelete.as_u8()]);
+    assert_eq!(f.set.next_deadline(), None);
+    f.set.touch_explicit(10_002);
     assert_eq!(f.set.allocation().bits(), EXPLICIT | POLL);
-    f.set.on_time(20_001);
+    assert_eq!(f.set.next_deadline(), Some(10_402));
+    f.set.on_time(10_402);
     f.release(POLL).unwrap();
     assert!(!f.set.explicit_available());
 }
@@ -544,76 +593,47 @@ mod full_predefined_tests {
     }
 
     #[test]
-    fn symmetric_poll_and_event_allocation_conflict_and_compatibility() {
-        // 1. COS/Cyclic with companion == true conflicts with Poll in BOTH orders with (0x02, 4).
-        for (event, suppress) in [
-            (Kind::ChangeOfState, 0),
-            (Kind::ChangeOfState, SUPPRESS_ACK),
-            (Kind::Cyclic, 0),
-            (Kind::Cyclic, SUPPRESS_ACK),
-        ] {
-            let mut f = Fixture::new();
-            let bit = event.as_u8();
-
-            // Order A: Event (with consumed != None -> companion) first, then Poll.
-            f.allocate(EXPLICIT | bit | suppress, 0).unwrap();
-            f.read(2, 7, &[0, 0]);
-            f.read(4, 7, &[3, 0]);
-            assert_eq!(f.allocate(POLL, 0), Err((0x02, 4)));
-            f.release(bit).unwrap();
-
-            // Order B: Poll first, then Event (with consumed != None -> companion).
-            f.allocate(POLL, 0).unwrap();
-            assert_eq!(f.allocate(bit | suppress, 0), Err((0x02, 4)));
-            f.release(POLL).unwrap();
-
-            // Simultaneous Poll | Event in same request succeeds!
-            f.allocate(POLL | bit | suppress, 0).unwrap();
-            f.read(2, 7, &[3, 0]);
-            f.release(EXPLICIT | POLL | bit).unwrap();
-            assert_eq!(f.set.owner(), None);
-        }
-
-        // 2. COS/Cyclic with companion == false (input-only / no ACK consumer) is
-        //    compatible with Poll in BOTH orders!
+    fn poll_and_event_allocation_order_matches_figures_3_13_1_and_3_13_2() {
         let input_only = IoMapping::new(AssemblyEndpoint::new(2, 3), None);
-        for (event, suppress) in [
-            (Kind::ChangeOfState, 0),
-            (Kind::ChangeOfState, SUPPRESS_ACK),
-            (Kind::Cyclic, 0),
-            (Kind::Cyclic, SUPPRESS_ACK),
-        ] {
-            let mut set = PredefinedSet::<16>::new();
-            set.configure(Kind::Poll, MAP).unwrap();
-            set.configure(event, input_only).unwrap();
-            let bit = event.as_u8();
+        for event in [Kind::ChangeOfState, Kind::Cyclic] {
+            for suppress in [0, SUPPRESS_ACK] {
+                for mapping in [MAP, input_only] {
+                    let mut f = Fixture::new();
+                    f.set.configure(event, mapping).unwrap();
+                    let bit = event.as_u8();
+                    let choice = bit | suppress;
+                    // Event first reserves instance 2, including on a Poll-capable
+                    // device whose event-specific mapping has no output data.
+                    f.allocate(EXPLICIT | choice, 0).unwrap();
+                    f.read(2, 7, &[0, 0]);
+                    f.read(2, 3, &[if suppress == 0 { 0x83 } else { 0x80 }]);
+                    f.read(4, 7, &[3, 0]);
+                    assert_eq!(f.allocate(POLL, 0), Err((0x02, 4)));
+                    f.set.delete_instance(2).unwrap();
+                    assert_eq!(f.allocate(POLL, 0), Err((0x02, 4)));
+                    assert_eq!(f.set.allocation().bits(), EXPLICIT | choice);
+                    f.release(bit).unwrap();
 
-            // Order A: input-only Event first, then Poll.
-            set.allocation_request(
-                &[EXPLICIT | bit | suppress, OWNER],
-                0,
-                AllocationParent::Predefined,
-            )
-            .unwrap();
-            assert!(!set.instance_present(2));
-            assert!(set.instance_present(4));
-            set.allocation_request(&[POLL, OWNER], 0, AllocationParent::Predefined)
-                .unwrap();
-            assert!(set.instance_present(2));
-            assert_eq!(set.allocation().bits(), EXPLICIT | POLL | bit | suppress);
-            set.release_request(&[EXPLICIT | POLL | bit]).unwrap();
-            assert_eq!(set.owner(), None);
+                    // Poll first keeps the running endpoint and its configuration.
+                    f.allocate(POLL, 0).unwrap();
+                    f.set_epr(2, 100, 1);
+                    f.allocate(choice, 2).unwrap();
+                    f.read(2, 1, &[ConnectionState::Established.as_u8()]);
+                    f.read(2, 9, &[100, 0]);
+                    f.read(2, 7, &[3, 0]);
+                    f.read(2, 3, &[0x83]);
+                    assert_eq!(f.set.allocation().bits(), EXPLICIT | POLL | choice);
+                    f.release(bit).unwrap();
+                    assert_eq!(f.set.allocation().bits(), EXPLICIT | POLL);
+                    f.release(POLL).unwrap();
 
-            // Order B: Poll first, then input-only Event.
-            set.allocation_request(&[EXPLICIT | POLL, OWNER], 0, AllocationParent::Predefined)
-                .unwrap();
-            set.allocation_request(&[bit | suppress, OWNER], 0, AllocationParent::Predefined)
-                .unwrap();
-            assert_eq!(set.allocation().bits(), EXPLICIT | POLL | bit | suppress);
-            set.release_request(&[bit]).unwrap();
-            assert_eq!(set.allocation().bits(), EXPLICIT | POLL);
-            set.release_request(&[EXPLICIT | POLL]).unwrap();
-            assert_eq!(set.owner(), None);
+                    f.allocate(POLL | choice, 3).unwrap();
+                    f.read(2, 7, &[3, 0]);
+                    f.read(2, 3, &[0x83]);
+                    f.release(EXPLICIT | POLL | bit).unwrap();
+                    assert_eq!(f.set.owner(), None);
+                }
+            }
         }
     }
 
@@ -926,147 +946,82 @@ mod full_predefined_tests {
         );
     }
 
+    // Vol. 1 Table 5A-31.7: the same ACK Handler survives both watchdog
+    // outcomes, and the handler no longer tracks this connection's timer.
+    fn expire_acknowledged_producer(action: WatchdogTimeoutAction) -> PredefinedSet<16> {
+        let mut f = Fixture::new();
+        let mut reply = [0; 2];
+        f.allocate(EXPLICIT | Kind::ChangeOfState.as_u8(), 0)
+            .unwrap();
+        f.set_epr(1, 0, 0);
+        f.set
+            .ack_handler()
+            .set_ack_attr(1, &[50, 0], &mut reply)
+            .unwrap();
+        f.set.ack_handler().set_ack_attr(2, &[3], &mut []).unwrap();
+        f.access(SET, 4, 17, &[20, 0], &mut reply, 0).unwrap();
+        f.access(SET, 4, 12, &[action.as_u8()], &mut [], 0).unwrap();
+        f.set_epr(4, 100, 0);
+        f.set
+            .synchronize_io(MacId::new(LOCAL).unwrap(), 0, &mut f.dict);
+        assert!(
+            f.set.producer_frame().is_some(),
+            "COS frame queued before expiry"
+        );
+        let generation = f.set.producer_generation();
+
+        f.set.on_time(10_000);
+        assert!(
+            f.set.producer_frame().is_none(),
+            "stale producer frame was withdrawn"
+        );
+        assert_ne!(generation, f.set.producer_generation());
+        assert_eq!(f.set.producer.next_deadline(), None);
+        let handler = f.set.ack_handler();
+        assert_eq!(handler.get_ack_attr(1, &mut reply), Ok(2));
+        assert_eq!(reply, [50, 0]);
+        assert_eq!(handler.get_ack_attr(2, &mut reply), Ok(1));
+        assert_eq!(reply[0], 3);
+        f.set
+    }
+
     #[test]
-    fn auto_delete_cleans_instance_4_and_resets_producer() {
-        let mut set = PredefinedSet::<16>::new();
-        set.configure(
-            Kind::ChangeOfState,
-            IoMapping::new(AssemblyEndpoint::new(2, 3), None),
-        )
-        .unwrap();
-        let mut dict = StaticDictionary::new();
-        let mac = MacId::new(LOCAL).unwrap();
-        let mut reply = [0u8; 4];
-
-        set.allocation_request(&[0x11, OWNER], 0, AllocationParent::Predefined)
-            .unwrap();
-        set.dispatch(
-            mac,
-            EXP_CAP,
-            Request::set_attribute(5, 1, 9, &[0, 0]),
-            &mut reply[..2],
-            0,
-            &mut dict,
-        )
-        .unwrap();
-        set.ack_handler()
-            .set_ack_attr(1, &50u16.to_le_bytes(), &mut reply[..2])
-            .unwrap();
-        set.ack_handler().set_ack_attr(2, &[3], &mut []).unwrap();
-        set.dispatch(
-            mac,
-            EXP_CAP,
-            Request::set_attribute(5, 4, 17, &20u16.to_le_bytes()),
-            &mut reply[..2],
-            0,
-            &mut dict,
-        )
-        .unwrap();
-        set.dispatch(
-            mac,
-            EXP_CAP,
-            Request::set_attribute(5, 4, 12, &[1]),
-            &mut [],
-            0,
-            &mut dict,
-        )
-        .unwrap();
-        set.dispatch(
-            mac,
-            EXP_CAP,
-            Request::set_attribute(5, 4, 9, &100u16.to_le_bytes()),
-            &mut reply[..2],
-            0,
-            &mut dict,
-        )
-        .unwrap();
-        set.synchronize_io(mac, 0, &mut dict);
-        assert!(
-            set.producer_frame().is_some(),
-            "COS producer frame must be queued before AutoDelete"
-        );
-
-        set.on_time(10_000);
-        assert!(!set.producer_ep.is_present(), "instance 4 must be deleted");
-        assert_eq!(set.producer_ep.trigger, 0, "instance 4 trigger cleared");
-        assert_eq!(set.producer_ep.pit, 0, "instance 4 pit cleared");
-        assert_eq!(
-            set.producer_ep.consumed_id, None,
-            "instance 4 consumed_id cleared"
-        );
-        assert!(
-            set.producer_frame().is_none(),
-            "AutoDelete must clear pending producer frame"
-        );
-        let n = set.ack_handler().get_ack_attr(1, &mut reply).unwrap();
-        assert_eq!(
-            &reply[..n],
-            &16u16.to_le_bytes(),
-            "AutoDelete must reset ack_ms to 16"
-        );
-        let n = set.ack_handler().get_ack_attr(2, &mut reply).unwrap();
-        assert_eq!(&reply[..n], &[1], "AutoDelete must reset retry_limit to 1");
+    fn auto_delete_stops_instance_4_and_preserves_ack_handler() {
+        let set = expire_acknowledged_producer(WatchdogTimeoutAction::AutoDelete);
+        assert!(!set.producer_ep.is_present());
+        assert_eq!(set.producer_ep.trigger, 0);
+        assert_eq!(set.producer_ep.pit, 0);
+        assert_eq!(set.producer_ep.consumed_id, None);
     }
 
     #[test]
     fn timed_out_stops_instance_4_producer_preserving_ack_handler() {
-        let mut set = PredefinedSet::<16>::new();
-        set.configure(
-            Kind::ChangeOfState,
-            IoMapping::new(AssemblyEndpoint::new(2, 3), None),
-        )
-        .unwrap();
-        let mut dict = StaticDictionary::new();
-        let mac = MacId::new(LOCAL).unwrap();
-        let mut reply = [0u8; 4];
+        let set = expire_acknowledged_producer(WatchdogTimeoutAction::TimedOut);
+        assert!(set.producer_ep.is_timed_out());
+        assert_eq!(set.producer_ep.pit, 20);
+    }
 
-        set.allocation_request(&[0x11, OWNER], 0, AllocationParent::Predefined)
+    #[cfg(feature = "ucmm")]
+    #[test]
+    fn deleting_a_dynamic_parent_reaps_configuring_children_but_keeps_ack_settings() {
+        let mut f = Fixture::new();
+        let mut reply = [0; 2];
+        f.set
+            .ack_handler()
+            .set_ack_attr(1, &[8, 0], &mut reply)
             .unwrap();
-        set.dispatch(
-            mac,
-            EXP_CAP,
-            Request::set_attribute(5, 1, 9, &[0, 0]),
-            &mut reply[..2],
-            0,
-            &mut dict,
-        )
-        .unwrap();
-        set.ack_handler()
-            .set_ack_attr(1, &50u16.to_le_bytes(), &mut reply[..2])
+        f.set.ack_handler().set_ack_attr(2, &[3], &mut []).unwrap();
+        f.set
+            .allocation_request(&[Kind::Cyclic.as_u8(), OWNER], 0, AllocationParent::Dynamic)
             .unwrap();
-        set.ack_handler().set_ack_attr(2, &[3], &mut []).unwrap();
-        set.dispatch(
-            mac,
-            EXP_CAP,
-            Request::set_attribute(5, 4, 9, &100u16.to_le_bytes()),
-            &mut reply[..2],
-            0,
-            &mut dict,
-        )
-        .unwrap();
-        set.synchronize_io(mac, 0, &mut dict);
-        assert!(
-            set.producer_frame().is_some(),
-            "COS producer frame must be queued before TimedOut"
-        );
-
-        set.on_time(10_000);
-        assert!(
-            set.producer_ep.is_timed_out(),
-            "instance 4 must be TimedOut"
-        );
-        assert!(
-            set.producer_frame().is_none(),
-            "TimedOut must stop pending producer frame immediately"
-        );
-        let n = set.ack_handler().get_ack_attr(1, &mut reply).unwrap();
-        assert_eq!(
-            &reply[..n],
-            &50u16.to_le_bytes(),
-            "TimedOut must preserve ack_ms"
-        );
-        let n = set.ack_handler().get_ack_attr(2, &mut reply).unwrap();
-        assert_eq!(&reply[..n], &[3], "TimedOut must preserve retry_limit");
+        f.set.dynamic_parent_closed();
+        assert_eq!(f.set.owner(), None);
+        assert!(!f.set.producer_ep.is_present());
+        let handler = f.set.ack_handler();
+        assert_eq!(handler.get_ack_attr(1, &mut reply), Ok(2));
+        assert_eq!(reply, [8, 0]);
+        assert_eq!(handler.get_ack_attr(2, &mut reply), Ok(1));
+        assert_eq!(reply[0], 3);
     }
 
     #[test]

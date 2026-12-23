@@ -27,10 +27,21 @@ pub(crate) enum ExplicitOrigin {
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ExplicitDispatch {
+    pub(crate) kind: ExplicitPort,
+    pub(crate) response: ExplicitRoute,
+    // A self-releasing MSP still needs the original incoming MAC, XID and
+    // CAN ID to match ACKs, even on a Group 1 or Group 3 dynamic connection.
+    #[cfg(feature = "multiple-service-packet")]
+    pub(crate) request: ExplicitRoute,
+}
+
+#[cfg(any(feature = "group2-only", feature = "ucmm"))]
 pub(crate) struct ExplicitPortState<const EXP_CAP: usize> {
     pub(crate) engine: ExplicitFragmentEngine<EXP_CAP>,
     // Retain the negotiated body format until the final ACK has left CAN.
-    pub(crate) pending_dispatch: Option<(ExplicitPort, ExplicitRoute)>,
+    pub(crate) pending_dispatch: Option<ExplicitDispatch>,
 }
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -232,12 +243,22 @@ impl<const IO_CAP: usize> UcmmState<IO_CAP> {
 /// Protocol connection state (Predefined Master/Slave + optional UCMM responder),
 /// separated from [`ExplicitPorts`].
 #[cfg_attr(
-    all(
-        any(
-            all(feature = "group2-only", not(feature = "ucmm")),
-            all(feature = "ucmm", not(feature = "group2-only"))
+    any(
+        all(
+            feature = "group2-only",
+            not(feature = "ucmm"),
+            any(feature = "cos", feature = "cyclic")
         ),
-        any(feature = "cos", feature = "cyclic")
+        all(
+            feature = "ucmm",
+            not(feature = "group2-only"),
+            any(
+                feature = "cos",
+                feature = "cyclic",
+                feature = "bit-strobe",
+                feature = "multicast-poll"
+            )
+        )
     ),
     expect(
         clippy::large_enum_variant,
@@ -296,6 +317,17 @@ impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
             Self::Group2(predefined) => predefined.has_established_connection(),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => u.ucmm.is_open() || u.predefined.has_established_connection(),
+        }
+    }
+
+    #[cfg(any(feature = "group2-only", feature = "ucmm"))]
+    pub(crate) fn port_open(&self, origin: ExplicitOrigin) -> bool {
+        match origin {
+            ExplicitOrigin::Predefined => self
+                .predefined()
+                .is_some_and(PredefinedSet::explicit_available),
+            #[cfg(feature = "ucmm")]
+            ExplicitOrigin::Ucmm => self.dynamic_open(),
         }
     }
 

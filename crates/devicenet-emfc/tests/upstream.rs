@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use devicenet_core::{AssemblyEndpoint, CipError, IoAssemblyPair, ObjectDictionary, Request};
 use devicenet_emfc::cip_semiconductor_objects::{
-    ExceptionStatus, IntInputs, IntOutputCommand, IntUpstream, ValveOverride,
+    ExceptionStatus, IntInputs, IntOutputCommand, IntUpstream, RealInputs, ValveOverride,
 };
 use devicenet_emfc::{DeviceCapabilities, Emfc, SemiconductorDevice};
 
@@ -29,6 +29,52 @@ impl SemiconductorDevice for Application {
 
     fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
         Err(CipError::ObjectStateConflict)
+    }
+}
+
+#[test]
+fn missing_upstream_channels_never_appear_as_valid_zero_measurements() {
+    struct FlowOnly;
+
+    impl SemiconductorDevice for FlowOnly {
+        fn int_inputs(&self) -> Result<IntInputs, CipError> {
+            Ok(IntInputs::default())
+        }
+
+        fn real_inputs(&self) -> Result<RealInputs, CipError> {
+            Ok(RealInputs::default())
+        }
+
+        fn apply_int_outputs(&mut self, _command: IntOutputCommand) -> Result<(), CipError> {
+            Ok(())
+        }
+    }
+
+    let mut device = Emfc::new(FlowOnly);
+    for (data_type, assembly, flow_assembly, flow_len) in [(0xc3, 21, 2, 3), (0xca, 23, 14, 5)] {
+        let mut output = [0xaa; 13];
+        for sensor in 2..=3 {
+            assert_eq!(
+                device.dispatch(
+                    Request::set_attribute(0x31, sensor, 3, &[data_type]),
+                    &mut []
+                ),
+                Ok(0)
+            );
+            assert_eq!(
+                device.dispatch(Request::get_attribute(0x31, sensor, 6), &mut output),
+                Err(CipError::ResourceUnavailable.into())
+            );
+        }
+        assert_eq!(
+            device.dispatch(Request::get_attribute(4, assembly, 3), &mut output),
+            Err(CipError::ResourceUnavailable.into())
+        );
+        assert_eq!(output, [0xaa; 13]);
+        assert_eq!(
+            device.dispatch(Request::get_attribute(4, flow_assembly, 3), &mut output),
+            Ok(flow_len)
+        );
     }
 }
 

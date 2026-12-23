@@ -3,13 +3,13 @@
 use crate::{
     DN_BUSY, DN_EMPTY, DN_INVALID, DN_NET_AWAITING_IDENTITY, DN_NET_CHECKING, DN_NET_FAULT,
     DN_NET_ONLINE, DN_OK, DN_STATE, DnBaudRate, DnCanFrame, DnNetState, DnRequest, DnResetType,
-    DnStatus, OutputBuffer, read_input_slice, slot::FfiSlot, valid,
+    DnStatus, OutputBuffer, slot::FfiSlot, valid,
 };
 use core::{ffi::c_void, fmt, mem, num::NonZeroU8, ptr, slice, str};
 use devicenet_core::protocol::{IdentityStatus, identity_status};
 use devicenet_core::{
-    BaudRate, CipError, Identity, IoAssemblyPair, MacId, NetworkState, ObjectPath,
-    PredefinedConnection, Request, ResetKind, UcmmBodyFormats,
+    BaudRate, CipError, Identity, IoAssemblyPair, MacId, NetworkState, PredefinedConnection,
+    ResetKind, UcmmBodyFormats,
 };
 use devicenet_device::{
     BaudSwitchMode, Device, DeviceConfig, DeviceMode, MacSwitchMode, ModuleFaults,
@@ -99,7 +99,7 @@ pub const DN_MODE_UCMM: DnDeviceMode = 2;
 pub type DnSwitchMode = u8;
 /// Locked to `config.mac_id` / `config.baud_rate` without NV switch synchronization (`0`).
 pub const DN_SWITCH_DEFAULT: DnSwitchMode = 0;
-/// Hardware switches: MAC `0..=63` / Baud `0..=2` lock & sync NV; higher values enter PGM Software (`1`).
+/// Hardware switches: MAC `0..=63` / Baud `0..=2` lock & sync NV. Higher valid readings select PGM (`1`).
 pub const DN_SWITCH_HARDWARE: DnSwitchMode = 1;
 /// Software PGM mode: loads NV `(3,1,1)`/`(3,1,2)` or defaults; reports `*_switch_value` in `0x03/1/8..=9` (`2`).
 pub const DN_SWITCH_SOFTWARE: DnSwitchMode = 2;
@@ -247,9 +247,9 @@ pub struct DnSwitchConfig {
     pub mac_switch_mode: DnSwitchMode,
     /// Baud-rate switch mode (`DN_SWITCH_DEFAULT`, `DN_SWITCH_HARDWARE`, or `DN_SWITCH_SOFTWARE`).
     pub baud_switch_mode: DnSwitchMode,
-    /// Raw MAC ID switch value (`0..=63` hardware lock, `>= 64` PGM; must be `0` for `DN_SWITCH_DEFAULT`).
+    /// MAC ID switch value (`0..=99`). Hardware mode selects PGM at `64..=99`. Default requires zero.
     pub mac_switch_value: u8,
-    /// Raw baud-rate switch value (`0..=2` hardware lock, `>= 3` PGM; must be `0` for `DN_SWITCH_DEFAULT`).
+    /// Baud switch value (`0..=9`). Hardware mode selects PGM at `3..=9`. Default requires zero.
     pub baud_switch_value: u8,
 }
 
@@ -462,8 +462,7 @@ const fn encode_net_state(state: NetworkState) -> DnNetState {
 
 fn parse_device_config(config: DnDeviceConfig, device_type: u16) -> Result<DeviceConfig, DnStatus> {
     let sw = config.switches;
-    if sw.mac_switch_mode > DN_SWITCH_SOFTWARE
-        || sw.baud_switch_mode > DN_SWITCH_SOFTWARE
+    if !SwitchConfig::valid_readings(sw.mac_switch_value, sw.baud_switch_value)
         || (sw.mac_switch_mode == DN_SWITCH_DEFAULT && sw.mac_switch_value != 0)
         || (sw.baud_switch_mode == DN_SWITCH_DEFAULT && sw.baud_switch_value != 0)
     {
@@ -1126,6 +1125,9 @@ pub unsafe extern "C" fn dn_device_indicator_status(
 
 /// Updates live hardware MAC ID and baud-rate rotary/DIP switch readings.
 ///
+/// Returns [`DN_INVALID`] without updating either switch for a MAC ID reading
+/// outside `0..=99` or a baud reading outside `0..=9` (Vol. 3 Table 5-4.3).
+///
 /// # Safety
 ///
 /// - `storage` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
@@ -1136,6 +1138,9 @@ pub unsafe extern "C" fn dn_device_update_hardware_switches(
     mac_switch: u8,
     baud_switch: u8,
 ) -> DnStatus {
+    if !SwitchConfig::valid_readings(mac_switch, baud_switch) {
+        return DN_INVALID;
+    }
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         run(storage, |dev| {
@@ -1343,7 +1348,8 @@ pub unsafe extern "C" fn dn_device_next_deadline(
 /// Returns [`DN_OK`] on success with `*written` set to the number of bytes written into
 /// `output[..*written]` (capped at `1024` bytes per local dispatch call; responses exceeding
 /// `output_capacity.min(1024)` fail with CIP status `0x11`, `ReplyDataTooLarge`). Returns
-/// [`DN_INVALID`] if `storage`, `req`, or `written` is null/misaligned, `req.has_attribute` is
+/// [`DN_INVALID`] if `storage`, `req`, or `written` is null/misaligned, `req.service` is
+/// a response (`0x80..=0xFF`), `req.has_attribute` is
 /// not `0`/`1`, or a non-zero buffer has a null pointer or length exceeding `isize::MAX`;
 /// [`DN_STATE`]/[`DN_BUSY`] without modifying `*written` or `output` if `storage` is inactive or
 /// busy; or a positive CIP General Status code (`0x01..=0xFF`, setting `*written = 0`, while
@@ -1376,39 +1382,23 @@ pub unsafe extern "C" fn dn_device_dispatch(
     output_capacity: usize,
     written: *mut usize,
 ) -> DnStatus {
-    if !valid(written) || !valid(req) {
+    if !valid(written) {
         return DN_INVALID;
     }
-    // SAFETY: Caller guarantees `input` is valid for `input_len` readable bytes when `input_len > 0`.
-    let data = match unsafe { read_input_slice(input, input_len) } {
-        Ok(slice) => slice,
+    // SAFETY: The descriptor and payload are readable and disjoint from writable locations.
+    let request = match unsafe { DnRequest::read_from(req, input, input_len) } {
+        Ok(request) => request,
         Err(err) => return err,
     };
     let out_buf = match OutputBuffer::new(output, output_capacity) {
         Ok(buf) => buf,
         Err(err) => return err,
     };
-    // SAFETY: `req` was validated non-null and aligned and points to an initialized `DnRequest`.
-    let req = unsafe { req.read() };
-    let attribute = match req.has_attribute {
-        0 => None,
-        1 => Some(req.attribute_id),
-        _ => return DN_INVALID,
-    };
     let op = |dev: &mut FfiDevice| {
         // SAFETY: `written` was validated non-null and aligned and is writable and disjoint from `storage`.
         unsafe { written.write(0) };
-        let request = Request {
-            service: req.service,
-            path: ObjectPath {
-                class: req.class_id,
-                instance: req.instance_id,
-                attribute,
-            },
-            data,
-        };
         // SAFETY: `out_buf` is valid for `out_buf.len()` writable bytes and disjoint from
-        // `storage`, `req`, `data`, and `written`; `zero_prefix_as_mut_slice` initializes at most
+        // `storage`, `req`, `input`, and `written`; `zero_prefix_as_mut_slice` initializes at most
         // `MAX_LOCAL_DISPATCH_CAP` (1024) bytes directly in caller memory without stack staging.
         let slice = unsafe { out_buf.zero_prefix_as_mut_slice(MAX_LOCAL_DISPATCH_CAP) };
         match dev.dispatch(request, slice) {

@@ -17,7 +17,7 @@ use crate::{device::PortReplyAction, explicit::ExplicitPort};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use devicenet_core::protocol::{attr, class_id, service};
 use devicenet_core::{
-    BaudRate, CipError, ClassSet, ExplicitError, MacId, ObjectDictionary, Request, ResetKind,
+    CipError, ClassSet, ExplicitError, MacId, ObjectDictionary, Request, ResetKind,
 };
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
@@ -47,15 +47,12 @@ struct Context<'a, D, S, const IO_CAP: usize> {
     stage: Option<&'a mut MspStage>,
 }
 
+// Only changes that must wait for transmission of the reply are deferred.
+// Each embedded write gets its own result, including any persistence error.
 #[derive(Default)]
 pub(crate) struct MspStage {
-    pub(crate) mac: Option<(MacId, usize)>,
-    pub(crate) baud: Option<(BaudRate, usize)>,
-    pub(crate) boi: Option<(bool, usize)>,
-    pub(crate) boi_accessed: bool,
-    pub(crate) clear_bus_off_counter: bool,
+    pub(crate) mac: Option<MacId>,
     pub(crate) reset: Option<ResetKind>,
-    pub(crate) sub_reply_offset: usize,
 }
 
 pub(crate) const fn merge_reset(slot: &mut Option<ResetKind>, kind: ResetKind) {
@@ -149,13 +146,16 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         reset: Option<ResetKind>,
         pending_mac: Option<MacId>,
     ) -> Result<(), CipError> {
+        // Only an address change tears down the connection set (Vol. 3
+        // §5-4.2.1). The store has already been synchronized by the setter.
+        let pending_mac = pending_mac.filter(|&mac| mac != self.mac);
         match origin {
             #[cfg(any(feature = "group2-only", feature = "ucmm"))]
             DispatchOrigin::Wire(port) => {
                 let origin = port.origin().ok_or(CipError::ServiceNotSupported)?;
                 // An explicit port accepts only one request at a time. The
                 // MSP stage has already combined all embedded actions.
-                *self.pending_reply_actions.slot_mut(origin) = match reset {
+                self.pending_reply_actions.slot_mut(origin).action = match reset {
                     Some(kind) => Some(PortReplyAction::Reset { kind, pending_mac }),
                     None => pending_mac.map(PortReplyAction::ChangeMac),
                 };

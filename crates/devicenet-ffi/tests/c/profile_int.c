@@ -177,7 +177,7 @@ static int test_mfc_int(void) {
     CHECK(dn_device_dispatch(&dev, &diag, good_diag, sizeof good_diag, NULL, 0, &written) == DN_OK);
     CHECK(plant.last_diag_id == 128 && plant.sup_state == DN_SEMI_DEV_STATUS_SELF_TESTING);
 
-    /* Recover (0x4C) -> Idle; unsupported 0x4D / 0x4F -> 0x08; Exception_Status 0x30/1/12 coherent INT (1 byte) */
+    /* Recover restarts Self-Testing, and only a passing self-test enters Idle. */
     const dn_request_t get_exc = {0x30, 1, 12, 0x0e, 1};
     const dn_request_t get_state = {0x30, 1, 11, 0x0e, 1};
     const dn_request_t sup_recover = {0x30, 1, 0, 0x4c, 0};
@@ -187,7 +187,8 @@ static int test_mfc_int(void) {
     CHECK(dn_device_dispatch(&dev, &sup_4f, NULL, 0, NULL, 0, &written) == 0x08);
     CHECK(dn_device_dispatch(&dev, &sup_recover, NULL, 0, NULL, 0, &written) == DN_OK);
     CHECK(dn_device_dispatch(&dev, &get_state, NULL, 0, buf, sizeof buf, &written) == DN_OK);
-    CHECK(written == 1 && buf[0] == DN_SEMI_DEV_STATUS_IDLE);
+    CHECK(written == 1 && buf[0] == DN_SEMI_DEV_STATUS_SELF_TESTING);
+    plant.sup_state = DN_SEMI_DEV_STATUS_IDLE; /* self-test passed */
     CHECK(dn_device_dispatch(&dev, &get_exc, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 1 && buf[0] == 3);
 
@@ -213,7 +214,8 @@ static int test_mfc_int(void) {
     CHECK(dn_device_dispatch(&dev, &sup_reset, reset_one, sizeof reset_one, NULL, 0, &written) == 0x20);
     CHECK(dn_device_dispatch(&dev, &sup_reset, reset_two, sizeof reset_two, NULL, 0, &written) == 0x15);
     CHECK(dn_device_dispatch(&dev, &sup_reset, reset_zero, sizeof reset_zero, NULL, 0, &written) == DN_OK);
-    CHECK(plant.sup_state == DN_SEMI_DEV_STATUS_IDLE);
+    CHECK(plant.sup_state == DN_SEMI_DEV_STATUS_SELF_TESTING);
+    plant.sup_state = DN_SEMI_DEV_STATUS_IDLE; /* self-test passed */
 
     /* MFC has extended_exception=false -> 0x30/1/13..=14 return AttributeNotSupported (0x14) */
     const dn_request_t get_alarm = {0x30, 1, 13, 0x0e, 1};
@@ -238,6 +240,59 @@ static int test_mfc_int(void) {
     CHECK(plant.cal_calls == 3 && plant.last_cal.service == DN_SEMI_SENSOR_SVC_GAIN_ADJUST &&
           plant.last_cal.target_kind == DN_CAL_TARGET_INT && plant.last_cal.int_val == 1500);
 
+    CHECK(dn_device_deinit(&dev) == DN_OK);
+    return 0;
+}
+
+static dn_cip_status_t unavailable_state(void *ctx, uint8_t *state) {
+    (void)ctx;
+    (void)state;
+    return DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
+}
+
+/* A command-only controller and an unreadable controller are different cases.
+ * CIP Vol. 1 Table 5A-35.12 and Supervisor Device Status (0x30/1/11). */
+static int test_supervisor_guard(void) {
+    static dn_device_storage_t dev = DN_STORAGE_INIT;
+    plant_t plant = {.sup_state = DN_SEMI_DEV_STATUS_IDLE};
+    const dn_device_config_t cfg = {
+        .mac_id = 4, .vendor_id = 0x1234, .product_code = 10,
+        .serial_number = 0x1002, .major_revision = 1
+    };
+    dn_mfc_hooks_t hooks = {
+        .ctx = &plant, .capabilities = DN_PROFILE_CAP_ACTUATOR,
+        .read_int_inputs = mfc_read_int, .apply_int_outputs = apply_int,
+        .read_standard = read_std_exc, .supervisor_command = sup_cmd
+    };
+    const dn_request_t abort_req = {0x30, 1, 0, DN_SEMI_SUP_SVC_ABORT, 0};
+    const dn_request_t recover = {0x30, 1, 0, DN_SEMI_SUP_SVC_RECOVER, 0};
+    const dn_request_t get_state = {0x30, 1, 11, 0x0e, 1};
+    const dn_request_t set_assembly = {4, 7, 3, 0x10, 1};
+    const uint8_t output[] = {0x34, 0x12};
+    uint8_t status = 0;
+    size_t written = 0;
+    CHECK(dn_mfc_init(&dev, sizeof dev, &cfg, NULL, &hooks) == DN_OK);
+    CHECK(dn_device_dispatch(&dev, &abort_req, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(plant.sup_state == DN_SEMI_DEV_STATUS_ABORT);
+    CHECK(dn_device_dispatch(&dev, &get_state, NULL, 0, &status, 1, &written) == DN_OK);
+    CHECK(written == 1 && status == DN_SEMI_DEV_STATUS_ABORT);
+    CHECK(dn_device_dispatch(&dev, &set_assembly, output, sizeof output, NULL, 0, &written)
+          == DN_CIP_STATUS_DEVICE_STATE_CONFLICT);
+    CHECK(plant.writes == 0);
+    CHECK(dn_device_dispatch(&dev, &recover, NULL, 0, NULL, 0, &written) == DN_OK);
+    CHECK(dn_device_dispatch(&dev, &set_assembly, output, sizeof output, NULL, 0, &written) == DN_OK);
+    CHECK(plant.writes == 1 && plant.setpoint == 0x1234);
+    CHECK(dn_device_deinit(&dev) == DN_OK);
+
+    hooks.supervisor_state = unavailable_state;
+    CHECK(dn_mfc_init(&dev, sizeof dev, &cfg, NULL, &hooks) == DN_OK);
+    CHECK(dn_device_dispatch(&dev, &get_state, NULL, 0, &status, 1, &written)
+          == DN_CIP_STATUS_RESOURCE_UNAVAILABLE);
+    CHECK(dn_device_dispatch(&dev, &abort_req, NULL, 0, NULL, 0, &written)
+          == DN_CIP_STATUS_RESOURCE_UNAVAILABLE);
+    CHECK(dn_device_dispatch(&dev, &set_assembly, output, sizeof output, NULL, 0, &written)
+          == DN_CIP_STATUS_RESOURCE_UNAVAILABLE);
+    CHECK(plant.commands == 2 && plant.writes == 1);
     CHECK(dn_device_deinit(&dev) == DN_OK);
     return 0;
 }
@@ -278,14 +333,14 @@ static int test_emfc_int(void) {
     CHECK(buf[0] == 1 && buf[1] == 0xf4 && buf[2] == 0x01 &&
           buf[3] == 0xdc && buf[4] == 0x05 && buf[5] == 0xec && buf[6] == 0xff);
 
-    /* EMFC ExceptionDetail (0x30/1/13..=14) -> 8 bytes */
+    /* Reserved common bits are zero, pressure Not Reading Valid is warning-only. */
     const dn_request_t get_alarm = {0x30, 1, 13, 0x0e, 1};
     const dn_request_t get_warn = {0x30, 1, 14, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &get_alarm, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 8 && buf[0] == 2 && buf[1] == 0x11 && buf[2] == 0x04 &&
-          buf[3] == 2 && buf[4] == 0x08 && buf[5] == 0x10 && buf[6] == 1 && buf[7] == 0x7a);
+          buf[3] == 2 && buf[4] == 0x08 && buf[5] == 0 && buf[6] == 1 && buf[7] == 0x7a);
     CHECK(dn_device_dispatch(&dev, &get_warn, NULL, 0, buf, sizeof buf, &written) == DN_OK);
-    CHECK(written == 8 && buf[3] == 2 && buf[1] == 0x22);
+    CHECK(written == 8 && buf[3] == 2 && buf[1] == 0x02 && buf[5] == 0x10);
 
     CHECK(dn_device_deinit(&dev) == DN_OK);
     return 0;
@@ -293,6 +348,7 @@ static int test_emfc_int(void) {
 
 int main(void) {
     int rc = test_mfc_int();
+    if (!rc) rc = test_supervisor_guard();
     if (!rc) rc = test_emfc_int();
     return rc;
 }

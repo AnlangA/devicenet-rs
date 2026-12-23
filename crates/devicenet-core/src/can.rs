@@ -1,6 +1,7 @@
 //! Validated CAN identifiers, classic CAN frames, transmit tokens, and the [`Node`] trait.
 
-use crate::protocol::can_id::{MAX_CAN_ID, MAX_DLC, MAX_MAC_ID};
+use crate::protocol::DEVICENET_MAC_ID_OUT_OF_BOX;
+use crate::protocol::can_id::{MAX_CAN_ID, MAX_DLC, MAX_DLC_U8, MAX_MAC_ID};
 use core::error::Error;
 use core::fmt;
 
@@ -50,7 +51,7 @@ impl MacId {
     /// Highest valid `DeviceNet` MAC ID (`63`).
     pub const MAX: Self = Self(MAX_MAC_ID);
     /// Standard `DeviceNet` out-of-box default MAC ID (`63`, Vol. 3 §5-4.2.1).
-    pub const OUT_OF_BOX: Self = Self(MAX_MAC_ID);
+    pub const OUT_OF_BOX: Self = Self(DEVICENET_MAC_ID_OUT_OF_BOX);
 
     /// Creates a validated MAC ID in `0..=63`, returning `None` if out of range.
     #[must_use]
@@ -627,24 +628,10 @@ impl CanFrame {
 
     /// Internal infallible constructor from an already-filled 8-byte buffer and `len <= 8`.
     #[must_use]
-    pub(crate) const fn from_buf(id: CanId, mut bytes: [u8; MAX_DLC], len: u8) -> Self {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "MAX_DLC (8) always fits in u8"
-        )]
-        let max = MAX_DLC as u8;
-        let len = if len <= max { len } else { max };
-        let mut i = len as usize;
-        while i < MAX_DLC {
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "i starts at len <= MAX_DLC and loop bounds i < MAX_DLC"
-            )]
-            {
-                bytes[i] = 0;
-            }
-            i += 1;
-        }
+    pub(crate) fn from_buf(id: CanId, mut bytes: [u8; MAX_DLC], len: u8) -> Self {
+        let len = len.min(MAX_DLC_U8);
+        let (_, padding) = bytes.split_at_mut(usize::from(len));
+        padding.fill(0);
         Self { id, len, bytes }
     }
 
@@ -668,8 +655,9 @@ impl CanFrame {
 
     /// Returns the frame payload bytes (`0..=8` bytes).
     #[must_use]
-    pub fn data(&self) -> &[u8] {
-        self.bytes.get(..usize::from(self.len)).unwrap_or(&[])
+    pub const fn data(&self) -> &[u8] {
+        // The constructors guarantee len <= MAX_DLC and keep the buffer private.
+        self.bytes.split_at(self.len()).0
     }
 }
 
@@ -699,7 +687,7 @@ impl Error for ReceiveBusy {}
 /// [`Self::on_time`], and report the result to [`Self::complete_tx`]. Stale
 /// completions after a reset, bus-off, or prior completion return
 /// [`TxCompletion::Stale`] and are ignored. See `DeviceNet` Vol. 3 Ed. 1.16
-/// §2-3.3 for duplicate MAC check timing.
+/// §2-3.2 for duplicate MAC check timing.
 ///
 /// # Examples
 ///

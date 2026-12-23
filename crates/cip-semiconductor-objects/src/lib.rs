@@ -30,6 +30,7 @@
 //!     [`SemiconductorDevice::visit_gas_calibrations`]
 //!   - supervisor, calibration, and reset hooks: [`SemiconductorDevice::supervisor_state`],
 //!     [`SemiconductorDevice::supervisor_event`], [`SemiconductorDevice::supervisor_command`],
+//!     [`SemiconductorDevice::supervisor_event_with_state`], [`SemiconductorDevice::supervisor_command_with_state`],
 //!     [`SemiconductorDevice::calibrate_sensor`], and [`SemiconductorDevice::reset_application`]
 //!   - optional validated vendor-specific Assembly (`0x04`, `100..=199`) hooks:
 //!     [`SemiconductorDevice::vendor_assemblies`],
@@ -178,6 +179,19 @@ protocol::define_u8_bitflags! {
         const WARNING_MFG = 0x40;
         /// Bit `7` (`0x80`): expanded exception detail attributes (`13`/`14`) are populated.
         const EXPANDED = 0x80;
+    }
+}
+
+impl ExceptionStatus {
+    // Vol. 1 §5A-35.3.7, Table 5A-35.4. MFC and EMFC use the same
+    // low seven bits in basic and expanded mode. Bit 3 is reserved.
+    const fn for_profile(self, capabilities: DeviceCapabilities) -> Self {
+        let reserved = Self::from_bits(0x08);
+        if capabilities.supports_extended_exception() {
+            self.difference(reserved)
+        } else {
+            self.difference(reserved.union(Self::EXPANDED))
+        }
     }
 }
 
@@ -509,9 +523,18 @@ pub struct ProcessInputs<T> {
     pub valve: T,
     /// Active valve override mode mapped to Actuator (`0x32/1/5`).
     pub override_mode: ValveOverride,
-    /// Optional EMFC upstream pressure and temperature readings for Assemblies `21`/`23`
-    /// and Sensor instances `2`–`3`.
+    /// EMFC upstream pressure and temperature readings. Required when reading
+    /// Assemblies `21`/`23` and Sensor instances `2`–`3`. An absent sample
+    /// reports [`CipError::ResourceUnavailable`] for these endpoints.
     pub upstream: Option<UpstreamReadings<T>>,
+}
+
+impl<T> ProcessInputs<T> {
+    // Vol. 1 Tables 6-39.7–8 map these fields to measured values. Missing
+    // telemetry and a valid sample with both channels at zero are distinct.
+    fn upstream_sample(&self) -> Result<&UpstreamReadings<T>, CipError> {
+        self.upstream.as_ref().ok_or(CipError::ResourceUnavailable)
+    }
 }
 
 /// Atomic `INT` (`i16`) process snapshot returned by [`SemiconductorDevice::int_inputs`].
@@ -683,9 +706,10 @@ pub trait SemiconductorDevice {
 
     /// Reads an optional or device-specific standard S-series attribute (`0x30..=0x34`).
     ///
-    /// Returning `Err(CipError::AttributeNotSupported)` or
-    /// `Err(CipError::ResourceUnavailable)` for `Data_Type` (`attr == 3` on `0x31..=0x33`)
-    /// lets [`FlowControllerProfile`] fall back cleanly to RAM-owned defaults (`DataType::Int`).
+    /// For `Data_Type` (attribute 3 on `0x31..=0x33`), only
+    /// [`CipError::AttributeNotSupported`] selects the RAM-backed fallback.
+    /// A temporary failure such as [`CipError::ResourceUnavailable`] is
+    /// propagated without caching a default or overwriting the stored value.
     ///
     /// # Errors
     ///
@@ -696,6 +720,11 @@ pub trait SemiconductorDevice {
     }
 
     /// Writes an optional or device-specific standard S-series attribute (`0x30..=0x34`).
+    ///
+    /// Return [`CipError::AttributeNotSupported`] for an absent `Data_Type`
+    /// persistence hook. A failed write must preserve the old value.
+    /// The profile skips writes when the read hook confirms the desired
+    /// value and attempts to compensate earlier writes if a later slot fails.
     ///
     /// # Errors
     ///
@@ -730,13 +759,28 @@ pub trait SemiconductorDevice {
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::ResourceUnavailable`] when the device does not track supervisor state.
+    /// Return [`CipError::AttributeNotSupported`] to use [`Self::read_standard`]
+    /// for Device Status. When both sources are absent the profile tracks its
+    /// own successful commands and I/O transitions. All other errors inhibit
+    /// output writes and are returned to the requester.
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
-        Err(CipError::ResourceUnavailable)
+        Err(CipError::AttributeNotSupported)
     }
 
     /// Notifies the application of an I/O connection lifecycle event.
     fn supervisor_event(&mut self, _event: SupervisorEvent) {}
+
+    /// Delivers an I/O event with the profile's validated transition (Table 5A-35.12).
+    ///
+    /// `target` is `None` when the event has no transition or the state could
+    /// not be read. The default keeps delivering the raw lifecycle event.
+    fn supervisor_event_with_state(
+        &mut self,
+        event: SupervisorEvent,
+        _target: Option<SupervisorState>,
+    ) {
+        self.supervisor_event(event);
+    }
 
     /// Executes an S-Device Supervisor (`0x30`) explicit service command.
     ///
@@ -745,6 +789,23 @@ pub trait SemiconductorDevice {
     /// Returns [`CipError::ServiceNotSupported`] by default or a state/device error if rejected.
     fn supervisor_command(&mut self, _command: SupervisorCommand) -> Result<(), CipError> {
         Err(CipError::ServiceNotSupported)
+    }
+
+    /// Executes a command with the validated target from [`SupervisorCommand::target_state`].
+    ///
+    /// The default forwards to [`Self::supervisor_command`]. The profile records
+    /// the target only after the command succeeds. Report asynchronous changes
+    /// such as self-test completion through a state reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns the application's service error if it cannot perform the command.
+    fn supervisor_command_with_state(
+        &mut self,
+        command: SupervisorCommand,
+        _target: SupervisorState,
+    ) -> Result<(), CipError> {
+        self.supervisor_command(command)
     }
 
     /// Executes an S-Analog Sensor (`0x31`) `Zero_Adjust` (`0x4B`) or `Gain_Adjust` (`0x4C`) service.

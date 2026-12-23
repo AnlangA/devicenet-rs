@@ -349,14 +349,14 @@ impl GasFullScale {
     /// normalizing `-0.0` to `+0.0`.
     #[must_use]
     pub const fn slm(amount: f32) -> Self {
-        Self::new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+        Self::new(amount, limits::SLM)
     }
 
-    /// Alias for [`GasFullScale::slm`] using default flow units (`0x1401`, SLM),
-    /// normalizing `-0.0` to `+0.0`.
+    /// Constructs a full scale in standard cubic centimeters per minute
+    /// (`0x1400`, SCCM, CIP Vol. 1 §D-2.7) without rescaling `amount`.
     #[must_use]
     pub const fn sccm(amount: f32) -> Self {
-        Self::new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+        Self::new(amount, limits::SCCM)
     }
 
     /// Validates and constructs a [`GasFullScale`] with finite `amount` (normalizing `-0.0`
@@ -379,17 +379,17 @@ impl GasFullScale {
     ///
     /// Returns [`CipError::InvalidAttributeValue`] if `amount` is `NaN` or infinite.
     pub const fn try_slm(amount: f32) -> Result<Self, CipError> {
-        Self::try_new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+        Self::try_new(amount, limits::SLM)
     }
 
-    /// Alias for [`GasFullScale::try_slm`] using default flow units (`0x1401`, SLM),
+    /// Constructs a validated full scale in standard cubic centimeters per minute (`0x1400`, SCCM),
     /// rejecting `NaN` and infinite values and normalizing `-0.0` to `+0.0`.
     ///
     /// # Errors
     ///
     /// Returns [`CipError::InvalidAttributeValue`] if `amount` is `NaN` or infinite.
     pub const fn try_sccm(amount: f32) -> Result<Self, CipError> {
-        Self::try_new(amount, limits::GAS_FULL_SCALE_DEFAULT_UNITS)
+        Self::try_new(amount, limits::SCCM)
     }
 
     /// Encodes as 6 little-endian bytes (`[amount: f32 LE, units: u16 LE]`),
@@ -1155,7 +1155,7 @@ mod tests {
         assert_eq!(fs_slm.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);
         let fs_sccm = GasFullScale::try_sccm(-0.0).unwrap();
         assert_eq!(fs_sccm.amount.to_bits(), 0.0f32.to_bits());
-        assert_eq!(fs_sccm.units, limits::GAS_FULL_SCALE_DEFAULT_UNITS);
+        assert_eq!(fs_sccm.units, 0x1400);
 
         let fs_raw = GasFullScale {
             amount: -0.0,

@@ -64,7 +64,7 @@ pub struct DnMfcHooks {
     pub supervisor_state: DnSupervisorStateFn,
     /// Optional callback executing S-Device Supervisor (`0x30`) commands (`DN_SEMI_SUP_SVC_*`).
     pub supervisor_command: DnSupervisorCommandFn,
-    /// Optional callback notified when I/O open/close updates S-Device Supervisor state.
+    /// Optional callback for S-Device Supervisor transitions on valid I/O or final close.
     pub supervisor_io_state: DnSupervisorIoStateFn,
     /// Optional callback executing S-Analog Sensor (`0x31`) Zero/Gain calibration services.
     pub calibrate_sensor: DnCalibrateSensorFn,

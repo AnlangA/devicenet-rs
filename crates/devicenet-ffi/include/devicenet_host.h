@@ -217,12 +217,12 @@ typedef struct {
    */
   uint16_t length;
   /**
-   * CIP General Status byte on [`DN_REMOTE_ERROR`], or fragment ACK status on
-   * [`DN_FRAGMENT_REJECTED`].
+   * CIP General Status byte on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR), or fragment ACK status on
+   * [`DN_FRAGMENT_REJECTED`](crate::DN_FRAGMENT_REJECTED).
    */
   uint8_t general;
   /**
-   * First CIP Additional Status byte on [`DN_REMOTE_ERROR`] (`0` if absent).
+   * Additional status on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR) (`0xFF` if absent, Vol. 3 §2-7.3.4).
    */
   uint8_t additional;
 } dn_scanner_result_t;
@@ -307,7 +307,7 @@ typedef struct {
    */
   uint8_t general;
   /**
-   * First CIP Additional Status byte on [`DN_GROUP2_OPEN_REJECTED`] or [`DN_REMOTE_ERROR`].
+   * Additional status on [`DN_GROUP2_OPEN_REJECTED`] or [`DN_REMOTE_ERROR`] (`0xFF` if absent).
    */
   uint8_t additional;
   /**
@@ -970,7 +970,8 @@ dn_status_t dn_scanner_read_input(dn_scanner_storage_t *s,
  * Queues a connected explicit request to managed peer `remote`.
  *
  * Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`request` is null/misaligned,
- * `remote > 63`, `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`,
+ * `remote > 63`, `request.service > 0x7F`, `request.has_attribute` is not `0`/`1`,
+ * or `data` is null with `len > 0`,
  * [`DN_STATE`] if `s` is inactive or `remote` is offline, [`DN_HOST_UNKNOWN`] if `remote` is not
  * managed, [`DN_BUSY`] if an explicit transaction is already in flight for `remote`, or a
  * `DN_*` client error (such as [`DN_TOO_LARGE`]).
@@ -1019,8 +1020,8 @@ dn_status_t dn_scanner_peek_response_len(dn_scanner_storage_t *s,
  * response, [`DN_INVALID`] if `s`/`out` is null/misaligned, `remote > 63`, or `data` is null
  * with `len > 0`, [`DN_STATE`] if `s` is inactive (without modifying `*out` or `data`),
  * [`DN_HOST_UNKNOWN`] if `remote` is not managed, or a negative `DN_*` protocol error (populating
- * `out->general`/`out->additional` on [`DN_REMOTE_ERROR`] or `out->general` on
- * [`DN_FRAGMENT_REJECTED`]).
+ * `out->general`/`out->additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR) or `out->general` on
+ * [`DN_FRAGMENT_REJECTED`](crate::DN_FRAGMENT_REJECTED)).
  *
  * # Safety
  *
@@ -1090,8 +1091,8 @@ dn_status_t dn_scanner_next_deadline(dn_scanner_storage_t *s, uint64_t *out);
  * Returns [`DN_EMPTY`] when no error is recorded for `remote`, [`DN_HOST_UNKNOWN`] if `remote`
  * is not managed, [`DN_INVALID`] if `s`/`out` is null/misaligned or `remote > 63`, [`DN_STATE`]
  * if `s` is inactive (without touching `*out`), or the negative `DN_*` protocol error code
- * (populating `out->general`/`out->additional` on [`DN_REMOTE_ERROR`] or `out->general` on
- * [`DN_FRAGMENT_REJECTED`]).
+ * (populating `out->general`/`out->additional` on [`DN_REMOTE_ERROR`](crate::DN_REMOTE_ERROR) or `out->general` on
+ * [`DN_FRAGMENT_REJECTED`](crate::DN_FRAGMENT_REJECTED)).
  *
  * # Safety
  *
@@ -1459,8 +1460,9 @@ dn_status_t dn_group2_link_lost(dn_group2_storage_t *storage);
  * Starts a connected explicit request over the Group 2 predefined explicit connection.
  *
  * Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`/`request` is null/misaligned,
- * `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`, [`DN_TOO_LARGE`] if
- * the encoded request exceeds the 64-byte session buffer, [`DN_STATE`] if `storage` is inactive
+ * `request.service > 0x7F`, `request.has_attribute` is not `0`/`1`, or `data` is null with
+ * `len > 0`, [`DN_TOO_LARGE`] if the encoded request exceeds the 64-byte session buffer,
+ * [`DN_STATE`] if `storage` is inactive
  * or not connected, or [`DN_BUSY`] if another transaction is in flight.
  *
  * # Safety
@@ -1756,8 +1758,9 @@ dn_status_t dn_ucmm_link_lost(dn_ucmm_storage_t *storage);
  * Starts a connected explicit request over the open dynamic UCMM connection.
  *
  * Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`/`request` is null/misaligned,
- * `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`, [`DN_TOO_LARGE`] if
- * the encoded request exceeds the 64-byte session buffer, [`DN_STATE`] if `storage` is inactive
+ * `request.service > 0x7F`, `request.has_attribute` is not `0`/`1`, or `data` is null with
+ * `len > 0`, [`DN_TOO_LARGE`] if the encoded request exceeds the 64-byte session buffer,
+ * [`DN_STATE`] if `storage` is inactive
  * or not open, or [`DN_BUSY`] if another transaction is in flight.
  *
  * # Safety

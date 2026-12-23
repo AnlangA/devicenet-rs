@@ -265,8 +265,12 @@ static int test_software_switches_and_profile_hooks(void) {
     CHECK(dn_device_baud_rate(&dev, &baud) == DN_OK && baud == DN_BAUD_250K);
 
     CHECK(dn_device_reset(&dev, DN_CIP_RESET_RESTORE_OUT_OF_BOX) == DN_OK);
-    CHECK(nv.clears == 1 && !nv.has_mac && !nv.has_baud);
-    CHECK(dn_device_mac_id(&dev, &mac) == DN_OK && mac == 9);
+    CHECK(nv.clears == 1 && nv.has_mac && nv.mac == DN_DN_MAC_ID_OUT_OF_BOX);
+    CHECK(nv.has_baud && nv.baud == DN_BAUD_125K);
+    CHECK(dn_device_deinit(&dev) == DN_OK);
+    /* Simulate power loss by rebuilding the device against the same store. */
+    CHECK(dn_device_init(&dev, sizeof dev, &cfg, 0x27, &nv_hooks) == DN_OK);
+    CHECK(dn_device_mac_id(&dev, &mac) == DN_OK && mac == DN_DN_MAC_ID_OUT_OF_BOX);
     CHECK(dn_device_baud_rate(&dev, &baud) == DN_OK && baud == DN_BAUD_125K);
     CHECK(dn_device_deinit(&dev) == DN_OK);
 

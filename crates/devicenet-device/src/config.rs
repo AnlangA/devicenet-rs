@@ -336,6 +336,16 @@ pub struct SwitchConfig {
 }
 
 impl SwitchConfig {
+    pub(crate) const MAX_MAC_READING: u8 = 99;
+    pub(crate) const MAX_BAUD_READING: u8 = 9;
+
+    /// Whether the two switch readings fit attributes 8 and 9 of the
+    /// `DeviceNet` object (Vol. 3 Ed. 1.16 Table 5-4.3). This includes PGM positions.
+    #[must_use]
+    pub const fn valid_readings(mac: u8, baud: u8) -> bool {
+        mac <= Self::MAX_MAC_READING && baud <= Self::MAX_BAUD_READING
+    }
+
     /// Creates a switch configuration from explicit MAC and baud switch modes.
     #[must_use]
     pub const fn new(mac_switch: MacSwitchMode, baud_switch: BaudSwitchMode) -> Self {
@@ -355,6 +365,9 @@ impl SwitchConfig {
     }
 
     /// Decodes raw physical rotary switch readings into hardware-locked or software (PGM) modes.
+    /// Check [`Self::valid_readings`] first when readings come from an untrusted source.
+    /// Out-of-range values select software mode and their value attributes report
+    /// [`devicenet_core::CipError::ObjectStateConflict`] until a valid sample is received.
     ///
     /// MAC readings `0..=63` select [`MacSwitchMode::Hardware`], `>= 64` select PGM;
     /// baud readings `0..=2` select [`BaudSwitchMode::Hardware`], `>= 3` select PGM.
@@ -384,7 +397,8 @@ impl SwitchConfig {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceConfig {
-    /// Default MAC ID used when hardware switches are not overridden or in PGM fallback.
+    /// Startup MAC ID. Use [`MacId::OUT_OF_BOX`] for a factory-new software-configured node.
+    /// Type 1 reset always restores software addressing to 63 (Vol. 3 §5-4.2.1).
     pub mac: MacId,
     /// Default CAN bus bit rate.
     pub baud_rate: BaudRate,

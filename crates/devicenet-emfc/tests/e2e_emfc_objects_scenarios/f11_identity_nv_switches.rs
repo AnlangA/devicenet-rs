@@ -253,7 +253,9 @@ fn tier2_f11_nv_corruption_and_graceful_fallback_defaults() {
         Err(CipError::StoreOperationFailure)
     );
 
-    // Corrupted Data_Type NV value -> rejected on GET, recovers cleanly on Reset Type 0/1.
+    // Power cycling cannot convert corrupt stored data to a valid INT.
+    // The on-wire reset was acknowledged before the NV read, so a GET
+    // exposes the error until the application resets the store on Type 1.
     let mut bus = CanBus::new(DUT_MAC, DeviceCapabilities::emfc().with_real());
     bus.plant_state
         .borrow_mut()
@@ -263,6 +265,10 @@ fn tier2_f11_nv_corruption_and_graceful_fallback_defaults() {
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
     assert_eq!(bus.get_attr(0x31, 1, 3), Err((0x09, 0xff)));
     assert_eq!(bus.explicit(0x05, 0x01, 1, None, &[0]), Ok((0x85, vec![])));
+    bus.bring_dut_online();
+    bus.allocate_group2(MASTER_MAC, DUT_MAC);
+    assert_eq!(bus.get_attr(0x31, 1, 3), Err((0x09, 0xff)));
+    assert_eq!(bus.explicit(0x05, 0x01, 1, None, &[1]), Ok((0x85, vec![])));
     bus.bring_dut_online();
     bus.allocate_group2(MASTER_MAC, DUT_MAC);
     assert_eq!(bus.get_attr(0x31, 1, 3), Ok(vec![DataType::Int as u8]));

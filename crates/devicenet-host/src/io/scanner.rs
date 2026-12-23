@@ -17,7 +17,9 @@ const ZERO_CAN_ID: CanId = CanId::new(0).expect("CAN ID 0 is valid");
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum TxKind {
-    Command { retry: bool, late_ack: bool },
+    Data,
+    Heartbeat,
+    Retry { late_ack: bool },
     Ack,
 }
 
@@ -50,7 +52,7 @@ impl<const B: usize> Transmission<B> {
     };
 
     const fn is_retry(&self) -> bool {
-        matches!(self.kind, TxKind::Command { retry: true, .. })
+        matches!(self.kind, TxKind::Retry { .. })
     }
 }
 
@@ -721,11 +723,16 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             self.tx_token = self.tx_token.next();
             return;
         }
-        let retry = ch.flags.get(ChannelFlags::RETRY_PENDING);
-        if retry {
+        if ch.flags.get(ChannelFlags::RETRY_PENDING) {
+            tx.kind = TxKind::Retry { late_ack: false };
             ch.flags.clear(ChannelFlags::RETRY_PENDING);
             tx.image.copy_from(&ch.last_output);
         } else {
+            tx.kind = if ch.flags.get(ChannelFlags::DIRTY) {
+                TxKind::Data
+            } else {
+                TxKind::Heartbeat
+            };
             ch.flags.clear(ChannelFlags::DIRTY);
             ch.retries = 0;
             tx.image.copy_from(&ch.output);
@@ -757,10 +764,6 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
             begin_image(id, cfg.output_size, tx.image.as_slice())
         };
         tx.members = members;
-        tx.kind = TxKind::Command {
-            retry,
-            late_ack: false,
-        };
         tx.frame = frame;
         tx.fragments = fragments;
         self.tx_token = self.tx_token.next();
@@ -815,10 +818,7 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
                     ch.flags.clear(ChannelFlags::RETRY_PENDING);
                     if let Some(tx) = &mut self.tx
                         && tx.slot == index
-                        && let TxKind::Command {
-                            retry: true,
-                            late_ack,
-                        } = &mut tx.kind
+                        && let TxKind::Retry { late_ack } = &mut tx.kind
                     {
                         *late_ack = true;
                     }
@@ -925,7 +925,8 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             self.tx_token = self.tx_token.next();
             return TxCompletion::Applied;
         }
-        if let TxKind::Command { late_ack, .. } = tx.kind {
+        if tx.kind != TxKind::Ack {
+            let late_ack = matches!(tx.kind, TxKind::Retry { late_ack: true });
             for ch in self
                 .channels
                 .iter_mut()
@@ -937,13 +938,20 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
                         && members & (1u64 << ch.config.remote.get()) != 0
                 })
             {
-                ch.last_output.copy_from(&tx.image);
-                ch.inhibit_until = self.now.saturating_add(u64::from(ch.config.inhibit_ms));
-                if ch.config.interval_ms != 0 {
-                    ch.due = self.now.saturating_add(u64::from(ch.config.interval_ms));
-                    ch.flags.set(ChannelFlags::HAS_DUE);
-                } else {
-                    ch.flags.clear(ChannelFlags::HAS_DUE);
+                // CIP Vol. 1 §§3-4.6.3, 5A-31.6.3. A retry restarts
+                // only the ACK timer. An unacknowledged heartbeat leaves
+                // the production inhibit timer unchanged.
+                if !tx.is_retry() {
+                    ch.last_output.copy_from(&tx.image);
+                    if tx.kind == TxKind::Data || mode.is_acknowledged() {
+                        ch.inhibit_until = self.now.saturating_add(u64::from(ch.config.inhibit_ms));
+                    }
+                    if ch.config.interval_ms != 0 {
+                        ch.due = self.now.saturating_add(u64::from(ch.config.interval_ms));
+                        ch.flags.set(ChannelFlags::HAS_DUE);
+                    } else {
+                        ch.flags.clear(ChannelFlags::HAS_DUE);
+                    }
                 }
                 if (!mode.is_triggered() || mode.is_acknowledged()) && !late_ack {
                     ch.reply_by = self

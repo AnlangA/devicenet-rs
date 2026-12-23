@@ -5,9 +5,12 @@
 //! originating port so the response reports its negotiated body format.
 
 use super::{Context, DispatchOrigin};
+use crate::config::SwitchConfig;
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::device::DeviceCore;
-use crate::persistence::{BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore};
+use crate::persistence::{
+    BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore, sync_nv_byte_if_changed,
+};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::{explicit::ExplicitPort, predefined::AllocationParent};
 use devicenet_core::objects::write_value;
@@ -50,19 +53,14 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> ClassServer<Conte
             };
         }
 
-        // Storage may no longer be rebound after BOI access, including failed
-        // reads and writes. An MSP commits this observation with its response.
+        // A BOI access, including a failed one, prevents rebinding storage.
         if request.path == BUS_OFF_INTERRUPT
             && matches!(
                 request.service,
                 service::GET_ATTRIBUTE_SINGLE | service::SET_ATTRIBUTE_SINGLE
             )
         {
-            if let Some(stage) = ctx.stage.as_deref_mut() {
-                stage.boi_accessed = true;
-            } else {
-                ctx.core.boi_accessed = true;
-            }
+            ctx.core.boi_accessed = true;
         }
         Self::attribute_service(ctx, request, output)
     }
@@ -82,27 +80,28 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> AttributeServer<C
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         let core = &*ctx.core;
-        let stage = ctx.stage.as_deref();
         let byte = match attribute {
             // MAC changes take effect only after the response. Do not expose
             // the future address to a later sub-request in the same MSP.
             attr::MAC_ID => core.mac.get(),
-            attr::BAUD_RATE => stage
-                .and_then(|s| s.baud)
-                .map_or(core.configured_baud_rate, |(rate, _)| rate)
-                .as_u8(),
-            attr::BOI => u8::from(
-                stage
-                    .and_then(|s| s.boi)
-                    .map_or(core.restart_on_bus_off, |(bit, _)| bit),
-            ),
-            attr::BUS_OFF_COUNTER if stage.is_some_and(|s| s.clear_bus_off_counter) => 0,
+            attr::BAUD_RATE => core.configured_baud_rate.as_u8(),
+            attr::BOI => u8::from(core.restart_on_bus_off),
             attr::BUS_OFF_COUNTER => core.bus_off_counter,
             attr::ALLOCATION_INFO => {
                 return Ok(write_value(output, &core.allocation_information())?);
             }
             attr::MAC_SWITCH_CHANGED => u8::from(core.switches.mac.changed),
             attr::BAUD_SWITCH_CHANGED => u8::from(core.switches.baud.changed),
+            attr::MAC_SWITCH_VALUE
+                if core.switches.mac.live_value > SwitchConfig::MAX_MAC_READING =>
+            {
+                return Err(CipError::ObjectStateConflict.into());
+            }
+            attr::BAUD_SWITCH_VALUE
+                if core.switches.baud.live_value > SwitchConfig::MAX_BAUD_READING =>
+            {
+                return Err(CipError::ObjectStateConflict.into());
+            }
             attr::MAC_SWITCH_VALUE => core.switches.mac.live_value,
             attr::BAUD_SWITCH_VALUE => core.switches.baud.live_value,
             _ => return Err(CipError::AttributeNotSupported.into()),
@@ -118,21 +117,18 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> AttributeServer<C
         _output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         let core = &mut *ctx.core;
-        let stage = ctx.stage.as_deref_mut();
         match attribute {
             attr::MAC_ID => {
                 if !core.switches.mac.mode.is_software() {
                     return Err(CipError::AttributeNotSettable.into());
                 }
                 let mac = MacId::new(decode_usint(data)?).ok_or(CipError::InvalidAttributeValue)?;
-                if let Some(stage) = stage {
-                    if stage.reset.is_none() {
-                        stage.mac = Some((mac, stage.sub_reply_offset));
-                    }
+                if let Some(store) = &mut core.store {
+                    sync_nv_byte_if_changed(store, DEVICENET_MAC, mac.get())?;
+                }
+                if let Some(stage) = ctx.stage.as_deref_mut() {
+                    stage.mac = Some(mac);
                 } else {
-                    if let Some(store) = &mut core.store {
-                        store.save(DEVICENET_MAC, data)?;
-                    }
                     core.apply_reply_actions(ctx.origin, None, Some(mac))?;
                 }
             }
@@ -142,14 +138,10 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> AttributeServer<C
                 }
                 let baud = BaudRate::from_u8(decode_usint(data)?)
                     .ok_or(CipError::InvalidAttributeValue)?;
-                if let Some(stage) = stage {
-                    stage.baud = Some((baud, stage.sub_reply_offset));
-                } else {
-                    if let Some(store) = &mut core.store {
-                        store.save(DEVICENET_BAUD, data)?;
-                    }
-                    core.configured_baud_rate = baud;
+                if let Some(store) = &mut core.store {
+                    sync_nv_byte_if_changed(store, DEVICENET_BAUD, baud.as_u8())?;
                 }
+                core.configured_baud_rate = baud;
             }
             attr::BOI => {
                 let enabled = match decode_usint(data)? {
@@ -158,20 +150,12 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> AttributeServer<C
                     _ => return Err(CipError::InvalidAttributeValue.into()),
                 };
                 let store = core.store.as_mut().ok_or(CipError::AttributeNotSettable)?;
-                if let Some(stage) = stage {
-                    stage.boi = Some((enabled, stage.sub_reply_offset));
-                } else {
-                    store.save(BUS_OFF_INTERRUPT, data)?;
-                    core.restart_on_bus_off = enabled;
-                }
+                sync_nv_byte_if_changed(store, BUS_OFF_INTERRUPT, u8::from(enabled))?;
+                core.restart_on_bus_off = enabled;
             }
             attr::BUS_OFF_COUNTER => {
                 decode_usint(data)?;
-                if let Some(stage) = stage {
-                    stage.clear_bus_off_counter = true;
-                } else {
-                    core.bus_off_counter = 0;
-                }
+                core.bus_off_counter = 0;
             }
             _ => return Err(CipError::AttributeNotSettable.into()),
         }
@@ -194,6 +178,20 @@ impl<D, S, const N: usize> DeviceCore<D, S, N> {
         if request.service == service::RELEASE_MASTER_SLAVE {
             predefined.release_request(request.data)?;
             return Ok(0);
+        }
+        // Do not give a new controller the response port until the previous
+        // controller's self-releasing MSP has finished (or timed out).
+        #[cfg(feature = "multiple-service-packet")]
+        if matches!(request.data, [choice, _] if choice & devicenet_core::protocol::connection::ALLOC_EXPLICIT != 0)
+            && (self
+                .pending_reply_actions
+                .get(crate::transport::ExplicitOrigin::Predefined)
+                .closing
+                .is_some()
+                || (port == ExplicitPort::Predefined && !predefined.explicit_available()))
+        {
+            return Err(CipError::ResourceUnavailable
+                .with_additional(devicenet_core::protocol::alloc_status::INSTANCE_CONFLICT));
         }
         // §3-5.1.3. Validate space before committing an allocation, including in an MSP.
         let first = output.first_mut().ok_or(CipError::ReplyDataTooLarge)?;

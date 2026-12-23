@@ -3582,13 +3582,18 @@ fn ct31_5_ack_01_timer_16ms_retry_limit_and_invalid_ack() {
             Ok(1u16.to_le_bytes().to_vec())
         );
     }
-    // 0x2B/1/1 == 16ms, Attr 2 == 1, RO Attrs 3,6,7 -> 0x0E, Attr 1 = 0 -> 0x09
+    // Vol. 1 table 5A-31.3: inactive handler accepts producer instance 4.
     assert_eq!(
         bus.get_attr(&mut client, 0x2b, 1, 1),
         Ok(16u16.to_le_bytes().to_vec())
     );
     assert_eq!(bus.get_attr(&mut client, 0x2b, 1, 2), Ok(vec![1]));
-    for ro_attr in [3u16, 6, 7] {
+    assert_eq!(bus.set_attr(&mut client, 0x2b, 1, 3, &[4, 0]), Ok(vec![]));
+    assert_eq!(
+        bus.set_attr(&mut client, 0x2b, 1, 3, &[4]),
+        Err((0x13, 0xff))
+    );
+    for ro_attr in [6u16, 7] {
         assert_eq!(
             bus.set_attr(&mut client, 0x2b, 1, ro_attr, &[0]),
             Err((0x0e, 0xff))
@@ -3612,6 +3617,10 @@ fn ct31_5_ack_01_timer_16ms_retry_limit_and_invalid_ack() {
     assert_eq!(epr4_tx[0].id().raw(), g2_id(DUT_MAC, 3));
     assert_eq!(epr4_tx[0].data(), &[MASTER_MAC, 0x90, 100, 0]);
     assert_eq!(epr4_tx[1].id().raw(), g1_cos_cyclic_id(DUT_MAC));
+    assert_eq!(
+        bus.set_attr(&mut client, 0x2b, 1, 3, &[4, 0]),
+        Err((0x0e, 0xff))
+    );
 
     // Inject invalid COS ACK length (3B > output_size=2) -> ignored; retry fires after 16ms Ack_Timer
     assert!(

@@ -14,9 +14,7 @@ use crate::{
 use core::fmt;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use devicenet_core::protocol::{connection, service};
-use devicenet_core::{
-    ExplicitGroup, MacId, Node, ObjectPath, Request, TxCompletion, TxOutcome, TxToken,
-};
+use devicenet_core::{ExplicitGroup, MacId, Node, Request, TxCompletion, TxOutcome, TxToken};
 use devicenet_host::{
     AdmissionError, ClientError, Group2Admission, Group2Client, Group2Outcome, Group2State,
     PollSizes, UcmmClient, UcmmGroupSpec, UcmmOutcome, UcmmState,
@@ -26,11 +24,6 @@ use devicenet_host::{
 pub const DN_SESSION_EXPLICIT_CAP: usize = 64;
 /// Maximum Poll I/O payload capacity in standalone Group 2 sessions (`255` bytes).
 pub const DN_SESSION_IO_CAP: usize = 255;
-const SESSION_RESULT_STAGE_CAP: usize = if DN_SESSION_IO_CAP > DN_SESSION_EXPLICIT_CAP {
-    DN_SESSION_IO_CAP
-} else {
-    DN_SESSION_EXPLICIT_CAP
-};
 
 /// Byte size of [`DnGroup2Storage`] (`1024` bytes, 8-byte aligned).
 pub const DN_GROUP2_STORAGE_BYTES: usize = 1024;
@@ -144,7 +137,7 @@ pub struct DnSessionResult {
     /// CIP General Status byte on [`DN_GROUP2_OPEN_REJECTED`]/[`DN_REMOTE_ERROR`], or fragment ACK
     /// status byte on [`DN_FRAGMENT_REJECTED`].
     pub general: u8,
-    /// First CIP Additional Status byte on [`DN_GROUP2_OPEN_REJECTED`] or [`DN_REMOTE_ERROR`].
+    /// Additional status on [`DN_GROUP2_OPEN_REJECTED`] or [`DN_REMOTE_ERROR`] (`0xFF` if absent).
     pub additional: u8,
     /// Raw negotiated explicit body format wire byte on Allocate / UCMM Open replies (`0` otherwise).
     pub body_format: u8,
@@ -160,6 +153,18 @@ impl DnSessionResult {
             general: 0,
             additional: 0,
             body_format: 0,
+        }
+    }
+
+    fn payload(service: u8, connection_instance: u16, len: usize) -> Self {
+        let Ok(length) = u16::try_from(len) else {
+            return Self::with_status(DN_TOO_LARGE);
+        };
+        Self {
+            length,
+            connection_instance,
+            service,
+            ..Self::with_status(DN_OK)
         }
     }
 
@@ -188,7 +193,7 @@ impl DnSessionResult {
         Self::client_error(error).status
     }
 
-    fn client_error(error: ClientError) -> Self {
+    pub(super) fn client_error(error: ClientError) -> Self {
         match error {
             ClientError::TooLarge => Self::with_status(DN_TOO_LARGE),
             ClientError::BufferTooSmall { required } => Self {
@@ -265,11 +270,7 @@ struct Group2Inner {
 
 type Group2Slot = FfiSlot<Group2Inner, GROUP2_MARKER>;
 
-struct UcmmInner {
-    now_ms: u64,
-    client: UcmmClient<DN_SESSION_EXPLICIT_CAP>,
-}
-
+type UcmmInner = UcmmClient<DN_SESSION_EXPLICIT_CAP>;
 type UcmmSlot = FfiSlot<UcmmInner, UCMM_MARKER>;
 
 const _: () = Group2Slot::assert_fits::<DnGroup2Storage>();
@@ -412,37 +413,20 @@ unsafe fn parse_request<'a>(
     data: *const u8,
     len: u16,
 ) -> Result<Request<'a>, DnStatus> {
-    if !valid(req) {
-        return Err(DN_INVALID);
-    }
-    // SAFETY: `req` was validated non-null and aligned and points to an initialized `DnRequest`.
-    let r = unsafe { req.read() };
-    let attribute = match r.has_attribute {
-        0 => None,
-        1 => Some(r.attribute_id),
-        _ => return Err(DN_INVALID),
-    };
-    // SAFETY: Caller guarantees `data` is valid for `len` readable bytes for `'a` when `len > 0`.
-    let payload = unsafe { read_input_slice(data, usize::from(len))? };
-    if usize::from(len) > DN_SESSION_EXPLICIT_CAP {
+    // SAFETY: The descriptor and payload are readable under the caller's contract.
+    let request = unsafe { DnRequest::read_from(req, data, usize::from(len))? };
+    if request.data.len() > DN_SESSION_EXPLICIT_CAP {
         return Err(DN_TOO_LARGE);
     }
-    Ok(Request {
-        service: r.service,
-        path: ObjectPath {
-            class: r.class_id,
-            instance: r.instance_id,
-            attribute,
-        },
-        data: payload,
-    })
+    Ok(request)
 }
 
 fn decode_ucmm_group(group_select: u8, source_id: u8) -> Result<UcmmGroupSpec, DnStatus> {
     let Some(group) = ExplicitGroup::from_select(group_select) else {
         return Err(DN_INVALID);
     };
-    if source_id > group.max_id() {
+    // Vol. 3 Table 2-7.6. Group 2 delegates both IDs to the server.
+    if source_id > group.max_id() || (group == ExplicitGroup::Two && source_id != 0) {
         return Err(DN_INVALID);
     }
     Ok(match group {
@@ -804,8 +788,9 @@ pub unsafe extern "C" fn dn_group2_link_lost(storage: *mut DnGroup2Storage) -> D
 /// Starts a connected explicit request over the Group 2 predefined explicit connection.
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`/`request` is null/misaligned,
-/// `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`, [`DN_TOO_LARGE`] if
-/// the encoded request exceeds the 64-byte session buffer, [`DN_STATE`] if `storage` is inactive
+/// `request.service > 0x7F`, `request.has_attribute` is not `0`/`1`, or `data` is null with
+/// `len > 0`, [`DN_TOO_LARGE`] if the encoded request exceeds the 64-byte session buffer,
+/// [`DN_STATE`] if `storage` is inactive
 /// or not connected, or [`DN_BUSY`] if another transaction is in flight.
 ///
 /// # Safety
@@ -977,12 +962,9 @@ unsafe fn take_group2_client_result(
     out_buf: OutputBuffer,
     out: *mut DnSessionResult,
 ) -> DnStatus {
-    let mut stage = [0u8; SESSION_RESULT_STAGE_CAP];
-    let cap = out_buf.len().min(stage.len());
-    let Some(stage_slice) = stage.get_mut(..cap) else {
-        return DN_INVALID;
-    };
-    match client.take_result(stage_slice) {
+    // SAFETY: Caller guarantees writable storage disjoint from the client and metadata.
+    let dst = unsafe { out_buf.response_prefix(client.peek_result_len()) };
+    match client.take_result(dst) {
         Ok(None) => DN_EMPTY,
         Ok(Some(outcome)) => {
             let res = match outcome {
@@ -1005,40 +987,10 @@ unsafe fn take_group2_client_result(
                     body_format: 0,
                 },
                 Group2Outcome::Explicit { service, len } => {
-                    let Some(src) = stage.get(..len) else {
-                        return DN_TOO_LARGE;
-                    };
-                    // SAFETY: `len <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
-                    if unsafe { out_buf.write_from(src) }.is_err() {
-                        return DN_TOO_SMALL;
-                    }
-                    DnSessionResult {
-                        status: DN_OK,
-                        length: u16::try_from(len).unwrap_or(u16::MAX),
-                        connection_instance: connection::INSTANCE_EXPLICIT,
-                        service,
-                        general: 0,
-                        additional: 0,
-                        body_format: 0,
-                    }
+                    DnSessionResult::payload(service, connection::INSTANCE_EXPLICIT, len)
                 }
                 Group2Outcome::Poll { len } => {
-                    let Some(src) = stage.get(..len) else {
-                        return DN_TOO_LARGE;
-                    };
-                    // SAFETY: `len <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
-                    if unsafe { out_buf.write_from(src) }.is_err() {
-                        return DN_TOO_SMALL;
-                    }
-                    DnSessionResult {
-                        status: DN_OK,
-                        length: u16::try_from(len).unwrap_or(u16::MAX),
-                        connection_instance: connection::INSTANCE_POLL,
-                        service: 0,
-                        general: 0,
-                        additional: 0,
-                        body_format: 0,
-                    }
+                    DnSessionResult::payload(0, connection::INSTANCE_POLL, len)
                 }
                 _ => DnSessionResult::with_status(DN_MALFORMED_RESPONSE),
             };
@@ -1155,25 +1107,9 @@ pub unsafe extern "C" fn dn_ucmm_init(
     if local == remote {
         return DN_INVALID;
     }
-    let init = |slot: &mut MaybeUninit<UcmmInner>| -> Result<(), DnStatus> {
-        let ptr = slot.as_mut_ptr();
-        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<UcmmInner>`.
-        let now_ptr = unsafe { &raw mut (*ptr).now_ms };
-        // SAFETY: `now_ptr` points to uninitialized `now_ms` inside `slot`.
-        unsafe { now_ptr.write(0) };
-        // SAFETY: `ptr` points to aligned caller-owned `MaybeUninit<UcmmInner>`.
-        let client_ptr = unsafe { &raw mut (*ptr).client };
-        match UcmmClient::open(local, remote, group) {
-            Ok(client) => {
-                // SAFETY: `client_ptr` points to uninitialized `client` inside `slot`.
-                unsafe { client_ptr.write(client) };
-                Ok(())
-            }
-            Err(err) => Err(DnSessionResult::client_status(err)),
-        }
-    };
+    let init = || UcmmClient::open(local, remote, group).map_err(DnSessionResult::client_status);
     // SAFETY: Caller upholds the `DnUcmmStorage` zero-initialization and serialization contract.
-    unsafe { UcmmSlot::try_init_in_place(storage, storage_bytes, init) }
+    unsafe { UcmmSlot::try_init(storage, storage_bytes, init) }
 }
 
 /// Deinitializes a live UCMM session and marks its storage reusable.
@@ -1214,7 +1150,7 @@ pub unsafe extern "C" fn dn_ucmm_state(
         return DN_INVALID;
     }
     let op = |s: &mut UcmmInner| {
-        let state = match s.client.state() {
+        let state = match s.state() {
             UcmmState::Opening => DN_UCMM_OPENING,
             UcmmState::Open => DN_UCMM_OPEN,
             UcmmState::Closing => DN_UCMM_CLOSING,
@@ -1248,7 +1184,7 @@ pub unsafe extern "C" fn dn_ucmm_instance(storage: *mut DnUcmmStorage, out: *mut
         return DN_INVALID;
     }
     let op = |s: &mut UcmmInner| {
-        let Some(instance) = s.client.instance() else {
+        let Some(instance) = s.instance() else {
             return DN_EMPTY;
         };
         // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
@@ -1273,8 +1209,7 @@ pub unsafe extern "C" fn dn_ucmm_on_time(storage: *mut DnUcmmStorage, now_ms: u6
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            s.now_ms = s.now_ms.max(now_ms);
-            s.client.on_time(now_ms);
+            s.on_time(now_ms);
             DN_OK
         })
     }
@@ -1300,7 +1235,7 @@ pub unsafe extern "C" fn dn_ucmm_next_deadline(
         return DN_INVALID;
     }
     let op = |s: &mut UcmmInner| {
-        let Some(deadline) = s.client.next_deadline() else {
+        let Some(deadline) = s.next_deadline() else {
             return DN_EMPTY;
         };
         // SAFETY: `out` was validated non-null and aligned and is writable and disjoint from `storage`.
@@ -1337,7 +1272,7 @@ pub unsafe extern "C" fn dn_ucmm_on_frame(
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            if s.client.on_frame(&frame).is_err() {
+            if s.on_frame(&frame).is_err() {
                 return DN_BUSY;
             }
             DN_OK
@@ -1376,7 +1311,7 @@ pub unsafe extern "C" fn dn_ucmm_pending_tx(
         return DN_INVALID;
     }
     let op = |s: &mut UcmmInner| {
-        let Some(pending) = s.client.pending_tx() else {
+        let Some(pending) = s.pending_tx() else {
             return DN_EMPTY;
         };
         let frame = DnCanFrame::from(pending.frame);
@@ -1417,7 +1352,7 @@ pub unsafe extern "C" fn dn_ucmm_tx_complete(
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            match s.client.complete_tx(TxToken::from_raw(token), outcome) {
+            match s.complete_tx(TxToken::from_raw(token), outcome) {
                 TxCompletion::Applied => DN_OK,
                 TxCompletion::Stale => DN_STATE,
             }
@@ -1439,7 +1374,7 @@ pub unsafe extern "C" fn dn_ucmm_link_lost(storage: *mut DnUcmmStorage) -> DnSta
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            s.client.link_lost();
+            s.link_lost();
             DN_OK
         })
     }
@@ -1448,8 +1383,9 @@ pub unsafe extern "C" fn dn_ucmm_link_lost(storage: *mut DnUcmmStorage) -> DnSta
 /// Starts a connected explicit request over the open dynamic UCMM connection.
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `storage`/`request` is null/misaligned,
-/// `request.has_attribute` is not `0`/`1`, or `data` is null with `len > 0`, [`DN_TOO_LARGE`] if
-/// the encoded request exceeds the 64-byte session buffer, [`DN_STATE`] if `storage` is inactive
+/// `request.service > 0x7F`, `request.has_attribute` is not `0`/`1`, or `data` is null with
+/// `len > 0`, [`DN_TOO_LARGE`] if the encoded request exceeds the 64-byte session buffer,
+/// [`DN_STATE`] if `storage` is inactive
 /// or not open, or [`DN_BUSY`] if another transaction is in flight.
 ///
 /// # Safety
@@ -1475,8 +1411,7 @@ pub unsafe extern "C" fn dn_ucmm_explicit(
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            s.client
-                .explicit(req)
+            s.explicit(req)
                 .map_or_else(DnSessionResult::client_status, |()| DN_OK)
         })
     }
@@ -1496,8 +1431,7 @@ pub unsafe extern "C" fn dn_ucmm_close(storage: *mut DnUcmmStorage) -> DnStatus 
     // SAFETY: Caller upholds the live, serialized `storage` contract.
     unsafe {
         with_ucmm(storage, |s| {
-            s.client
-                .close()
+            s.close()
                 .map_or_else(DnSessionResult::client_status, |()| DN_OK)
         })
     }
@@ -1528,7 +1462,7 @@ pub unsafe extern "C" fn dn_ucmm_peek_result_len(
         return DN_INVALID;
     }
     let op = |s: &mut UcmmInner| {
-        let Some(len) = s.client.peek_result_len() else {
+        let Some(len) = s.peek_result_len() else {
             return DN_EMPTY;
         };
         let Ok(len) = u16::try_from(len) else {
@@ -1577,14 +1511,10 @@ pub unsafe extern "C" fn dn_ucmm_take_result(
         Ok(buf) => buf,
         Err(err) => return err,
     };
-    let op = |s: &mut UcmmInner| {
-        let client = &mut s.client;
-        let mut stage = [0u8; DN_SESSION_EXPLICIT_CAP];
-        let cap = out_buf.len().min(stage.len());
-        let Some(stage_slice) = stage.get_mut(..cap) else {
-            return DN_INVALID;
-        };
-        match client.take_result(stage_slice) {
+    let op = |client: &mut UcmmInner| {
+        // SAFETY: Caller guarantees writable storage disjoint from the client and metadata.
+        let dst = unsafe { out_buf.response_prefix(client.peek_result_len()) };
+        match client.take_result(dst) {
             Ok(None) => DN_EMPTY,
             Ok(Some(outcome)) => {
                 let res = match outcome {
@@ -1610,24 +1540,7 @@ pub unsafe extern "C" fn dn_ucmm_take_result(
                         service,
                         len,
                         instance,
-                    } => {
-                        let Some(src) = stage.get(..len) else {
-                            return DN_TOO_LARGE;
-                        };
-                        // SAFETY: `len <= cap <= out_buf.len()` and `out_buf` is disjoint from `stage`.
-                        if unsafe { out_buf.write_from(src) }.is_err() {
-                            return DN_TOO_SMALL;
-                        }
-                        DnSessionResult {
-                            status: DN_OK,
-                            length: u16::try_from(len).unwrap_or(u16::MAX),
-                            connection_instance: instance,
-                            service,
-                            general: 0,
-                            additional: 0,
-                            body_format: 0,
-                        }
-                    }
+                    } => DnSessionResult::payload(service, instance, len),
                     _ => DnSessionResult::with_status(DN_MALFORMED_RESPONSE),
                 };
                 // SAFETY: `out` was validated non-null and aligned and is writable and disjoint.
@@ -1733,6 +1646,29 @@ mod tests {
         // SAFETY: `s` is live and `instance` is stack-owned.
         let rc = unsafe { dn_ucmm_instance(s, &raw mut instance) };
         assert_eq!(rc, DN_EMPTY, "instance clears after Close");
+    }
+
+    #[test]
+    fn ucmm_group2_requires_server_assigned_message_ids() {
+        let mut storage = MaybeUninit::<DnUcmmStorage>::zeroed();
+        let s = storage.as_mut_ptr();
+        for source in [1, 5, 6, 255] {
+            // SAFETY: The unsuccessful initialization leaves storage reusable.
+            let rc = unsafe { dn_ucmm_init(s, DN_UCMM_STORAGE_BYTES, 1, 2, 1, source) };
+            assert_eq!(rc, DN_INVALID, "Group 2 must reject source ID {source}");
+        }
+        // SAFETY: `s` is still zero-initialized, aligned, and owned by this test.
+        let rc = unsafe { dn_ucmm_init(s, DN_UCMM_STORAGE_BYTES, 1, 2, 1, 0) };
+        assert_eq!(rc, DN_OK, "Group 2 accepts a zero source ID");
+        // SAFETY: `s` is live and the simulated adapter completes the pending TX.
+        let (frame, _) = unsafe { complete_ucmm_tx(s) };
+        assert_eq!(
+            frame.data[3], 0x10,
+            "Group 2 Open must set the source ID to zero"
+        );
+        // SAFETY: `s` is live and has no in-flight transmissions.
+        let rc = unsafe { dn_ucmm_deinit(s) };
+        assert_eq!(rc, DN_OK, "Group 2 UCMM deinit");
     }
 
     #[test]
@@ -1929,7 +1865,7 @@ mod tests {
         let mut g2 = empty_group2();
         let g2_ptr = &raw mut g2;
         let mut out = DnSessionResult::default();
-        let mut buf = [0u8; 64];
+        let mut buf = [0x5Au8; 64];
 
         // SAFETY: `g2_ptr` points to zero-initialized stack-owned storage.
         let _ = unsafe { admit_group2(g2_ptr) };
@@ -1959,10 +1895,16 @@ mod tests {
             "short buffer must return DN_TOO_SMALL without consuming response"
         );
         assert_eq!(out.length, 8, "out.length must report required 8 bytes");
+        assert_eq!(buf, [0x5A; 64], "a short buffer must be left untouched");
 
         // SAFETY: `g2_ptr` is live and `buf`/`out` are stack-owned and disjoint.
-        let rc = unsafe { dn_group2_take_result(g2_ptr, buf.as_mut_ptr(), 8, &raw mut out) };
-        assert_eq!(rc, DN_OK, "retry with 8-byte buffer must succeed");
+        let rc = unsafe { dn_group2_take_result(g2_ptr, buf.as_mut_ptr(), 64, &raw mut out) };
+        assert_eq!(rc, DN_OK, "retry with a larger buffer must succeed");
+        assert_eq!(
+            buf.get(8..),
+            Some([0x5A; 56].as_slice()),
+            "spare capacity is untouched"
+        );
         assert_eq!(out.service, 0x90, "reply service must be 0x90");
         assert_eq!(out.length, 8, "copied length must be 8");
         assert_eq!(

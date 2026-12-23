@@ -108,6 +108,10 @@ impl<D: ObjectDictionary, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         if request.service == service::DELETE {
+            // CIP Vol. 1 §A-4.9: Delete addresses the instance itself.
+            if request.path.attribute.is_some() {
+                return Err(CipError::PathSegmentError.into());
+            }
             if !request.data.is_empty() {
                 return Err(CipError::TooMuchData.into());
             }
@@ -173,13 +177,9 @@ impl<D: ObjectDictionary, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
         let size = self
             .dictionary
             .resolve_io_assembly_size(instance, direction)?;
-        if size > IO_CAP {
-            return Err(CipError::InvalidAttributeValue);
-        }
-        let Ok(size_u16) = u16::try_from(size) else {
-            return Err(CipError::InvalidAttributeValue);
-        };
-        let endpoint = AssemblyEndpoint::new(instance, size_u16);
+        let size = u16::try_from(size).map_err(|_overflow| CipError::InvalidAttributeValue)?;
+        let endpoint =
+            AssemblyEndpoint::new(instance, size).ok_or(CipError::InvalidAttributeValue)?;
         self.transport
             .predefined_mut()
             .ok_or(CipError::ObjectDoesNotExist)?
@@ -190,18 +190,11 @@ impl<D: ObjectDictionary, S, const IO_CAP: usize> DeviceCore<D, S, IO_CAP> {
 
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 const fn parse_assembly_epath(data: &[u8]) -> Result<u16, CipError> {
-    // Vol. 1 Ed. 3.37 §§3-4.5.14, 3-4.5.16. A Connection attribute carries a
-    // packed path. Accept complete padded paths sent by older clients as well.
+    // Vol. 1 §§3-4.5.14, 3-4.5.16 and C-1.4.2 require packed paths here.
     let path = match ObjectPath::decode_packed_epath(data) {
         Ok(path) => path,
-        Err(packed_error) => match ObjectPath::decode_padded_epath(data) {
-            Ok(path) => path,
-            Err(CipError::TooMuchData) => return Err(CipError::TooMuchData),
-            Err(_) if matches!(packed_error, CipError::PathSegmentError) => {
-                return Err(CipError::InvalidAttributeValue);
-            }
-            Err(_) => return Err(packed_error),
-        },
+        Err(CipError::PathSegmentError) => return Err(CipError::InvalidAttributeValue),
+        Err(error) => return Err(error),
     };
     if path.class != class_id::ASSEMBLY
         || path.instance == 0

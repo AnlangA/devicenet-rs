@@ -5,14 +5,14 @@ use crate::{ClientError, MessageBodyFormat, RESPONSE_WAIT_MS};
 use core::fmt;
 use devicenet_core::protocol::{
     fragment::{
-        ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, EXPLICIT_UNFRAG_MAX, KIND_LAST,
-        KIND_SHIFT,
+        ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, EXPLICIT_UNFRAG_MAX, KIND_ACK,
+        KIND_FIRST, KIND_LAST, KIND_SHIFT,
     },
     service::{ERROR_RESPONSE, REPLY_BIT},
 };
 use devicenet_core::{
-    CanFrame, ExplicitFragmentEngine, ExplicitRoute, FragmentRx, Node, PendingTx, ReceiveBusy,
-    Request, TxCompletion, TxOutcome, TxToken,
+    CanFrame, ExplicitFragmentEngine, ExplicitRoute, FragmentRx, FragmentTimerEvent, Node,
+    PendingTx, ReceiveBusy, Request, TxCompletion, TxOutcome, TxToken,
 };
 
 /// Validated bidirectional CAN routing and body format for one explicit transaction.
@@ -73,6 +73,15 @@ enum ResponseSource {
     Unfragmented,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RequestPhase {
+    Queued,
+    FirstSent,
+    MiddleSent,
+    Complete,
+    NeedsResync,
+}
+
 /// Fixed-capacity state machine driving one single-frame or fragmented explicit transaction.
 pub struct ExplicitExchange<const N: usize> {
     engine: ExplicitFragmentEngine<N>,
@@ -81,11 +90,13 @@ pub struct ExplicitExchange<const N: usize> {
     tx_token: TxToken,
     route: Option<ExchangeRoute>,
     result: Option<Result<u16, ClientError>>,
-    rx_len: u16,
+    // Length of the saved request until a response replaces it. The first
+    // fragment can time out before receiving any response (Vol. 3 §2-10.2).
+    body_len: u16,
     service: u8,
     delivery: Delivery,
     source: ResponseSource,
-    sent: bool,
+    request_phase: RequestPhase,
     has_response_deadline: bool,
 }
 
@@ -100,9 +111,9 @@ impl<const N: usize> fmt::Debug for ExplicitExchange<N> {
         f.debug_struct("ExplicitExchange")
             .field("route", &self.route)
             .field("now", &self.now)
-            .field("rx_len", &self.rx_len)
+            .field("body_len", &self.body_len)
             .field("service", &self.service)
-            .field("sent", &self.sent)
+            .field("request_phase", &self.request_phase)
             .field("delivery", &self.delivery)
             .field("has_result", &self.has_result())
             .finish_non_exhaustive()
@@ -128,11 +139,11 @@ impl<const N: usize> ExplicitExchange<N> {
             tx_token: TxToken::from_raw(0),
             route: None,
             result: None,
-            rx_len: 0,
+            body_len: 0,
             service: 0,
             delivery: Delivery::Active,
             source: ResponseSource::Fragmented,
-            sent: false,
+            request_phase: RequestPhase::Queued,
             has_response_deadline: false,
         }
     }
@@ -147,11 +158,37 @@ impl<const N: usize> ExplicitExchange<N> {
     /// Returns [`ClientError::Busy`] if a transaction or unconsumed result is
     /// pending, [`ClientError::TooLarge`] if the encoded request exceeds `N`,
     /// or [`ClientError::InvalidRequest`] if the CIP path cannot be encoded.
+    /// After two first-fragment ACK timeouts the same request can be retried.
+    /// A different fragmented request
+    /// returns [`ClientError::NotConnected`] until a single-frame request is
+    /// attempted or the connection is re-established and [`Self::reset`] called
+    /// (Vol. 3 §2-10.2).
     pub fn start(&mut self, route: ExchangeRoute, req: Request<'_>) -> Result<(), ClientError> {
         if self.is_busy() || self.result.is_some() {
             return Err(ClientError::Busy);
         }
-        let n = encode_request(route.format(), req, self.engine.response_buffer())?;
+        let buffer = self.engine.response_buffer();
+        let n = if self.request_phase == RequestPhase::NeedsResync {
+            // Compare the complete previous message, including service data.
+            // A rejected request must not overwrite the bytes needed for a retry.
+            let previous = buffer
+                .get(..usize::from(self.body_len))
+                .ok_or(ClientError::TooLarge)?;
+            if route.format().decode_request(previous) == Ok(req) {
+                previous.len()
+            } else {
+                let single = buffer
+                    .get_mut(..EXPLICIT_UNFRAG_MAX)
+                    .ok_or(ClientError::TooLarge)?;
+                encode_request(route.format(), req, single).map_err(|err| match err {
+                    ClientError::TooLarge => ClientError::NotConnected,
+                    other => other,
+                })?
+            }
+        } else {
+            encode_request(route.format(), req, buffer)?
+        };
+        let length = u16::try_from(n).map_err(|_overflow| ClientError::TooLarge)?;
         // Keep the previous final-fragment acknowledgment replayable when
         // encoding a new request fails. Reset preserves the output bytes.
         self.engine.reset();
@@ -159,8 +196,8 @@ impl<const N: usize> ExplicitExchange<N> {
         self.tx_token = self.tx_token.next();
         self.route = Some(route);
         self.service = req.service;
-        self.rx_len = 0;
-        self.sent = false;
+        self.body_len = length;
+        self.request_phase = RequestPhase::Queued;
         self.has_response_deadline = false;
         self.delivery = Delivery::Active;
         self.source = ResponseSource::Fragmented;
@@ -208,12 +245,18 @@ impl<const N: usize> ExplicitExchange<N> {
         !matches!(self.delivery, Delivery::Finishing) && matches!(self.result, Some(Ok(_)))
     }
 
+    pub(crate) fn expect_payload_len(&mut self, expected: u16) {
+        if matches!(self.result, Some(Ok(len)) if len != expected) {
+            self.result = Some(Err(ClientError::MalformedResponse));
+        }
+    }
+
     pub(crate) fn peek_u16(&mut self) -> Option<u16> {
         if self.delivery == Delivery::Finishing || self.result != Some(Ok(2)) {
             return None;
         }
         let (rx_buf, tx_buf) = self.engine.buffers();
-        let total = usize::from(self.rx_len);
+        let total = usize::from(self.body_len);
         let body = match self.source {
             ResponseSource::Unfragmented => tx_buf.get(..total)?,
             ResponseSource::Fragmented => rx_buf.get(..total)?,
@@ -248,7 +291,7 @@ impl<const N: usize> ExplicitExchange<N> {
                 match result {
                     Ok(n) => {
                         let len = usize::from(n);
-                        let total = usize::from(self.rx_len);
+                        let total = usize::from(self.body_len);
                         let (rx_buf, tx_buf) = self.engine.buffers();
                         let body = match self.source {
                             ResponseSource::Unfragmented => tx_buf.get(..total),
@@ -276,16 +319,42 @@ impl<const N: usize> ExplicitExchange<N> {
         self.response_deadline = 0;
         self.route = None;
         self.result = None;
-        self.rx_len = 0;
+        self.body_len = 0;
         self.service = 0;
         self.delivery = Delivery::Active;
         self.source = ResponseSource::Fragmented;
-        self.sent = false;
+        self.request_phase = RequestPhase::Queued;
         self.has_response_deadline = false;
     }
 
     pub(crate) fn abort(&mut self, error: ClientError) {
         self.fail(error);
+    }
+
+    /// Withdraw the transport while preserving any result already published
+    /// to the application. A repeated ACK alone is not a new transaction.
+    pub(crate) fn link_lost(&mut self) {
+        if self.has_result() {
+            self.route = None;
+            if self.engine.pending().is_some() {
+                // A duplicate arrived before the result was collected.
+                // Resetting the engine drops its receive length, so save
+                // those bytes in the idle TX buffer before withdrawing ACK.
+                if self.source == ResponseSource::Fragmented && self.succeeded() {
+                    let (rx, tx) = self.engine.buffers();
+                    if let Some(dst) = tx.get_mut(..rx.len()) {
+                        dst.copy_from_slice(rx);
+                        self.source = ResponseSource::Unfragmented;
+                    }
+                }
+                self.engine.reset();
+                self.tx_token = self.tx_token.next();
+            }
+        } else if self.delivery != Delivery::Consumed && self.is_busy() {
+            self.fail(ClientError::LinkLost);
+        } else {
+            self.reset();
+        }
     }
 
     pub(crate) const fn transport_failure(&self) -> Option<ClientError> {
@@ -325,7 +394,7 @@ impl<const N: usize> ExplicitExchange<N> {
         };
         dst.copy_from_slice(body);
         self.source = ResponseSource::Unfragmented;
-        self.rx_len = rx_len;
+        self.body_len = rx_len;
         self.result = Some(decode_body(self.service, body));
         self.has_response_deadline = false;
         Ok(())
@@ -345,11 +414,11 @@ impl<const N: usize> ExplicitExchange<N> {
         {
             return Ok(());
         }
-        // During the duplicate-final window only exact retransmissions of the
-        // completed last fragment may be accepted without clearing reception.
-        if (self.delivery == Delivery::Consumed || self.result.is_some())
-            && (control >> KIND_SHIFT != KIND_LAST
-                || self.source == ResponseSource::Unfragmented
+        // A matching terminal receipt may be a positive final ACK or a
+        // capacity NACK at any fragment (Vol. 3 Table 2-9.6).
+        let replay = self.delivery == Delivery::Consumed || self.result.is_some();
+        if replay
+            && (self.source == ResponseSource::Unfragmented
                 || self.engine.last_rx_receipt() != Some((route.request().header(), control)))
         {
             return Ok(());
@@ -365,12 +434,12 @@ impl<const N: usize> ExplicitExchange<N> {
                     return Ok(());
                 };
                 self.source = ResponseSource::Fragmented;
-                self.rx_len = rx_len;
+                self.body_len = rx_len;
                 self.result = Some(decode_body(self.service, body));
                 self.delivery = Delivery::Finishing;
                 self.has_response_deadline = false;
             }
-            FragmentRx::OverflowNackQueued => {
+            FragmentRx::OverflowNackQueued if !replay => {
                 // Send the negative ACK before returning the capacity error.
                 self.result = Some(Err(ClientError::TooLarge));
                 self.delivery = Delivery::Finishing;
@@ -421,7 +490,10 @@ impl<const N: usize> Node for ExplicitExchange<N> {
         let [header, control, ..] = frame.data() else {
             return Ok(());
         };
-        if !self.sent
+        let fragment_ack = header & EXPLICIT_FRAG_BIT != 0 && control >> KIND_SHIFT == KIND_ACK;
+        // §2-10.2 permits a reply to substitute for the *final* ACK only.
+        if self.request_phase == RequestPhase::Queued
+            || (self.request_phase != RequestPhase::Complete && !fragment_ack)
             || frame.id() != route.response().id()
             || header & EXPLICIT_HEADER_MASK != route.response().header()
         {
@@ -436,15 +508,17 @@ impl<const N: usize> Node for ExplicitExchange<N> {
 
     fn on_time(&mut self, now: u64) {
         self.now = self.now.max(now);
-        let had_pending = self.engine.pending().is_some();
-        let ack_due = self.engine.next_deadline().is_some_and(|d| self.now >= d);
-        self.engine.on_time(self.now);
-        if !had_pending && self.engine.pending().is_some() {
-            self.tx_token = self.tx_token.next();
+        match self.engine.on_time_checked(self.now) {
+            FragmentTimerEvent::Retried => self.tx_token = self.tx_token.next(),
+            FragmentTimerEvent::Aborted => {
+                if self.request_phase == RequestPhase::FirstSent {
+                    self.request_phase = RequestPhase::NeedsResync;
+                }
+                self.fail(ClientError::Timeout);
+            }
+            _ => {}
         }
-        if ack_due && self.engine.pending().is_none() && self.engine.next_deadline().is_none()
-            || (self.has_response_deadline && self.now >= self.response_deadline)
-        {
+        if self.has_response_deadline && self.now >= self.response_deadline {
             self.fail(ClientError::Timeout);
         }
     }
@@ -462,15 +536,23 @@ impl<const N: usize> Node for ExplicitExchange<N> {
     }
 
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
-        if self.engine.pending().is_none() || token != self.tx_token {
+        let Some(frame) = self.engine.pending().filter(|_| token == self.tx_token) else {
             return TxCompletion::Stale;
-        }
-        self.engine.tx_result(outcome, self.now);
+        };
         if outcome != TxOutcome::Sent {
             return TxCompletion::Applied;
         }
+        self.request_phase = match frame.data() {
+            [header, ctrl, ..] if header & EXPLICIT_FRAG_BIT != 0 => match ctrl >> KIND_SHIFT {
+                KIND_FIRST => RequestPhase::FirstSent,
+                KIND_LAST => RequestPhase::Complete,
+                KIND_ACK => self.request_phase,
+                _ => RequestPhase::MiddleSent,
+            },
+            _ => RequestPhase::Complete,
+        };
+        self.engine.tx_result(outcome, self.now);
         self.tx_token = self.tx_token.next();
-        self.sent = true;
         if self.delivery == Delivery::Finishing && self.engine.pending().is_none() {
             self.delivery = Delivery::Active;
             return TxCompletion::Applied;
@@ -509,6 +591,90 @@ mod tests {
             TxCompletion::Applied
         );
         frame
+    }
+
+    #[test]
+    fn first_fragment_timeouts_require_resynchronization_and_ignore_early_replies() {
+        let mut ex = ExplicitExchange::<16>::new();
+        let write = Request::set_attribute(4, 7, 3, &[1, 2, 3, 4]);
+        ex.start(route(), write).unwrap();
+        let first = send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x90]).unwrap())
+            .unwrap();
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0, 0x90, 1, 2]).unwrap())
+            .unwrap();
+        assert!(!ex.has_result());
+        ex.on_time(1_000);
+        assert_eq!(send(&mut ex), first);
+        ex.on_time(2_000);
+        assert_eq!(ex.take_response(&mut []), Err(ClientError::Timeout));
+        let different = Request::set_attribute(4, 7, 3, &[5, 6, 7, 8]);
+        assert_eq!(ex.start(route(), different), Err(ClientError::NotConnected));
+        assert!(ex.pending_tx().is_none());
+        // §2-10.2 permits a non-fragmented exchange to restore synchronization.
+        ex.start(route(), Request::get_attribute(1, 1, 1)).unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x8e, 0, 1]).unwrap())
+            .unwrap();
+        assert_eq!(ex.take_response(&mut [0; 2]), Ok(Some(2)));
+        ex.start(route(), different).unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0xc0, 0]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut ex).data(), &[0x81, 0x81, 7, 8]);
+        // A genuine response may stand in for the last ACK.
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x90]).unwrap())
+            .unwrap();
+        assert_eq!(ex.take_response(&mut []), Ok(Some(0)));
+    }
+
+    #[test]
+    fn first_fragment_timeout_allows_an_identical_retry_after_rejecting_different_tail() {
+        let mut ex = ExplicitExchange::<16>::new();
+        let request = Request::set_attribute(4, 7, 3, &[1, 2, 3, 4]);
+        ex.start(route(), request).unwrap();
+        let first = send(&mut ex);
+        ex.on_time(1_000);
+        assert_eq!(send(&mut ex), first);
+        ex.on_time(2_000);
+        assert_eq!(ex.take_response(&mut []), Err(ClientError::Timeout));
+        let different = Request::set_attribute(4, 7, 3, &[1, 2, 3, 5]);
+        assert_eq!(ex.start(route(), different), Err(ClientError::NotConnected));
+        assert_eq!(ex.start(route(), different), Err(ClientError::NotConnected));
+        ex.start(route(), request).unwrap();
+        assert_eq!(send(&mut ex), first);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0xc0, 0]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut ex).data(), &[0x81, 0x81, 3, 4]);
+    }
+
+    #[test]
+    fn overflow_retransmission_repeats_only_the_nack() {
+        let mut ex = ExplicitExchange::<8>::new();
+        ex.start(route(), Request::get_attribute(1, 1, 7)).unwrap();
+        send(&mut ex);
+        let first = CanFrame::from_raw(0x413, &[0x81, 0x00, 0x8e, 1, 2, 3, 4, 5]).unwrap();
+        ex.on_frame(&first).unwrap();
+        assert_eq!(send(&mut ex).data(), &[0x81, 0xc0, 0]);
+        let middle = CanFrame::from_raw(0x413, &[0x81, 0x41, 6, 7, 8, 9, 10, 11]).unwrap();
+        ex.on_frame(&middle).unwrap();
+        assert_eq!(send(&mut ex).data(), &[0x81, 0xc1, 1]);
+        assert_eq!(ex.take_response(&mut []), Err(ClientError::TooLarge));
+        ex.on_frame(&middle).unwrap();
+        assert_eq!(send(&mut ex).data(), &[0x81, 0xc1, 1]);
+        assert_eq!(ex.take_response(&mut []), Ok(None));
+
+        let mut single = ExplicitExchange::<7>::new();
+        single
+            .start(route(), Request::get_attribute(1, 1, 7))
+            .unwrap();
+        send(&mut single);
+        single.on_frame(&first).unwrap();
+        assert_eq!(send(&mut single).data(), &[0x81, 0xc0, 1]);
+        single.on_frame(&first).unwrap();
+        assert_eq!(send(&mut single).data(), &[0x81, 0xc0, 1]);
+        assert_eq!(single.take_response(&mut []), Err(ClientError::TooLarge));
+        assert_eq!(single.take_response(&mut []), Ok(None));
     }
 
     #[test]

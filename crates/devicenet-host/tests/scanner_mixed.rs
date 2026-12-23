@@ -3,6 +3,7 @@
 use devicenet_core::{
     AssemblyEndpoint, CanFrame, CanId, CipError, ExplicitError, ExplicitRoute, Identity, IoMapping,
     MacId, Node, ObjectDictionary, PredefinedConnection, Request, TxCompletion, TxOutcome,
+    UcmmBodyFormats,
 };
 use devicenet_device::{Device, DeviceConfig, DeviceMode, NetworkState};
 use devicenet_host::io::{
@@ -62,6 +63,10 @@ impl ObjectDictionary for Image {
 }
 
 fn peer(mac_id: u8, mode: DeviceMode) -> Device<Image> {
+    peer_with_formats(mac_id, mode, UcmmBodyFormats::EIGHT_EIGHT)
+}
+
+fn peer_with_formats(mac_id: u8, mode: DeviceMode, formats: UcmmBodyFormats) -> Device<Image> {
     let mut peer = Device::new(
         DeviceConfig::new(
             mac(mac_id),
@@ -74,7 +79,8 @@ fn peer(mac_id: u8, mode: DeviceMode) -> Device<Image> {
                 serial_number: u32::from(mac_id),
             },
         )
-        .with_mode(mode),
+        .with_mode(mode)
+        .with_ucmm_body_formats(formats),
         Image::default(),
     );
     if mode == DeviceMode::Group2Only {
@@ -244,6 +250,36 @@ impl Bus {
         }
         self.pump();
     }
+}
+
+#[test]
+fn scanner_establishes_poll_over_a_16_16_ucmm_connection() {
+    let mut bus = Bus::new();
+    bus.group2 = None;
+    bus.ucmm = peer_with_formats(UCMM, DeviceMode::Ucmm, UcmmBodyFormats::SIXTEEN_SIXTEEN);
+    bus.ucmm
+        .configure_poll(IoMapping::new(
+            AssemblyEndpoint::new(2, 1),
+            AssemblyEndpoint::new(7, 1),
+        ))
+        .unwrap();
+    bus.pump();
+    bus.advance(2_000);
+    bus.scanner.add(mac(UCMM), PeerConfig::default()).unwrap();
+    bus.scanner
+        .configure_io(IoChannelConfig::poll(mac(UCMM), 1, 1, 25, 15))
+        .unwrap();
+    bus.scanner
+        .write_output(mac(UCMM), IoKind::Poll, &[0x5a])
+        .unwrap();
+    bus.scanner.set_link_state(LinkState::Online).unwrap();
+    bus.pump();
+    assert_eq!(bus.scanner.status(mac(UCMM)), Some(PeerStatus::OnlineUcmm));
+    assert_eq!(
+        bus.scanner.input(mac(UCMM), IoKind::Poll),
+        Some(&[0x5a][..])
+    );
+    bus.read_identity(UCMM);
 }
 
 #[test]

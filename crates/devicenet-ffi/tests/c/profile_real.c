@@ -21,7 +21,7 @@ typedef struct {
     unsigned real_reads;
     unsigned real_writes;
     unsigned resets;
-    uint8_t fail_data_type_save;
+    dn_cip_status_t data_type_error;
     unsigned gas_cal_reads;
     uint16_t sensor_cal_id[3];
     unsigned cal_calls;
@@ -164,7 +164,7 @@ static dn_cip_status_t write_std(void *ctx, dn_standard_key_t key, const dn_stan
     if ((key.class_id == 0x31 || key.class_id == 0x32 || key.class_id == 0x33) &&
         key.instance_id >= 1 && key.instance_id <= 3 && key.attribute_id == 3 &&
         val->kind == DN_STANDARD_USINT) {
-        if (p->fail_data_type_save) return DN_CIP_STATUS_STORE_OPERATION_FAILURE;
+        if (p->data_type_error) return p->data_type_error;
         p->data_type = val->data.usint_val;
         return DN_CIP_STATUS_SUCCESS;
     }
@@ -272,6 +272,14 @@ static int test_mfc_real_and_lock(void) {
     /* Select REAL explicit DataType 0xCA on 0x31/1/3 and check 0x33/1/6 & 0x30/1/12 */
     const dn_request_t set_dt = {0x31, 1, 3, 0x10, 1};
     const uint8_t ca = 0xca;
+    const dn_request_t get_dt = {0x31, 1, 3, 0x0e, 1};
+    /* An implemented but busy NV backend must not be treated as absent. */
+    plant.data_type_error = DN_CIP_STATUS_RESOURCE_UNAVAILABLE;
+    CHECK(dn_device_dispatch(&dev, &set_dt, &ca, 1, NULL, 0, &written) ==
+          DN_CIP_STATUS_RESOURCE_UNAVAILABLE);
+    CHECK(dn_device_dispatch(&dev, &get_dt, NULL, 0, buf, sizeof buf, &written) == DN_OK);
+    CHECK(written == 1 && buf[0] == 0xc3 && plant.data_type == 0xc3);
+    plant.data_type_error = DN_CIP_STATUS_SUCCESS;
     CHECK(dn_device_dispatch(&dev, &set_dt, &ca, 1, NULL, 0, &written) == DN_OK);
     const dn_request_t get_flow = {0x31, 1, 6, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &get_flow, NULL, 0, buf, sizeof buf, &written) == DN_OK);
@@ -317,7 +325,9 @@ static int test_mfc_real_and_lock(void) {
     /* A profile storage failure must leave the Poll connection Configuring and the
      * EPR unchanged (Vol. 1 Ed. 3.37 Table 3-4.23, Vol. 3 Ed. 1.16 §3-5.2).
      * Check parity with the Rust MFC callback path for this backend error. */
-    plant.fail_data_type_save = 1;
+    /* A saved INT must actually change for the REAL open to issue a write. */
+    plant.data_type = 0xc3;
+    plant.data_type_error = DN_CIP_STATUS_STORE_OPERATION_FAILURE;
     CHECK(dn_device_on_frame(&dev, &set_epr) == DN_OK);
     CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK);
     CHECK(frame.len == 4 && frame.data[1] == 0x94 &&
@@ -329,7 +339,7 @@ static int test_mfc_real_and_lock(void) {
     CHECK(written == 1 && buf[0] == 1);
     CHECK(dn_device_dispatch(&dev, &get_epr, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 2 && buf[0] == 0 && buf[1] == 0);
-    plant.fail_data_type_save = 0;
+    plant.data_type_error = DN_CIP_STATUS_SUCCESS;
     CHECK(dn_device_on_frame(&dev, &set_epr) == DN_OK);
     CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK);
     CHECK(frame.len == 4 && frame.data[1] == 0x90 && frame.data[2] == 100 && frame.data[3] == 0);
@@ -350,7 +360,6 @@ static int test_mfc_real_and_lock(void) {
 
     /* Reset Type 0 preserves Data_Type=0xCA; Reset Type 1 restores 0xC3 */
     CHECK(dn_device_reset(&dev, DN_CIP_RESET_POWER_CYCLE) == DN_OK);
-    const dn_request_t get_dt = {0x31, 1, 3, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &get_dt, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 1 && buf[0] == 0xca);
 
@@ -359,12 +368,15 @@ static int test_mfc_real_and_lock(void) {
     CHECK(written == 1 && buf[0] == 0xc3);
     CHECK(plant.resets == 2);
 
-    /* Both synchronous reset APIs must report backend errors and notify once. */
-    plant.fail_data_type_save = 1;
+    /* Both synchronous reset APIs must report backend errors and notify once.
+     * Simulate a REAL slot before each attempt. The reset callback clears it. */
+    plant.data_type = 0xca;
+    plant.data_type_error = DN_CIP_STATUS_STORE_OPERATION_FAILURE;
     CHECK(dn_device_reset(&dev, DN_CIP_RESET_RESTORE_OUT_OF_BOX) == DN_CIP_STATUS_STORE_OPERATION_FAILURE);
     CHECK(plant.resets == 3);
     const dn_request_t reset = {1, 1, 0, 5, 0};
     const uint8_t defaults = DN_CIP_RESET_RESTORE_OUT_OF_BOX;
+    plant.data_type = 0xca;
     CHECK(dn_device_dispatch(&dev, &reset, &defaults, 1, NULL, 0, &written) ==
           DN_CIP_STATUS_STORE_OPERATION_FAILURE);
     CHECK(plant.resets == 4 && written == 0);
@@ -441,7 +453,7 @@ static int test_emfc_real(void) {
     CHECK(dn_device_on_frame(&dev, &alloc) == DN_OK);
     CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK && frame.data[1] == 0xcb);
     CHECK(dn_device_tx_complete(&dev, tok, 1) == DN_OK);
-    plant.fail_data_type_save = 1;
+    plant.data_type_error = DN_CIP_STATUS_STORE_OPERATION_FAILURE;
     const dn_can_frame_t reset = {0x41c, 5, {1, 5, 1, 1, DN_CIP_RESET_RESTORE_OUT_OF_BOX}};
     CHECK(dn_device_on_frame(&dev, &reset) == DN_OK);
     CHECK(dn_device_pending_tx(&dev, &frame, &tok) == DN_OK && frame.len == 2 && frame.data[1] == 0x85);
