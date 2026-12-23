@@ -159,6 +159,7 @@ pub(super) fn write<D: SemiconductorDevice + ?Sized>(
     data: &[u8],
 ) -> Result<usize, CipError> {
     // Preserve the raw hook contract, but never hand a malformed SET to the product.
+    let _ = device.read_standard(path)?;
     validate(device, numeric, caps, path, data)?;
     write_standard_or_ro(device, path, StandardValue::bytes(data)?)
 }

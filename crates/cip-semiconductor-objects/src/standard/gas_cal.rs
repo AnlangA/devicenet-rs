@@ -13,7 +13,7 @@ use crate::protocol::{attr, class_id, limits, s_service};
 use crate::{DeviceCapabilities, SemiconductorDevice};
 
 use super::types::{GasCalibrationEntry, GasFullScale, ShortText, StandardValue};
-use super::{ensure_empty, write_standard_or_ro};
+use super::{decode_uint, ensure_empty, write_standard_or_ro};
 
 /// Checks a nonzero S-Gas Calibration instance using the standard object's lookup rules.
 ///
@@ -90,6 +90,9 @@ fn default_uint<D: SemiconductorDevice + ?Sized>(
     match device.read_standard(path) {
         Ok(StandardValue::Uint(value)) => Ok(value),
         Ok(StandardValue::Usint(value)) => Ok(u16::from(value)),
+        Ok(StandardValue::Bytes(raw)) => {
+            decode_uint(raw.as_slice()).map_err(|_length| CipError::InvalidAttributeValue)
+        }
         Ok(_) => Err(CipError::InvalidAttributeValue),
         Err(CipError::AttributeNotSupported) => Ok(0),
         Err(err) => Err(err),
@@ -169,11 +172,38 @@ impl<C: super::Context> ClassServer<C> for GasCalibration {
     }
 
     fn instance_stats(ctx: &C) -> Result<InstanceStats, CipError> {
+        const TRACKED_CAPACITY: usize = 64;
         let mut stats = InstanceStats::default();
+        let mut seen = [0u16; TRACKED_CAPACITY];
+        let mut tracked = 0usize;
+        let mut error = None;
         let provided = ctx.device().visit_gas_calibrations(&mut |entry| {
-            stats.max = stats.max.max(entry.instance);
-            stats.count = stats.count.saturating_add(1);
+            if error.is_some() {
+                return;
+            }
+            let instance = entry.instance;
+            if instance == 0
+                || (instance <= stats.max
+                    && (seen.iter().take(tracked).any(|&id| id == instance)
+                        || tracked >= TRACKED_CAPACITY))
+            {
+                error = Some(CipError::InvalidAttributeValue);
+                return;
+            }
+            if let Some(slot) = seen.get_mut(tracked) {
+                *slot = instance;
+                tracked += 1;
+            }
+            let Some(next) = stats.count.checked_add(1) else {
+                error = Some(CipError::ResourceUnavailable);
+                return;
+            };
+            stats.count = next;
+            stats.max = stats.max.max(instance);
         })?;
+        if let Some(err) = error {
+            return Err(err);
+        }
         Ok(if provided {
             stats
         } else {
@@ -224,7 +254,6 @@ impl<C: super::Context> ClassServer<C> for GasCalibration {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -234,8 +263,11 @@ impl<C: super::Context> ClassServer<C> for GasCalibration {
         // the required UINTs can be read directly from the same gas table row.
         // Other requests still check the instance before payload/service errors.
         if request.service != service::GET_ATTRIBUTE_SINGLE
-            || request.path.attribute.is_none()
             || !request.data.is_empty()
+            || !matches!(
+                request.path.attribute,
+                Some(attr) if Self::supports_attribute(ctx, request.path.instance, attr)
+            )
         {
             Self::check_instance(ctx, request.path.instance)?;
         }

@@ -376,7 +376,7 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         let Ok(binding) = self.resolve_binding(pair) else {
             return;
         };
-        if self.numeric.on_io_close(binding.format) {
+        if self.numeric.on_io_close(binding) {
             self.notify_supervisor(SupervisorEvent::IoClosed);
         }
     }
@@ -475,6 +475,11 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
     ) -> Result<usize, ExplicitError> {
         ProfileClasses::route(self, request, output)
             .unwrap_or_else(|| Err(CipError::PathDestinationUnknown.into()))
+    }
+
+    fn write_io_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), ExplicitError> {
+        self.write_output_assembly(instance, data)
+            .map_err(Into::into)
     }
 }
 
@@ -1687,5 +1692,169 @@ mod tests {
             DataType::Real.as_u8(),
             "invalidated cache must observe true NV REAL value rather than stale INT"
         );
+    }
+
+    #[test]
+    fn active_static_output_assembly_blocks_explicit_set_but_allows_cyclic_io_and_get() {
+        let caps = DeviceCapabilities::emfc().with_real();
+        let mut profile = FlowControllerProfile::<_, 3>::new(VendorApp::new(), caps);
+        let mut out = [0u8; 8];
+
+        // Open standard INT (2, 7): explicit SET 0x04/7/3 -> 0x0C, while 0x04/8/3 remains writable,
+        // GET 0x04/7/3 still works, and cyclic write_output_assembly(7, ...) still works.
+        let int_7 = IoAssemblyPair::new(Some(2), Some(7));
+        profile.on_io_open(int_7).unwrap();
+        assert_eq!(
+            profile.dispatch(
+                Request::set_attribute(0x04, 7, 3, &123i16.to_le_bytes()),
+                &mut out
+            ),
+            Err(ExplicitError::from(CipError::ObjectStateConflict))
+        );
+        assert_eq!(
+            profile.dispatch(
+                Request::set_attribute(0x04, 8, 3, &[ValveOverride::Hold.as_u8(), 10, 0]),
+                &mut out
+            ),
+            Ok(0)
+        );
+        assert_eq!(profile.device().inner.int_sp, 10);
+        // Cyclic I/O writes via ObjectDictionary::write_io_assembly still succeed while active.
+        assert_eq!(profile.write_io_assembly(7, &456i16.to_le_bytes()), Ok(()));
+        assert_eq!(profile.device().inner.int_sp, 456);
+        assert_eq!(
+            profile.write_output_assembly(7, &321i16.to_le_bytes()),
+            Ok(())
+        );
+        assert_eq!(profile.device().inner.int_sp, 321);
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x04, 7, 3), &mut out),
+            Ok(2)
+        );
+        assert_eq!(&out[..2], &321i16.to_le_bytes());
+
+        // Second connection sharing output 7 keeps output 7 locked after closing the first.
+        let int_7_again = IoAssemblyPair::new(Some(6), Some(7));
+        profile.on_io_open(int_7_again).unwrap();
+        profile.on_io_close(int_7);
+        assert_eq!(
+            profile.dispatch(
+                Request::set_attribute(0x04, 7, 3, &111i16.to_le_bytes()),
+                &mut out
+            ),
+            Err(ExplicitError::from(CipError::ObjectStateConflict))
+        );
+        profile.on_io_close(int_7_again);
+        assert_eq!(
+            profile.dispatch(
+                Request::set_attribute(0x04, 7, 3, &111i16.to_le_bytes()),
+                &mut out
+            ),
+            Ok(0)
+        );
+        assert_eq!(profile.device().inner.int_sp, 111);
+
+        // Consumed vendor assembly 0x65 behaves identically when active on I/O, and reset clears lock.
+        let vendor_pair = IoAssemblyPair::new(Some(0x64), Some(0x65));
+        let mut cmd = [0u8; 5];
+        cmd[0] = 0x02;
+        cmd[1..5].copy_from_slice(&12.5f32.to_le_bytes());
+        profile.on_io_open(vendor_pair).unwrap();
+        assert_eq!(
+            profile.dispatch(Request::set_attribute(0x04, 0x65, 3, &cmd), &mut out),
+            Err(ExplicitError::from(CipError::ObjectStateConflict))
+        );
+        assert_eq!(profile.write_io_assembly(0x65, &cmd), Ok(()));
+        assert_eq!(profile.device().cmd_sp.to_bits(), 12.5f32.to_bits());
+        profile
+            .try_reset_application(ResetKind::PowerCycle)
+            .unwrap();
+        cmd[0] = 0x03;
+        assert_eq!(
+            profile.dispatch(Request::set_attribute(0x04, 0x65, 3, &cmd), &mut out),
+            Ok(0)
+        );
+        assert_eq!(profile.device().cmd_mode, 0x03);
+    }
+
+    #[test]
+    fn wire_probe_required_status_fallback_and_gas_cal_edge_cases() {
+        use crate::GasCalibrationEntry;
+
+        struct MinimalGasDevice {
+            entries: &'static [(u16, u16)],
+        }
+        impl SemiconductorDevice for MinimalGasDevice {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs::default())
+            }
+            fn apply_int_outputs(&mut self, _: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+            fn visit_gas_calibrations(
+                &self,
+                visit: &mut dyn FnMut(GasCalibrationEntry),
+            ) -> Result<bool, CipError> {
+                if self.entries.is_empty() {
+                    return Ok(false);
+                }
+                for &(instance, valid_sensor_instance) in self.entries {
+                    visit(GasCalibrationEntry {
+                        instance,
+                        gas_standard_number: 13,
+                        valid_sensor_instance,
+                    });
+                }
+                Ok(true)
+            }
+            fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+                match (path.class, path.instance, path.attribute) {
+                    (0x34, 1, Some(3)) => StandardValue::bytes(&13u16.to_le_bytes()),
+                    (0x34, 1, Some(4)) => StandardValue::bytes(&1u16.to_le_bytes()),
+                    _ => Err(CipError::AttributeNotSupported),
+                }
+            }
+        }
+
+        let caps = DeviceCapabilities::emfc();
+        let mut profile =
+            FlowControllerProfile::<_, 3>::new(MinimalGasDevice { entries: &[] }, caps);
+        let mut out = [0u8; 8];
+
+        // wire::write probes read_standard before validating payload.
+        assert_eq!(
+            profile.dispatch(Request::set_attribute(0x33, 1, 19, &[1, 2]), &mut out),
+            Err(ExplicitError::from(CipError::AttributeNotSupported))
+        );
+
+        // Required Status attributes (0x32/1/7 and 0x33/1/10) fall back to [0].
+        for (class, attr) in [(0x32u16, 7u16), (0x33, 10)] {
+            out[0] = 0xAA;
+            assert_eq!(
+                profile.dispatch(Request::get_attribute(class, 1, attr), &mut out),
+                Ok(1)
+            );
+            assert_eq!(out[0], 0);
+        }
+
+        // 0x34 GET precedence and default_uint Bytes handling.
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x34, 99, 200), &mut out),
+            Err(ExplicitError::from(CipError::ObjectDoesNotExist))
+        );
+        assert_eq!(
+            profile.dispatch(Request::get_attribute(0x34, 1, 3), &mut out),
+            Ok(2)
+        );
+        assert_eq!(out.get(..2), Some(&13u16.to_le_bytes()[..]));
+
+        // 0x34/0 instance_stats rejects 0 and duplicate IDs.
+        for bad in [&[(0, 1)][..], &[(2, 1), (3, 1), (2, 1)][..]] {
+            profile.device_mut().entries = bad;
+            assert_eq!(
+                profile.dispatch(Request::get_attribute(0x34, 0, 3), &mut out),
+                Err(ExplicitError::from(CipError::InvalidAttributeValue))
+            );
+        }
     }
 }

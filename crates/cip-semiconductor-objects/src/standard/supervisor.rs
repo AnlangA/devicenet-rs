@@ -239,6 +239,7 @@ pub(crate) fn ensure_actuator_writable<D: SemiconductorDevice + ?Sized>(
 // the device. The controller type and SEMI revision have profile defaults.
 fn read_text<D: SemiconductorDevice + ?Sized>(
     device: &D,
+    capabilities: DeviceCapabilities,
     profile: ProfileKind,
     path: ObjectPath,
     output: &mut [u8],
@@ -247,10 +248,13 @@ fn read_text<D: SemiconductorDevice + ?Sized>(
     let value = match device.read_standard(path) {
         Ok(value) => value,
         Err(CipError::AttributeNotSupported) if path.attribute == Some(3) => {
-            return match profile {
-                ProfileKind::Mfc => write_value(output, b"\x03MFC"),
-                ProfileKind::Emfc => write_value(output, b"\x04EMFC"),
+            let text = match (profile, capabilities.supports_actuator()) {
+                (ProfileKind::Mfc, true) => &b"\x03MFC"[..],
+                (ProfileKind::Mfc, false) => &b"\x03MFM"[..],
+                (ProfileKind::Emfc, true) => &b"\x04EMFC"[..],
+                (ProfileKind::Emfc, false) => &b"\x04EMFM"[..],
             };
+            return write_value(output, text);
         }
         Err(CipError::AttributeNotSupported) if path.attribute == Some(4) => {
             return write_value(output, REVISION);
@@ -387,13 +391,25 @@ impl<C: super::Context> ClassServer<C> for Supervisor {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         Self::check_instance(ctx, request.path.instance)?;
+        if request.path.attribute.is_some()
+            && matches!(
+                request.service,
+                s_service::SUPERVISOR_RESET
+                    | s_service::SUPERVISOR_PERFORM_DIAGNOSTICS
+                    | s_service::SUPERVISOR_START
+                    | s_service::SUPERVISOR_STOP
+                    | s_service::SUPERVISOR_ABORT
+                    | s_service::SUPERVISOR_RECOVER
+            )
+        {
+            return Err(CipError::PathSegmentError.into());
+        }
         let command = match request.service {
             s_service::SUPERVISOR_RESET => {
                 match request.data {
@@ -424,9 +440,6 @@ impl<C: super::Context> ClassServer<C> for Supervisor {
                 command
             }
         };
-        if request.path.attribute.is_some() {
-            return Err(CipError::PathSegmentError.into());
-        }
         let (device, state) = ctx.split();
         let current = state.supervisor.resolve(device)?;
         let target = command.target_state(current)?;
@@ -455,7 +468,7 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
         let profile = ctx.profile();
         let (device, numeric) = ctx.split();
         match attr_id {
-            3..=10 => read_text(device, profile, path, output),
+            3..=10 => read_text(device, capabilities, profile, path, output),
             attr::supervisor::EXCEPTION_STATUS => {
                 numeric.read_exception_status(device, capabilities, profile, output)
             }
@@ -716,5 +729,35 @@ mod tests {
             SupervisorState::try_from(7),
             Err(CipError::InvalidAttributeValue)
         );
+    }
+
+    #[test]
+    fn command_attribute_segment_precedes_payload_errors_and_device_type_reflects_actuator() {
+        use devicenet_core::ObjectDictionary;
+
+        let mut mfm = crate::FlowControllerProfile::<_, 1>::new(
+            CommandOnly::default(),
+            DeviceCapabilities::mfc().without_actuator(),
+        );
+        let mut out = [0u8; 8];
+        let len = mfm
+            .dispatch(Request::get_attribute(0x30, 1, 3), &mut out)
+            .unwrap();
+        assert_eq!(out.get(..len), Some(&b"\x03MFM"[..]));
+
+        for (svc, data) in [
+            (0x05u8, &[1u8][..]),
+            (0x06, &[1]),
+            (0x4E, &[]),
+            (0x4E, &[1]),
+        ] {
+            assert_eq!(
+                mfm.dispatch(
+                    Request::new(svc, ObjectPath::attribute(0x30, 1, 11), data),
+                    &mut out
+                ),
+                Err(CipError::PathSegmentError.into())
+            );
+        }
     }
 }

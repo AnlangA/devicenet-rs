@@ -314,6 +314,10 @@ impl<A: SemiconductorDevice, const SENSORS: u16> ObjectDictionary for FlowContro
     ) -> Result<usize, ExplicitError> {
         self.profile.dispatch(request, output)
     }
+
+    fn write_io_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), ExplicitError> {
+        self.profile.write_io_assembly(instance, data)
+    }
 }
 
 impl<A: SemiconductorDevice, const SENSORS: u16> RoutedDictionary for FlowController<A, SENSORS> {

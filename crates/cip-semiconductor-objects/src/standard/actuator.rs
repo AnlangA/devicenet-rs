@@ -38,7 +38,6 @@ impl<C: super::Context> ClassServer<C> for Actuator {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -80,6 +79,12 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
                 match numeric.current(device, capabilities, class_id::ACTUATOR, 1)? {
                     DataType::Int => write_value(output, &device.int_inputs()?.valve.to_le_bytes()),
                     DataType::Real => encode_f32(device.real_inputs()?.valve, output),
+                }
+            }
+            attr::actuator::STATUS => {
+                match super::wire::read(device, numeric, capabilities, profile, path, output) {
+                    Err(CipError::AttributeNotSupported) => write_value(output, &[0]),
+                    other => other,
                 }
             }
             attr::SUBCLASS => Err(CipError::AttributeNotSupported),

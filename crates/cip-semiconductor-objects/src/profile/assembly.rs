@@ -52,6 +52,11 @@ impl<D: SemiconductorDevice, const SENSORS: u16> AssemblyBackend<FlowControllerP
     ) -> Result<(), ExplicitError> {
         Ok(ctx.write_resolved_output(entry, data)?)
     }
+
+    fn is_output_active(ctx: &FlowControllerProfile<D, SENSORS>, entry: &Self::Entry) -> bool {
+        entry.direction() == IoDirection::Consumed
+            && ctx.numeric.is_output_active(entry.endpoint().instance())
+    }
 }
 
 impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSORS> {

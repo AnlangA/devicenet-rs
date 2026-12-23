@@ -38,7 +38,6 @@ impl<C: super::Context> ClassServer<C> for Controller {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -85,6 +84,12 @@ impl<C: super::Context> AttributeServer<C> for Controller {
                 match fmt {
                     DataType::Int => write_value(output, &device.int_inputs()?.flow.to_le_bytes()),
                     DataType::Real => encode_f32(device.real_inputs()?.flow, output),
+                }
+            }
+            attr::controller::STATUS => {
+                match super::wire::read(device, numeric, capabilities, profile, path, output) {
+                    Err(CipError::AttributeNotSupported) => write_value(output, &[0]),
+                    other => other,
                 }
             }
             attr::controller::PROCESS_VARIABLE

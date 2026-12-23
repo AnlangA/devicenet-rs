@@ -86,7 +86,6 @@ impl<C: super::Context> ClassServer<C> for Sensor {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
-    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,

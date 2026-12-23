@@ -113,7 +113,8 @@ pub(crate) fn encode_f32(value: f32, output: &mut [u8]) -> Result<usize, CipErro
 }
 
 /// Owns per-instance `Data_Type` (`0x31..=0x33` Attr `3`) state, optional NV synchronization,
-/// and active I/O format mutual exclusion across INT and REAL representations.
+/// active consumed output assembly tracking, and active I/O format mutual exclusion across
+/// INT and REAL representations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct NumericState {
     /// Cached per-instance `DataType`:
@@ -123,6 +124,8 @@ pub(crate) struct NumericState {
     standard_io: Option<(DataType, NonZeroU8)>,
     /// Open pure-vendor or untyped I/O connection count (does not lock `INT`/`REAL`).
     untyped_io: u8,
+    /// Active consumed output assembly `(instance, refcount)` slots (`0` = free).
+    active_outputs: [(u16, u8); 8],
     /// Last successful transition for applications without a state reader.
     pub(crate) supervisor: SupervisorState,
 }
@@ -142,8 +145,18 @@ impl NumericState {
             formats: [None; 5],
             standard_io: None,
             untyped_io: 0,
+            active_outputs: [(0, 0); 8],
             supervisor: SupervisorState::Idle,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn is_output_active(&self, instance: u16) -> bool {
+        instance != 0
+            && self
+                .active_outputs
+                .iter()
+                .any(|&(inst, count)| inst == instance && count > 0)
     }
 
     #[must_use]
@@ -273,6 +286,27 @@ impl NumericState {
                 .checked_add(1)
                 .ok_or(CipError::ResourceUnavailable)?;
         }
+        if let Some(consumed) = binding.mapping.consumed {
+            let id = consumed.instance();
+            if id == 0 {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            let mut free = None;
+            let mut updated = false;
+            for slot in &mut self.active_outputs {
+                if slot.0 == id && slot.1 > 0 {
+                    slot.1 = slot.1.checked_add(1).ok_or(CipError::ResourceUnavailable)?;
+                    updated = true;
+                    break;
+                }
+                if slot.0 == 0 && free.is_none() {
+                    free = Some(slot);
+                }
+            }
+            if !updated {
+                *free.ok_or(CipError::ResourceUnavailable)? = (id, 1);
+            }
+        }
         Ok(self)
     }
 
@@ -345,18 +379,38 @@ impl NumericState {
     }
 
     /// Returns true only when a matching live binding has been released.
-    pub(crate) fn on_io_close(&mut self, format: Option<DataType>) -> bool {
-        match format {
+    pub(crate) fn on_io_close(&mut self, binding: AssemblyBinding) -> bool {
+        let next_standard = match binding.format {
             Some(fmt) => {
                 let Some((active, count)) = self.standard_io.filter(|(active, _)| *active == fmt)
                 else {
                     return false;
                 };
-                self.standard_io =
-                    NonZeroU8::new(count.get() - 1).map(|remaining| (active, remaining));
+                Some(NonZeroU8::new(count.get() - 1).map(|remaining| (active, remaining)))
             }
-            None if self.untyped_io != 0 => self.untyped_io -= 1,
+            None if self.untyped_io != 0 => None,
             None => return false,
+        };
+        let mut target = None;
+        if let Some(consumed) = binding.mapping.consumed {
+            let id = consumed.instance();
+            target = self
+                .active_outputs
+                .iter_mut()
+                .find(|slot| id != 0 && slot.0 == id && slot.1 > 0);
+            if target.is_none() {
+                return false;
+            }
+        }
+        match next_standard {
+            Some(next) => self.standard_io = next,
+            None => self.untyped_io -= 1,
+        }
+        if let Some(slot) = target {
+            slot.1 -= 1;
+            if slot.1 == 0 {
+                slot.0 = 0;
+            }
         }
         true
     }
@@ -370,6 +424,7 @@ impl NumericState {
     ) -> Result<(), CipError> {
         self.standard_io = None;
         self.untyped_io = 0;
+        self.active_outputs = [(0, 0); 8];
         self.supervisor = SupervisorState::Idle;
         device.reset_application(kind);
         match kind {
@@ -806,12 +861,12 @@ mod tests {
         );
 
         // Closing the INT connection releases the INT/REAL lock even while untyped I/O stays open.
-        num.on_io_close(Some(DataType::Int));
+        num.on_io_close(int_bind);
         assert!(num.has_io(), "untyped I/O is still open");
         assert_eq!(num.active_io_format(), None);
         assert_eq!(num.with_io_open(real_bind).map(|_| ()), Ok(()));
 
-        num.on_io_close(None);
+        num.on_io_close(untyped);
         assert!(!num.has_io(), "all connections closed");
     }
 
@@ -928,7 +983,7 @@ mod tests {
             assert_eq!(&out[..len], &[DataType::Real.as_u8()]);
         }
 
-        num.on_io_close(Some(DataType::Real));
+        num.on_io_close(real_binding);
         assert!(!num.has_io(), "lock released after last close");
         assert_eq!(num.current(&dev, caps, 0x31, 1).unwrap(), DataType::Real);
         assert_eq!(
