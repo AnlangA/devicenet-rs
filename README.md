@@ -58,13 +58,17 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 
 ### 标准条款与实现行为
 
+[协议逐项核对与修复记录](docs/conformance/README.md)覆盖 CAN 与入网、显式分片、预定义连接、主站、从站、基础对象、流控装配、半导体对象、EDS/STC 和 C 接口。各表给出标准章节、代码、回归函数和验证边界。对实物拨码、指示灯、真实断电和通信时序另列验收项目。
+
 下表按 CIP Vol. 1 Ed. 3.37 和 DeviceNet Vol. 3 Ed. 1.16 列出会影响报文或设备状态的规则。文末的[回归入口](#3-条款与软件回归验证入口)可用于复测。
 
 | 范围 | 条款 | 实现行为 |
 | --- | --- | --- |
+| 身份与入网 | Vol. 1 §§5A-2.3.1、5A-2.7、C-2.1.2 | 实例 1 校验厂商号、设备类型、产品代码、主次版本和序列号。产品名在总线上用 ISO-8859-1 编码。重大不可恢复故障下拒绝 Identity Reset。 |
 | 入网与配置 | Vol. 3 §§2-3、5-4.2.1–4 | 软件寻址的出厂值为 MAC ID 63、125 kbit/s。Type 1 复位按有效硬件拨码或软件出厂值入网。软件写入波特率后可立即读回选定值，复位后总线才使用新值。拨码采样范围为 0–99 和 0–9。 |
 | 显式分片 | Vol. 3 表 2-9.6、§2-10.2 | 溢出后对同一路由的重复分片重发负 ACK。首片连续两次等待 ACK 超时后，可重发同一请求、尝试单帧交换或重建连接。重建后调用 `ExplicitExchange::reset`。 |
 | 预定义连接 | Vol. 3 §§3-5.2、3-8、3-13 | Poll 可与 COS 或 Cyclic 一起分配，也可先分配 Poll 再加事件连接。已有事件连接后单独申请 Poll 会收到 `0x02/0x04`。COS 与 Cyclic 互斥。 |
+| 组播恢复 | Vol. 3 §3-12.3 | 托管主站失去组播地址提供者时，重选同组有效成员并改写消费 ID。恢复时先发空闲命令，应用需再次写入该组的输出。独立 `IoScanner` 暂停旧地址，由调用方重配。 |
 | 超时与确认 | Vol. 1 §§3-4、5A-31.6.3 | ACK 重试只重启确认定时器。生产禁止时间（PIT）到期后，COS 优先发送新数据。配置阶段的 EPR 请求也按协商的报文格式分片。 |
 | 对象路径与数据 | Vol. 1 §§3-4.5.13–16、5A-5.3、C-1.4.2、C-1.5 | Connection 的属性 14、16 使用 Packed EPATH，MSP 使用 Padded EPATH。支持类路径和能用 `u16` 表示的 32 位实例或连接点。Assembly 连接点等价于实例的 Data 属性，静态映像长度须与 Size 一致。 |
 | 多服务报文 | Vol. 1 §A-4.10.1、表 A-4.18，Vol. 3 §2-7.3.4 | 先为每个子服务预留 4 字节响应头。空间不足时整包返回 `0x11`，不执行写入。预留成功后逐项执行，单项过大记 `0x11` 并继续，整包返回 `0x1E`。本地输出保留逐项结果，总线上按 DeviceNet 错误响应格式回复。 |
@@ -74,15 +78,19 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 | MFC / EMFC | Vol. 1 表 6-29.1、6-29.6、6-39.1、6-39.6，附录 D | 标准控制器包含传感器、执行器、控制器及 INT、REAL 必选装配。EMFC 至少提供一个气体校准实例。SCCM 编码为 `0x1400`，SLM 为 `0x1401`。上游读数缺失时报告资源不可用。 |
 | 设备描述 | Vol. 3 表 6-2.1、§7-6，Vol. 1 §7-3.5 | EDS/STC 校验标准控制器必选能力、显式连接和至少一种 I/O。Bit-Strobe 每节点消费 1 bit。STC 的在线测试地址与速率独立于出厂值。EDS 的 `HomeURL` 限定为 `http`、`ftp` 或 `file`。 |
 
-实现 [`NonvolatileStore::load`](crates/devicenet-device/src/persistence.rs) 时，用 `Ok(None)` 表示键不存在，用 `Err` 表示读取失败。硬件拨码同步遇到读取错误时保留原存储内容。未绑定存储时，软件选择可跨同一实例的 Type 0 复位保留。断电保持需要应用提供非易失存储。
+实现 [`NonvolatileStore::load`](crates/devicenet-device/src/persistence.rs) 时，用 `Ok(None)` 表示键不存在，用 `Err` 表示读取失败。硬件拨码同步遇到读取错误时保留原存储内容。网络模式下，软件寻址和波特率写入需要绑定存储，未绑定时合法写入返回 `0x0E`。`Local` 模式可在内存中演练这两项配置。
 
-软件寻址下，Type 1 复位清除存储后显式保存出厂 MAC ID 和波特率，后端须支持写入这两个键。有效拨码优先。重复写入相同地址时保留在线连接，仅在存储内容有变化或键缺失时写入。已确认的线上复位无法撤回应答，存储故障测试应同时覆盖本地 `reset_with` 及冷启动重建。
+软件寻址下，Type 1 复位清除存储后显式保存出厂 MAC ID 和波特率，后端须支持写入这两个键。未被覆盖的有效拨码优先。单轴固定配置可用 `MacSwitchMode::Fixed` 或 `BaudSwitchMode::Fixed`。若显式指定软件方式而当前读数是有效硬件挡位，该轴视为由设置禁用，拨码仍可读。重复写入相同地址时保留在线连接，仅在存储内容有变化或键缺失时写入。已确认的线上复位无法撤回应答，存储故障测试应同时覆盖本地 `reset_with` 及冷启动重建。
 
 半导体对象的可选状态和数值存储钩子用 `AttributeNotSupported` 表示没有实现。后端返回 `ResourceUnavailable` 时操作失败。没有状态读取钩子的应用使用最近一次成功的 Supervisor 状态迁移，Abort 后禁止输出。应用自身能改变状态时，应提供实时状态读取钩子。
 
 EDS 的标量参数类型由默认 I/O 装配决定。更换映射后请重新生成描述文件，在线切换时读取对象的 `Data_Type`。连续的流量校准实例可用 `with_gas_calibration_slots(n)`。稀疏实例使用 `with_gas_calibrations(&entries)` 传入实际编号和适用传感器。EDS 按传感器列出可选值。CT31.5 的压力和温度传感器共用一个 STC 子类块，该块仅列出共同值 0，气体对象块列出所有实际实例。
 
+设备端用 `ObjectDictionary::connection_timed_out` 接收连接实例号和看门狗动作。C 应用可调用 `dn_device_take_timeout` 读取实例 1–6 各自最后一次超时事件。读取后清除该实例的记录，同一实例未读的旧事件会被新事件覆盖。主站可调用 `dn_scanner_epr_ms` 查询协商周期。当实例 4 的实际周期与输入看门狗冲突时，返回 `DN_WATCHDOG_CONFLICT` 和被拒绝的周期。
+
 主站断链时保留通道配置、普通输出映像和 ACK 数据。链路整体中断会清空共享 Bit-Strobe 位图，恢复后通过 `write_bit_strobe` 写入有效位图。
+
+注册设备前可调用 `Identity::validate`。产品代码、序列号和次版本都必须非零，主版本为 1–127，厂商号须符合表 5A-2.4 的用途划分。推荐使用 `Device::try_new` 立即取得配置错误。使用 `Device::new` 或 `init_in_place` 时，非法身份会让网络模式停留在 `AwaitingIdentity`。主站使用 `Scanner::try_start_network` 检查入网字段。仅提供网络身份时，读取尚未配置的完整产品字段返回 `0x02`。
 
 ### 阅读与验证 Rustdoc
 
@@ -130,7 +138,7 @@ EDS 的标量参数类型由默认 I/O 装配决定。更换映射后请重新�
 
 1. **单块静态 8 字节对齐存储：** 所有 5 类存储对象（`dn_device_storage_t` `4096 B` / `DN_EXPLICIT_CAPACITY = 64` / `DN_IO_CAPACITY = 255`，以及 `dn_host_storage_t` `512 B`、`dn_group2_storage_t` `1024 B`、`dn_ucmm_storage_t` `512 B`、`dn_scanner_storage_t` `10240 B`）均以 `uint64_t words[]` 保证 8 字节自然对齐。首次使用前必须用 `DN_STORAGE_INIT` 清零、存活期内保持地址不变，并由调用方外部串行化全部访问（含 ISR）。
 2. **防重入与槽位隔离：** `slot::FfiSlot` 在任意同步回调内对同一实例重入调用安全返回 `DN_BUSY`（`-4`），跨句柄类型误传或未初始化调用返回 `DN_STATE`（`-3`）。回调函数不得 unwind 或 `longjmp`。
-3. **钩子按值拷贝与前置时机：** `dn_{device,mfc,emfc}_init`、`dn_device_set_hooks`、`dn_device_set_custom_classes`、`dn_device_set_custom_attributes`、`dn_device_set_assemblies` 均将函数指针、`ctx` 与描述符表按值拷贝进槽位。NV 回调（`nv_load` + `nv_save`）须成对提供且仅可绑定一次（须在 `Online` / `Fault` 及任何 `0x03/1/3` 访问前）；`dn_device_set_product_name` 仅更新 `1..=32` 字节 UTF-8 产品名，不覆盖已安装钩子。
+3. **钩子按值拷贝与前置时机：** `dn_{device,mfc,emfc}_init`、`dn_device_set_hooks`、`dn_device_set_custom_classes`、`dn_device_set_custom_attributes`、`dn_device_set_assemblies` 均将函数指针、`ctx` 与描述符表按值拷贝进槽位。NV 回调（`nv_load` + `nv_save`）须成对提供且仅可绑定一次（须在 `Online` / `Fault` 及任何 `0x03/1/3` 访问前）；`dn_device_set_product_name` 接收 UTF-8 字符串及字节数，最多 64 个输入字节。产品名必须含 1–32 个可表示为 Latin-1 的字符。
 4. **统一驱动与诊断：** 全部 5 类句柄统一使用 `dn_*_pending_tx(s, &frame, &token)` + `dn_*_tx_complete(s, token, sent)`。从机另提供 `dn_device_boi`、`dn_device_indicator_status`、`dn_device_update_hardware_switches`、`dn_device_mac_id`、`dn_device_baud_rate`、`dn_device_pending_baud_rate`，以及在启用 `diagnostics` 特性时提供 `dn_device_diagnostics` / `dn_device_reset_diagnostics`。
 
 ### 3. 统一自定义扩展 API（`class` / `attribute` / `assembly`）
@@ -147,7 +155,7 @@ EDS 的标量参数类型由默认 I/O 装配决定。更换映射后请重新�
 
 - **通用状态（`0..-6`）：** `DN_OK (0)`、`DN_EMPTY (-1)`、`DN_INVALID (-2)`、`DN_STATE (-3)`、`DN_BUSY (-4)`、`DN_TOO_SMALL (-5)`、`DN_CONFLICT (-6)`。
 - **Node Ping / Scanner 表项（`-16..-18`）：** `DN_HOST_DUPLICATE (-16)`、`DN_HOST_FULL (-17)`、`DN_HOST_UNKNOWN (-18)`。
-- **客户端 / 会话 / Scanner 错误（`-32..-45`）：** `DN_COMPETING_CONTROLLER (-32)`、`DN_GROUP2_UCMM_CAPABLE (-33)`、`DN_GROUP2_OPEN_REJECTED (-34)`、`DN_GROUP2_UNEXPECTED_RESPONSE (-35)`、`DN_GROUP2_CLOSE_UNCONFIRMED (-36)`、`DN_POLL_NOT_CONFIGURED (-37)`、`DN_UNSUPPORTED_FORMAT (-38)`、`DN_FRAGMENTED_RESPONSE (-39)`、`DN_MALFORMED_RESPONSE (-40)`、`DN_TIMEOUT (-41)`、`DN_LINK_LOST (-42)`、`DN_REMOTE_ERROR (-43)`、`DN_TOO_LARGE (-44)`、`DN_FRAGMENT_REJECTED (-45)`。
+- **客户端 / 会话 / Scanner 错误（`-32..-46`）：** `DN_COMPETING_CONTROLLER (-32)`、`DN_GROUP2_UCMM_CAPABLE (-33)`、`DN_GROUP2_OPEN_REJECTED (-34)`、`DN_GROUP2_UNEXPECTED_RESPONSE (-35)`、`DN_GROUP2_CLOSE_UNCONFIRMED (-36)`、`DN_POLL_NOT_CONFIGURED (-37)`、`DN_UNSUPPORTED_FORMAT (-38)`、`DN_FRAGMENTED_RESPONSE (-39)`、`DN_MALFORMED_RESPONSE (-40)`、`DN_TIMEOUT (-41)`、`DN_LINK_LOST (-42)`、`DN_REMOTE_ERROR (-43)`、`DN_TOO_LARGE (-44)`、`DN_FRAGMENT_REJECTED (-45)`、`DN_WATCHDOG_CONFLICT (-46)`。
 - **CIP 通用状态（`dn_cip_status_t`，`0x00..=0xFF`）：** 应用回调返回 `DN_CIP_STATUS_SUCCESS (0x00)` 或任意非零 CIP 通用状态（`0x01..=0xFF`），正值直接透传为 `dn_status_t` 或线缆 CIP Error Response。
 
 ### 5. 构建与链接命令
@@ -193,28 +201,28 @@ llvm-size -A app.elf
 
 | Target | Profile | Cargo Features | `text` (Flash) | `data` (RAM) | `bss` (RAM) | Total |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| `thumbv6m-none-eabi` (Cortex-M0) | `minimal` | `group2-only,poll` | 20,568 | 0 | 4,100 | 24,668 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 43,660 | 0 | 4,100 | 47,760 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 43,662 | 0 | 4,100 | 47,762 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 53,718 | 0 | 4,100 | 57,818 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 63,813 | 0 | 10,244 | 74,057 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 138,110 | 0 | 18,440 | 156,550 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 19,718 | 0 | 4,100 | 23,818 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 41,160 | 0 | 4,100 | 45,260 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 41,098 | 0 | 4,100 | 45,198 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 49,930 | 0 | 4,100 | 54,030 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 59,909 | 0 | 10,244 | 70,153 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 128,702 | 0 | 18,440 | 147,142 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `minimal` | `group2-only,poll` | 22,360 | 0 | 4,100 | 26,460 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 47,420 | 0 | 4,100 | 51,520 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 47,682 | 0 | 4,100 | 51,782 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 57,670 | 0 | 4,100 | 61,770 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 66,337 | 0 | 10,244 | 76,581 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 145,478 | 0 | 18,440 | 163,918 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 21,410 | 0 | 4,100 | 25,510 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 45,020 | 0 | 4,100 | 49,120 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 45,478 | 0 | 4,100 | 49,578 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 54,490 | 0 | 4,100 | 58,590 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 62,087 | 0 | 10,244 | 72,331 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 136,404 | 0 | 18,440 | 154,844 |
 
 ### 3. 主站 MAC 索引与收帧性能
 
 `MacId` 取值为 0 到 63。每个索引项占 1 字节，零表示空槽，非零值为槽号加一。协议状态按实际配置的容量分配，`N` 仍限制远端节点数，`C` 仍限制 I/O 通道总数。
 
 - 节点和通道的定点查询均为 O(1)。I/O 按 MAC 查找一行，行内 4 个槽号分别对应组播 Poll、COS/Cyclic、Bit-Strobe 和 Poll。双向事件的确认帧复用 Poll 响应 ID。单向事件与普通 Poll 可以同时存在。
-- `Scanner` 使用两个 64 字节索引和 `4 × C` 字节的通道路由，独立的 `HostPing` 使用一个 64 字节索引。x64 的 `Scanner<4, 8, 128, 32, 2, 16>` 由 8512 增至 8672 字节，C 接口预留的 10240 字节不变。
+- `Scanner` 使用两个 64 字节索引和 `4 × C` 字节的通道路由，独立的 `HostPing` 使用一个 64 字节索引。引入索引时 x64 的 `Scanner<4, 8, 128, 32, 2, 16>` 由 8512 增至 8672 字节，C 接口预留的 10240 字节不变。
 - 收到普通周期输入时，只有空数据与非空数据切换才需要重新计算 I/O 状态。定时器到期、调度发送和处理共享命令时仍可能遍历多个槽位。
 
-用 `cargo run --release --locked -p devicenet-host --example scanner_rx` 执行[主站基准](crates/devicenet-host/examples/scanner_rx.rs)。以下结果使用同一测量程序，在本机 x64 上交替运行基线（`beedfec`）与索引版本 5 轮。每轮固定逻辑时钟，取 7 批各 32,768 次操作的中位数，再取 5 轮中位数。表中为每次操作的 CPU 耗时（ns），不含总线、驱动、建连和计时器调度。
+用 `cargo run --release --locked -p devicenet-host --example scanner_rx` 执行[主站基准](crates/devicenet-host/examples/scanner_rx.rs)。下表保留 MAC 索引改动时的历史数据。使用同一测量程序，在本机 x64 上交替运行基线（`beedfec`）与索引版本（`10807ee`）5 轮。每轮固定逻辑时钟，取 7 批各 32,768 次操作的中位数，再取 5 轮中位数。表中为每次操作的 CPU 耗时（ns），不含总线、驱动、建连和计时器调度。
 
 | 节点数 | Cyclic 收帧，基线 → 索引 | 非目标收帧，基线 → 索引 | 查询状态和输入，基线 → 索引 |
 | ---: | ---: | ---: | ---: |
@@ -224,7 +232,7 @@ llvm-size -A app.elf
 
 Cortex-M0 独立 Poll 探针采用 `IO_CAP = 255`。Class 2 处理 9 字节命令并回复 4 字节时，模拟栈写入水位从 596 降至 284 字节。命令和回复同为 255 字节时从 596 降至 572 字节。探针包含测试应用和驱动，独立探针的代码段增加 384 字节。
 
-[资源预算](scripts/resource-budget.json)分别约束 Flash（`text + data`）、静态 RAM（`data + bss`）与 M0 栈写入水位。默认限额按测试构建设置，可通过 `-Budget` 指定项目预算。19 个 M0 仿真程序的最高水位为 2388 字节，默认限额为 3072 字节。测量仅覆盖实际写过的栈地址与执行到的路径，中断嵌套、未写入的栈帧和生产回调需在目标板另行评估。
+[资源预算](scripts/resource-budget.json)分别约束 Flash（`text + data`）、静态 RAM（`data + bss`）与 M0 栈写入水位。默认限额按测试构建设置，可通过 `-Budget` 指定项目预算。19 个 M0 仿真程序的最高水位为 2380 字节，默认限额为 3072 字节。测量仅覆盖实际写过的栈地址与执行到的路径，中断嵌套、未写入的栈帧和生产回调需在目标板另行评估。
 
 ---
 
