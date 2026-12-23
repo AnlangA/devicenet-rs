@@ -2,7 +2,7 @@
 
 use core::mem::MaybeUninit;
 
-use devicenet_core::protocol::IdentityStatus;
+use devicenet_core::protocol::{IdentityStatus, WatchdogTimeoutAction};
 use devicenet_core::{
     CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
     ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind, RoutedDictionary,
@@ -273,6 +273,10 @@ impl<A: SemiconductorDevice, const SENSORS: u16> ObjectDictionary for FlowContro
 
     fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
         self.profile.try_io_connection_opened(pair)
+    }
+
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        self.profile.connection_timed_out(instance, action);
     }
 
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {

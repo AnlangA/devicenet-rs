@@ -43,12 +43,16 @@ fn lookup<D: SemiconductorDevice + ?Sized>(
     }
     let mut found = None;
     let provided = device.visit_gas_calibrations(&mut |entry| {
-        if found.is_none() && entry.instance == instance {
-            found = Some(entry);
+        if entry.instance == instance {
+            found = Some(if found.is_none() {
+                Ok(entry)
+            } else {
+                Err(CipError::InvalidAttributeValue)
+            });
         }
     })?;
     if provided {
-        found.map(Some).ok_or(CipError::ObjectDoesNotExist)
+        found.ok_or(CipError::ObjectDoesNotExist)?.map(Some)
     } else if instance == 1 {
         Ok(None)
     } else {
@@ -74,10 +78,7 @@ fn decode_short_string(data: &[u8]) -> Result<ShortText, CipError> {
         return Err(CipError::InvalidAttributeValue);
     }
     check_exact_len(rest.len(), expected)?;
-    let Ok(text) = core::str::from_utf8(rest) else {
-        return Err(CipError::InvalidAttributeValue);
-    };
-    ShortText::try_new(text)
+    ShortText::from_latin1(rest)
 }
 
 // Attribute 3 and 4 are required UINTs and both default to zero (Table 5A-39.2).
@@ -97,23 +98,30 @@ fn default_uint<D: SemiconductorDevice + ?Sized>(
 
 fn dispatch_gas_calibration_list<D: SemiconductorDevice + ?Sized>(
     device: &D,
+    sensors: u16,
     output: &mut [u8],
 ) -> Result<usize, CipError> {
     let (header, entries) = output
         .split_at_mut_checked(2)
         .ok_or(CipError::ReplyDataTooLarge)?;
-    let mut chunks = entries
-        .as_chunks_mut::<{ limits::GAS_LIST_ENTRY_BYTES }>()
-        .0
-        .iter_mut();
     let mut count = 0u16;
-    let mut overflow = false;
+    let mut max = 0u16;
+    let mut error = None;
     let mut push = |entry: GasCalibrationEntry| {
-        if let (Some(dst), Some(next)) = (chunks.next(), count.checked_add(1)) {
-            *dst = entry.to_le_bytes();
-            count = next;
-        } else {
-            overflow = true;
+        if error.is_some() {
+            return;
+        }
+        if entry.valid_sensor_instance > sensors {
+            error = Some(CipError::InvalidAttributeValue);
+            return;
+        }
+        let Some(next) = count.checked_add(1) else {
+            error = Some(CipError::ReplyDataTooLarge);
+            return;
+        };
+        match entry.append(entries, count, &mut max) {
+            Ok(()) => count = next,
+            Err(err) => error = Some(err),
         }
     };
     if !device.visit_gas_calibrations(&mut push)? {
@@ -128,8 +136,8 @@ fn dispatch_gas_calibration_list<D: SemiconductorDevice + ?Sized>(
             )?,
         });
     }
-    if overflow {
-        return Err(CipError::ReplyDataTooLarge);
+    if let Some(error) = error {
+        return Err(error);
     }
     header.copy_from_slice(&count.to_le_bytes());
     Ok(2 + usize::from(count) * limits::GAS_LIST_ENTRY_BYTES)
@@ -181,32 +189,42 @@ impl<C: super::Context> ClassServer<C> for GasCalibration {
         // Vol. 1 Ed. 3.37 Tables 5A-39.3 and 5A-39.4.
         match request.service {
             s_service::GAS_CAL_GET_ALL_INSTANCES => {
+                if request.path.attribute.is_some() {
+                    return Err(CipError::PathSegmentError.into());
+                }
                 ensure_empty(request.data)?;
-                return Ok(dispatch_gas_calibration_list(ctx.device(), output)?);
+                return Ok(dispatch_gas_calibration_list(
+                    ctx.device(),
+                    ctx.profile().sensors(),
+                    output,
+                )?);
             }
             service::SET_ATTRIBUTE_SINGLE => {
                 let attr = request
                     .path
                     .attribute
                     .ok_or(CipError::PathDestinationUnknown)?;
-                let supported = matches!(
+                if matches!(
                     attr,
                     core_attr::CLASS_REVISION
                         | core_attr::CLASS_MAX_INSTANCE
                         | core_attr::CLASS_NUM_INSTANCES
-                ) || ctx.device().read_standard(request.path).is_ok();
-                return Err(if supported {
-                    CipError::AttributeNotSettable
-                } else {
-                    CipError::AttributeNotSupported
+                ) {
+                    return Err(CipError::AttributeNotSettable.into());
                 }
-                .into());
+                if matches!(attr, 4..=7 | 99) || devicenet_core::classes::is_vendor_attribute(attr)
+                {
+                    return super::optional_read_only(ctx.device(), request.path)
+                        .map_err(Into::into);
+                }
+                return Err(CipError::AttributeNotSupported.into());
             }
             _ => {}
         }
         super::read_class::<C, Self>(ctx, request, output)
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -228,13 +246,19 @@ impl<C: super::Context> ClassServer<C> for GasCalibration {
 impl<C: super::Context> AttributeServer<C> for GasCalibration {
     const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
 
+    fn supports_attribute(_: &C, _instance: u16, id: u16) -> bool {
+        matches!(id, 1..=10 | 95 | 96 | 99) || devicenet_core::classes::is_vendor_attribute(id)
+    }
+
     fn get_attribute(
         ctx: &mut C,
         instance: u16,
         attr_id: u16,
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
-        let device = ctx.device();
+        let profile = ctx.profile();
+        let capabilities = ctx.capabilities();
+        let (device, numeric) = ctx.split();
         let slot = lookup(device, instance)?;
         let value = match attr_id {
             attr::gas_calibration::GAS_STD_NUMBER => slot.map(|entry| entry.gas_standard_number),
@@ -243,10 +267,14 @@ impl<C: super::Context> AttributeServer<C> for GasCalibration {
             }
             _ => {
                 let path = ObjectPath::attribute(Self::DESCRIPTOR.id, instance, attr_id);
-                return Ok(device.read_standard(path)?.encode(ctx.profile(), output)?);
+                return super::wire::read(device, numeric, capabilities, profile, path, output)
+                    .map_err(Into::into);
             }
         };
         let uint = value.map_or_else(|| default_uint(device, attr_id), Ok)?;
+        if attr_id == attr::gas_calibration::VALID_SENSOR_INSTANCE && uint > profile.sensors() {
+            return Err(CipError::InvalidAttributeValue.into());
+        }
         Ok(write_value(output, &uint.to_le_bytes())?)
     }
 

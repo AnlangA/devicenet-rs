@@ -17,8 +17,9 @@
 //! | `INT` | 2, 6, 21 | 7, 8 |
 //! | `REAL` | 14, 18, 23 | 19, 20 |
 //!
-//! The profile default is [`DEFAULT_POLL_PAIR`] (2, 7). Call [`Device::select_poll`]
-//! to bind it on a Poll-enabled device. For pressure and temperature, select
+//! [`new_device`] and [`init_device_in_place`] bind [`DEFAULT_POLL_PAIR`] (2, 7)
+//! when Poll is enabled. Call [`Device::select_poll`] before allocation to change it.
+//! For pressure and temperature, select
 //! input 21 or 23. A complete controller supplies both numeric formats,
 //! the actuator and at least one gas calibration instance (Table 6-39.1).
 //!
@@ -67,7 +68,7 @@
 //!         vendor_id: 0x1234,
 //!         product_code: 0x0027,
 //!         major_revision: 1,
-//!         minor_revision: 0,
+//!         minor_revision: 1,
 //!         serial_number: 0x0000_0001,
 //!     }),
 //! );
@@ -196,21 +197,35 @@ pub type EmfcDevice<A, S = NoStorage, const EXP_CAP: usize = 64, const IO_CAP: u
 /// Creates an [`EmfcDevice`] with the supplied application and fixed capabilities.
 ///
 /// Start with [`DeviceCapabilities::emfc`] for the controller profile. The
-/// constructor uses the identity in `config` as supplied. Use [`identity`] to
-/// set its device type. To configure Poll, call [`Device::select_poll`] before
-/// allocation using [`DEFAULT_POLL_PAIR`] or a supported alternative.
+/// constructor sets the Identity object type to [`DEVICE_TYPE`] and keeps the
+/// other manufacturing fields. On Poll-enabled transports, the initial pair
+/// is [`DEFAULT_POLL_PAIR`] (2, 7). A Type 1 reset restores that pair.
 #[inline]
 #[must_use]
 pub fn new_device<A: SemiconductorDevice, S, const EXP_CAP: usize, const IO_CAP: usize>(
-    config: DeviceConfig,
+    mut config: DeviceConfig,
     app: A,
     capabilities: DeviceCapabilities,
 ) -> EmfcDevice<A, S, EXP_CAP, IO_CAP> {
-    Device::new(config, Emfc::with_capabilities(app, capabilities))
+    config.identity.device_type = DEVICE_TYPE;
+    let mut node = Device::new(config, Emfc::with_capabilities(app, capabilities));
+    bind_default_poll(&mut node);
+    node
+}
+
+// Tables 6-29.6 and 6-39.6. The default 3/2-byte pair always fits the
+// device's minimum I/O capacity and a newly created node has no owner.
+fn bind_default_poll<A, S, const E: usize, const I: usize>(node: &mut EmfcDevice<A, S, E, I>) {
+    let result = node.configure_poll(DEFAULT_POLL_MAPPING);
+    debug_assert!(
+        matches!(result, Ok(()) | Err(CipError::ServiceNotSupported)),
+        "a Poll-enabled device must accept the standard 2/7 mapping"
+    );
 }
 
 /// Initializes an [`EmfcDevice`] in caller-owned [`MaybeUninit`] storage.
 ///
+/// Applies the same identity and default Poll settings as [`new_device`].
 /// The returned reference borrows `slot`. Reusing a slot does not run the
 /// previous device's destructor. See [`Device::init_in_place`] for capacity
 /// constraints and how the transport is initialized.
@@ -242,11 +257,14 @@ pub fn init_device_in_place<
     const IO_CAP: usize,
 >(
     slot: &mut MaybeUninit<EmfcDevice<A, S, EXP_CAP, IO_CAP>>,
-    config: DeviceConfig,
+    mut config: DeviceConfig,
     app: A,
     capabilities: DeviceCapabilities,
 ) -> &mut EmfcDevice<A, S, EXP_CAP, IO_CAP> {
-    Device::init_in_place(slot, config, Emfc::with_capabilities(app, capabilities))
+    config.identity.device_type = DEVICE_TYPE;
+    let node = Device::init_in_place(slot, config, Emfc::with_capabilities(app, capabilities));
+    bind_default_poll(node);
+    node
 }
 
 /// Enhanced Mass Flow Controller dictionary with `3` S-Analog Sensor instances.
@@ -1138,7 +1156,7 @@ mod tests {
                 vendor_id: 0x1234,
                 product_code: 0x0027,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 2,
             }),
         );
@@ -1208,5 +1226,46 @@ mod tests {
             dev.dispatch(Request::service(0x05, 1, 1, &[1]), &mut out),
             Err(ExplicitError::from(CipError::StoreOperationFailure))
         );
+    }
+
+    #[test]
+    fn profile_constructors_pin_identity_and_retain_factory_poll_after_remapping() {
+        let caps = DeviceCapabilities::emfc();
+        let product = ProductIdentity {
+            vendor_id: 0x1234,
+            product_code: 0x0042,
+            major_revision: 1,
+            minor_revision: 2,
+            serial_number: 0xABCD_1234,
+        };
+        let mut wrong = identity(product);
+        wrong.device_type = 0x1A;
+        let config = DeviceConfig::group2_only(MacId::new(7).unwrap(), wrong);
+        let mut standard: EmfcDevice<_> = new_device(config, TestEmfc::new(caps), caps);
+        let mut slot: MaybeUninit<EmfcDevice<TestEmfc>> = MaybeUninit::uninit();
+        let placed = init_device_in_place(&mut slot, config, TestEmfc::new(caps), caps);
+
+        for node in [&mut standard, placed] {
+            assert_eq!(node.identity(), &identity(product));
+            assert_eq!(node.poll_mapping(), Some(DEFAULT_POLL_MAPPING));
+            let mut out = [0; 2];
+            assert_eq!(
+                node.dispatch(Request::get_attribute(1, 1, 2), &mut out),
+                Ok(2)
+            );
+            assert_eq!(u16::from_le_bytes(out), DEVICE_TYPE);
+            node.select_poll(pair(18, 20)).unwrap();
+            node.reset_with(ResetKind::PowerCycle).unwrap();
+            assert_eq!(node.poll_mapping().unwrap().instances(), pair(18, 20));
+            node.reset_with(ResetKind::RestoreDefaults).unwrap();
+            assert_eq!(node.poll_mapping(), Some(DEFAULT_POLL_MAPPING));
+        }
+        let local: EmfcDevice<_> = new_device(
+            DeviceConfig::new(config.mac, wrong),
+            TestEmfc::new(caps),
+            caps,
+        );
+        assert_eq!(local.identity().device_type, DEVICE_TYPE);
+        assert_eq!(local.poll_mapping(), None);
     }
 }

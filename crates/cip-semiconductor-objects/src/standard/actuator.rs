@@ -38,6 +38,7 @@ impl<C: super::Context> ClassServer<C> for Actuator {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -50,6 +51,10 @@ impl<C: super::Context> ClassServer<C> for Actuator {
 
 impl<C: super::Context> AttributeServer<C> for Actuator {
     const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
+
+    fn supports_attribute(_: &C, _instance: u16, id: u16) -> bool {
+        matches!(id, 1..=22 | 99) || devicenet_core::classes::is_vendor_attribute(id)
+    }
 
     fn get_attribute(
         ctx: &mut C,
@@ -78,7 +83,7 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
                 }
             }
             attr::SUBCLASS => Err(CipError::AttributeNotSupported),
-            _ => device.read_standard(path)?.encode(profile, output),
+            _ => super::wire::read(device, numeric, capabilities, profile, path, output),
         }
         .map_err(Into::into)
     }
@@ -140,10 +145,7 @@ impl<C: super::Context> AttributeServer<C> for Actuator {
                 let state = ActuatorSafeState::try_from(decode_usint(data)?)?;
                 write_standard_or_ro(device, path, StandardValue::Usint(state.as_u8()))
             }
-            _ => {
-                let val = StandardValue::bytes(data)?;
-                write_standard_or_ro(device, path, val)
-            }
+            _ => super::wire::write(device, numeric, capabilities, path, data),
         }
         .map_err(Into::into)
     }

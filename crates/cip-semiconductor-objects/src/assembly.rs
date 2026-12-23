@@ -928,6 +928,48 @@ mod tests {
     }
 
     #[test]
+    fn standard_instance_ranges_follow_each_controller_profile() {
+        // Vol. 1 Tables 6-29.6, 6-39.6. Constants here are independent
+        // of the endpoint definitions under test. Optional layouts omitted
+        // by these profiles must not alias any mandatory or vendor instance.
+        use IoDirection::{Consumed, Produced};
+        let mandatory = [
+            (2, Produced, 3, DataType::Int),
+            (6, Produced, 8, DataType::Int),
+            (7, Consumed, 2, DataType::Int),
+            (8, Consumed, 3, DataType::Int),
+            (14, Produced, 5, DataType::Real),
+            (18, Produced, 14, DataType::Real),
+            (19, Consumed, 4, DataType::Real),
+            (20, Consumed, 5, DataType::Real),
+            (21, Produced, 7, DataType::Int),
+            (23, Produced, 13, DataType::Real),
+        ];
+        for (profile, caps, count) in [
+            (ProfileKind::Mfc, DeviceCapabilities::mfc(), 8),
+            (ProfileKind::Emfc, DeviceCapabilities::emfc(), 10),
+        ] {
+            let expected = &mandatory[..count];
+            assert!(
+                AssemblyLayout::supported(caps, profile)
+                    .map(|a| (a.instance(), a.direction(), a.byte_len_u16(), a.data_type()))
+                    .eq(expected.iter().copied())
+            );
+            for instance in 1..=25 {
+                let resolved = ResolvedAssembly::resolve(instance, caps, profile, || &[]);
+                assert_eq!(
+                    resolved.map(|r| (r.direction(), r.endpoint().size(), r.format())),
+                    expected
+                        .iter()
+                        .find(|r| r.0 == instance)
+                        .map(|r| (r.1, r.2, Some(r.3))),
+                    "{profile:?}, assembly {instance}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn assembly_layout_sizes_match_protocol_table() {
         for layout in AssemblyLayout::ALL {
             assert_eq!(

@@ -11,6 +11,7 @@ mod gas_cal;
 mod sensor;
 mod supervisor;
 mod types;
+mod wire;
 
 use devicenet_core::objects::write_value;
 use devicenet_core::protocol::{attr as core_attr, service};
@@ -25,7 +26,7 @@ use devicenet_core::ClassSet;
 
 pub use gas_cal::ensure_gas_calibration_instance;
 pub use supervisor::{SupervisorCommand, SupervisorEvent, SupervisorState};
-pub(crate) use supervisor::{ensure_actuator_writable, ensure_output_writable};
+pub(crate) use supervisor::{ensure_actuator_writable, ensure_output_writable, exception_status};
 pub use types::{
     ExceptionDetail, GasCalibrationEntry, GasCalibrationSlot, GasFullScale, ProfileKind, ShortText,
     StandardBytes, StandardValue, encode_gas_calibration_list, read_gas_slot_attribute,
@@ -43,6 +44,10 @@ pub(crate) trait Context {
     fn split(&mut self) -> (&mut Self::Device, &mut NumericState);
 }
 
+// On Cortex-M, keep each instance handler out of the common dispatch
+// function. Otherwise full LTO merges the five paths and duplicates code
+// for their local values and error returns. See the SDK size checks.
+//
 // One registration list for runtime dispatch and offline descriptor generation.
 // The latter only needs the enabled predicate and does not instantiate a device.
 macro_rules! register_classes {
@@ -84,6 +89,11 @@ fn read_class<C: Context, S: ClassServer<C>>(
         core_attr::CLASS_REVISION => StandardValue::Uint(S::CLASS.revision),
         core_attr::CLASS_MAX_INSTANCE => StandardValue::Uint(S::instance_stats(ctx)?.max),
         core_attr::CLASS_NUM_INSTANCES => StandardValue::Uint(S::instance_stats(ctx)?.count),
+        // Tables 5A-35.1–5A-39.1. Only the common class attributes and
+        // Subclass are assigned for these profiles. Preserve vendor ranges.
+        id if !matches!(id, 4..=7 | 99) && !devicenet_core::classes::is_vendor_attribute(id) => {
+            return Err(CipError::AttributeNotSupported.into());
+        }
         // Optional class attributes, including Subclass (99), require a backend.
         _ => match ctx.device().read_standard(request.path) {
             Ok(val) => val,
@@ -254,13 +264,7 @@ pub(crate) fn write_standard_or_ro<D: SemiconductorDevice + ?Sized>(
 ) -> Result<usize, CipError> {
     match device.write_standard(path, value) {
         Ok(()) => Ok(0),
-        Err(CipError::AttributeNotSupported) => {
-            if device.read_standard(path).is_ok() {
-                Err(CipError::AttributeNotSettable)
-            } else {
-                Err(CipError::AttributeNotSupported)
-            }
-        }
+        Err(CipError::AttributeNotSupported) => optional_read_only(device, path),
         Err(err) => Err(err),
     }
 }
@@ -893,7 +897,7 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert_eq!(&out[..len], &[2, 1, 0, 2, 2, 4, 1, 5]);
+        assert_eq!(&out[..len], &[2, 1, 0, 2, 2, 4, 1, 0]);
         assert!(
             !ExceptionDetail::emfc([0x01, 0x02], [0x03, 0x04], 0x05).is_valid_emfc_bits(),
             "reserved bits should fail validation"

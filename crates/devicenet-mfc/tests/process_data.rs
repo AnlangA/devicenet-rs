@@ -266,7 +266,7 @@ fn extended_profile_selects_poll_layout_without_sampling_process_data() {
             vendor_id: 1,
             product_code: 1,
             major_revision: 1,
-            minor_revision: 0,
+            minor_revision: 1,
             serial_number: 1,
         }),
     );

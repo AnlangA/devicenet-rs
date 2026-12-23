@@ -41,7 +41,7 @@ fn test_identity() -> devicenet_core::Identity {
         vendor_id: 0x0715,
         product_code: 0x0027,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 0x1234_5678,
     })
 }
@@ -1167,7 +1167,7 @@ fn rs04_sensor_attr35_rejects_other_sensor_and_diag_1_to_127() {
 }
 
 #[test]
-fn rs04_on_io_close_respects_has_io_and_mfc_emfc_capabilities_include_real_fp() {
+fn rs04_each_io_deletion_notifies_supervisor_and_both_profiles_include_real() {
     // 1. DeviceCapabilities::mfc() and DeviceCapabilities::emfc() both enable REAL and FP assemblies.
     let mfc_caps = DeviceCapabilities::mfc();
     let emfc_caps = DeviceCapabilities::emfc();
@@ -1198,7 +1198,7 @@ fn rs04_on_io_close_respects_has_io_and_mfc_emfc_capabilities_include_real_fp() 
         );
     }
 
-    // 2. on_io_close respects has_io(): IoClosed fires only on closing the last open I/O connection.
+    // 2. Table 5A-35.12 reports each I/O deletion independently of the format lock.
     let mut profile = FlowControllerProfile::<_, 3>::new(AcceptanceApp::default(), emfc_caps);
     let pair_a = IoAssemblyPair::new(Some(14), Some(19));
     let pair_b = IoAssemblyPair::new(Some(18), Some(20));
@@ -1216,14 +1216,14 @@ fn rs04_on_io_close_respects_has_io_and_mfc_emfc_capabilities_include_real_fp() 
     profile.on_io_close(pair_a);
     assert_eq!(
         profile.device().io_closed_events,
-        0,
-        "on_io_close must not fire IoClosed while second I/O connection remains open"
+        1,
+        "the first I/O deletion must be reported even with another connection open"
     );
     profile.on_io_close(pair_b);
     assert_eq!(
         profile.device().io_closed_events,
-        1,
-        "on_io_close must fire IoClosed when the last I/O connection closes"
+        2,
+        "the second I/O deletion must also be reported"
     );
 }
 

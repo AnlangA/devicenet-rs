@@ -213,7 +213,7 @@ fn wire_establishment_and_release_control_the_device_wide_format() {
                 vendor_id: 1,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             }),
         ),
@@ -364,7 +364,7 @@ fn real_cos_negative_zero_oscillation_produces_no_spurious_cos_frames() {
                 vendor_id: 1,
                 product_code: 0x27,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             }),
         )

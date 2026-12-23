@@ -70,7 +70,9 @@ impl fmt::Display for ProfileKind {
     }
 }
 
-/// Fixed-capacity CIP `SHORT_STRING` payload (`1`-byte length + up to `64` UTF-8 bytes).
+/// Fixed-capacity CIP `SHORT_STRING`. Rust and C callbacks use UTF-8
+/// (up to 64 bytes). On the wire each character uses one ISO-8859-1
+/// octet and the leading USINT counts characters (Vol. 1 §C-2.1.2).
 #[derive(Clone)]
 pub struct ShortText {
     len: u8,
@@ -94,8 +96,12 @@ impl ShortText {
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::InvalidAttributeValue`] if `text.len() > Self::MAX_LEN`.
+    /// Returns [`CipError::InvalidAttributeValue`] if the UTF-8 string exceeds
+    /// [`Self::MAX_LEN`] bytes or cannot be represented in ISO-8859-1.
     pub fn try_new(text: &str) -> Result<Self, CipError> {
+        if text.len() > Self::MAX_LEN || text.chars().any(|ch| ch > '\u{ff}') {
+            return Err(CipError::InvalidAttributeValue);
+        }
         let raw = text.as_bytes();
         let Ok(len) = u8::try_from(raw.len()) else {
             return Err(CipError::InvalidAttributeValue);
@@ -133,19 +139,40 @@ impl ShortText {
         core::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
 
-    /// Encodes as a CIP `SHORT_STRING` (`[len, bytes...]`).
+    pub(super) fn from_latin1(bytes: &[u8]) -> Result<Self, CipError> {
+        let mut text = Self::new();
+        let mut remaining = text.bytes.as_mut_slice();
+        for &octet in bytes {
+            let mut buf = [0; 4];
+            let utf8 = char::from(octet).encode_utf8(&mut buf);
+            let (dest, rest) = remaining
+                .split_at_mut_checked(utf8.len())
+                .ok_or(CipError::InvalidAttributeValue)?;
+            dest.copy_from_slice(utf8.as_bytes());
+            remaining = rest;
+        }
+        text.len = u8::try_from(Self::MAX_LEN - remaining.len())
+            .map_err(|_length| CipError::InvalidAttributeValue)?;
+        Ok(text)
+    }
+
+    /// Encodes as a CIP `SHORT_STRING` using ISO-8859-1.
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::ReplyDataTooLarge`] if `output` cannot hold `1 + self.len()` bytes.
+    /// Returns [`CipError::ReplyDataTooLarge`] if the count and characters do not fit.
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, CipError> {
-        let total = 1 + usize::from(self.len);
-        let dst = output.get_mut(..total).ok_or(CipError::ReplyDataTooLarge)?;
-        if let Some((head, rest)) = dst.split_first_mut() {
-            *head = self.len;
-            rest.copy_from_slice(self.as_bytes());
+        let text = self.as_str();
+        let count = text.chars().count();
+        let dst = output
+            .get_mut(..=count)
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        let (head, rest) = dst.split_first_mut().ok_or(CipError::ReplyDataTooLarge)?;
+        *head = u8::try_from(count).map_err(|_length| CipError::InvalidAttributeValue)?;
+        for (byte, ch) in rest.iter_mut().zip(text.chars()) {
+            *byte = u8::try_from(ch).map_err(|_not_latin1| CipError::InvalidAttributeValue)?;
         }
-        Ok(total)
+        Ok(1 + count)
     }
 }
 
@@ -547,7 +574,7 @@ pub enum StandardValue {
     Dint(i32),
     /// CIP `REAL` (finite IEEE-754 single-precision little-endian float, `4` bytes).
     Real(f32),
-    /// CIP `SHORT_STRING` (`1`-byte length prefix + up to `64` UTF-8 bytes).
+    /// CIP `SHORT_STRING` (one length octet followed by ISO-8859-1 characters).
     ShortString(ShortText),
     /// S-Device Supervisor `Exception_Detail_Alarm` / `Exception_Detail_Warning` (`7` or `8` bytes).
     ExceptionDetail(ExceptionDetail),
@@ -616,6 +643,37 @@ pub struct GasCalibrationEntry {
 }
 
 impl GasCalibrationEntry {
+    pub(super) fn append(
+        self,
+        entries: &mut [u8],
+        count: u16,
+        max_id: &mut u16,
+    ) -> Result<(), CipError> {
+        let offset = usize::from(count)
+            .checked_mul(limits::GAS_LIST_ENTRY_BYTES)
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        let (prefix, tail) = entries
+            .split_at_mut_checked(offset)
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        // Ordered sparse tables need one pass. Reuse the encoded prefix
+        // to check out-of-order IDs without allocating a separate bitmap.
+        if self.instance == 0
+            || (self.instance <= *max_id
+                && prefix
+                    .as_chunks::<{ limits::GAS_LIST_ENTRY_BYTES }>()
+                    .0
+                    .iter()
+                    .any(|row| row.first_chunk::<2>() == Some(&self.instance.to_le_bytes())))
+        {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        *tail
+            .first_chunk_mut::<{ limits::GAS_LIST_ENTRY_BYTES }>()
+            .ok_or(CipError::ReplyDataTooLarge)? = self.to_le_bytes();
+        *max_id = (*max_id).max(self.instance);
+        Ok(())
+    }
+
     pub(super) const fn to_le_bytes(self) -> [u8; limits::GAS_LIST_ENTRY_BYTES] {
         let [i0, i1] = self.instance.to_le_bytes();
         let [g0, g1] = self.gas_standard_number.to_le_bytes();
@@ -735,6 +793,7 @@ pub fn visit_gas_slots(
 /// # Errors
 ///
 /// - Returns [`CipError::TooMuchData`] if `slots.len()` exceeds `u16::MAX`.
+/// - Returns [`CipError::InvalidAttributeValue`] for zero or duplicate instance IDs.
 /// - Returns [`CipError::ReplyDataTooLarge`] if `output` cannot hold `2 + slots.len() * 6` bytes.
 pub fn encode_gas_calibration_list(
     slots: &[GasCalibrationSlot],
@@ -754,11 +813,11 @@ pub fn encode_gas_calibration_list(
     let (head, entries) = dst
         .split_at_mut_checked(2)
         .ok_or(CipError::ReplyDataTooLarge)?;
-    head.copy_from_slice(&count.to_le_bytes());
-    let (chunks, _) = entries.as_chunks_mut::<{ limits::GAS_LIST_ENTRY_BYTES }>();
-    for (slot, chunk) in slots.iter().zip(chunks) {
-        *chunk = slot.entry().to_le_bytes();
+    let mut max_id = 0;
+    for (index, slot) in (0..count).zip(slots) {
+        slot.entry().append(entries, index, &mut max_id)?;
     }
+    head.copy_from_slice(&count.to_le_bytes());
     Ok(total)
 }
 

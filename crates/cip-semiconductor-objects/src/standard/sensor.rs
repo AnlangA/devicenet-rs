@@ -86,6 +86,7 @@ impl<C: super::Context> ClassServer<C> for Sensor {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -98,6 +99,9 @@ impl<C: super::Context> ClassServer<C> for Sensor {
             s_service::SENSOR_ZERO_ADJUST | s_service::SENSOR_GAIN_ADJUST
         ) {
             return Self::attribute_service(ctx, request, output);
+        }
+        if request.path.attribute.is_some() {
+            return Err(CipError::PathSegmentError.into());
         }
         let caps = ctx.capabilities();
         let (device, numeric) = ctx.split();
@@ -122,6 +126,12 @@ impl<C: super::Context> ClassServer<C> for Sensor {
 
 impl<C: super::Context> AttributeServer<C> for Sensor {
     const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
+
+    fn supports_attribute(_: &C, instance: u16, id: u16) -> bool {
+        matches!(id, 1..=37 | 99)
+            || (instance == sensor_instance::MASSFLOW && matches!(id, 95 | 96))
+            || devicenet_core::classes::is_vendor_attribute(id)
+    }
 
     fn get_attribute(
         ctx: &mut C,
@@ -167,7 +177,7 @@ impl<C: super::Context> AttributeServer<C> for Sensor {
                 &SensorSubclass::FlowDiagnostics.as_u16().to_le_bytes(),
             ),
             attr::sensor::SUBCLASS => Err(CipError::AttributeNotSupported),
-            _ => device.read_standard(path)?.encode(profile, output),
+            _ => super::wire::read(device, numeric, capabilities, profile, path, output),
         }
         .map_err(Into::into)
     }
@@ -220,10 +230,7 @@ impl<C: super::Context> AttributeServer<C> for Sensor {
             1 | 2 | 10 | 11 | 13 | 15 | 28 | 30 | 32 | 33 => {
                 super::optional_read_only(device, path)
             }
-            _ => {
-                let val = StandardValue::bytes(data)?;
-                write_standard_or_ro(device, path, val)
-            }
+            _ => super::wire::write(device, numeric, capabilities, path, data),
         }
         .map_err(Into::into)
     }

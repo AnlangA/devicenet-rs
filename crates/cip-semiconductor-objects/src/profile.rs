@@ -9,7 +9,7 @@
 mod assembly;
 
 use devicenet_core::classes::AssemblyClass;
-use devicenet_core::protocol::IdentityStatus;
+use devicenet_core::protocol::{IdentityStatus, WatchdogTimeoutAction, connection};
 use devicenet_core::{
     CipError, ClassSet, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
     ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind, RoutedDictionary,
@@ -371,14 +371,12 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
     /// Pair each successful [`Self::on_io_open`] with one close of the same
     /// pair. The profile counts bindings by representation and relies on the
     /// caller to track individual connections. An invalid pair is ignored.
-    /// The last close emits [`SupervisorEvent::IoClosed`].
+    /// Each registered close emits [`SupervisorEvent::IoClosed`] (Table 5A-35.12).
     pub fn on_io_close(&mut self, pair: IoAssemblyPair) {
         let Ok(binding) = self.resolve_binding(pair) else {
             return;
         };
-        let was_open = self.numeric.has_io();
-        self.numeric.on_io_close(binding.format);
-        if was_open && !self.numeric.has_io() {
+        if self.numeric.on_io_close(binding.format) {
             self.notify_supervisor(SupervisorEvent::IoClosed);
         }
     }
@@ -415,6 +413,17 @@ impl<D: SemiconductorDevice, const SENSORS: u16> ObjectDictionary
 
     fn try_io_connection_opened(&mut self, pair: IoAssemblyPair) -> Result<(), CipError> {
         self.on_io_open(pair)
+    }
+
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        self.device.connection_timed_out(instance, action);
+        // AutoReset remains Established, so there will be no close event.
+        // Other I/O timeout actions deliver IoClosed through the binding hook.
+        if action == WatchdogTimeoutAction::AutoReset
+            && (connection::INSTANCE_POLL..=connection::INSTANCE_MULTICAST_POLL).contains(&instance)
+        {
+            self.notify_supervisor(SupervisorEvent::IoTimedOut);
+        }
     }
 
     fn io_connection_closed(&mut self, pair: IoAssemblyPair) {
@@ -1298,7 +1307,146 @@ mod tests {
     }
 
     #[test]
-    fn on_io_close_emits_io_closed_only_when_last_io_connection_closes() {
+    fn flow_controller_routes_watchdog_and_delete_without_unlocking_live_io() {
+        #[derive(Default)]
+        struct App {
+            timed_out: Option<(u16, WatchdogTimeoutAction)>,
+        }
+
+        impl SemiconductorDevice for App {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs::default())
+            }
+            fn apply_int_outputs(&mut self, _: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+            fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+                self.timed_out = Some((instance, action));
+            }
+        }
+
+        let mut node = crate::FlowController::<App, 3>::new(App::default());
+        let int = IoAssemblyPair::new(Some(2), Some(7));
+        let second = IoAssemblyPair::new(Some(6), None);
+        let real = IoAssemblyPair::new(Some(14), Some(19));
+        let get_state = Request::get_attribute(0x30, 1, 11);
+        let mut state = [0];
+        node.try_io_connection_opened(int).unwrap();
+        node.try_io_connection_opened(second).unwrap();
+        node.io_data_received();
+        // Table 5A-35.12 covers I/O loss only. Explicit timeout still
+        // reaches the product's generic watchdog callback.
+        node.connection_timed_out(1, WatchdogTimeoutAction::AutoDelete);
+        assert_eq!(
+            node.app().timed_out,
+            Some((1, WatchdogTimeoutAction::AutoDelete))
+        );
+        node.dispatch(get_state, &mut state).unwrap();
+        assert_eq!(state, [SupervisorState::Executing.as_u8()]);
+
+        node.connection_timed_out(2, WatchdogTimeoutAction::AutoReset);
+        assert_eq!(
+            node.app().timed_out,
+            Some((2, WatchdogTimeoutAction::AutoReset))
+        );
+        node.dispatch(get_state, &mut state).unwrap();
+        assert_eq!(state, [SupervisorState::Idle.as_u8()]);
+        assert_eq!(
+            node.validate_io_assemblies(real),
+            Err(CipError::ObjectStateConflict)
+        );
+        node.io_data_received();
+        node.dispatch(get_state, &mut state).unwrap();
+        assert_eq!(state, [SupervisorState::Executing.as_u8()]);
+
+        node.io_connection_closed(second);
+        node.dispatch(get_state, &mut state).unwrap();
+        assert_eq!(state, [SupervisorState::Idle.as_u8()]);
+        assert_eq!(
+            node.validate_io_assemblies(real),
+            Err(CipError::ObjectStateConflict)
+        );
+        node.io_connection_closed(int);
+        assert_eq!(node.validate_io_assemblies(real), Ok(()));
+    }
+
+    #[test]
+    fn expanded_detail_controls_the_summary_of_every_standard_input() {
+        struct App {
+            fail_warning: bool,
+        }
+        impl SemiconductorDevice for App {
+            fn int_inputs(&self) -> Result<IntInputs, CipError> {
+                Ok(IntInputs {
+                    status: ExceptionStatus::from_bits(0xFF),
+                    upstream: Some(IntUpstream::default()),
+                    ..IntInputs::default()
+                })
+            }
+
+            fn real_inputs(&self) -> Result<RealInputs, CipError> {
+                Ok(RealInputs {
+                    status: ExceptionStatus::from_bits(0x80),
+                    upstream: Some(RealUpstream::default()),
+                    ..RealInputs::default()
+                })
+            }
+
+            fn apply_int_outputs(&mut self, _: IntOutputCommand) -> Result<(), CipError> {
+                Ok(())
+            }
+
+            fn read_standard(&self, path: ObjectPath) -> Result<StandardValue, CipError> {
+                match (path.class, path.attribute) {
+                    (0x30, Some(13)) => Ok(StandardValue::ExceptionDetail(
+                        crate::ExceptionDetail::emfc([1, 0], [1, 0x30], 0xFF),
+                    )),
+                    (0x30, Some(14)) if self.fail_warning => Err(CipError::ResourceUnavailable),
+                    (0x30, Some(14)) => Ok(StandardValue::ExceptionDetail(
+                        crate::ExceptionDetail::emfc([0xA0, 0x82], [2, 0], 0xFF),
+                    )),
+                    _ => Err(CipError::AttributeNotSupported),
+                }
+            }
+        }
+        // Tables 5A-35.4, 6-29.10 and 6-39.10. Warning-only alarm bits and
+        // reserved common bits do not contribute. Only MFC has manufacturer flags.
+        fn check<const N: u16>(caps: DeviceCapabilities, instances: &[u16], expected: u8) {
+            let mut profile = FlowControllerProfile::<_, N>::new(
+                App {
+                    fail_warning: false,
+                },
+                caps,
+            );
+            let mut out = [0; 16];
+            let status = Request::get_attribute(0x30, 1, 12);
+            assert_eq!(profile.dispatch(status, &mut out), Ok(1));
+            assert_eq!(out[0], expected);
+            for &instance in instances {
+                let get = Request::get_attribute(4, instance, 3);
+                profile.dispatch(get, &mut out).unwrap();
+                assert_eq!(out[0], expected, "Assembly {instance}");
+            }
+            profile.device_mut().fail_warning = true;
+            for &instance in instances {
+                out.fill(0xAA);
+                assert_eq!(
+                    profile.read_input_assembly(instance, &mut out),
+                    Err(CipError::ResourceUnavailable)
+                );
+                assert_eq!(out, [0xAA; 16]);
+            }
+        }
+        check::<1>(
+            DeviceCapabilities::mfc().with_extended_exception(),
+            &[2, 6, 14, 18],
+            0xE5,
+        );
+        check::<3>(DeviceCapabilities::emfc(), &[2, 6, 14, 18, 21, 23], 0xA1);
+    }
+
+    #[test]
+    fn every_io_deletion_notifies_supervisor_but_only_last_unlocks_format() {
         let caps = DeviceCapabilities::emfc().with_real();
         let mut emfc = FlowControllerProfile::<_, 3>::new(DummyController::new(caps), caps);
         let pair1 = IoAssemblyPair::new(Some(14), Some(19));
@@ -1308,14 +1456,16 @@ mod tests {
         emfc.io_connection_opened(pair2);
         assert_eq!(emfc.device().event_count, 2);
 
-        // Closing the first I/O connection leaves pair2 active -> no IoClosed event yet.
         emfc.io_connection_closed(pair1);
-        assert_eq!(emfc.device().event_count, 2);
-
-        // Closing the final I/O connection transitions has_io() to false -> emits IoClosed.
-        emfc.io_connection_closed(pair2);
         assert_eq!(emfc.device().event_count, 3);
         assert_eq!(emfc.device().events[2], Some(SupervisorEvent::IoClosed));
+        assert_eq!(emfc.numeric.active_io_format(), Some(DataType::Real));
+        emfc.io_connection_closed(pair2);
+        assert_eq!(emfc.device().event_count, 4);
+        assert_eq!(emfc.device().events[3], Some(SupervisorEvent::IoClosed));
+        assert_eq!(emfc.numeric.active_io_format(), None);
+        emfc.io_connection_closed(pair2);
+        assert_eq!(emfc.device().event_count, 4);
     }
 
     struct MidFailNvDevice {

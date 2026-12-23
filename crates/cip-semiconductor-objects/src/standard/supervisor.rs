@@ -8,7 +8,10 @@ use devicenet_core::{
 };
 
 use crate::protocol::{attr, class_id, limits, s_service};
-use crate::{DeviceCapabilities, EmfcDeviceException0, EmfcDeviceException1, SemiconductorDevice};
+use crate::{
+    DeviceCapabilities, EmfcDeviceException0, EmfcDeviceException1, ExceptionStatus,
+    SemiconductorDevice,
+};
 
 use super::types::{ExceptionDetail, ProfileKind, StandardValue};
 use super::{decode_bool, decode_usint, ensure_empty, write_standard_or_ro};
@@ -175,8 +178,10 @@ pub enum SupervisorEvent {
     IoOpened,
     /// Fresh cyclic/poll I/O output data arrived from the scanner.
     IoDataReceived,
-    /// An active I/O connection closed or timed out.
+    /// An active I/O connection closed.
     IoClosed,
+    /// An I/O watchdog expired without necessarily removing the binding.
+    IoTimedOut,
 }
 
 impl SupervisorEvent {
@@ -186,7 +191,9 @@ impl SupervisorEvent {
     pub const fn target_state(self, current: SupervisorState) -> Option<SupervisorState> {
         match (self, current) {
             (Self::IoDataReceived, SupervisorState::Idle) => Some(SupervisorState::Executing),
-            (Self::IoClosed, SupervisorState::Executing) => Some(SupervisorState::Idle),
+            (Self::IoClosed | Self::IoTimedOut, SupervisorState::Executing) => {
+                Some(SupervisorState::Idle)
+            }
             _ => None,
         }
     }
@@ -270,7 +277,7 @@ fn read_text<D: SemiconductorDevice + ?Sized>(
         Some(10) => text.len() <= 50,
         _ => false,
     };
-    if !valid || !text.is_ascii() {
+    if !valid || text.iter().any(|byte| !byte.is_ascii()) {
         return Err(CipError::InvalidAttributeValue);
     }
     value.encode(profile, output)
@@ -278,12 +285,11 @@ fn read_text<D: SemiconductorDevice + ?Sized>(
 
 // Vol. 1 Tables 5A-35.5, 6-29.10 and 6-39.10. Both typed and already
 // serialized application values must observe the same reserved bits.
-fn encode_detail(
+fn normalize_detail(
     value: &StandardValue,
     profile: ProfileKind,
     attribute: u16,
-    output: &mut [u8],
-) -> Result<usize, CipError> {
+) -> Result<ExceptionDetail, CipError> {
     let detail = match value {
         StandardValue::ExceptionDetail(detail) => *detail,
         StandardValue::Bytes(raw) => match (profile, raw.as_slice()) {
@@ -307,7 +313,53 @@ fn encode_detail(
             | EmfcDeviceException1::TEMP_NOT_READING_VALID)
             .bits();
     }
-    masked.encode(profile, output)
+    match profile {
+        // Only one device byte in Table 6-29.10. Do not include a hidden
+        // second byte in the summary of an MFC.
+        ProfileKind::Mfc => masked.device[1] = 0,
+        // Table 6-39.10 fixes all bits in the manufacturer's byte at zero.
+        ProfileKind::Emfc => masked.manufacturer = 0,
+    }
+    Ok(masked)
+}
+
+fn read_detail<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    profile: ProfileKind,
+    attribute: u16,
+) -> Result<ExceptionDetail, CipError> {
+    let path = ObjectPath::attribute(class_id::SUPERVISOR, 1, attribute);
+    match device.read_standard(path) {
+        Ok(value) => normalize_detail(&value, profile, attribute),
+        Err(CipError::AttributeNotSupported) => Ok(ExceptionDetail::default()),
+        Err(err) => Err(err),
+    }
+}
+
+// Vol. 1 §5A-35.3.7, Table 5A-35.4. Only the expanded method derives
+// its six flags from the detail fields. Explicit and I/O reads share this
+// path, including all profile masks and application read errors.
+pub(crate) fn exception_status<D: SemiconductorDevice + ?Sized>(
+    device: &D,
+    capabilities: DeviceCapabilities,
+    profile: ProfileKind,
+    status: ExceptionStatus,
+) -> Result<ExceptionStatus, CipError> {
+    let status = status.for_profile(capabilities);
+    if !status.contains(ExceptionStatus::EXPANDED) {
+        return Ok(status);
+    }
+    let summarize = |attribute| {
+        let detail = read_detail(device, profile, attribute)?;
+        Ok::<u8, CipError>(
+            u8::from(detail.common != [0; 2])
+                | (u8::from(detail.device != [0; 2]) << 1)
+                | (u8::from(detail.manufacturer != 0) << 2),
+        )
+    };
+    let alarm = summarize(attr::supervisor::EXCEPTION_DETAIL_ALARM)?;
+    let warning = summarize(attr::supervisor::EXCEPTION_DETAIL_WARNING)?;
+    Ok(ExceptionStatus::EXPANDED | ExceptionStatus::from_bits(alarm | (warning << 4)))
 }
 
 pub(crate) struct Supervisor;
@@ -335,6 +387,7 @@ impl<C: super::Context> ClassServer<C> for Supervisor {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -387,6 +440,10 @@ impl<C: super::Context> ClassServer<C> for Supervisor {
 impl<C: super::Context> AttributeServer<C> for Supervisor {
     const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
 
+    fn supports_attribute(_: &C, _instance: u16, id: u16) -> bool {
+        matches!(id, 1..=25 | 99) || devicenet_core::classes::is_vendor_attribute(id)
+    }
+
     fn get_attribute(
         ctx: &mut C,
         instance: u16,
@@ -411,15 +468,9 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
                 if !capabilities.supports_extended_exception() {
                     return Err(CipError::AttributeNotSupported.into());
                 }
-                match device.read_standard(path) {
-                    Ok(val) => encode_detail(&val, profile, attr_id, output),
-                    Err(CipError::AttributeNotSupported) => {
-                        ExceptionDetail::default().encode(profile, output)
-                    }
-                    Err(err) => Err(err),
-                }
+                read_detail(device, profile, attr_id)?.encode(profile, output)
             }
-            _ => device.read_standard(path)?.encode(profile, output),
+            _ => super::wire::read(device, numeric, capabilities, profile, path, output),
         }
         .map_err(Into::into)
     }
@@ -433,7 +484,7 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
     ) -> Result<usize, ExplicitError> {
         let path = ObjectPath::attribute(Self::DESCRIPTOR.id, instance, attr_id);
         let capabilities = ctx.capabilities();
-        let (device, _) = ctx.split();
+        let (device, numeric) = ctx.split();
         match attr_id {
             // Table 5A-35.2. Identity text (3..=8) and status are required Get.
             3..=8 | attr::supervisor::DEVICE_STATUS | attr::supervisor::EXCEPTION_STATUS => {
@@ -455,10 +506,7 @@ impl<C: super::Context> AttributeServer<C> for Supervisor {
                 let val = decode_bool(data)?;
                 write_standard_or_ro(device, path, StandardValue::Bool(val))
             }
-            _ => {
-                let val = StandardValue::bytes(data)?;
-                write_standard_or_ro(device, path, val)
-            }
+            _ => super::wire::write(device, numeric, capabilities, path, data),
         }
         .map_err(Into::into)
     }
@@ -470,15 +518,17 @@ mod tests {
 
     #[test]
     fn alarm_and_warning_use_their_defined_detail_bits() {
+        let encode_detail =
+            |v: &StandardValue, p, a, out: &mut [u8]| normalize_detail(v, p, a)?.encode(p, out);
         let value =
             StandardValue::ExceptionDetail(ExceptionDetail::emfc([0xff; 2], [0xff; 2], 0xff));
         let raw = StandardValue::bytes(&[2, 0xff, 0xff, 2, 0xff, 0xff, 1, 0xff]).unwrap();
         for value in [&value, &raw] {
             let mut out = [0; 8];
             assert_eq!(encode_detail(value, ProfileKind::Emfc, 13, &mut out), Ok(8));
-            assert_eq!(out, [2, 0x5f, 0x7d, 2, 0x3e, 0x0f, 1, 0xff]);
+            assert_eq!(out, [2, 0x5f, 0x7d, 2, 0x3e, 0x0f, 1, 0]);
             assert_eq!(encode_detail(value, ProfileKind::Emfc, 14, &mut out), Ok(8));
-            assert_eq!(out, [2, 0x5f, 0x7d, 2, 0x3f, 0x3f, 1, 0xff]);
+            assert_eq!(out, [2, 0x5f, 0x7d, 2, 0x3f, 0x3f, 1, 0]);
         }
         let mut out = [0; 7];
         assert_eq!(encode_detail(&value, ProfileKind::Mfc, 13, &mut out), Ok(7));
@@ -488,7 +538,7 @@ mod tests {
     #[test]
     fn supervisor_transitions_follow_table_5a_35_12() {
         use SupervisorCommand::{PerformDiagnostics, Recover, Reset, Start, Stop};
-        use SupervisorEvent::{IoClosed, IoDataReceived, IoOpened};
+        use SupervisorEvent::{IoClosed, IoDataReceived, IoOpened, IoTimedOut};
         use SupervisorState::{
             Abort, CriticalFault, Executing, Idle, SelfTestException, SelfTesting,
         };
@@ -503,6 +553,8 @@ mod tests {
         }
         assert_eq!(IoDataReceived.target_state(Idle), Some(Executing));
         assert_eq!(IoClosed.target_state(Executing), Some(Idle));
+        assert_eq!(IoTimedOut.target_state(Executing), Some(Idle));
+        assert_eq!(IoTimedOut.target_state(Abort), None);
         assert_eq!(Recover.target_state(Abort), Ok(Idle));
         assert_eq!(Recover.target_state(SelfTestException), Ok(SelfTesting));
         assert_eq!(Recover.target_state(SelfTesting), Ok(SelfTesting));

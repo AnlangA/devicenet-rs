@@ -344,20 +344,21 @@ impl NumericState {
         }
     }
 
-    pub(crate) fn on_io_close(&mut self, format: Option<DataType>) {
+    /// Returns true only when a matching live binding has been released.
+    pub(crate) fn on_io_close(&mut self, format: Option<DataType>) -> bool {
         match format {
             Some(fmt) => {
-                if let Some((active, count)) = self.standard_io
-                    && active == fmt
-                {
-                    self.standard_io =
-                        NonZeroU8::new(count.get() - 1).map(|remaining| (active, remaining));
-                }
+                let Some((active, count)) = self.standard_io.filter(|(active, _)| *active == fmt)
+                else {
+                    return false;
+                };
+                self.standard_io =
+                    NonZeroU8::new(count.get() - 1).map(|remaining| (active, remaining));
             }
-            None => {
-                self.untyped_io = self.untyped_io.saturating_sub(1);
-            }
+            None if self.untyped_io != 0 => self.untyped_io -= 1,
+            None => return false,
         }
+        true
     }
 
     pub(crate) fn try_reset<D: SemiconductorDevice + ?Sized>(
@@ -437,7 +438,8 @@ impl NumericState {
             DataType::Int => device.int_inputs()?.status,
             DataType::Real => device.real_inputs()?.status,
         };
-        write_value(output, &[status.for_profile(capabilities).bits()])
+        let summary = crate::standard::exception_status(device, capabilities, profile, status)?;
+        write_value(output, &[summary.bits()])
     }
 
     pub(crate) fn read_data_type<D: SemiconductorDevice + ?Sized>(

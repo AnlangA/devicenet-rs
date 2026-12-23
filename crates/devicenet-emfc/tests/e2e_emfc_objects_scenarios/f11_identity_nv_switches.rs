@@ -208,8 +208,10 @@ fn tier1_f11_exception_status_and_details_coherence() {
         p.inject_sensor_alarm(0x02);
     }
 
-    let expected_status = bus.plant_state.borrow().computed_exception_status();
-    assert_eq!(expected_status, 0x83);
+    // CIP Vol. 1 Table 5A-35.4: the plant supplies a deliberately stale
+    // summary. Both common and device bits are active in both detail records.
+    assert_eq!(bus.plant_state.borrow().computed_exception_status(), 0x83);
+    let expected_status = 0xB3;
     assert_eq!(bus.get_attr(0x30, 1, 12), Ok(vec![expected_status]));
     assert_eq!(
         bus.get_attr(0x30, 1, 13),

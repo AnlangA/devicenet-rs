@@ -121,8 +121,9 @@ fn tier4_s04_emergency_abort_valve_safe_state_override_and_recovery() {
         bus.get_attr(0x32, 1, 5),
         Ok(vec![ValveOverride::Safe as u8])
     );
-    assert_eq!(bus.get_attr(0x30, 1, 12), Ok(vec![0x82]));
-    assert_eq!(bus.get_attr(0x30, 1, 13).unwrap()[4], 0x08);
+    // Table 5A-35.4: Abort injects a common alarm and a flow-control alarm.
+    assert_eq!(bus.get_attr(0x30, 1, 12), Ok(vec![0x83]));
+    assert_eq!(bus.get_attr(0x30, 1, 13), Ok(vec![2, 1, 0, 2, 8, 0, 1, 0]));
 
     // Output writes blocked while Aborted (0x10 Device_State_Conflict).
     assert_eq!(

@@ -71,7 +71,7 @@ fn enhanced_dictionary_routes_supervisor_flow_diagnostics_and_calibration() {
                 vendor_id: 1,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             }),
         )
@@ -188,7 +188,7 @@ fn device_with_extended_emfc_routes_custom_attrs_across_builtin_and_s_series() {
                 vendor_id: 1,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             }),
         )

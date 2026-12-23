@@ -31,7 +31,8 @@
 //!   - supervisor, calibration, and reset hooks: [`SemiconductorDevice::supervisor_state`],
 //!     [`SemiconductorDevice::supervisor_event`], [`SemiconductorDevice::supervisor_command`],
 //!     [`SemiconductorDevice::supervisor_event_with_state`], [`SemiconductorDevice::supervisor_command_with_state`],
-//!     [`SemiconductorDevice::calibrate_sensor`], and [`SemiconductorDevice::reset_application`]
+//!     [`SemiconductorDevice::connection_timed_out`], [`SemiconductorDevice::calibrate_sensor`],
+//!     and [`SemiconductorDevice::reset_application`]
 //!   - optional validated vendor-specific Assembly (`0x04`, `100..=199`) hooks:
 //!     [`SemiconductorDevice::vendor_assemblies`],
 //!     [`SemiconductorDevice::read_vendor_assembly`], and
@@ -64,7 +65,7 @@
 //! | `0x31` | S-Analog Sensor | Always | `1` / `SENSORS` / `SENSORS` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `6` (`Value`), `8..=9`, `25` (`Safe_State`), gated `35` (`Active_Gas_Calibration_Instance`), inst `1` attr `99 = 1`; services `0x4B` (`Zero_Adjust`), `0x4C` (`Gain_Adjust`) |
 //! | `0x32` | S-Analog Actuator | [`DeviceCapabilities::ACTUATOR`] | `1` / `1` / `1` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `5` ([`ValveOverride`]), `6` (`Value`), `7` (`Status`), `8..=9`, `21` (`Safe_State`) |
 //! | `0x33` | S-Single-Stage Controller | Always | `1` / `1` / `1` / optional `99` | Attr `3` (`Data_Type`), `4` (`Data_Units`), `5` (`Control_Mode`), `6` (`Setpoint`), EMFC `7` (`Process_Variable`), `10` (`Status`), `11..=12`, `17` (`Safe_State`) |
-//! | `0x34` | S-Gas Calibration | [`DeviceCapabilities::GAS_CALIBRATION`] | `1` / dynamic (default `1`) / dynamic (default `1`) / optional `99` | Class service `0x4B` (`Get_All_Instances`), Attr `3` (`Gas_Standard_Number`), `4` (`Valid_Sensor_Instance`, `1..=SENSORS`), `5..=10`, `95..=96`, `99` (`Subclass = 1`) |
+//! | `0x34` | S-Gas Calibration | [`DeviceCapabilities::GAS_CALIBRATION`] | `1` / dynamic (default `1`) / dynamic (default `1`) / optional `99` | Class service `0x4B` (`Get_All_Instances`), Attr `3` (`Gas_Standard_Number`), `4` (`Valid_Sensor_Instance`, `0..=SENSORS`), `5..=10`, `95..=96`, optional `99` (`Subclass = 1`) |
 //!
 //! # Features
 //!
@@ -514,6 +515,11 @@ pub type RealUpstream = UpstreamReadings<f32>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ProcessInputs<T> {
     /// S-Device Supervisor (`0x30/1/12`) `Exception_Status` summary bitmask.
+    ///
+    /// When [`ExceptionStatus::EXPANDED`] and the extended capability are
+    /// set, the profile derives the summary from the normalized alarm and
+    /// warning details returned by [`SemiconductorDevice::read_standard`].
+    /// Keep those detail values consistent with this process sample.
     pub status: ExceptionStatus,
     /// Mass-flow reading mapped to Sensor instance `1`.
     pub flow: T,
@@ -662,7 +668,7 @@ pub enum SensorCalibrationCommand {
 pub trait SemiconductorDevice {
     /// Device product name reported via CIP Identity (`0x01/1/7`).
     ///
-    /// Use at most 32 UTF-8 bytes, matching the Identity object's short name.
+    /// Use at most 32 characters representable in ISO-8859-1 (CIP Vol. 1 §5A-2.3.1.7).
     #[expect(
         clippy::unnecessary_literal_bound,
         reason = "implementors such as FFI ProductInfo borrow dynamically stored names from self"
@@ -765,6 +771,16 @@ pub trait SemiconductorDevice {
     /// output writes and are returned to the requester.
     fn supervisor_state(&self) -> Result<SupervisorState, CipError> {
         Err(CipError::AttributeNotSupported)
+    }
+
+    /// Reports a connection watchdog expiry before the configured action
+    /// (CIP Vol. 1 §3-4.6.2), including automatic resets with no close event.
+    /// Explicit and I/O connections both report their instance number.
+    fn connection_timed_out(
+        &mut self,
+        _instance: u16,
+        _action: devicenet_core::protocol::WatchdogTimeoutAction,
+    ) {
     }
 
     /// Notifies the application of an I/O connection lifecycle event.

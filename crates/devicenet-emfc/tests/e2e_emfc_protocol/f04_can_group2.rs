@@ -544,7 +544,7 @@ fn new_online_emfc() -> EmfcDevice<MinimalEmfc, NoStorage, 64, 32> {
                 vendor_id: VENDOR_ID,
                 product_code: 0x0027,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 0x1234,
             }),
         ),

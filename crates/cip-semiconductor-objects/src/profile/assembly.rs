@@ -7,7 +7,7 @@ use crate::assembly::{
     decode_int_output_assembly, decode_real_output_assembly, encode_int_input_assembly,
     encode_int_output_image, encode_real_input_assembly, encode_real_output_image,
 };
-use crate::standard::ensure_output_writable;
+use crate::standard::{ensure_output_writable, exception_status};
 use crate::{SemiconductorDevice, unsupported_instance};
 use devicenet_core::classes::AssemblyBackend;
 use devicenet_core::{CipError, ExplicitError, InstanceStats, IoDirection};
@@ -86,13 +86,21 @@ impl<D: SemiconductorDevice, const SENSORS: u16> FlowControllerProfile<D, SENSOR
         layout: AssemblyLayout,
         output: &mut [u8],
     ) -> Result<usize, CipError> {
+        let summary = |status| {
+            exception_status(
+                &self.device,
+                self.capabilities,
+                Self::profile_kind(),
+                status,
+            )
+        };
         if layout.is_real() {
             let mut inputs = self.device.real_inputs()?;
-            inputs.status = inputs.status.for_profile(self.capabilities);
+            inputs.status = summary(inputs.status)?;
             encode_real_input_assembly(layout, &inputs, output)
         } else {
             let mut inputs = self.device.int_inputs()?;
-            inputs.status = inputs.status.for_profile(self.capabilities);
+            inputs.status = summary(inputs.status)?;
             encode_int_input_assembly(layout, &inputs, output)
         }
     }

@@ -38,6 +38,7 @@ impl<C: super::Context> ClassServer<C> for Controller {
         super::read_class::<C, Self>(ctx, request, output)
     }
 
+    #[cfg_attr(target_arch = "arm", inline(never))]
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -50,6 +51,10 @@ impl<C: super::Context> ClassServer<C> for Controller {
 
 impl<C: super::Context> AttributeServer<C> for Controller {
     const MISSING_ATTRIBUTE: CipError = CipError::PathDestinationUnknown;
+
+    fn supports_attribute(_: &C, _instance: u16, id: u16) -> bool {
+        matches!(id, 1..=19 | 99) || devicenet_core::classes::is_vendor_attribute(id)
+    }
 
     fn get_attribute(
         ctx: &mut C,
@@ -86,7 +91,7 @@ impl<C: super::Context> AttributeServer<C> for Controller {
             | attr::controller::CV_DATA_TYPE
             | attr::controller::CONTROL_VARIABLE
             | attr::SUBCLASS => Err(CipError::AttributeNotSupported),
-            _ => device.read_standard(path)?.encode(profile, output),
+            _ => super::wire::read(device, numeric, capabilities, profile, path, output),
         }
         .map_err(Into::into)
     }
@@ -149,10 +154,7 @@ impl<C: super::Context> AttributeServer<C> for Controller {
                 let state = ControllerSafeState::try_from(decode_usint(data)?)?;
                 write_standard_or_ro(device, path, StandardValue::Usint(state.as_u8()))
             }
-            _ => {
-                let val = StandardValue::bytes(data)?;
-                write_standard_or_ro(device, path, val)
-            }
+            _ => super::wire::write(device, numeric, capabilities, path, data),
         }
         .map_err(Into::into)
     }
