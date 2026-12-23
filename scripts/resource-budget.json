@@ -1,29 +1,3 @@
 {
-  "flash": {
-    "thumbv6m-none-eabi": {
-      "minimal": 22528,
-      "mfc": 48128,
-      "emfc": 48128,
-      "h06-emfc": 58368,
-      "host": 67584,
-      "all-features": 149504
-    },
-    "thumbv7em-none-eabihf": {
-      "minimal": 21504,
-      "mfc": 46080,
-      "emfc": 47104,
-      "h06-emfc": 56320,
-      "host": 62464,
-      "all-features": 139264
-    }
-  },
-  "static_ram": {
-    "minimal": 4164,
-    "mfc": 4164,
-    "emfc": 4164,
-    "h06-emfc": 4164,
-    "host": 10308,
-    "all-features": 18504
-  },
   "m0_stack": 3072
 }

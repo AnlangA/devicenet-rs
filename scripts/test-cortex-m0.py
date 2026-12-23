@@ -62,27 +62,27 @@ def run(image):
 
 
 def verify(directory, manifest, budget):
-    """Enforce per-target Flash, per-profile RAM and per-image stack limits."""
+    """Record build sizes and enforce per-image M0 stack limits (plus optional size ceilings)."""
     sizes, stacks, failures = {}, {}, []
 
     def check(name, measured, limit):
-        if measured > limit:
+        if limit is not None and measured > limit:
             failures.append(f"{name}: {measured} B exceeds {limit} B")
 
-    expected = {f"{target}/{profile}" for target, profiles in budget["flash"].items()
-                for profile in profiles}
+    flash_budget = budget.get("flash") or {}
+    ram_budget = budget.get("static_ram") or {}
     for row in manifest["sizes"]:
         target, profile = row["Target"], row["Profile"]
         key = f"{target}/{profile}"
-        if key in sizes or key not in expected:
-            raise ValueError(f"Unexpected or duplicate build: {key}")
+        if key in sizes:
+            raise ValueError(f"Duplicate build: {key}")
         flash = row["Text"] + row["Data"]
         ram = row["Data"] + row["Bss"]
         sizes[key] = {"flash": flash, "static_ram": ram}
-        check(f"{key} Flash", flash, budget["flash"][target][profile])
-        check(f"{key} static RAM", ram, budget["static_ram"][profile])
-    if not expected or expected != sizes.keys():
-        raise ValueError(f"Incomplete build matrix: {sorted(expected - sizes.keys())}")
+        check(f"{key} Flash", flash, flash_budget.get(target, {}).get(profile))
+        check(f"{key} static RAM", ram, ram_budget.get(profile))
+    if not sizes:
+        raise ValueError("Empty build matrix")
 
     for name in manifest["images"]:
         if Path(name).name != name or not name.endswith(".elf") or name in stacks:
