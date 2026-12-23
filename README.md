@@ -50,7 +50,8 @@ devicenet-device   cip-semiconductor-objects   devicenet-host
 | [S 系列](crates/cip-semiconductor-objects/src/standard/mod.rs) | 每个类定义服务、实例和属性访问规则。Profile 持有应用与 `NumericState`，统一管理数值类型、I/O 互斥和 NV 回滚。 |
 | [对象字典](crates/devicenet-core/src/dictionary.rs) | `ExtendedDictionary` 组合应用和扩展，保留标准服务优先级与动态查询错误。 |
 | [I/O 映射](crates/devicenet-core/src/io.rs) | `IoAssemblyPair::try_resolve` 仅查询已选择的端点。`PredefinedConnection::resolve_mapping` 统一检查显式连接和 Bit-Strobe 长度。 |
-| [主站通道](crates/devicenet-host/src/io/scanner.rs) | `IoScanner` 保存通道配置、输出和 ACK 长度，`Scanner` 直接使用这些配置分配连接并处理重连。 |
+| [主站索引](crates/devicenet-host/src/mac_index.rs) | `Scanner` 和 `HostPing` 用 64 项 MAC 索引定位已有槽位。地址 0 和 63 都是有效键。节点完成释放后才可复用。 |
+| [主站通道](crates/devicenet-host/src/io/routes.rs) | `IoScanner` 按 MAC 和 Group 1 消息 ID 查找通道。配置、输出和 ACK 长度保存在原槽位，重连时仍按槽位顺序配置。 |
 | [C 接口字典](crates/devicenet-ffi/src/device/dictionary.rs) | 枚举保存当前 Profile，按编译特性静态分发，C 调用方继续使用原有的定容存储和函数签名。 |
 
 接入多个共享应用状态的显式服务时，为每类实现 `ClassServer<C>`，对使用公共单属性服务的类实现 `AttributeServer<C>`。用 `type Objects = class_set!(Sensor, Diagnostic);` 声明类型，再把 `Objects::bind(context)` 作为 `Device::new` 的字典参数。需要处理 I/O 生命周期时，可直接实现 `ObjectDictionary` 并调用 `Objects::route`。独立持有状态的旧式 `CipClass` 仍可通过 `StaticDictionary::with` 注册。可编译示例见 [class_servers.rs](crates/devicenet-core/tests/class_servers.rs)。
@@ -196,18 +197,30 @@ llvm-size -A app.elf
 | `thumbv6m-none-eabi` (Cortex-M0) | `mfc` | `group2-only,poll,mfc` | 43,660 | 0 | 4,100 | 47,760 |
 | `thumbv6m-none-eabi` (Cortex-M0) | `emfc` | `group2-only,poll,emfc` | 43,662 | 0 | 4,100 | 47,762 |
 | `thumbv6m-none-eabi` (Cortex-M0) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 53,718 | 0 | 4,100 | 57,818 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 62,488 | 0 | 10,244 | 72,732 |
-| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 137,056 | 0 | 18,440 | 155,496 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `host` | `host` | 63,813 | 0 | 10,244 | 74,057 |
+| `thumbv6m-none-eabi` (Cortex-M0) | `all-features` | `--all-features` | 138,110 | 0 | 18,440 | 156,550 |
 | `thumbv7em-none-eabihf` (Cortex-M4F) | `minimal` | `group2-only,poll` | 19,718 | 0 | 4,100 | 23,818 |
 | `thumbv7em-none-eabihf` (Cortex-M4F) | `mfc` | `group2-only,poll,mfc` | 41,160 | 0 | 4,100 | 45,260 |
 | `thumbv7em-none-eabihf` (Cortex-M4F) | `emfc` | `group2-only,poll,emfc` | 41,098 | 0 | 4,100 | 45,198 |
 | `thumbv7em-none-eabihf` (Cortex-M4F) | `h06-emfc` | `group2-only,poll,emfc,custom-objects,multiple-service-packet,diagnostics` | 49,930 | 0 | 4,100 | 54,030 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 58,040 | 0 | 10,244 | 68,284 |
-| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 127,196 | 0 | 18,440 | 145,636 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `host` | `host` | 59,909 | 0 | 10,244 | 70,153 |
+| `thumbv7em-none-eabihf` (Cortex-M4F) | `all-features` | `--all-features` | 128,702 | 0 | 18,440 | 147,142 |
 
-### 3. 收帧性能与资源检查
+### 3. 主站 MAC 索引与收帧性能
 
-用 `cargo run --release --locked -p devicenet-host --example scanner_rx` 执行[主站基准](crates/devicenet-host/examples/scanner_rx.rs)。固定逻辑时钟，每批 32,768 帧，每次取 7 批中位数。在本机交替运行 3 轮，32 节点 Cyclic 的单帧 CPU 处理时间中位数从 1196 ns 降至 105 ns。测量不含总线、驱动、建连和计时器调度的耗时。
+`MacId` 取值为 0 到 63。每个索引项占 1 字节，零表示空槽，非零值为槽号加一。协议状态按实际配置的容量分配，`N` 仍限制远端节点数，`C` 仍限制 I/O 通道总数。
+
+- 节点和通道的定点查询均为 O(1)。I/O 按 MAC 查找一行，行内 4 个槽号分别对应组播 Poll、COS/Cyclic、Bit-Strobe 和 Poll。双向事件的确认帧复用 Poll 响应 ID。单向事件与普通 Poll 可以同时存在。
+- `Scanner` 使用两个 64 字节索引和 `4 × C` 字节的通道路由，独立的 `HostPing` 使用一个 64 字节索引。x64 的 `Scanner<4, 8, 128, 32, 2, 16>` 由 8512 增至 8672 字节，C 接口预留的 10240 字节不变。
+- 收到普通周期输入时，只有空数据与非空数据切换才需要重新计算 I/O 状态。定时器到期、调度发送和处理共享命令时仍可能遍历多个槽位。
+
+用 `cargo run --release --locked -p devicenet-host --example scanner_rx` 执行[主站基准](crates/devicenet-host/examples/scanner_rx.rs)。以下结果使用同一测量程序，在本机 x64 上交替运行基线（`beedfec`）与索引版本 5 轮。每轮固定逻辑时钟，取 7 批各 32,768 次操作的中位数，再取 5 轮中位数。表中为每次操作的 CPU 耗时（ns），不含总线、驱动、建连和计时器调度。
+
+| 节点数 | Cyclic 收帧，基线 → 索引 | 非目标收帧，基线 → 索引 | 查询状态和输入，基线 → 索引 |
+| ---: | ---: | ---: | ---: |
+| 1 | 8 → 6 | 5 → 4 | 1 → 2 |
+| 8 | 29 → 8 | 27 → 4 | 3 → 3 |
+| 32 | 105 → 7 | 112 → 4 | 10 → 3 |
 
 Cortex-M0 独立 Poll 探针采用 `IO_CAP = 255`。Class 2 处理 9 字节命令并回复 4 字节时，模拟栈写入水位从 596 降至 284 字节。命令和回复同为 255 字节时从 596 降至 572 字节。探针包含测试应用和驱动，独立探针的代码段增加 384 字节。
 
@@ -304,6 +317,7 @@ python scripts/test-kvaser-virtual.py
 | UCMM 打开/关闭、4 种短格式与高位地址 | Vol. 3 §2-7.2、表 2-7.4、§2-7.3、§2-9.3、§3-3 | [ucmm_connection.rs](crates/devicenet-device/tests/ucmm_connection.rs) · [ucmm_formats.rs](crates/devicenet-device/tests/ucmm_formats.rs) · [ucmm.rs](crates/devicenet-host/tests/ucmm.rs) |
 | 显式与 I/O 分片、快照防撕裂与重复末片 ACK | Vol. 3 §2-9.2、§2-9.3；`DNetCT.exe` `0x101470`/`0x101AF0` | [fragmented_poll.rs](crates/devicenet-device/tests/fragmented_poll.rs) · [explicit_transport.rs](crates/devicenet-emfc/tests/explicit_transport.rs) · [explicit_fragments.c](crates/devicenet-ffi/tests/c/explicit_fragments.c) |
 | 5 种预定义 I/O 模式（Poll/Strobe/Multicast/COS/Cyclic） | Vol. 3 §3-5、§3-8、§3-10..§3-13；Vol. 1 §5A-31 | [predefined_commands.rs](crates/devicenet-device/tests/predefined_commands.rs) · [cos_cyclic.rs](crates/devicenet-device/tests/cos_cyclic.rs) · [io.rs](crates/devicenet-host/tests/io.rs) · [predefined_io.c](crates/devicenet-ffi/tests/c/predefined_io.c) |
+| 主站地址边界、252 路 I/O、槽位复用和 ACK 分流 | Vol. 3 §§2-2、3-7、3-13 | [mac_index.rs](crates/devicenet-host/tests/mac_index.rs) |
 | 主站入网、混合调度、故障恢复与 Group 2 代理 | Vol. 3 §2-3、§3-15.2/.3 | [scanner_network.rs](crates/devicenet-host/tests/scanner_network.rs) · [proxy.rs](crates/devicenet-host/tests/proxy.rs) · [scanner_mixed.rs](crates/devicenet-host/tests/scanner_mixed.rs) · [scanner_mesh.c](crates/devicenet-ffi/tests/c/scanner_mesh.c) |
 | MFC/EMFC Assembly、INT/REAL 互斥与 S 系列对象 | Vol. 1 §5A-35..§5A-39、§6-29、§6-39；CIP PCTS §4.33–§4.37 | [cip-semiconductor-objects](crates/cip-semiconductor-objects/src/lib.rs) · [real_profile.rs](crates/devicenet-emfc/tests/real_profile.rs) · [profile_int.c](crates/devicenet-ffi/tests/c/profile_int.c) · [profile_real.c](crates/devicenet-ffi/tests/c/profile_real.c) |
 | 超时重试、16/16 配置分片、EPR 回包 | Vol. 3 §§2-7.3、2-9.3、2-10.2 | [explicit.rs](crates/devicenet-host/src/explicit.rs) · [scanner_groups.rs](crates/devicenet-host/tests/scanner_groups.rs) |
