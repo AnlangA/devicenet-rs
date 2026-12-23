@@ -72,10 +72,14 @@ use core::error::Error as CoreError;
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
-use cip_semiconductor_objects::protocol::{assembly as semi_assembly, attr::controller, class_id};
+use cip_semiconductor_objects::protocol::{
+    assembly as semi_assembly,
+    attr::{actuator, controller, sensor},
+    class_id, sensor_instance,
+};
 use cip_semiconductor_objects::{
-    AssemblyLayout, DEFAULT_POLL_MAPPING, DeviceCapabilities, ProfileKind, VendorAssemblySpec,
-    visit_profile_classes,
+    AssemblyLayout, DEFAULT_POLL_MAPPING, DataType, DeviceCapabilities, GasCalibrationEntry,
+    ProfileKind, VendorAssemblySpec, visit_profile_classes,
 };
 use devicenet_core::classes;
 use devicenet_core::protocol::{AllocationChoice, identity_status};
@@ -102,8 +106,9 @@ pub use devicenet_core::classes::{
     is_valid_vendor_class,
 };
 
-/// Maximum EDS parameter name byte length (`32` bytes, CIP Vol. 1 §7-3.6.6).
-pub const MAX_PARAM_NAME_LEN: usize = 32;
+/// Parameter Object name length limit in bytes (CIP Vol. 1 Table 5A-14.7).
+/// Longer EDS names are legal (CIP Vol. 1 §7-3.6.6.1.5).
+pub const MAX_PARAM_NAME_LEN: usize = 16;
 
 /// Error returned while validating a [`DeviceDescriptor`] or emitting EDS/STC output.
 #[must_use]
@@ -153,6 +158,15 @@ pub enum Error {
     },
     /// [`Identity::major_revision`] is outside CIP Vol. 1 Table 5A-2.4 (`1..=127`).
     InvalidMajorRevision(u8),
+    /// The selected controller lacks required classes or Assembly formats.
+    MissingProfileCapabilities {
+        /// The controller profile advertised by the descriptor.
+        profile: ProfileKind,
+        /// Capabilities required by that profile but absent from the configuration.
+        missing: DeviceCapabilities,
+    },
+    /// The factory MAC ID must be 63 (`DeviceNet` Vol. 3 §5-4.2.1).
+    InvalidOutOfBoxMac(MacId),
     /// No supported CAN baud rates were enabled.
     NoSupportedBaudRates,
     /// The configured default baud rate is not enabled in [`SupportedBaudRates`].
@@ -186,11 +200,20 @@ pub enum Error {
         /// Default Poll output Assembly instance ID.
         output: u16,
     },
-    /// Predefined I/O selection is empty or uses `ACK_SUPPRESS` without COS/Cyclic.
+    /// Missing Explicit Messaging or I/O, or `ACK_SUPPRESS` used without COS/Cyclic.
     InvalidIoConnections(AllocationChoice),
     /// `gas_calibration_slots` is inconsistent with the `GAS_CALIBRATION` capability
     /// (zero when enabled, or non-zero when disabled).
     InvalidGasCalibrationSlots(u16),
+    /// A gas table row has instance zero or specifies a sensor outside this profile.
+    InvalidGasCalibration {
+        /// S-Gas Calibration instance ID.
+        instance: u16,
+        /// Associated S-Analog Sensor ID (zero means no valid sensor).
+        sensor: u16,
+    },
+    /// The same S-Gas Calibration instance ID occurred more than once.
+    DuplicateGasCalibration(u16),
     /// A vendor-specific CIP Class ID was outside `0x64..=0xC7` and `0x300..=0x4FF`
     /// (CIP Vol. 1 Table 4-10.4).
     InvalidVendorClass(u16),
@@ -215,22 +238,13 @@ impl fmt::Display for Error {
             Self::Fmt => f.write_str("formatting sink error while writing EDS/STC output"),
             Self::EmptyField { field } => write!(f, "metadata field `{field}` must not be empty"),
             Self::TextTooLong { field, len, max } => {
-                write!(
-                    f,
-                    "metadata field `{field}` length {len} exceeds limit {max}"
-                )
+                write!(f, "`{field}` length {len} exceeds {max}")
             }
             Self::ForbiddenCharacter { field, ch } => {
-                write!(
-                    f,
-                    "metadata field `{field}` contains forbidden character {ch:?}"
-                )
+                write!(f, "`{field}` contains forbidden {ch:?}")
             }
             Self::InvalidFormat { field, expected } => {
-                write!(
-                    f,
-                    "metadata field `{field}` does not match expected format `{expected}`"
-                )
+                write!(f, "`{field}` must match `{expected}`")
             }
             Self::DeviceTypeMismatch {
                 profile,
@@ -242,6 +256,14 @@ impl fmt::Display for Error {
             ),
             Self::InvalidMajorRevision(rev) => {
                 write!(f, "major revision {rev} outside CIP range 1..=127")
+            }
+            Self::MissingProfileCapabilities { profile, missing } => write!(
+                f,
+                "{profile:?} requires additional capabilities 0x{:02X}",
+                missing.bits()
+            ),
+            Self::InvalidOutOfBoxMac(mac) => {
+                write!(f, "factory MAC ID must be 63, got {mac}")
             }
             Self::NoSupportedBaudRates => {
                 f.write_str("at least one DeviceNet baud rate must be supported")
@@ -292,6 +314,13 @@ impl fmt::Display for Error {
                 f,
                 "invalid S-Gas Calibration slot count {count} for GAS_CALIBRATION capability"
             ),
+            Self::InvalidGasCalibration { instance, sensor } => write!(
+                f,
+                "invalid gas calibration instance {instance} or associated sensor {sensor}"
+            ),
+            Self::DuplicateGasCalibration(instance) => {
+                write!(f, "duplicate S-Gas Calibration instance {instance}")
+            }
             Self::InvalidVendorClass(class_id) => write!(
                 f,
                 "vendor CIP class 0x{class_id:04X} outside 0x{VENDOR_CLASS_MIN:02X}..=0x{VENDOR_CLASS_MAX:02X} or 0x{VENDOR_CLASS_EXT_MIN:03X}..=0x{VENDOR_CLASS_EXT_MAX:03X}"
@@ -514,7 +543,8 @@ pub struct FileMetadata<'a> {
     pub eds_major: u8,
     /// EDS file minor revision (`Revision = <eds_major>.<eds_minor>`).
     pub eds_minor: u8,
-    /// Optional manufacturer `HomeURL`.
+    /// Optional URL of the master EDS. CIP Vol. 1 §7-3.5.3.3 limits the
+    /// `EDS_URL` scheme to `http`, `ftp` or `file`.
     pub home_url: Option<&'a str>,
 }
 
@@ -573,7 +603,7 @@ impl MultipleServiceSupport {
 /// (CIP Vol. 1 Ed. 3.37 §7-3.6.6).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct VendorParam<'a> {
-    /// Short parameter name (`1..=32` printable ASCII bytes, no `'|'` or `'"'`).
+    /// Nonempty parameter name. Tools may truncate names longer than [`MAX_PARAM_NAME_LEN`].
     pub name: &'a str,
     /// Optional human-readable help string (printable ASCII, no `'|'` or `'"'`).
     pub help: &'a str,
@@ -602,13 +632,68 @@ pub struct AssemblyDescriptor {
     pub standard: Option<AssemblyLayout>,
 }
 
+// The compact form is a flow-only table with sequential IDs. An explicit
+// table is authoritative, including disabled rows (Valid_Sensor_Instance = 0).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum GasCalibrations<'a> {
+    Flow(u16),
+    Entries(&'a [GasCalibrationEntry]),
+}
+
+impl GasCalibrations<'_> {
+    fn validate(self, sensors: u16) -> Result<(), Error> {
+        let Self::Entries(entries) = self else {
+            return Ok(());
+        };
+        // The common case is a sorted table in flash. Validate it in linear
+        // time, falling back to a prefix scan only for unsorted input.
+        let sorted = entries.is_sorted_by_key(|entry| entry.instance);
+        let mut previous = None;
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.instance == 0 || entry.valid_sensor_instance > sensors {
+                return Err(Error::InvalidGasCalibration {
+                    instance: entry.instance,
+                    sensor: entry.valid_sensor_instance,
+                });
+            }
+            if previous == Some(entry.instance)
+                || (!sorted
+                    && entries
+                        .iter()
+                        .take(index)
+                        .any(|row| row.instance == entry.instance))
+            {
+                return Err(Error::DuplicateGasCalibration(entry.instance));
+            }
+            previous = Some(entry.instance);
+        }
+        Ok(())
+    }
+
+    fn ids(self, sensor: Option<u16>) -> impl Iterator<Item = u16> {
+        let (flow, explicit): (u16, &[_]) = match self {
+            Self::Flow(count) if sensor.is_none_or(|id| id == sensor_instance::MASSFLOW) => {
+                (count, &[])
+            }
+            Self::Flow(_) => (0, &[]),
+            Self::Entries(entries) => (0, entries),
+        };
+        (1..=flow).chain(
+            ordered_unique(explicit, |entry| entry.instance)
+                .filter(move |entry| sensor.is_none_or(|id| id == entry.valid_sensor_instance))
+                .map(|entry| entry.instance),
+        )
+    }
+}
+
 /// Device profile metadata used to emit both `.eds` and CT31.5 `.stc` baselines.
 ///
 /// Use [`DeviceCapabilities::mfc`] or [`DeviceCapabilities::emfc`] for the standard
-/// controller class sets (CIP Vol. 1 Ed. 3.37 Tables 6-29.1 and 6-39.1). An explicitly
-/// reduced configuration is described as supplied. For example, omitting the actuator
-/// on a controller or gas calibration on EMFC is outside those controller profiles.
-/// [`Self::validate`] checks descriptor consistency, not profile conformance.
+/// controller class sets. Both controllers require the actuator and the INT and
+/// REAL assemblies. EMFC also requires at least one S-Gas Calibration instance
+/// (CIP Vol. 1 Ed. 3.37 Tables 6-29.1, 6-29.6, 6-39.1 and 6-39.6).
+/// [`Self::validate`] checks the declared capabilities. It cannot verify
+/// the firmware or its process data callbacks.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceDescriptor<'a> {
     profile: ProfileKind,
@@ -634,7 +719,7 @@ pub struct DeviceDescriptor<'a> {
     vendor_assemblies: &'a [VendorAssemblySpec],
     vendor_classes: &'a [u16],
     vendor_params: &'a [VendorParam<'a>],
-    gas_calibration_slots: u16,
+    gas_calibrations: GasCalibrations<'a>,
     reset_wait_ms: u32,
     boi_access: BoiAccess,
     multiple_service_packet: MultipleServiceSupport,
@@ -712,7 +797,7 @@ impl<'a> DeviceDescriptor<'a> {
             vendor_assemblies: &[],
             vendor_classes: &[],
             vendor_params: &[],
-            gas_calibration_slots: gas_slots,
+            gas_calibrations: GasCalibrations::Flow(gas_slots),
             reset_wait_ms: 15_000,
             boi_access: BoiAccess::ReadWrite,
             multiple_service_packet: MultipleServiceSupport::Supported,
@@ -781,14 +866,17 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Sets the factory out-of-box MAC ID written in STC `MAC Set` and EDS `Param1` (defaults to `63`).
+    /// Supplies the reported factory MAC ID for STC `MAC Set` and EDS `Param1`.
+    /// Validation requires 63 per Vol. 3 §5-4.2.1. Use [`Self::with_default_mac`]
+    /// for the address of the device under test.
     #[must_use]
     pub const fn with_out_of_box_mac(mut self, mac: MacId) -> Self {
         self.out_of_box_mac = mac;
         self
     }
 
-    /// Sets the default CAN bit rate.
+    /// Sets the active CAN bit rate for the STC test session. The factory
+    /// rate in EDS remains 125 kbit/s per Vol. 3 §5-4.2.2.
     #[must_use]
     pub const fn with_default_baud_rate(mut self, baud: BaudRate) -> Self {
         self.default_baud_rate = baud;
@@ -825,12 +913,17 @@ impl<'a> DeviceDescriptor<'a> {
 
     /// Sets the supported predefined connection bitmask ([`AllocationChoice`]).
     ///
-    /// With COS or cyclic I/O, [`AllocationChoice::ACK_SUPPRESS`] indicates support
-    /// for unacknowledged allocation in addition to the acknowledged mode.
-    /// Both modes advertise the Acknowledge Handler in `Object_list`.
+    /// Both supported transport modes require the predefined Explicit Messaging
+    /// connection and at least one I/O mode. COS or cyclic support includes both acknowledged and unacknowledged
+    /// allocation (Vol. 3 §3-5.2). The optional [`AllocationChoice::ACK_SUPPRESS`]
+    /// allocation modifier has no effect on EDS compatibility masks or `Object_list`.
     #[must_use]
     pub const fn with_io_connections(mut self, connections: AllocationChoice) -> Self {
-        self.io_connections = connections;
+        self.io_connections = if connections.intersects(AllocationChoice::EVENT_MASK) {
+            connections.union(AllocationChoice::ACK_SUPPRESS)
+        } else {
+            connections
+        };
         self
     }
 
@@ -848,7 +941,11 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Overrides the default Poll `(input, output)` assembly instance IDs.
+    /// Selects the default `(input, output)` Assembly IDs for EDS and STC.
+    /// An absent direction has no default data. Bit-Strobe falls back to
+    /// the first compatible Assembly if the selected image exceeds its limit.
+    /// This also selects the scalar EDS parameter widths. Regenerate the EDS
+    /// after changing the mapping. See [`Self::parameter_data_type`].
     #[must_use]
     pub const fn with_default_poll(mut self, input: Option<u16>, output: Option<u16>) -> Self {
         self.default_poll_input = input;
@@ -891,14 +988,26 @@ impl<'a> DeviceDescriptor<'a> {
         self
     }
 
-    /// Sets the number of S-Gas Calibration (`0x34`) instances (`1..=N` when enabled).
+    /// Declares contiguous flow sensor calibration IDs `1..=slots`.
     ///
-    /// The STC template assumes contiguous IDs. Match it to the target's gas
-    /// table before testing a device with sparse instance IDs. A zero count is
-    /// valid only with gas calibration disabled.
+    /// Replaces any explicit table. Zero is valid only without gas calibration.
     #[must_use]
     pub const fn with_gas_calibration_slots(mut self, slots: u16) -> Self {
-        self.gas_calibration_slots = slots;
+        self.gas_calibrations = GasCalibrations::Flow(slots);
+        self
+    }
+
+    /// Shares the gas table used by
+    /// [`SemiconductorDevice::visit_gas_calibrations`](cip_semiconductor_objects::SemiconductorDevice::visit_gas_calibrations).
+    ///
+    /// IDs can be sparse and in any order. A zero `valid_sensor_instance` leaves
+    /// a gas instance available to the class but unavailable to every sensor
+    /// (CIP Vol. 1 §§5A-36.3.11, 5A-39.3.2). The EDS lists each sensor's valid
+    /// IDs plus zero to disable calibration. CT31.5 groups both upstream sensors
+    /// in one subclass, so its shared selector lists only their common value 0.
+    #[must_use]
+    pub const fn with_gas_calibrations(mut self, entries: &'a [GasCalibrationEntry]) -> Self {
+        self.gas_calibrations = GasCalibrations::Entries(entries);
         self
     }
 
@@ -989,7 +1098,7 @@ impl<'a> DeviceDescriptor<'a> {
         self.out_of_box_mac
     }
 
-    /// Returns the default CAN bit rate.
+    /// Returns the active CAN bit rate used in STC `DevData`.
     #[must_use]
     pub const fn default_baud_rate(&self) -> BaudRate {
         self.default_baud_rate
@@ -1049,6 +1158,22 @@ impl<'a> DeviceDescriptor<'a> {
         self.default_poll_output
     }
 
+    /// Returns the numeric type of EDS measurement and setpoint parameters.
+    ///
+    /// A static EDS describes the selected default I/O mapping. Its first
+    /// standard Assembly determines the numeric format (CIP Vol. 1 §§6-29.6,
+    /// 6-39.8.1). Untyped vendor mappings alone use the factory `INT` format.
+    /// A client switching formats at runtime must check the object's `Data_Type`
+    /// attribute before interpreting scalar values. Each Assembly definition
+    /// retains its own fixed member widths.
+    #[must_use]
+    pub fn parameter_data_type(&self) -> DataType {
+        [IoDirection::Produced, IoDirection::Consumed]
+            .into_iter()
+            .find_map(|direction| eds::default_assembly(self, direction)?.standard)
+            .map_or(DataType::Int, AssemblyLayout::data_type)
+    }
+
     /// Returns the attached vendor-specific Assembly (`0x04`) descriptors.
     #[must_use]
     pub const fn vendor_assemblies(&self) -> &'a [VendorAssemblySpec] {
@@ -1068,9 +1193,27 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     /// Returns the configured S-Gas Calibration (`0x34`) instance count.
+    /// The count saturates for an invalid table larger than the UINT ID space.
+    /// Call [`Self::validate`] to detect invalid or duplicate IDs.
     #[must_use]
     pub const fn gas_calibration_slots(&self) -> u16 {
-        self.gas_calibration_slots
+        match self.gas_calibrations {
+            GasCalibrations::Flow(count) => count,
+            // Validated tables have unique nonzero UINT instance IDs.
+            GasCalibrations::Entries(entries) => {
+                if entries.len() > u16::MAX as usize {
+                    u16::MAX
+                } else {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "bounded by u16::MAX above"
+                    )]
+                    {
+                        entries.len() as u16
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the CT31.5 `.stc` reset recovery delay in milliseconds.
@@ -1212,6 +1355,17 @@ impl<'a> DeviceDescriptor<'a> {
         if self.identity.major_revision == 0 || self.identity.major_revision > 127 {
             return Err(Error::InvalidMajorRevision(self.identity.major_revision));
         }
+        let required = match self.profile {
+            ProfileKind::Mfc => DeviceCapabilities::mfc(),
+            ProfileKind::Emfc => DeviceCapabilities::mfc().with_gas_calibration(),
+        };
+        let missing = required.difference(self.capabilities);
+        if !missing.is_empty() {
+            return Err(Error::MissingProfileCapabilities {
+                profile: self.profile,
+                missing,
+            });
+        }
 
         validate_text(
             "product_name",
@@ -1238,17 +1392,23 @@ impl<'a> DeviceDescriptor<'a> {
         validate_eds_date("file.mod_date", self.file.mod_date)?;
         validate_eds_time("file.mod_time", self.file.mod_time)?;
         if let Some(url) = self.file.home_url {
-            validate_text("file.home_url", url, None)?;
+            validate_eds_url(url)?;
         }
         Ok(())
     }
 
     fn validate_network_and_capacities(&self) -> Result<(), Error> {
+        if self.out_of_box_mac != MacId::OUT_OF_BOX {
+            return Err(Error::InvalidOutOfBoxMac(self.out_of_box_mac));
+        }
         if self.supported_baud_rates.is_empty() {
             return Err(Error::NoSupportedBaudRates);
         }
-        if !self.supported_baud_rates.supports(self.default_baud_rate) {
-            return Err(Error::UnsupportedDefaultBaudRate(self.default_baud_rate));
+        // Vol. 3 §5-4.2.2. Both the active rate and the factory rate must work.
+        for rate in [self.default_baud_rate, BaudRate::Baud125k] {
+            if !self.supported_baud_rates.supports(rate) {
+                return Err(Error::UnsupportedDefaultBaudRate(rate));
+            }
         }
         if self.explicit_capacity < MIN_EXPLICIT_CAPACITY {
             return Err(Error::InvalidExplicitCapacity(self.explicit_capacity));
@@ -1257,24 +1417,21 @@ impl<'a> DeviceDescriptor<'a> {
             return Err(Error::InvalidIoCapacity(self.io_capacity));
         }
 
-        let io_mask = self.io_connections.difference(AllocationChoice::EXPLICIT);
-        let io_modes = io_mask.difference(AllocationChoice::ACK_SUPPRESS);
-        let explicit_only_g2o = matches!(self.transport, TransportMode::Group2Only)
-            && self.io_connections.contains(AllocationChoice::EXPLICIT);
-        if io_modes.is_empty() && !explicit_only_g2o {
-            return Err(Error::InvalidIoConnections(self.io_connections));
-        }
-        if self.io_connections.contains(AllocationChoice::ACK_SUPPRESS)
-            && !self.io_connections.intersects(AllocationChoice::EVENT_MASK)
+        // Vol. 3 §§3-5.2 and 3-6, Table 6-2.1. A complete device requires
+        // both explicit messaging and I/O. A single Allocate request need
+        // not request both.
+        if !self.io_connections.contains(AllocationChoice::EXPLICIT)
+            || self.io_connections == AllocationChoice::EXPLICIT
+            || (self.io_connections.contains(AllocationChoice::ACK_SUPPRESS)
+                && !self.io_connections.intersects(AllocationChoice::EVENT_MASK))
         {
             return Err(Error::InvalidIoConnections(self.io_connections));
         }
-        if self.capabilities.supports_gas_calibration() != (self.gas_calibration_slots > 0) {
-            return Err(Error::InvalidGasCalibrationSlots(
-                self.gas_calibration_slots,
-            ));
+        let count = self.gas_calibration_slots();
+        if self.capabilities.supports_gas_calibration() != (count > 0) {
+            return Err(Error::InvalidGasCalibrationSlots(count));
         }
-        Ok(())
+        self.gas_calibrations.validate(self.profile.sensors())
     }
 
     fn validate_assemblies_and_poll(&self) -> Result<(), Error> {
@@ -1341,8 +1498,12 @@ impl<'a> DeviceDescriptor<'a> {
             }
         }
         eds::validate_param_count(self)?;
+        if self.vendor_params.is_empty() {
+            return Ok(());
+        }
+        let process_type = self.parameter_data_type().as_u8();
         for param in self.vendor_params {
-            validate_text("vendor_param.name", param.name, Some(MAX_PARAM_NAME_LEN))?;
+            validate_text("vendor_param.name", param.name, None)?;
             validate_printable_chars("vendor_param.help", param.help)?;
             validate_text("vendor_param.default_decimal", param.default_decimal, None)?;
             validate_unquoted_delimiters("vendor_param.default_decimal", param.default_decimal)?;
@@ -1370,6 +1531,22 @@ impl<'a> DeviceDescriptor<'a> {
                     }
                 }
                 _ => {}
+            }
+            // An alias cannot change the wire type of a standard numeric path.
+            if matches!(
+                param.path,
+                (class_id::SENSOR, 1.., sensor::VALUE)
+                    | (class_id::ACTUATOR, 1, actuator::VALUE)
+                    | (
+                        class_id::CONTROLLER,
+                        1,
+                        controller::SETPOINT | controller::PROCESS_VARIABLE
+                    )
+            ) && param.cip_data_type != process_type
+            {
+                return Err(Error::InvalidVendorParam {
+                    name: "cip_data_type",
+                });
             }
             validate_vendor_param_type_and_default(param)?;
         }
@@ -1614,6 +1791,46 @@ fn validate_unquoted_delimiters(field: &'static str, text: &str) -> Result<(), E
     Ok(())
 }
 
+// CIP Vol. 1 §§7-3.5.3.3 and 7-3.6.2. HomeURL points to the master EDS,
+// not just its containing directory. Validate locally without resolving
+// names, fetching the resource or rewriting a scheme supplied by the user.
+fn validate_eds_url(text: &str) -> Result<(), Error> {
+    const FIELD: &str = "file.home_url";
+    const INVALID: Error = Error::InvalidFormat {
+        field: FIELD,
+        expected: "absolute http, ftp or file URL of the master EDS",
+    };
+    validate_text(FIELD, text, None)?;
+    let (scheme, location) = text.split_once("://").ok_or(INVALID)?;
+    let (authority, path) = location.split_once('/').ok_or(INVALID)?;
+    let file = scheme.eq_ignore_ascii_case("file");
+    if !(file || scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ftp"))
+        || (!file && authority.is_empty())
+        || authority.contains('?')
+        || path
+            .split('?')
+            .next()
+            .is_none_or(|p| p.is_empty() || p.ends_with('/'))
+    {
+        return Err(INVALID);
+    }
+    let mut bytes = location.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'%' => {
+                for _ in 0..2 {
+                    if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit()) {
+                        return Err(INVALID);
+                    }
+                }
+            }
+            b' ' | b'<' | b'>' | b'#' | b'{' | b'}' | b'^' | b'`' => return Err(INVALID),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn parse_ascii_digits(bytes: &[u8]) -> Option<u16> {
     if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
@@ -1718,23 +1935,67 @@ fn is_signed_digits(s: &str) -> bool {
     is_unsigned_digits(rest)
 }
 
-fn is_valid_eds_float_syntax(s: &str) -> bool {
-    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (mantissa, exp_part) = match rest.split_once(['e', 'E']) {
-        Some((m, e)) => (m, Some(e)),
-        None => (rest, None),
+// Vol. 1 §7-3.5.1.5 sets different limits for integer, decimal and
+// scientific notation. Check decimal magnitudes before conversion to IEEE
+// 754, which could round an out-of-range input to a valid endpoint or zero.
+fn valid_eds_float(text: &str, data_type: u8) -> bool {
+    let (max_integer, max_digits, max_exp_digits, min, max) = match data_type {
+        // Range endpoints as (base-10 exponent, 18-digit significand).
+        0xCA => (
+            1_u64 << 24,
+            11,
+            2,
+            (-45, 140_129_850_000_000_000),
+            (38, 340_282_350_000_000_000),
+        ),
+        0xCB => (
+            1_u64 << 53,
+            18,
+            3,
+            (-324, 494_065_645_841_246_544),
+            (308, 179_769_313_486_231_570),
+        ),
+        _ => return false,
     };
-    let mantissa_ok = match mantissa.split_once('.') {
-        Some((whole, frac)) => is_unsigned_digits(whole) && is_unsigned_digits(frac),
-        None => is_unsigned_digits(mantissa),
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) else {
+        if let Some((whole, fraction)) = unsigned.split_once('.') {
+            return whole.len() + fraction.len() <= 16
+                && is_unsigned_digits(whole)
+                && is_unsigned_digits(fraction);
+        }
+        return is_unsigned_digits(unsigned)
+            && unsigned.parse::<u64>().is_ok_and(|n| n <= max_integer);
     };
-    if !mantissa_ok {
+
+    // The writer expands an integer mantissa to a decimal, e.g. 1e5 to 1.0E+5.
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, "0"));
+    let exp_digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    if whole.len() + fraction.len() > max_digits
+        || exp_digits.len() > max_exp_digits
+        || !is_unsigned_digits(whole)
+        || !is_unsigned_digits(fraction)
+        || !is_unsigned_digits(exp_digits)
+    {
         return false;
     }
-    match exp_part {
-        Some(exp) => is_signed_digits(exp),
-        None => true,
+    let (Ok(exp), Ok(decimal_places)) = (exponent.parse::<i16>(), i16::try_from(fraction.len()))
+    else {
+        return false;
+    };
+    let mut digits = whole
+        .bytes()
+        .chain(fraction.bytes())
+        .fold(0_u64, |value, digit| value * 10 + u64::from(digit - b'0'));
+    if digits == 0 {
+        return true;
     }
+    let mut power = exp - decimal_places + 17;
+    while digits < 100_000_000_000_000_000 {
+        digits *= 10;
+        power -= 1;
+    }
+    (min..=max).contains(&(power, digits))
 }
 
 fn validate_vendor_param_type_and_default(param: &VendorParam<'_>) -> Result<(), Error> {
@@ -1768,10 +2029,7 @@ fn validate_vendor_param_type_and_default(param: &VendorParam<'_>) -> Result<(),
         0xC4 | 0xD6 | 0xDB => is_signed_digits(raw) && raw.parse::<i32>().is_ok(),
         // 64-bit signed (LINT, LTIME, NTIME).
         0xC5 | 0xD7 | 0xDF => is_signed_digits(raw) && raw.parse::<i64>().is_ok(),
-        // 32-bit IEEE 754 REAL.
-        0xCA => is_valid_eds_float_syntax(raw) && raw.parse::<f32>().is_ok_and(f32::is_finite),
-        // 64-bit IEEE 754 LREAL.
-        0xCB => is_valid_eds_float_syntax(raw) && raw.parse::<f64>().is_ok_and(f64::is_finite),
+        0xCA | 0xCB => valid_eds_float(raw, param.cip_data_type),
         _ => false,
     };
     if !valid_default {

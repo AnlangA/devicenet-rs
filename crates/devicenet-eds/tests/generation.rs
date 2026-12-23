@@ -172,7 +172,7 @@ fn full_emfc_descriptor() -> DeviceDescriptor<'static> {
         mod_time: "00:00:00",
         eds_major: 1,
         eds_minor: 1,
-        home_url: Some("https://example.com/dp6000"),
+        home_url: Some("file:///eds/dp6000.eds"),
     })
 }
 
@@ -208,7 +208,7 @@ fn emfc_full_profile_eds_matches_vol3_ch7_and_canonical_sizes() {
         "EDS Catalog"
     );
     assert!(
-        eds.contains("HomeURL = \"https://example.com/dp6000\";"),
+        eds.contains("HomeURL = \"file:///eds/dp6000.eds\";"),
         "EDS HomeURL"
     );
     assert!(
@@ -225,7 +225,7 @@ fn emfc_full_profile_eds_matches_vol3_ch7_and_canonical_sizes() {
     let (_, baud) = eds
         .split_once("\"Baud Switch Value\"")
         .expect("baud switch");
-    assert!(baud.split_once(';').expect("ParamN").0.contains("0, 9, 2,"));
+    assert!(baud.split_once(';').expect("ParamN").0.contains("0, 9, 0,"));
 
     let io_entries = parse_eds_io_entries(&eds);
     let expected: &[(IoDirection, u16)] = &[
@@ -363,11 +363,25 @@ fn emfc_full_profile_stc_matches_ct31_5_rules_and_dpo_profile_039() {
         assert_eq!(ctrl_get[idx], expect_get, "0x33 Attr {attr} IAG mismatch");
         assert_eq!(ctrl_set[idx], expect_set, "0x33 Attr {attr} IAS mismatch");
     }
+}
 
-    // [<49b>] Subclass 01 =(1), gas slots =(1,2,3,4,5), [<49a>] 2,3, [<52b>] 1,2,3,4,5.
+#[test]
+fn calibration_selector_includes_disabled_without_creating_instance_zero() {
+    // Vol. 1 Table 5A-36.2. [<49b>] supports disabled (0) and gas slots 1..=5.
+    // [<52b>] lists actual instances only.
+    let desc = full_emfc_descriptor();
+    let eds = render_eds(&desc).expect("calibration EDS");
+    let stc = render_stc(&desc).expect("calibration STC");
+    let (_, gas) = eds
+        .split_once("\"Active Gas Inst\"")
+        .expect("calibration selector");
+    assert!(gas.split_once(';').expect("ParamN").0.contains("0, 5, 0,"));
     let flow_sensor_ial = stc_block_fields(&stc, "49b", "IAL").expect("[<49b>] IAL");
     assert_eq!(flow_sensor_ial[2], "=(195,202)", "REAL Data_Type range");
-    assert_eq!(flow_sensor_ial[34], "=(1,2,3,4,5)", "Sensor 1 gas slots");
+    assert_eq!(
+        flow_sensor_ial[34], "=(0,1,2,3,4,5)",
+        "Sensor 1 gas selector"
+    );
     assert_eq!(flow_sensor_ial[39], "=(1)", "Sensor 1 Subclass 01");
     assert_eq!(
         stc_block_fields(&stc, "49a", "OPT").expect("[<49a>] OPT")[0],
@@ -380,13 +394,12 @@ fn emfc_full_profile_stc_matches_ct31_5_rules_and_dpo_profile_039() {
 }
 
 #[test]
-fn reduced_mfc_omits_actuator_real_gas_and_switch_attrs() {
-    // Explicitly reduced for testing. A complete §6-29 controller requires the actuator.
+fn mfc_includes_required_assemblies_without_optional_gas_or_switch_attrs() {
     let desc = DeviceDescriptor::mfc(
         mfc_identity(),
         "GT-1000-D",
         "Blue Dynamics",
-        DeviceCapabilities::EMPTY,
+        DeviceCapabilities::mfc(),
     )
     .with_mac_setting(SettingMechanism::SoftwareOnly)
     .with_baud_setting(SettingMechanism::SoftwareOnly)
@@ -413,14 +426,8 @@ fn reduced_mfc_omits_actuator_real_gas_and_switch_attrs() {
         "Baud rate flags match SupportedBaudRates"
     );
     assert!(!eds.contains("500 kbps"), "500 kbps excluded from Enum2");
-    assert!(
-        !eds.contains("202, \"REAL\""),
-        "REAL omitted when capability is disabled"
-    );
-    assert!(
-        !eds.contains("Valve Override"),
-        "Actuator params omitted when ACTUATOR disabled"
-    );
+    assert!(eds.contains("202, \"REAL\""));
+    assert!(eds.contains("Valve Override"));
     assert!(
         !eds.contains("Active Gas Inst"),
         "Gas param omitted when GAS_CALIBRATION disabled"
@@ -431,9 +438,15 @@ fn reduced_mfc_omits_actuator_real_gas_and_switch_attrs() {
         io_entries,
         vec![
             (IoDirection::Produced, 3, 0x0001, 2),
+            (IoDirection::Produced, 8, 0x0001, 6),
+            (IoDirection::Produced, 5, 0x0001, 14),
+            (IoDirection::Produced, 14, 0x0001, 18),
             (IoDirection::Consumed, 2, 0x0001, 7),
+            (IoDirection::Consumed, 3, 0x0001, 8),
+            (IoDirection::Consumed, 4, 0x0001, 19),
+            (IoDirection::Consumed, 5, 0x0001, 20),
         ],
-        "Baseline MFC only exposes Input 2 (3B) and Output 7 (2B)"
+        "MFC required assemblies per Table 6-29.6"
     );
 
     assert!(
@@ -463,21 +476,21 @@ fn reduced_mfc_omits_actuator_real_gas_and_switch_attrs() {
 
     assert_eq!(
         stc_block_fields(&stc, "04a", "OPT").expect("[<04a>] OPT")[0],
-        "2"
+        "2,6,14,18"
     );
     assert_eq!(
         stc_block_fields(&stc, "04b", "OPT").expect("[<04b>] OPT")[0],
-        "7"
+        "7,8,19,20"
     );
     assert!(
         !stc.contains("[<49a>]"),
         "MFC has only 1 sensor (no [<49a>])"
     );
-    assert!(!stc.contains("[<50a>]"), "No actuator block");
+    assert!(stc.contains("[<50a>]"), "Required actuator block");
     assert!(!stc.contains("[<52b>]"), "No gas calibration block");
 
     let flow_ial = stc_block_fields(&stc, "49b", "IAL").expect("[<49b>] IAL");
-    assert_eq!(flow_ial[2], "=(195)", "INT-only Data_Type");
+    assert_eq!(flow_ial[2], "=(195,202)", "INT/REAL Data_Type");
     assert_eq!(flow_ial[34], "", "Attr 35 blank when gas cal disabled");
 
     let sup_get = stc_block_fields(&stc, "48a", "IAG").expect("[<48a>] IAG");
@@ -493,7 +506,7 @@ fn emfc_variants_vendor_assemblies_ucmm_and_multi_io_modes() {
         VendorAssemblySpec::try_new(101, IoDirection::Consumed, 1).expect("valid 1B vendor out"),
     ];
 
-    let caps = DeviceCapabilities::REAL;
+    let caps = DeviceCapabilities::emfc().without_extended_exception();
     let io_modes = AllocationChoice::EXPLICIT
         | AllocationChoice::POLL
         | AllocationChoice::BIT_STROBE
@@ -524,18 +537,23 @@ fn emfc_variants_vendor_assemblies_ucmm_and_multi_io_modes() {
     let io_entries = parse_eds_io_entries(&eds);
     let expected = vec![
         (IoDirection::Produced, 3u8, 0x001Fu16, 2u16),
+        (IoDirection::Produced, 8, 0x001F, 6),
         (IoDirection::Produced, 5, 0x001F, 14),
+        (IoDirection::Produced, 14, 0x001D, 18),
         (IoDirection::Produced, 7, 0x001F, 21),
         (IoDirection::Produced, 13, 0x001D, 23),
         (IoDirection::Produced, 12, 0x001D, 100),
         (IoDirection::Consumed, 2, 0x001D, 7),
+        (IoDirection::Consumed, 3, 0x001D, 8),
         (IoDirection::Consumed, 4, 0x001D, 19),
-        (IoDirection::Consumed, 1, 0x001F, 101),
+        (IoDirection::Consumed, 5, 0x001D, 20),
+        (IoDirection::Consumed, 1, 0x001D, 101),
+        (IoDirection::Consumed, 1, 0x0002, 101),
         (IoDirection::Consumed, 6, 0x001D, 152),
     ];
     assert_eq!(
         io_entries, expected,
-        "IO_Info entries must sort vendor assemblies and mask Bit-Strobe by Vol. 3 §3-8 limits"
+        "IO_Info entries must sort vendor assemblies and mask Bit-Strobe by Vol. 3 §3-10 limits"
     );
 
     assert!(
@@ -543,8 +561,8 @@ fn emfc_variants_vendor_assemblies_ucmm_and_multi_io_modes() {
         "MaxInst includes vendor 152"
     );
     assert!(
-        eds.contains("Number_Of_Static_Instances = 9;"),
-        "6 standard + 3 vendor assemblies"
+        eds.contains("Number_Of_Static_Instances = 13;"),
+        "10 standard + 3 vendor assemblies"
     );
     assert!(eds.contains("Assem100 ="), "Vendor Assem100 present");
     assert!(eds.contains("Assem152 ="), "Vendor Assem152 present");
@@ -565,21 +583,15 @@ fn emfc_variants_vendor_assemblies_ucmm_and_multi_io_modes() {
         stc.contains("[<43>]"),
         "Ack Handler included for acknowledged COS/Cyclic"
     );
-    assert!(
-        !stc.contains("[<50a>]"),
-        "Actuator omitted when ACTUATOR disabled"
-    );
-    assert!(
-        !stc.contains("[<52b>]"),
-        "Gas Calibration omitted when GAS_CALIBRATION disabled"
-    );
+    assert!(stc.contains("[<50a>]"));
+    assert!(stc.contains("[<52b>]"));
     assert_eq!(
         stc_block_fields(&stc, "04a", "OPT").expect("[<04a>] OPT")[0],
-        "2,14,21,23,100"
+        "2,6,14,18,21,23,100"
     );
     assert_eq!(
         stc_block_fields(&stc, "04b", "OPT").expect("[<04b>] OPT")[0],
-        "7,19,101,152"
+        "7,8,19,20,101,152"
     );
     assert_eq!(
         stc_block_fields(&stc, "05a", "OPT").expect("[<05a>] OPT"),
@@ -755,6 +767,36 @@ fn validates_identity_revisions_and_baud_rate_bounds() {
 }
 
 #[test]
+fn factory_network_defaults_are_independent_of_the_test_session() {
+    // Vol. 3 §§5-4.2.1–2. Device under test at 2 / 500 kbit/s, factory 63 / 125.
+    let desc = full_emfc_descriptor();
+    let eds = render_eds(&desc).expect("factory settings");
+    let stc = render_stc(&desc).expect("test session");
+    let param = |name| {
+        eds.split_once(name)
+            .expect("parameter")
+            .1
+            .split_once(';')
+            .expect("end")
+            .0
+    };
+    assert!(param("\"MAC ID\"").contains("0, 63, 63,"));
+    assert!(param("\"Baud Rate\"").contains("0, 2, 0,"));
+    assert!(stc.contains("DevData |2|0|0|500|"));
+    assert!(stc.contains("MAC Set    |X|X| |63|"));
+    assert_eq!(
+        desc.with_supported_baud_rates(SupportedBaudRates::BAUD_500K)
+            .validate(),
+        Err(Error::UnsupportedDefaultBaudRate(BaudRate::Baud125k))
+    );
+    let active = desc.default_mac();
+    assert_eq!(
+        desc.with_out_of_box_mac(active).validate(),
+        Err(Error::InvalidOutOfBoxMac(active))
+    );
+}
+
+#[test]
 fn validates_capacities_vendor_uniqueness_poll_pairs_and_io_masks() {
     let valid = DeviceDescriptor::emfc(
         emfc_identity(),
@@ -804,40 +846,18 @@ fn validates_capacities_vendor_uniqueness_poll_pairs_and_io_masks() {
         })
     );
 
-    // Group2Only supports EXPLICIT-only mode (no I/O connections), whereas EMPTY and UCMM without I/O are invalid.
-    let explicit_only_g2o = valid.with_io_connections(AllocationChoice::EXPLICIT);
-    assert_eq!(explicit_only_g2o.validate(), Ok(()));
-    let explicit_only_eds = render_eds(&explicit_only_g2o).expect("Group2Only EXPLICIT-only EDS");
-    assert!(
-        !explicit_only_eds.contains("[IO_Info]"),
-        "EXPLICIT-only EDS must omit [IO_Info] rather than emit bogus Default=0x0010"
-    );
-    let explicit_only_stc = render_stc(&explicit_only_g2o).expect("Group2Only EXPLICIT-only STC");
-    assert!(
-        !explicit_only_stc.contains("[<43>]"),
-        "EXPLICIT-only STC must omit Ack Handler"
-    );
-    assert_eq!(
-        valid
-            .with_io_connections(AllocationChoice::EMPTY)
-            .validate(),
-        Err(Error::InvalidIoConnections(AllocationChoice::EMPTY))
-    );
-    assert_eq!(
-        valid
-            .with_transport(TransportMode::Ucmm)
-            .with_io_connections(AllocationChoice::EXPLICIT)
-            .validate(),
-        Err(Error::InvalidIoConnections(AllocationChoice::EXPLICIT))
-    );
-    assert_eq!(
-        valid
-            .with_io_connections(AllocationChoice::POLL | AllocationChoice::ACK_SUPPRESS)
-            .validate(),
-        Err(Error::InvalidIoConnections(
-            AllocationChoice::POLL | AllocationChoice::ACK_SUPPRESS
-        ))
-    );
+    // Vol. 3 Table 6-2.1. Each controller requires Explicit and I/O.
+    for mode in [TransportMode::Group2Only, TransportMode::Ucmm] {
+        for invalid in [
+            AllocationChoice::EMPTY,
+            AllocationChoice::EXPLICIT,
+            AllocationChoice::POLL,
+            AllocationChoice::EXPLICIT | AllocationChoice::POLL | AllocationChoice::ACK_SUPPRESS,
+        ] {
+            let desc = valid.with_transport(mode).with_io_connections(invalid);
+            assert_eq!(desc.validate(), Err(Error::InvalidIoConnections(invalid)));
+        }
+    }
     assert_eq!(
         valid.with_gas_calibration_slots(0).validate(),
         Err(Error::InvalidGasCalibrationSlots(0))
@@ -1242,6 +1262,48 @@ fn validates_file_metadata_delimiters() {
 }
 
 #[test]
+fn home_url_requires_a_supported_scheme_and_a_master_file_path() {
+    let desc = full_emfc_descriptor();
+    let with_url = |url| {
+        desc.with_file_metadata(FileMetadata {
+            home_url: Some(url),
+            ..desc.file_metadata()
+        })
+    };
+    for url in [
+        "http://example.com/product.eds",
+        "ftp://example.com/files/a.eds",
+        "file:///C:/Data%20Sheets/product.eds",
+    ] {
+        let eds = render_eds(&with_url(url)).expect("CIP Vol. 1 §7-3.5.3.3 EDS_URL");
+        assert!(eds.contains(&format!("HomeURL = \"{url}\";")));
+    }
+    for url in [
+        "https://example.com/product.eds",
+        "http:///product.eds",
+        "ftp://example.com/",
+        "file:///Data Sheets/product.eds",
+        "file:///bad%0.eds",
+        "file:///bad%ZZ.eds",
+        "http://example.com",
+        "product.eds",
+    ] {
+        let mut sink = String::new();
+        assert!(
+            matches!(
+                write_eds(&with_url(url), &mut sink),
+                Err(Error::InvalidFormat {
+                    field: "file.home_url",
+                    ..
+                })
+            ),
+            "{url} should be rejected before writing"
+        );
+        assert!(sink.is_empty());
+    }
+}
+
+#[test]
 fn validates_file_metadata_date_time_ranges() {
     let base = full_emfc_descriptor();
 
@@ -1433,6 +1495,60 @@ fn validates_vendor_param_default_decimal_syntax() {
 }
 
 #[test]
+fn float_defaults_follow_eds_limits_before_binary_rounding() {
+    let desc = full_emfc_descriptor();
+    for (ty, len, accepted, rejected) in [
+        (0xCA, 4, "16777216", "16777217"),
+        (0xCB, 8, "-9007199254740992", "-9007199254740993"),
+        (0xCA, 4, "999999999999999.9", "9999999999999999.9"),
+        (0xCA, 4, "1.0000000000E+00", "1.00000000000E+00"),
+        (
+            0xCB,
+            8,
+            "1.00000000000000000E+000",
+            "1.000000000000000000E+000",
+        ),
+        (0xCA, 4, "-3.4028235E+38", "-3.40282351E+38"),
+        (0xCA, 4, "1.4012985E-45", "1.4012984E-45"),
+        (0xCA, 4, "0.0E-99", "1.0E+001"),
+        (
+            0xCB,
+            8,
+            "1.79769313486231570E+308",
+            "1.79769313486231571E+308",
+        ),
+        (
+            0xCB,
+            8,
+            "4.94065645841246544E-324",
+            "4.94065645841246543E-324",
+        ),
+        (0xCB, 8, "0.0E-999", "1.0E-0324"),
+    ] {
+        let good = [scalar_param("Test", ty, len, accepted)];
+        assert_eq!(
+            desc.with_vendor_params(&good).validate(),
+            Ok(()),
+            "{accepted}"
+        );
+        let bad = [scalar_param("Test", ty, len, rejected)];
+        assert_eq!(
+            desc.with_vendor_params(&bad).validate(),
+            Err(Error::InvalidVendorParam {
+                name: "default_decimal"
+            }),
+            "{rejected}"
+        );
+    }
+    // Vol. 1 §7-3.6.6.1.5 permits names longer than the Parameter Object limit.
+    let long_name = "Measurement in engineering units, channel 1";
+    let params = [scalar_param(long_name, 0xCB, 8, "1e5")];
+    let eds = render_eds(&desc.with_vendor_params(&params)).expect("valid named parameter");
+    assert!(eds.contains(long_name));
+    assert!(eds.contains(",, 1.0E+5,"));
+}
+
+#[test]
 fn device_descriptor_getters_expose_configured_properties() {
     let vendor_assemblies =
         [VendorAssemblySpec::try_new(100, IoDirection::Produced, 8).expect("valid")];
@@ -1454,7 +1570,7 @@ fn device_descriptor_getters_expose_configured_properties() {
         mod_time: "17:45:59",
         eds_major: 2,
         eds_minor: 3,
-        home_url: Some("https://example.com/eds"),
+        home_url: Some("file:///eds/device.eds"),
     };
 
     let desc = full_emfc_descriptor()
@@ -1496,7 +1612,7 @@ fn device_descriptor_getters_expose_configured_properties() {
     assert_eq!(desc.transport(), TransportMode::Ucmm);
     assert_eq!(
         desc.io_connections(),
-        AllocationChoice::EXPLICIT | AllocationChoice::COS
+        AllocationChoice::EXPLICIT | AllocationChoice::COS | AllocationChoice::ACK_SUPPRESS
     );
     assert_eq!(desc.explicit_capacity(), 64);
     assert_eq!(desc.io_capacity(), 16);
@@ -1517,7 +1633,7 @@ fn device_descriptor_getters_expose_configured_properties() {
 #[test]
 fn ack_handler_is_advertised_for_event_support_even_with_optional_suppression() {
     // Vol. 3 Ed. 1.16 §3-13. An acknowledged allocation targets 0x2B/1.
-    // The supported-choices mask may *also* advertise unacknowledged allocation.
+    // §3-5.2 requires support for unacknowledged allocation as well.
     let base = full_emfc_descriptor();
     assert!(!base.uses_ack_handler());
     assert!(!render_stc(&base).expect("Poll only").contains("[<43>]"));
@@ -1530,6 +1646,10 @@ fn ack_handler_is_advertised_for_event_support_even_with_optional_suppression() 
         for option in [AllocationChoice::EMPTY, AllocationChoice::ACK_SUPPRESS] {
             let desc = base.with_io_connections(base.io_connections() | events | option);
             assert!(desc.uses_ack_handler());
+            assert!(
+                desc.io_connections()
+                    .contains(AllocationChoice::ACK_SUPPRESS)
+            );
             assert_eq!(desc.class_ids().filter(|&id| id == 0x2b).count(), 1);
             let stc = render_stc(&desc).expect("event-capable STC");
             assert_eq!(stc.matches("[<43>]").count(), 1);
@@ -1544,56 +1664,146 @@ fn ack_handler_is_advertised_for_event_support_even_with_optional_suppression() 
 }
 
 #[test]
-fn io_info_compat_masks_prevent_mutually_exclusive_event_leaks() {
-    let multi_acknowledged = full_emfc_descriptor().with_io_connections(
-        AllocationChoice::EXPLICIT
-            | AllocationChoice::POLL
-            | AllocationChoice::BIT_STROBE
-            | AllocationChoice::MULTICAST_POLL
-            | AllocationChoice::COS
-            | AllocationChoice::CYCLIC,
-    );
-    let eds_multi = render_eds(&multi_acknowledged).expect("multi IO EDS");
-    for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
-        assert!(
-            eds_multi.contains(&format!("{key}\n                0x0013,")),
-            "{key} must mask out COS|CYCLIC without ACK_SUPPRESS"
+fn stc_distinguishes_io_configuration_from_explicit_and_ack_access() {
+    // Vol. 3 Table 3-8.10 and Vol. 1 Table 5A-31.3.
+    let base = full_emfc_descriptor();
+    for (extra, cid) in [
+        (AllocationChoice::EMPTY, ""),
+        (AllocationChoice::MULTICAST_POLL, "X"),
+    ] {
+        let desc = base.with_io_connections(base.io_connections() | extra | AllocationChoice::COS);
+        let stc = render_stc(&desc).expect("Poll and COS");
+        let explicit = stc_block_fields(&stc, "05a", "IAS").expect("explicit");
+        let io = stc_block_fields(&stc, "05b", "IAS").expect("I/O");
+        for attr in [3, 7] {
+            assert_eq!(explicit[attr - 1], "");
+            assert_eq!(io[attr - 1], "X");
+        }
+        assert_eq!(io[4], cid);
+        assert_eq!(
+            stc_block_fields(&stc, "43", "IAS").expect("Ack access")[2],
+            "X"
+        );
+        assert_eq!(
+            stc_block_fields(&stc, "43", "IAL").expect("Ack instance")[2],
+            "=(4)"
         );
     }
+}
 
-    let single_cos_with_suppression = full_emfc_descriptor().with_io_connections(
-        AllocationChoice::EXPLICIT
-            | AllocationChoice::POLL
-            | AllocationChoice::BIT_STROBE
-            | AllocationChoice::MULTICAST_POLL
-            | AllocationChoice::COS
-            | AllocationChoice::ACK_SUPPRESS,
-    );
-    let eds_cos_sup = render_eds(&single_cos_with_suppression).expect("COS+ACK_SUPPRESS EDS");
-    for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
-        assert!(
-            eds_cos_sup.contains(&format!("{key}\n                0x0017,")),
-            "{key} must allow single COS trigger when ACK_SUPPRESS is set"
-        );
+#[test]
+fn io_info_compatibility_is_pairwise_and_independent_of_ack_suppression() {
+    // Vol. 3 §§3-5.2 and 3-13, Figures 3-13.1/2 and §7-6.9.3.
+    let modes = [
+        ("Poll", AllocationChoice::POLL, 0x01, 0),
+        ("Strobe", AllocationChoice::BIT_STROBE, 0x02, 0),
+        ("COS", AllocationChoice::COS, 0x04, 0x08),
+        ("Cyclic", AllocationChoice::CYCLIC, 0x08, 0x04),
+        ("MulticastPoll", AllocationChoice::MULTICAST_POLL, 0x10, 0),
+    ];
+    for mask in 1_u16..=0x1f {
+        let connections = modes
+            .iter()
+            .filter(|&&(_, _, bit, _)| mask & bit != 0)
+            .fold(AllocationChoice::EXPLICIT, |choice, &(_, flag, _, _)| {
+                choice | flag
+            });
+        let desc = full_emfc_descriptor().with_io_connections(connections);
+        let eds = render_eds(&desc).expect("valid combination of supported I/O modes");
+        for (name, _, bit, excluded) in modes {
+            let key = format!("{name}Info =");
+            // Require the indentation to distinguish PollInfo from MulticastPollInfo.
+            let header = format!("\n        {key}\n");
+            assert_eq!(
+                eds.contains(&header),
+                mask & bit != 0,
+                "{key} for {mask:#06x}"
+            );
+            if mask & bit != 0 {
+                let expected = mask & !excluded;
+                assert!(
+                    eds.contains(&format!("{header}                0x{expected:04X},")),
+                    "{key} compatibility for {mask:#06x}"
+                );
+            }
+        }
+        if connections.intersects(AllocationChoice::EVENT_MASK) {
+            let suppressed = desc.with_io_connections(connections | AllocationChoice::ACK_SUPPRESS);
+            assert_eq!(render_eds(&suppressed).expect("suppressed"), eds);
+        }
     }
+}
 
-    let both_events_with_suppression = full_emfc_descriptor().with_io_connections(
-        AllocationChoice::EXPLICIT
-            | AllocationChoice::POLL
-            | AllocationChoice::BIT_STROBE
-            | AllocationChoice::MULTICAST_POLL
-            | AllocationChoice::COS
-            | AllocationChoice::CYCLIC
-            | AllocationChoice::ACK_SUPPRESS,
+#[test]
+fn default_paths_match_the_selected_trigger_and_preserve_absent_directions() {
+    let desc = full_emfc_descriptor()
+        .with_io_connections(AllocationChoice::EXPLICIT | AllocationChoice::BIT_STROBE);
+    let stc = render_stc(&desc).expect("strobe only");
+    assert!(stc.contains("MsgGrp Imp | | | | | | |4|2|3| | | |"));
+    assert!(stc.contains("IO On Data | |"));
+    assert!(stc.contains("IO Off Dat | |"));
+
+    let desc = desc
+        .with_io_connections(AllocationChoice::EXPLICIT | AllocationChoice::COS)
+        .with_default_poll(Some(14), None);
+    let eds = render_eds(&desc).expect("input only");
+    assert!(
+        eds.contains("COSInfo =\n                0x0004,\n                3,\n                0;")
     );
-    let eds_both_sup =
-        render_eds(&both_events_with_suppression).expect("both events + ACK_SUPPRESS EDS");
-    for key in ["PollInfo =", "StrobeInfo =", "MulticastPollInfo ="] {
-        assert!(
-            eds_both_sup.contains(&format!("{key}\n                0x0013,")),
-            "{key} must still mask mutually exclusive COS|CYCLIC when both are enabled"
-        );
-    }
+    let stc = render_stc(&desc).expect("input only");
+    assert!(stc.contains("MsgGrp Imp | | | | | | |4|14|3| | | |"));
+}
+
+#[test]
+fn strobe_mappings_use_one_bit_and_keep_default_references_contiguous() {
+    // Vol. 3 §§7-6.7–8 and §7-6.9.1, Output4 and Output5.
+    let vendor = [VendorAssemblySpec::try_new(101, IoDirection::Consumed, 1).expect("vendor")];
+    let modes = AllocationChoice::EXPLICIT | AllocationChoice::BIT_STROBE;
+    let desc = full_emfc_descriptor()
+        .with_io_connections(modes)
+        .with_vendor_assemblies(&vendor)
+        .with_default_poll(Some(21), Some(101));
+    let eds = render_eds(&desc).expect("strobe only");
+    assert!(
+        eds.contains(
+            "StrobeInfo =\n                0x0002,\n                4,\n                1;"
+        )
+    );
+    assert!(
+        eds.contains("Output1 =\n                1,\n                1,\n                0x0002,")
+    );
+    assert_eq!(
+        parse_eds_io_entries(&eds),
+        [
+            (IoDirection::Produced, 3, 2, 2),
+            (IoDirection::Produced, 8, 2, 6),
+            (IoDirection::Produced, 5, 2, 14),
+            (IoDirection::Produced, 7, 2, 21),
+            (IoDirection::Consumed, 1, 2, 101),
+        ]
+    );
+
+    // The same path can take a full byte when polled and a bit when strobed.
+    let mixed = render_eds(&desc.with_io_connections(modes | AllocationChoice::POLL))
+        .expect("strobe and poll");
+    assert!(
+        mixed.contains(
+            "PollInfo =\n                0x0003,\n                5,\n                5;"
+        )
+    );
+    assert!(
+        mixed.contains(
+            "StrobeInfo =\n                0x0003,\n                5,\n                6;"
+        )
+    );
+    assert!(
+        mixed
+            .contains("Output5 =\n                1,\n                0,\n                0x0001,")
+    );
+    assert!(
+        mixed
+            .contains("Output6 =\n                1,\n                1,\n                0x0002,")
+    );
 }
 
 #[test]
@@ -1734,15 +1944,55 @@ fn eds_class_attributes_and_stc_object_list_follow_online_profile() {
         );
     }
 
-    for bits in 0..=15 {
-        let caps = DeviceCapabilities::from_bits_truncate(bits);
+    for caps in [
+        DeviceCapabilities::mfc(),
+        DeviceCapabilities::mfc().with_gas_calibration(),
+    ] {
         compare::<1>(&DeviceDescriptor::mfc(mfc_identity(), "MFC", "Test", caps));
+    }
+    for caps in [
+        DeviceCapabilities::emfc(),
+        DeviceCapabilities::emfc().without_extended_exception(),
+    ] {
         compare::<3>(&DeviceDescriptor::emfc(
             emfc_identity(),
             "EMFC",
             "Test",
             caps,
         ));
+    }
+}
+
+#[test]
+fn both_writers_enforce_mandatory_controller_capabilities() {
+    for bits in 0..=15 {
+        let caps = DeviceCapabilities::from_bits_truncate(bits);
+        for desc in [
+            DeviceDescriptor::mfc(mfc_identity(), "MFC", "Test", caps),
+            DeviceDescriptor::emfc(emfc_identity(), "EMFC", "Test", caps),
+        ] {
+            // Tables 6-29.1/.6 and 6-39.1/.6. Neither controller profile
+            // permits omitting the valve or the floating-point assemblies.
+            let required = match desc.profile() {
+                ProfileKind::Mfc => DeviceCapabilities::ACTUATOR | DeviceCapabilities::REAL,
+                ProfileKind::Emfc => {
+                    DeviceCapabilities::ACTUATOR
+                        | DeviceCapabilities::REAL
+                        | DeviceCapabilities::GAS_CALIBRATION
+                }
+            };
+            if caps.contains(required) {
+                assert!(render_stc(&desc).is_ok());
+                assert!(render_eds(&desc).is_ok());
+            } else {
+                let error = Error::MissingProfileCapabilities {
+                    profile: desc.profile(),
+                    missing: required.difference(caps),
+                };
+                assert_eq!(render_stc(&desc), Err(error));
+                assert_eq!(render_eds(&desc), Err(error));
+            }
+        }
     }
 }
 

@@ -6,11 +6,11 @@ use cip_semiconductor_objects::protocol::{
     attr::{actuator, controller, sensor, supervisor},
     class_id, sensor_instance,
 };
-use cip_semiconductor_objects::{AssemblyLayout, DeviceCapabilities, ProfileKind};
+use cip_semiconductor_objects::{AssemblyLayout, DataType, ProfileKind};
 use devicenet_core::protocol::{
     AllocationChoice, CipDataType,
     attr::{self, devicenet},
-    service,
+    can_id, service,
 };
 use devicenet_core::{BaudRate, ClassDescriptor, InstanceStats, IoDirection, ObjectPath, classes};
 
@@ -22,11 +22,6 @@ const EDS_IO_STROBE: u16 = 0x0002;
 const EDS_IO_COS: u16 = 0x0004;
 const EDS_IO_CYCLIC: u16 = 0x0008;
 const EDS_IO_MULTICAST_POLL: u16 = 0x0010;
-
-/// Maximum Bit-Strobe produced payload size (8 bytes, Vol. 3 §3-8).
-const BIT_STROBE_MAX_PRODUCED_BYTES: u8 = 8;
-/// Maximum Bit-Strobe consumed payload size (1 byte, Vol. 3 §3-8).
-const BIT_STROBE_MAX_CONSUMED_BYTES: u8 = 1;
 
 pub(crate) fn write_eds_body<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
@@ -113,127 +108,89 @@ fn write_device_classification_section<W: fmt::Write + ?Sized>(out: &mut W) -> R
     Ok(())
 }
 
-struct DefaultIoIndices {
-    poll_in: u16,
-    poll_out: u16,
-    strobe_in: u16,
-    strobe_out: u16,
-    effective_in: u16,
-    effective_out: u16,
-}
-
-fn resolve_default_io_indices(desc: &DeviceDescriptor<'_>) -> DefaultIoIndices {
-    let mut poll_in = 0u16;
-    let mut poll_out = 0u16;
-    let mut strobe_in = 0u16;
-    let mut strobe_out = 0u16;
-    let mut first_in = 0u16;
-    let mut first_out = 0u16;
-    let mut in_count = 0u16;
-    let mut out_count = 0u16;
-
-    desc.for_each_assembly(|asm| match asm.direction {
-        IoDirection::Produced => {
-            in_count = in_count.saturating_add(1);
-            if first_in == 0 {
-                first_in = in_count;
-            }
-            if desc.default_poll_input == Some(asm.instance) {
-                poll_in = in_count;
-            }
-            if asm.byte_len <= BIT_STROBE_MAX_PRODUCED_BYTES
-                && (strobe_in == 0 || desc.default_poll_input == Some(asm.instance))
-            {
-                strobe_in = in_count;
-            }
-        }
-        IoDirection::Consumed => {
-            out_count = out_count.saturating_add(1);
-            if first_out == 0 {
-                first_out = out_count;
-            }
-            if desc.default_poll_output == Some(asm.instance) {
-                poll_out = out_count;
-            }
-            if asm.byte_len <= BIT_STROBE_MAX_CONSUMED_BYTES && strobe_out == 0 {
-                strobe_out = out_count;
-            }
-        }
-    });
-
-    DefaultIoIndices {
-        poll_in,
-        poll_out,
-        strobe_in,
-        strobe_out,
-        effective_in: if poll_in != 0 { poll_in } else { first_in },
-        effective_out: if poll_out != 0 { poll_out } else { first_out },
-    }
-}
-
-fn write_io_mode_headers<W: fmt::Write + ?Sized>(
-    desc: &DeviceDescriptor<'_>,
+#[derive(Clone, Copy)]
+struct IoEntry {
+    assembly: AssemblyDescriptor,
     mask: u16,
-    idx: &DefaultIoIndices,
-    out: &mut W,
-) -> Result<(), Error> {
-    let default_mask = default_io_mask(mask);
-    let can_suppress_ack = desc.io_connections.contains(AllocationChoice::ACK_SUPPRESS);
-    // Compatibility masks describe simultaneous allocations, independently
-    // of the class list. COS and cyclic cannot be selected together.
-    let event = mask & (EDS_IO_COS | EDS_IO_CYCLIC);
-    let non_event_compat = if can_suppress_ack && matches!(event, EDS_IO_COS | EDS_IO_CYCLIC) {
-        mask
-    } else {
-        mask & !event
-    };
+}
 
-    writeln!(out, "[IO_Info]")?;
-    writeln!(out, "        Default = 0x{default_mask:04X};")?;
+// Vol. 3 §§3-10, 7-6.7–8 and example 7-6.9.1. Only one bit of a strobe
+// output is meaningful. Other modes can consume the whole byte at the same
+// path, so they need a separate OutputN with a different significant bit count.
+// Number the filtered entries once, using the same stream for defaults and data.
+fn io_entries(
+    desc: &DeviceDescriptor<'_>,
+    direction: IoDirection,
+    mask: u16,
+) -> impl Iterator<Item = (u16, IoEntry)> {
+    let entries = desc
+        .assemblies()
+        .filter(move |asm| asm.direction == direction);
+    let entries = entries.flat_map(move |assembly| {
+        let other = mask & !EDS_IO_STROBE;
+        let masks = match direction {
+            IoDirection::Produced if usize::from(assembly.byte_len) <= can_id::MAX_DLC => [mask, 0],
+            IoDirection::Consumed if assembly.byte_len == 1 => [other, mask & EDS_IO_STROBE],
+            _ => [other, 0],
+        };
+        masks
+            .into_iter()
+            .filter(|&m| m != 0)
+            .map(move |mask| IoEntry { assembly, mask })
+    });
+    (1u16..).zip(entries)
+}
 
-    if mask & EDS_IO_POLL != 0 {
-        writeln!(out, "        PollInfo =")?;
-        writeln!(out, "                0x{non_event_compat:04X},")?;
-        writeln!(out, "                {},", idx.poll_in)?;
-        writeln!(out, "                {};", idx.poll_out)?;
-    }
+#[derive(Default)]
+struct IoDefaults {
+    regular: Option<(u16, AssemblyDescriptor)>,
+    strobe: Option<(u16, AssemblyDescriptor)>,
+}
 
-    if mask & EDS_IO_STROBE != 0 {
-        writeln!(out, "        StrobeInfo =")?;
-        writeln!(out, "                0x{non_event_compat:04X},")?;
-        writeln!(out, "                {},", idx.strobe_in)?;
-        writeln!(out, "                {};", idx.strobe_out)?;
-    }
-
-    if mask & EDS_IO_MULTICAST_POLL != 0 {
-        writeln!(out, "        MulticastPollInfo =")?;
-        writeln!(out, "                0x{non_event_compat:04X},")?;
-        writeln!(out, "                {},", idx.effective_in)?;
-        writeln!(out, "                {};", idx.effective_out)?;
-    }
-
-    if mask & EDS_IO_COS != 0 {
-        let mut compat = mask & !EDS_IO_CYCLIC;
-        if !can_suppress_ack {
-            compat &= !EDS_IO_POLL;
+impl IoDefaults {
+    fn resolve(desc: &DeviceDescriptor<'_>, direction: IoDirection, mask: u16) -> Self {
+        let selected = match direction {
+            IoDirection::Produced => desc.default_poll_input,
+            IoDirection::Consumed => desc.default_poll_output,
+        };
+        let mut defaults = Self::default();
+        let Some(selected) = selected else {
+            return defaults;
+        };
+        for (index, entry) in io_entries(desc, direction, mask) {
+            let preferred = selected == entry.assembly.instance;
+            if entry.mask & EDS_IO_STROBE != 0 && (defaults.strobe.is_none() || preferred) {
+                defaults.strobe = Some((index, entry.assembly));
+            }
+            if preferred && entry.mask & !EDS_IO_STROBE != 0 {
+                defaults.regular = Some((index, entry.assembly));
+            }
         }
-        writeln!(out, "        COSInfo =")?;
-        writeln!(out, "                0x{compat:04X},")?;
-        writeln!(out, "                {},", idx.effective_in)?;
-        writeln!(out, "                {};", idx.effective_out)?;
+        defaults
     }
 
-    if mask & EDS_IO_CYCLIC != 0 {
-        let mut compat = mask & !EDS_IO_COS;
-        if !can_suppress_ack {
-            compat &= !EDS_IO_POLL;
+    fn selected(&self, mode: u16) -> Option<(u16, AssemblyDescriptor)> {
+        if mode == EDS_IO_STROBE {
+            self.strobe
+        } else {
+            self.regular
         }
-        writeln!(out, "        CyclicInfo =")?;
-        writeln!(out, "                0x{compat:04X},")?;
-        writeln!(out, "                {},", idx.effective_in)?;
-        writeln!(out, "                {};", idx.effective_out)?;
     }
-    Ok(())
+
+    fn index(&self, mode: u16) -> u16 {
+        self.selected(mode).map_or(0, |(index, _)| index)
+    }
+}
+
+// STC must refer to the same default paths as the selected EDS trigger.
+pub(super) fn default_assembly(
+    desc: &DeviceDescriptor<'_>,
+    direction: IoDirection,
+) -> Option<AssemblyDescriptor> {
+    let mask = eds_io_mask(desc.io_connections);
+    IoDefaults::resolve(desc, direction, mask)
+        .selected(default_io_mask(mask))
+        .map(|(_, assembly)| assembly)
 }
 
 fn write_io_info_section<W: fmt::Write + ?Sized>(
@@ -241,36 +198,39 @@ fn write_io_info_section<W: fmt::Write + ?Sized>(
     out: &mut W,
 ) -> Result<(), Error> {
     let mask = eds_io_mask(desc.io_connections);
-    if mask == 0 {
-        // Vol. 3 Ed. 1.16 §7-6: [IO_Info] is only emitted when at least one I/O connection exists.
-        return Ok(());
-    }
-    let idx = resolve_default_io_indices(desc);
-    write_io_mode_headers(desc, mask, &idx, out)?;
+    let input = IoDefaults::resolve(desc, IoDirection::Produced, mask);
+    let output = IoDefaults::resolve(desc, IoDirection::Consumed, mask);
 
-    for (direction, prefix, limit) in [
-        (
-            IoDirection::Produced,
-            "Input",
-            BIT_STROBE_MAX_PRODUCED_BYTES,
-        ),
-        (
-            IoDirection::Consumed,
-            "Output",
-            BIT_STROBE_MAX_CONSUMED_BYTES,
-        ),
+    writeln!(out, "[IO_Info]")?;
+    writeln!(out, "        Default = 0x{:04X};", default_io_mask(mask))?;
+
+    // Vol. 3 §§3-5.2, 3-13 and 7-6.2–6. A compatibility bit describes a
+    // pair of modes. Poll and strobe can each coexist with either event
+    // trigger, including acknowledged allocations. COS and cyclic cannot
+    // coexist with each other.
+    for (mode, name, compatible) in [
+        (EDS_IO_POLL, "Poll", mask),
+        (EDS_IO_STROBE, "Strobe", mask),
+        (EDS_IO_MULTICAST_POLL, "MulticastPoll", mask),
+        (EDS_IO_COS, "COS", mask & !EDS_IO_CYCLIC),
+        (EDS_IO_CYCLIC, "Cyclic", mask & !EDS_IO_COS),
     ] {
-        let entries = desc.assemblies().filter(|asm| asm.direction == direction);
-        for (index, asm) in (1u16..).zip(entries) {
-            let compat = if asm.byte_len > limit {
-                mask & !EDS_IO_STROBE
-            } else {
-                mask
-            };
-            write_io_entry(out, prefix, index, asm, compat)?;
+        if mask & mode != 0 {
+            writeln!(out, "        {name}Info =")?;
+            writeln!(out, "                0x{compatible:04X},")?;
+            writeln!(out, "                {},", input.index(mode))?;
+            writeln!(out, "                {};", output.index(mode))?;
         }
     }
 
+    for (direction, prefix) in [
+        (IoDirection::Produced, "Input"),
+        (IoDirection::Consumed, "Output"),
+    ] {
+        for (index, entry) in io_entries(desc, direction, mask) {
+            write_io_entry(out, prefix, index, entry)?;
+        }
+    }
     writeln!(out)?;
     Ok(())
 }
@@ -279,16 +239,23 @@ fn write_io_entry<W: fmt::Write + ?Sized>(
     out: &mut W,
     prefix: &str,
     index: u16,
-    asm: AssemblyDescriptor,
-    compat_mask: u16,
+    entry: IoEntry,
 ) -> Result<(), Error> {
+    let IoEntry {
+        assembly: asm,
+        mask,
+    } = entry;
+    let strobe_bit = asm.direction == IoDirection::Consumed && mask == EDS_IO_STROBE;
     writeln!(out)?;
     writeln!(out, "        {prefix}{index} =")?;
     writeln!(out, "                {},", asm.byte_len)?;
-    writeln!(out, "                0,")?;
-    writeln!(out, "                0x{compat_mask:04X},")?;
+    writeln!(out, "                {},", u8::from(strobe_bit))?;
+    writeln!(out, "                0x{mask:04X},")?;
     write!(out, "                \"")?;
     write_assembly_name(out, asm)?;
+    if strobe_bit {
+        out.write_str(" (Strobe)")?;
+    }
     writeln!(out, "\",")?;
     let path = Link::assembly(asm.instance).packed()?;
     writeln!(out, "                {},", path.len)?;
@@ -403,8 +370,9 @@ fn write_params_section<W: fmt::Write + ?Sized>(
 
     writeln!(out, "[Params]")?;
     let mut ids = 1..=u32::MAX;
+    let process_type = desc.parameter_data_type();
     for (param, id) in standard_params(desc).zip(&mut ids) {
-        write_standard_param(desc, out, id, param)?;
+        write_standard_param(desc, out, id, param, process_type)?;
     }
     // Advance IDs only after an entry is available, including at the section boundary.
     for (param, id) in desc.vendor_params.iter().zip(ids) {
@@ -432,7 +400,22 @@ fn write_vendor_param<W: fmt::Write + ?Sized>(
     writeln!(out, "                \"{}\",", param.name)?;
     writeln!(out, "                \"\",")?;
     writeln!(out, "                \"{}\",", param.help)?;
-    writeln!(out, "                ,, {},", param.default_decimal)?;
+    if let Some((mantissa, exponent)) = param.default_decimal.split_once(['e', 'E']) {
+        // §7-3.5.1.5 requires a decimal mantissa and a signed power of ten.
+        // Keep the supplied decimal digits without a float round trip.
+        let fraction = if mantissa.contains('.') { "" } else { ".0" };
+        let sign = if exponent.starts_with(['+', '-']) {
+            ""
+        } else {
+            "+"
+        };
+        writeln!(
+            out,
+            "                ,, {mantissa}{fraction}E{sign}{exponent},"
+        )?;
+    } else {
+        writeln!(out, "                ,, {},", param.default_decimal)?;
+    }
     writeln!(out, "                ,,,,")?;
     writeln!(out, "                ,,,,")?;
     writeln!(out, "                ;")?;
@@ -441,7 +424,7 @@ fn write_vendor_param<W: fmt::Write + ?Sized>(
 
 // Packed logical EPATH (Vol. 1 §7-3.6.6.1.3). Each 16-bit segment uses three
 // bytes in EDS, without the pad byte required by a padded wire path.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Link(u16, u16, u16);
 
 impl Link {
@@ -528,7 +511,7 @@ enum StandardParam {
     ExceptionStatus,
     SensorType(u16),
     SensorValue(u16),
-    ActiveGas,
+    ActiveGas(u16),
     ActuatorType,
     Override,
     ControllerType,
@@ -551,10 +534,10 @@ fn standard_params(desc: &DeviceDescriptor<'_>) -> impl Iterator<Item = Standard
         (1..=desc.profile.sensors()).flat_map(|id| [P::SensorType(id), P::SensorValue(id)]);
     let gas = desc
         .has_standard_class(class_id::GAS_CALIBRATION)
-        .then_some(P::ActiveGas);
-    let actuator = desc
-        .has_standard_class(class_id::ACTUATOR)
-        .then_some([P::ActuatorType, P::Override]);
+        .then_some(1..=desc.profile.sensors())
+        .into_iter()
+        .flatten()
+        .map(P::ActiveGas);
     // Tables 6-29.13 and 6-39.14 allow Process Variable on EMFC only.
     let process = desc
         .profile
@@ -567,8 +550,7 @@ fn standard_params(desc: &DeviceDescriptor<'_>) -> impl Iterator<Item = Standard
         .chain([P::DeviceStatus, P::ExceptionStatus])
         .chain(sensors)
         .chain(gas)
-        .chain(actuator.into_iter().flatten())
-        .chain([P::ControllerType, P::Setpoint])
+        .chain([P::ActuatorType, P::Override, P::ControllerType, P::Setpoint])
         .chain(process)
 }
 
@@ -602,6 +584,39 @@ struct ScalarParam {
     default: u8,
 }
 
+impl ScalarParam {
+    // ParamN fields 5, 6 and 10–12 describe one scalar in the selected
+    // I/O representation. Default Data_Type itself remains factory INT
+    // (Tables 6-29.11–13, 6-39.11–14), independent of this mapping.
+    fn process(path: Link, name: &'static str, format: DataType) -> Self {
+        let (data_type, bounds) = match format {
+            DataType::Int => (CipDataType::Int, ("-32768", "32767")),
+            DataType::Real => (CipDataType::Real, ("-3.4028235E+38", "3.4028235E+38")),
+        };
+        Self {
+            path,
+            name,
+            descriptor: if path == Link::SETPOINT { 0 } else { 0x0030 },
+            data_type,
+            bounds,
+            help: "Check Data Type after changing I/O assemblies",
+            default: 0,
+        }
+    }
+
+    fn numeric_format(path: Link, name: &'static str) -> Self {
+        Self {
+            path,
+            name,
+            descriptor: 0,
+            data_type: CipDataType::Usint,
+            help: "Numeric format (195=INT, 202=REAL)",
+            bounds: ("", ""),
+            default: CipDataType::Int.as_u8(),
+        }
+    }
+}
+
 impl NetworkParam {
     fn scalar(self, desc: &DeviceDescriptor<'_>) -> ScalarParam {
         match self {
@@ -624,7 +639,7 @@ impl NetworkParam {
                     let (min, max) = supported_baud_bounds(desc.supported_baud_rates);
                     (baud_code_str(min), baud_code_str(max))
                 },
-                default: desc.default_baud_rate.as_u8(),
+                default: BaudRate::Baud125k.as_u8(),
             },
             Self::BusOffInterrupt => ScalarParam {
                 path: Link::device(devicenet::BOI),
@@ -683,7 +698,7 @@ impl NetworkParam {
                 name: "Baud Switch Value",
                 help: "Live rotary Baud switch reading",
                 bounds: ("0", "9"),
-                default: desc.default_baud_rate.as_u8(),
+                default: BaudRate::Baud125k.as_u8(),
             },
         }
     }
@@ -694,36 +709,22 @@ fn write_standard_param<W: fmt::Write + ?Sized>(
     out: &mut W,
     id: u32,
     parameter: StandardParam,
+    process_type: DataType,
 ) -> Result<(), Error> {
     let spec = match parameter {
-        StandardParam::SensorType(inst) => {
-            return write_data_type_param(
-                out,
-                id,
-                Link(class_id::SENSOR, inst, sensor::DATA_TYPE),
-                sensor_names(inst).0,
-                desc.capabilities,
-            );
-        }
-        StandardParam::ActuatorType => {
-            return write_data_type_param(
-                out,
-                id,
-                Link(class_id::ACTUATOR, 1, actuator::DATA_TYPE),
-                "Actuator Data Type",
-                desc.capabilities,
-            );
-        }
-        StandardParam::ControllerType => {
-            return write_data_type_param(
-                out,
-                id,
-                Link(class_id::CONTROLLER, 1, controller::DATA_TYPE),
-                "Ctrl Data Type",
-                desc.capabilities,
-            );
-        }
-        StandardParam::ActiveGas => return write_active_gas(out, id, desc.gas_calibration_slots),
+        StandardParam::SensorType(inst) => ScalarParam::numeric_format(
+            Link(class_id::SENSOR, inst, sensor::DATA_TYPE),
+            sensor_names(inst).0,
+        ),
+        StandardParam::ActuatorType => ScalarParam::numeric_format(
+            Link(class_id::ACTUATOR, 1, actuator::DATA_TYPE),
+            "Actuator Data Type",
+        ),
+        StandardParam::ControllerType => ScalarParam::numeric_format(
+            Link(class_id::CONTROLLER, 1, controller::DATA_TYPE),
+            "Ctrl Data Type",
+        ),
+        StandardParam::ActiveGas(inst) => return write_active_gas(desc, out, id, inst),
         StandardParam::Network(param) => param.scalar(desc),
         StandardParam::DeviceStatus => ScalarParam {
             path: Link(class_id::SUPERVISOR, 1, supervisor::DEVICE_STATUS),
@@ -743,15 +744,9 @@ fn write_standard_param<W: fmt::Write + ?Sized>(
             bounds: ("0", "255"),
             default: 0,
         },
-        StandardParam::SensorValue(inst) => ScalarParam {
-            path: Link::measurement(inst),
-            descriptor: 0x0030,
-            data_type: CipDataType::Int,
-            name: sensor_names(inst).1,
-            help: "Sensor measurement reading",
-            bounds: ("-32768", "32767"),
-            default: 0,
-        },
+        StandardParam::SensorValue(inst) => {
+            ScalarParam::process(Link::measurement(inst), sensor_names(inst).1, process_type)
+        }
         StandardParam::Override => ScalarParam {
             path: Link::OVERRIDE,
             descriptor: 0x0000,
@@ -761,27 +756,32 @@ fn write_standard_param<W: fmt::Write + ?Sized>(
             bounds: ("0", "4"),
             default: 0,
         },
-        StandardParam::Setpoint => ScalarParam {
-            path: Link::SETPOINT,
-            descriptor: 0x0000,
-            data_type: CipDataType::Int,
-            name: "Flow Setpoint",
-            help: "Controller flow setpoint",
-            bounds: ("-32768", "32767"),
-            default: 0,
-        },
-        StandardParam::ProcessVariable => ScalarParam {
-            path: Link(class_id::CONTROLLER, 1, controller::PROCESS_VARIABLE),
-            descriptor: 0x0030,
-            data_type: CipDataType::Int,
-            name: "Process Variable",
-            help: "Controller process variable readback",
-            bounds: ("-32768", "32767"),
-            default: 0,
-        },
+        StandardParam::Setpoint => {
+            ScalarParam::process(Link::SETPOINT, "Flow Setpoint", process_type)
+        }
+        StandardParam::ProcessVariable => ScalarParam::process(
+            Link(class_id::CONTROLLER, 1, controller::PROCESS_VARIABLE),
+            "Process Variable",
+            process_type,
+        ),
     };
     write_scalar_param(out, id, spec)?;
     match parameter {
+        StandardParam::SensorType(_)
+        | StandardParam::ActuatorType
+        | StandardParam::ControllerType => {
+            writeln!(out, "        Enum{id} =")?;
+            writeln!(
+                out,
+                "                {}, \"INT\",",
+                CipDataType::Int.as_u8()
+            )?;
+            writeln!(
+                out,
+                "                {}, \"REAL\";",
+                CipDataType::Real.as_u8()
+            )?;
+        }
         StandardParam::Network(NetworkParam::BaudRate) => {
             write_baud_enum(out, id, desc.supported_baud_rates)?;
         }
@@ -795,30 +795,54 @@ fn write_standard_param<W: fmt::Write + ?Sized>(
     Ok(())
 }
 
-fn write_active_gas<W: fmt::Write + ?Sized>(out: &mut W, id: u32, slots: u16) -> Result<(), Error> {
+fn write_active_gas<W: fmt::Write + ?Sized>(
+    desc: &DeviceDescriptor<'_>,
+    out: &mut W,
+    id: u32,
+    sensor_id: u16,
+) -> Result<(), Error> {
+    // Vol. 1 Table 5A-36.2, attribute 35. Disabled (0) is always legal.
+    // A sparse set is an EnumN with Descriptor bit 8 clear (§7-3.6.6.2):
+    // values in gaps must not become legal through a min/max range.
+    let name = match sensor_id {
+        sensor_instance::MASSFLOW => "Active Gas Inst",
+        sensor_instance::PRESSURE => "Press Gas Inst",
+        _ => "Temp Gas Inst",
+    };
     write_param_header(
         out,
         id,
-        Link(
-            class_id::SENSOR,
-            sensor_instance::MASSFLOW,
-            sensor::ACTIVE_GAS_CAL_INSTANCE,
-        ),
+        Link(class_id::SENSOR, sensor_id, sensor::ACTIVE_GAS_CAL_INSTANCE),
     )?;
     writeln!(out, "                0x0000,")?;
     writeln!(out, "                0xC7,")?;
     writeln!(out, "                2,")?;
-    writeln!(out, "                \"Active Gas Inst\",")?;
+    writeln!(out, "                \"{name}\",")?;
     writeln!(out, "                \"\",")?;
-    writeln!(
-        out,
-        "                \"Active S-Gas Calibration instance (1..{slots})\","
-    )?;
-    writeln!(out, "                1, {slots}, 1,")?;
+    writeln!(out, "                \"S-Gas Calibration (0=Disabled)\",")?;
+    let range = match desc.gas_calibrations {
+        crate::GasCalibrations::Flow(count) if sensor_id == sensor_instance::MASSFLOW => {
+            Some(count)
+        }
+        crate::GasCalibrations::Flow(_) => Some(0),
+        crate::GasCalibrations::Entries(_) => None,
+    };
+    if let Some(last) = range {
+        writeln!(out, "                0, {last}, 0,")?;
+    } else {
+        writeln!(out, "                , , 0,")?;
+    }
     writeln!(out, "                ,,,,")?;
     writeln!(out, "                ,,,,")?;
     writeln!(out, "                ;")?;
-
+    if range.is_none() {
+        writeln!(out, "        Enum{id} =")?;
+        write!(out, "                0, \"Disabled\"")?;
+        for gas in desc.gas_calibrations.ids(Some(sensor_id)) {
+            write!(out, ",\n                {gas}, \"Gas {gas}\"")?;
+        }
+        writeln!(out, ";")?;
+    }
     Ok(())
 }
 
@@ -930,43 +954,6 @@ fn write_scalar_param<W: fmt::Write + ?Sized>(
     writeln!(out, "                ,,,,")?;
     writeln!(out, "                ,,,,")?;
     writeln!(out, "                ;")?;
-    Ok(())
-}
-
-fn write_data_type_param<W: fmt::Write + ?Sized>(
-    out: &mut W,
-    id: u32,
-    epath: Link,
-    name: &str,
-    capabilities: DeviceCapabilities,
-) -> Result<(), Error> {
-    let supports_real = capabilities.supports_real();
-    let descriptor = if supports_real { 0x0000 } else { 0x0010 };
-    write_param_header(out, id, epath)?;
-    writeln!(out, "                0x{descriptor:04X},")?;
-    writeln!(out, "                0xC6,")?;
-    writeln!(out, "                1,")?;
-    writeln!(out, "                \"{name}\",")?;
-    writeln!(out, "                \"\",")?;
-    if supports_real {
-        writeln!(
-            out,
-            "                \"Numeric format (195=INT, 202=REAL)\","
-        )?;
-    } else {
-        writeln!(out, "                \"Numeric format (195=INT only)\",")?;
-    }
-    writeln!(out, "                ,, 195,")?;
-    writeln!(out, "                ,,,,")?;
-    writeln!(out, "                ,,,,")?;
-    writeln!(out, "                ;")?;
-    writeln!(out, "        Enum{id} =")?;
-    if supports_real {
-        writeln!(out, "                195, \"INT\",")?;
-        writeln!(out, "                202, \"REAL\";")?;
-    } else {
-        writeln!(out, "                195, \"INT\";")?;
-    }
     Ok(())
 }
 

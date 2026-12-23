@@ -5,10 +5,10 @@
 
 use core::fmt;
 
-use cip_semiconductor_objects::protocol::class_id;
-use cip_semiconductor_objects::{DeviceCapabilities, ProfileKind};
+use cip_semiconductor_objects::ProfileKind;
+use cip_semiconductor_objects::protocol::{class_id, sensor_instance};
 use devicenet_core::classes;
-use devicenet_core::protocol::{attr, service};
+use devicenet_core::protocol::{AllocationChoice, attr, service};
 use devicenet_core::{BaudRate, IoDirection};
 
 use crate::{DeviceDescriptor, Error, MIN_EXPLICIT_CAPACITY, TransportMode};
@@ -19,6 +19,7 @@ macro_rules! mark {
     };
 }
 
+const DATA_TYPE_RANGE: &str = "=(195,202)";
 const STC_REV: &str = "1.26";
 const TOOL_REV: &str = "CT31.5-DN";
 const CIP_VOL1_ED: &str = "3.40";
@@ -39,9 +40,7 @@ pub(crate) fn write_stc_body<W: fmt::Write + ?Sized>(
     }
     write_supervisor_block(desc, out)?;
     write_sensor_blocks(desc, out)?;
-    if desc.has_standard_class(class_id::ACTUATOR) {
-        write_actuator_block(desc, out)?;
-    }
+    write_actuator_block(out)?;
     write_controller_block(desc, out)?;
     if desc.has_standard_class(class_id::GAS_CALIBRATION) {
         write_gas_calibration_block(desc, out)?;
@@ -129,21 +128,31 @@ fn write_header_block<W: fmt::Write + ?Sized>(
         "  Net Behavi | |{g2_server}| |{g2_only_server}| | | | |"
     )?;
 
-    let poll_in_id = desc.default_poll_input.unwrap_or(2);
-    let poll_out_id = desc.default_poll_output.unwrap_or(7);
-    writeln!(
-        out,
-        "  MsgGrp Imp | | |{ucmm_grp3}| | | |{class}|{poll_in_id}|{data}|{class}|{poll_out_id}|{data}|",
-        class = classes::ASSEMBLY.id,
-        data = attr::assembly::DATA,
-    )?;
+    write!(out, "  MsgGrp Imp | | |{ucmm_grp3}| | | |")?;
+    let input = crate::eds::default_assembly(desc, IoDirection::Produced);
+    let output = crate::eds::default_assembly(desc, IoDirection::Consumed);
+    for path in [input, output] {
+        if let Some(asm) = path {
+            write!(
+                out,
+                "{}|{}|{}|",
+                classes::ASSEMBLY.id,
+                asm.instance,
+                attr::assembly::DATA
+            )?;
+        } else {
+            write!(out, " | | |")?;
+        }
+    }
+    writeln!(out)?;
 
-    write_header_frag_and_safety(desc, out)
+    write_header_frag_and_safety(desc, out, output.map_or(0, |asm| asm.byte_len))
 }
 
 fn write_header_frag_and_safety<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
+    out_len: u8,
 ) -> Result<(), Error> {
     // DNetCT.exe (VA 0x004efd25 / 0x00501011):
     //   slot 0: 0 = Fragmented Explicit Implemented (explicit_capacity > 7), 1 = Not Implemented
@@ -166,10 +175,6 @@ fn write_header_frag_and_safety<W: fmt::Write + ?Sized>(
         name = attr::identity::PRODUCT_NAME,
     )?;
 
-    let out_len = desc
-        .default_poll_output
-        .and_then(|id| desc.find_assembly(id, IoDirection::Consumed))
-        .map_or(0u8, |asm| asm.byte_len);
     write!(out, "  IO On Data |")?;
     write_zero_hex_bytes(out, out_len)?;
     writeln!(out, "|")?;
@@ -346,7 +351,19 @@ fn write_connection_blocks<W: fmt::Write + ?Sized>(
     writeln!(out, "  CS         | | | | | | | | | | | | |")?;
     writeln!(out, "  CSP        | | | | | | | | | | | | |")?;
     writeln!(out, "  IAG        |X|X|X|X|X|X|X|X|X|X|X|X|X|X|X| | |")?;
-    writeln!(out, "  IAS        | | | | | | | | |X|X| |X| |X|X| | |")?;
+    // Vol. 3 Table 3-8.10. Configuring allows setting the server transport
+    // trigger and produced size. Only Multicast Poll accepts a consumed CID.
+    let modes = desc.io_connections;
+    let multicast = mark!(modes.contains(AllocationChoice::MULTICAST_POLL));
+    let poll = mark!(modes.contains(AllocationChoice::POLL));
+    let trigger = mark!(
+        modes.intersects(AllocationChoice::BASIC_MASK.difference(AllocationChoice::EXPLICIT))
+            || desc.default_poll_output.is_some()
+    );
+    writeln!(
+        out,
+        "  IAS        | | |{trigger}| |{multicast}| |X| |X|X| |{poll}| |{poll}|X| | |"
+    )?;
     writeln!(
         out,
         "  IAL        | | | | | | | =(0..{})| =(0..{})| | | | | | | | | |",
@@ -370,8 +387,10 @@ fn write_ack_handler_block<W: fmt::Write + ?Sized>(out: &mut W) -> Result<(), Er
     writeln!(out, "  CS         |X|")?;
     writeln!(out, "  CSP        | |")?;
     writeln!(out, "  IAG        |X|X|X| | |X|X|")?;
-    writeln!(out, "  IAS        |X|X| | | | | |")?;
-    writeln!(out, "  IAL        | =(16)| | | | | | |")?;
+    // Vol. 1 Table 5A-31.3, Vol. 3 §3-13. The inactive handler accepts
+    // the predefined producing Connection instance (4).
+    writeln!(out, "  IAS        |X|X|X| | | | |")?;
+    writeln!(out, "  IAL        | =(16)| | =(4)| | | | |")?;
     writeln!(out, "  IS         |X|X|")?;
     writeln!(out, "  ISP        | | |")?;
     writeln!(out, "  VSA        | |")?;
@@ -416,7 +435,6 @@ fn write_sensor_blocks<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
-    let dt_range = data_type_range(desc.capabilities);
     let has_gas = desc.has_standard_class(class_id::GAS_CALIBRATION);
     let gas_mark = mark!(has_gas);
 
@@ -437,11 +455,15 @@ fn write_sensor_blocks<W: fmt::Write + ?Sized>(
     )?;
     write!(
         out,
-        "  IAL        | | | {dt_range}| | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |"
+        "  IAL        | | | {DATA_TYPE_RANGE}| | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |"
     )?;
     if has_gas {
-        write!(out, " =(")?;
-        write_sequence_1_to(out, desc.gas_calibration_slots)?;
+        // Zero disables sensor calibration. Only the nonzero IDs are
+        // instances of the S-Gas Calibration object (Table 5A-36.2).
+        write!(out, " =(0")?;
+        for id in desc.gas_calibrations.ids(Some(sensor_instance::MASSFLOW)) {
+            write!(out, ",{id}")?;
+        }
         write!(out, ")|")?;
     } else {
         write!(out, " |")?;
@@ -471,9 +493,11 @@ fn write_sensor_blocks<W: fmt::Write + ?Sized>(
         )?;
         write!(
             out,
-            "  IAL        | | | {dt_range}| | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |"
+            "  IAL        | | | {DATA_TYPE_RANGE}| | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |"
         )?;
         if has_gas {
+            // One CT block covers both upstream sensors. Each nonzero
+            // calibration ID belongs to a single sensor, so only 0 is common.
             write!(out, " =(0)|")?;
         } else {
             write!(out, " |")?;
@@ -488,11 +512,7 @@ fn write_sensor_blocks<W: fmt::Write + ?Sized>(
     Ok(())
 }
 
-fn write_actuator_block<W: fmt::Write + ?Sized>(
-    desc: &DeviceDescriptor<'_>,
-    out: &mut W,
-) -> Result<(), Error> {
-    let dt_range = data_type_range(desc.capabilities);
+fn write_actuator_block<W: fmt::Write + ?Sized>(out: &mut W) -> Result<(), Error> {
     write_block_id(out, class_id::ACTUATOR, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | |")?;
@@ -509,7 +529,7 @@ fn write_actuator_block<W: fmt::Write + ?Sized>(
     )?;
     writeln!(
         out,
-        "  IAL        | | | {dt_range}| | | | | | | | | | | | | | | | | | | | |"
+        "  IAL        | | | {DATA_TYPE_RANGE}| | | | | | | | | | | | | | | | | | | | |"
     )?;
     writeln!(out, "  IS         |X|X|")?;
     writeln!(out, "  ISP        | | |")?;
@@ -523,7 +543,6 @@ fn write_controller_block<W: fmt::Write + ?Sized>(
     desc: &DeviceDescriptor<'_>,
     out: &mut W,
 ) -> Result<(), Error> {
-    let dt_range = data_type_range(desc.capabilities);
     write_block_id(out, class_id::CONTROLLER, "a")?;
     writeln!(out, "  CAG        |X|X|X| | | | | |")?;
     writeln!(out, "  CAS        | | | | | | | | |")?;
@@ -547,7 +566,7 @@ fn write_controller_block<W: fmt::Write + ?Sized>(
     )?;
     writeln!(
         out,
-        "  IAL        | | | {dt_range}| | | | | | | | | | | | | | | | | |"
+        "  IAL        | | | {DATA_TYPE_RANGE}| | | | | | | | | | | | | | | | | |"
     )?;
     writeln!(out, "  IS         |X|X|")?;
     writeln!(out, "  ISP        | | |")?;
@@ -576,7 +595,12 @@ fn write_gas_calibration_block<W: fmt::Write + ?Sized>(
     writeln!(out, "  VSA        | |")?;
     writeln!(out, "  OPT        | | |")?;
     write!(out, "  OPT        |")?;
-    write_sequence_1_to(out, desc.gas_calibration_slots)?;
+    for (index, id) in desc.gas_calibrations.ids(None).enumerate() {
+        if index > 0 {
+            out.write_char(',')?;
+        }
+        write!(out, "{id}")?;
+    }
     writeln!(out, "|")?;
     Ok(())
 }
@@ -616,16 +640,6 @@ fn write_assembly_blocks<W: fmt::Write + ?Sized>(
     Ok(())
 }
 
-fn write_sequence_1_to<W: fmt::Write + ?Sized>(out: &mut W, count: u16) -> Result<(), Error> {
-    for i in 1..=count {
-        if i > 1 {
-            out.write_char(',')?;
-        }
-        write!(out, "{i}")?;
-    }
-    Ok(())
-}
-
 fn write_zero_hex_bytes<W: fmt::Write + ?Sized>(out: &mut W, count: u8) -> Result<(), Error> {
     if count == 0 {
         out.write_char(' ')?;
@@ -638,12 +652,4 @@ fn write_zero_hex_bytes<W: fmt::Write + ?Sized>(out: &mut W, count: u8) -> Resul
         out.write_str("00")?;
     }
     Ok(())
-}
-
-const fn data_type_range(capabilities: DeviceCapabilities) -> &'static str {
-    if capabilities.supports_real() {
-        "=(195,202)"
-    } else {
-        "=(195)"
-    }
 }
