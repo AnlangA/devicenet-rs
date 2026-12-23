@@ -357,8 +357,11 @@ fn write_connection_blocks<W: fmt::Write + ?Sized>(
     let multicast = mark!(modes.contains(AllocationChoice::MULTICAST_POLL));
     let poll = mark!(modes.contains(AllocationChoice::POLL));
     let trigger = mark!(
-        modes.intersects(AllocationChoice::BASIC_MASK.difference(AllocationChoice::EXPLICIT))
-            || desc.default_poll_output.is_some()
+        modes.intersects(
+            AllocationChoice::BASIC_MASK
+                .difference(AllocationChoice::EXPLICIT)
+                .union(AllocationChoice::MULTICAST_POLL),
+        ) || desc.default_poll_output.is_some()
     );
     writeln!(
         out,
