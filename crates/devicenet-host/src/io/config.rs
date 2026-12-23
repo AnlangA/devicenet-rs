@@ -461,6 +461,7 @@ impl IoChannelConfig {
         if self.remote.get() == local.get()
             || (self.input_size as usize) > capacity
             || (needs_reply_timeout && self.reply_timeout_ms == 0)
+            || (!matches!(self.mode, IoMode::ChangeOfState { .. }) && self.inhibit_ms != 0)
         {
             return false;
         }

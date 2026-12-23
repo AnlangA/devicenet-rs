@@ -1,8 +1,8 @@
 //! Predefined Bit-Strobe command handling (`DeviceNet` Vol. 3 Ed. 1.16 §3-10).
 
 use crate::predefined::{ServerClass, sample_input};
-use devicenet_core::protocol::{attr, can_id, class_id};
-use devicenet_core::{CanFrame, IoMapping, MacId, ObjectDictionary, Request};
+use devicenet_core::protocol::can_id;
+use devicenet_core::{CanFrame, IoMapping, MacId, ObjectDictionary};
 
 pub(crate) fn strobe_response<D: ObjectDictionary>(
     dictionary: &mut D,
@@ -10,7 +10,7 @@ pub(crate) fn strobe_response<D: ObjectDictionary>(
     local: MacId,
     payload: Option<&[u8; can_id::MAX_DLC]>,
     class: ServerClass,
-) -> Option<CanFrame> {
+) -> (Option<CanFrame>, bool) {
     // Class 2 responds with a pre-command snapshot independently of the
     // application's acceptance of the output bit (Vol. 1 §3-4.5.3.2).
     let early =
@@ -25,13 +25,9 @@ pub(crate) fn strobe_response<D: ObjectDictionary>(
         let address = usize::from(local.get());
         if let Some(&byte) = bytes.get(address / 8) {
             let bit = [(byte >> (address % 8)) & 1];
-            let request = Request::set_attribute(
-                class_id::ASSEMBLY,
-                consumed.instance(),
-                attr::assembly::DATA,
-                &bit,
-            );
-            valid = dictionary.dispatch(request, &mut []) == Ok(0);
+            valid = dictionary
+                .write_io_assembly(consumed.instance(), &bit)
+                .is_ok();
         } else {
             valid = false;
         }
@@ -40,12 +36,15 @@ pub(crate) fn strobe_response<D: ObjectDictionary>(
         dictionary.io_data_received();
     }
     if let Some(response) = early {
-        return response;
+        return (response, valid);
     }
     if !valid {
-        return CanFrame::new(can_id::Group1Message::BitStrobe.can_id(local), &[]).ok();
+        return (
+            CanFrame::new(can_id::Group1Message::BitStrobe.can_id(local), &[]).ok(),
+            false,
+        );
     }
-    sample_response(dictionary, mapping, local)
+    (sample_response(dictionary, mapping, local), true)
 }
 
 fn sample_response(

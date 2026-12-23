@@ -316,6 +316,9 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
         let completion = match token_tag(token) {
             TAG_EXPLICIT => {
+                if self.head_tx != Some(TxSource::Explicit) {
+                    return TxCompletion::Stale;
+                }
                 let Some(pending) = self.explicit.pending_tx() else {
                     return TxCompletion::Stale;
                 };
@@ -330,6 +333,9 @@ impl<const EXP_CAP: usize> Node for UcmmClient<EXP_CAP> {
                 completion
             }
             TAG_SESSION => {
+                if self.head_tx != Some(TxSource::Session) {
+                    return TxCompletion::Stale;
+                }
                 let Some(pending) = self.session.pending_tx() else {
                     return TxCompletion::Stale;
                 };

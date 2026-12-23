@@ -191,6 +191,10 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> ObjectDictionary
     ) -> Result<usize, ExplicitError> {
         self.dictionary.dispatch(request, output)
     }
+
+    fn write_io_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), ExplicitError> {
+        self.dictionary.write_io_assembly(instance, data)
+    }
 }
 
 impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> RoutedDictionary
@@ -449,6 +453,15 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
         }
         self.dispatch_if_declared(request, output)
             .unwrap_or_else(|| self.dispatch_unclaimed(request, output))
+    }
+
+    fn write_io_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), ExplicitError> {
+        let path = ObjectPath::attribute(class_id::ASSEMBLY, instance, attr::assembly::DATA);
+        if self.base_owns(path, service::SET_ATTRIBUTE_SINGLE) {
+            self.base.write_io_assembly(instance, data)
+        } else {
+            self.extension.write_io_assembly(instance, data)
+        }
     }
 }
 
@@ -780,7 +793,11 @@ impl<Classes: ClassList> ObjectDictionary for StaticDictionary<Classes> {
     }
 }
 
-impl<Classes: ClassList> RoutedDictionary for StaticDictionary<Classes> {}
+impl<Classes: ClassList> RoutedDictionary for StaticDictionary<Classes> {
+    fn reserves_class(&self, id: u16) -> bool {
+        Classes::contains(id)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -876,6 +893,37 @@ mod tests {
         });
         assert_eq!(count, 3);
         assert_eq!(&ids[..count], &[0x04, 0x30, 0x70]);
+    }
+
+    #[test]
+    fn static_dictionary_reserves_class_deduplicates_extended_visit() {
+        let base = StaticDictionary::new()
+            .with(Counter::<0x04>(0))
+            .unwrap()
+            .with(Counter::<0x30>(0))
+            .unwrap();
+        let ext = StaticDictionary::new()
+            .with(Counter::<0x30>(0))
+            .unwrap()
+            .with(Counter::<0x70>(0))
+            .unwrap();
+        let wrapped = DeclaredDictionary::new(ext, |path: ObjectPath, _| path.class == 0x70);
+        let composed = ExtendedDictionary::new(base, wrapped);
+
+        assert!(composed.base.reserves_class(0x04));
+        assert!(composed.base.reserves_class(0x30));
+        assert!(!composed.base.reserves_class(0x70));
+
+        let mut ids = [0u16; 8];
+        let mut count = 0;
+        composed.for_each_class_id(&mut |id| {
+            if let Some(slot) = ids.get_mut(count) {
+                *slot = id;
+            }
+            count += 1;
+        });
+        assert_eq!(count, 3);
+        assert_eq!(ids.get(..count), Some(&[0x04, 0x30, 0x70][..]));
     }
 
     #[test]

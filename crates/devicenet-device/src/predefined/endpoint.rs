@@ -15,7 +15,9 @@ pub(crate) enum ServerClass {
 
 impl ServerClass {
     pub(super) const fn from_trigger(trigger: u8) -> Option<Self> {
-        match trigger {
+        // Vol. 1 §3-4.5.3.10 Table 3-4.16: for Direction = Server (bit 7 = 1),
+        // bits 6..4 (Production Trigger) are IGNORED.
+        match trigger & 0x8F {
             0x80 => Some(Self::ConsumeOnly),
             0x82 => Some(Self::Immediate),
             0x83 => Some(Self::Application),

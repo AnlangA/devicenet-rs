@@ -5,7 +5,7 @@ use super::Context;
     any(feature = "group2-only", feature = "ucmm"),
     any(feature = "cos", feature = "cyclic")
 ))]
-use devicenet_core::AttributeServer;
+use devicenet_core::{AttributeServer, protocol::attr};
 
 use devicenet_core::{CipError, ClassDescriptor, ClassServer, ExplicitError, Request, classes};
 
@@ -48,6 +48,17 @@ impl<D, S, const N: usize> ClassServer<Context<'_, D, S, N>> for AckHandler {
 ))]
 impl<D, S, const N: usize> AttributeServer<Context<'_, D, S, N>> for AckHandler {
     const MISSING_ATTRIBUTE: CipError = CipError::NotEnoughData;
+
+    fn supports_attribute(_: &Context<'_, D, S, N>, _: u16, attribute: u16) -> bool {
+        matches!(
+            attribute,
+            attr::ack_handler::ACK_TIMER
+                | attr::ack_handler::RETRY_LIMIT
+                | attr::ack_handler::COS_PRODUCING_CONN_INST
+                | attr::ack_handler::DATA_WITH_ACK_PATH_LIST_SIZE
+                | attr::ack_handler::DATA_WITH_ACK_PATH_LIST
+        )
+    }
 
     fn get_attribute(
         ctx: &mut Context<'_, D, S, N>,

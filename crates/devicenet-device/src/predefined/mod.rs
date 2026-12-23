@@ -662,10 +662,14 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     }
 
     fn reap(&mut self) {
-        let any_io = self.has_any_io_present();
-        if !self.has_established_io()
-            && self.explicit.state != ConnectionState::Established
-            && !(self.dynamic_parent && any_io)
+        if self.has_established_io() {
+            return;
+        }
+        if self.explicit.state == ConnectionState::DeferredDelete {
+            self.explicit = Endpoint::new(DEFAULT_EPR_MS, WatchdogTimeoutAction::AutoDelete);
+        }
+        if self.explicit.state != ConnectionState::Established
+            && !(self.dynamic_parent && self.has_any_io_present())
         {
             self.reset();
         }
@@ -703,15 +707,24 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             return;
         }
         self.instance2.expire(now, dict);
+        if !self.instance2.endpoint.is_established() {
+            self.clear_io_run(Kind::Poll);
+        }
         #[cfg(feature = "bit-strobe")]
-        self.strobe
-            .expire(now, connection::INSTANCE_BIT_STROBE, dict);
+        {
+            self.strobe
+                .expire(now, connection::INSTANCE_BIT_STROBE, dict);
+            if !self.strobe.is_established() {
+                self.clear_io_run(Kind::BitStrobe);
+            }
+        }
         #[cfg(feature = "multicast-poll")]
         {
             self.multicast
                 .expire(now, connection::INSTANCE_MULTICAST_POLL, dict);
             if !self.multicast.is_established() {
                 self.multicast_io.reset();
+                self.clear_io_run(Kind::MulticastPoll);
             }
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -720,6 +733,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 .expire(now, connection::INSTANCE_COS_CYCLIC, dict);
             if !self.producer_ep.is_established() {
                 self.producer.stop();
+                if let Some(kind) = self.producer_kind {
+                    self.clear_io_run(kind);
+                }
             }
             if !self.producer_ep.is_present() && !self.has_event_companion() {
                 self.producer_kind = None;
@@ -792,15 +808,6 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         match state {
             IoRunState::Run => self.run_bits |= kind.as_u8(),
             IoRunState::Idle => self.run_bits &= !kind.as_u8(),
-        }
-    }
-
-    #[cfg(feature = "bit-strobe")]
-    fn record_strobe_run(&mut self, payload_present: Option<&[u8; can_id::MAX_DLC]>) {
-        if payload_present.is_some() {
-            self.run_bits |= Kind::BitStrobe.as_u8();
-        } else {
-            self.run_bits &= !Kind::BitStrobe.as_u8();
         }
     }
 
@@ -1108,18 +1115,23 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 Some(arr)
             }
         };
+        let class = ServerClass::from_trigger(self.strobe.trigger)?;
         if tx_state == TxAvailability::Busy {
             return Some(Err(ReceiveBusy));
         }
         self.strobe.connection.arm(now, WatchdogArm::Refresh);
-        let reply = crate::predefined_commands::strobe_response(
+        let (reply, accepted) = crate::predefined_commands::strobe_response(
             dict,
             mapping,
             local,
             payload.as_ref(),
-            ServerClass::from_trigger(self.strobe.trigger)?,
+            class,
         );
-        self.record_strobe_run(payload.as_ref());
+        match (payload.is_some(), accepted) {
+            (true, true) => self.run_bits |= Kind::BitStrobe.as_u8(),
+            (false, _) => self.clear_io_run(Kind::BitStrobe),
+            (true, false) => {}
+        }
         Some(Ok(reply))
     }
 

@@ -35,6 +35,7 @@ enum Sender {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForwardPhase {
     Sending,
+    AwaitingFinalAck,
     Waiting,
     FinalAck,
 }
@@ -63,7 +64,7 @@ pub struct Group2Proxy<const TOOLS: usize, const BYTES: usize = 64> {
     last_xid: Option<u8>,
     clock: u64,
     flags: u8,
-    tool_tx_cursor: u8,
+    tool_tx_cursor: usize,
     sending: Option<Sender>,
     tx_token: TxToken,
     cursor: usize,
@@ -654,7 +655,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         let next_tool = if T == 0 {
             None
         } else {
-            let start = usize::from(self.tool_tx_cursor) % T;
+            let start = self.tool_tx_cursor % T;
             (0..T).map(|offset| (start + offset) % T).find(|&slot| {
                 self.tools
                     .get(slot)
@@ -677,7 +678,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             }
             Some(Sender::Server)
         } else if let Some(slot) = next_tool {
-            self.tool_tx_cursor = u8::try_from((slot + 1) % T).unwrap_or(0);
+            self.tool_tx_cursor = (slot + 1) % T;
             self.flags &= !(FLAG_YIELD_MGMT | FLAG_YIELD_SERVER);
             Some(Sender::Tool(slot))
         } else {
@@ -776,11 +777,12 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             && body
                 .first()
                 .is_some_and(|&c| c >> fragment::KIND_SHIFT == fragment::KIND_ACK);
-        if self
-            .forward
-            .as_ref()
-            .is_some_and(|f| f.phase != ForwardPhase::Waiting)
-            && !is_frag_ack
+        if self.forward.as_ref().is_some_and(|f| {
+            !matches!(
+                f.phase,
+                ForwardPhase::Waiting | ForwardPhase::AwaitingFinalAck
+            )
+        }) && !is_frag_ack
         {
             return Ok(());
         }
@@ -798,8 +800,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         }
         if header & fragment::EXPLICIT_FRAG_BIT != 0 {
             if let (Some(expected), [0, actual, ..]) = (service, body)
-                && *actual != expected | service::REPLY_BIT
-                && *actual != service::ERROR_RESPONSE
+                && (*actual == service::ERROR_RESPONSE || *actual != expected | service::REPLY_BIT)
             {
                 return Ok(());
             }
@@ -961,6 +962,14 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                 if self.is_local_active() {
                     self.down.tx_result(TxOutcome::Sent);
                 } else {
+                    let sent_final_fragment = self.down.engine().pending().is_some_and(|frame| {
+                        matches!(
+                            frame.data(),
+                            [header, ctrl, ..]
+                                if header & fragment::EXPLICIT_FRAG_BIT != 0
+                                    && ctrl >> fragment::KIND_SHIFT == fragment::KIND_LAST
+                        )
+                    });
                     self.down
                         .engine_mut()
                         .tx_result(TxOutcome::Sent, self.clock);
@@ -972,11 +981,14 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                             tool.reply(self.server, self.down.engine().input_data());
                         }
                     } else if self.down.engine().pending().is_none()
-                        && self.down.engine().next_deadline().is_none()
                         && let Some(f) = &mut self.forward
                     {
-                        f.deadline = self.clock.saturating_add(FORWARD_TIMEOUT_MS);
-                        f.phase = ForwardPhase::Waiting;
+                        if self.down.engine().next_deadline().is_none() {
+                            f.deadline = self.clock.saturating_add(FORWARD_TIMEOUT_MS);
+                            f.phase = ForwardPhase::Waiting;
+                        } else if sent_final_fragment {
+                            f.phase = ForwardPhase::AwaitingFinalAck;
+                        }
                     }
                 }
             }
@@ -1364,5 +1376,51 @@ mod tests {
             .on_frame(&CanFrame::from_raw(0x60b, &[2, 0x0e, 1, 1, 1]).unwrap())
             .unwrap();
         assert!(proxy.pending_tx().is_none());
+    }
+
+    #[test]
+    fn server_response_substitutes_for_missing_final_request_fragment_ack() {
+        // Vol. 3 Ed. 1.16 §2-10.2: after sending KIND_LAST, the server may reply
+        // directly instead of transmitting the final fragment ACK.
+        let local = MacId::new(1).unwrap();
+        let server = MacId::new(2).unwrap();
+        let mut proxy =
+            Group2Proxy::<1, 32>::new(local, server, MessageBodyFormat::EightEight).unwrap();
+        proxy
+            .on_frame(&CanFrame::from_raw(0x78a, &[2, 0x4b, 0, 0x30]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data()[1], 0xcb);
+
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60a, &[0x82, 0x00, 0x10, 4, 7, 3, 1, 2]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data(), &[0x8a, 0xc0, 0]);
+        proxy
+            .on_frame(&CanFrame::from_raw(0x60a, &[0x82, 0x81, 3, 4, 5, 6]).unwrap())
+            .unwrap();
+        // Drain tool final ACK and downstream fragment 0.
+        let mut down_f0 = None;
+        for _ in 0..2 {
+            let f = send(&mut proxy);
+            if f.id().raw() == 0x414 {
+                down_f0 = Some(f);
+            }
+        }
+        assert_eq!(down_f0.unwrap().data(), &[0x81, 0x00, 0x10, 4, 7, 3, 1, 2]);
+        proxy
+            .on_frame(&CanFrame::from_raw(0x413, &[0x81, 0xc0, 0]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut proxy).data(), &[0x81, 0x81, 3, 4, 5, 6]);
+
+        // Server omits final ACK (0xC1) and sends unfragmented response directly.
+        proxy
+            .on_frame(&CanFrame::from_raw(0x413, &[1, 0x90]).unwrap())
+            .unwrap();
+        assert_eq!(
+            send(&mut proxy),
+            CanFrame::from_raw(0x702, &[10, 0x90]).unwrap()
+        );
+        assert!(!proxy.is_downstream_busy());
+        assert!(!proxy.is_downstream_uncertain());
     }
 }

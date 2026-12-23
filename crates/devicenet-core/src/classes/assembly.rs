@@ -89,6 +89,11 @@ pub trait AssemblyBackend<C: ?Sized> {
     /// # Errors
     /// Returns a size, state or application error if the image cannot be applied.
     fn write(ctx: &mut C, entry: Self::Entry, data: &[u8]) -> Result<(), ExplicitError>;
+
+    /// Returns `true` when `entry` is actively bound to a consuming I/O connection.
+    fn is_output_active(_ctx: &C, _entry: &Self::Entry) -> bool {
+        false
+    }
 }
 
 /// Static Assembly (`0x04`) with Data and Size, backed by [`AssemblyBackend`].
@@ -110,28 +115,6 @@ impl<C: ?Sized, B: AssemblyBackend<C>> ClassServer<C> for AssemblyClass<B> {
         Ok(B::stats(ctx))
     }
 
-    fn class_service(
-        ctx: &mut C,
-        request: Request<'_>,
-        output: &mut [u8],
-    ) -> Result<usize, ExplicitError> {
-        // Table 5A-5.5 does not define Set_Attribute_Single at class level.
-        if request.service != service::GET_ATTRIBUTE_SINGLE {
-            return Err(CipError::ServiceNotSupported.into());
-        }
-        if !request.data.is_empty() {
-            return Err(CipError::TooMuchData.into());
-        }
-        let value = match request.path.attribute {
-            Some(attr::CLASS_REVISION) => ASSEMBLY.revision,
-            Some(attr::CLASS_MAX_INSTANCE) => B::stats(ctx).max,
-            Some(attr::CLASS_NUM_INSTANCES) => B::stats(ctx).count,
-            Some(_) => return Err(CipError::AttributeNotSupported.into()),
-            None => return Err(CipError::PathDestinationUnknown.into()),
-        };
-        Ok(write_value(output, &value.to_le_bytes())?)
-    }
-
     fn instance_service(
         ctx: &mut C,
         request: Request<'_>,
@@ -148,10 +131,15 @@ impl<C: ?Sized, B: AssemblyBackend<C>> ClassServer<C> for AssemblyClass<B> {
         let attribute = request
             .path
             .attribute
-            .ok_or(CipError::PathDestinationUnknown)?;
+            .ok_or(CipError::AttributeNotSupported)?;
         if request.service == service::SET_ATTRIBUTE_SINGLE {
             return match attribute {
                 attr::assembly::DATA => {
+                    // Table 5A-5.10: Data is Read Only while an I/O connection
+                    // is actively consuming this output assembly.
+                    if B::is_output_active(ctx, &entry) {
+                        return Err(CipError::ObjectStateConflict.into());
+                    }
                     // Table 5A-5.4: Size is the byte length of Data. Reject an
                     // incomplete or oversized image before invoking the actuator.
                     match request.data.len().cmp(&usize::from(B::size(&entry))) {
@@ -165,10 +153,10 @@ impl<C: ?Sized, B: AssemblyBackend<C>> ClassServer<C> for AssemblyClass<B> {
                 _ => Err(CipError::AttributeNotSupported.into()),
             };
         }
-        if !request.data.is_empty() {
-            return Err(CipError::TooMuchData.into());
-        }
         match attribute {
+            attr::assembly::DATA | attr::assembly::SIZE if !request.data.is_empty() => {
+                Err(CipError::TooMuchData.into())
+            }
             attr::assembly::DATA => {
                 let size = usize::from(B::size(&entry));
                 let image = output.get_mut(..size).ok_or(CipError::ReplyDataTooLarge)?;
@@ -193,6 +181,7 @@ mod tests {
     struct Images {
         lookups: Cell<usize>,
         output: u8,
+        output_active: bool,
         reported_len: Option<usize>,
         read_capacity: Cell<usize>,
     }
@@ -236,6 +225,10 @@ mod tests {
             };
             ctx.output = byte;
             Ok(())
+        }
+
+        fn is_output_active(ctx: &Images, entry: &IoDirection) -> bool {
+            *entry == IoDirection::Consumed && ctx.output_active
         }
     }
 
@@ -310,5 +303,42 @@ mod tests {
         assert_eq!(Classes::route(&mut images, get, &mut out), Some(Ok(1)));
         assert_eq!(out, [42, 0]);
         assert_eq!(images.lookups.take(), 1);
+    }
+
+    #[test]
+    fn error_precedence_and_active_output_conflict() {
+        let mut images = Images::default();
+        let mut out = [0; 2];
+
+        // Attribute validation precedes payload-length check on Get_Attribute_Single.
+        for instance in [0, 101] {
+            let get_bad_attr = Request::get_attribute(4, instance, 99);
+            let with_data = Request {
+                data: &[1],
+                ..get_bad_attr
+            };
+            assert_eq!(
+                Classes::route(&mut images, with_data, &mut out),
+                Some(Err(CipError::AttributeNotSupported.into()))
+            );
+            let missing_attr = Request::service(service::GET_ATTRIBUTE_SINGLE, 4, instance, &[1]);
+            assert_eq!(
+                Classes::route(&mut images, missing_attr, &mut out),
+                Some(Err(CipError::AttributeNotSupported.into()))
+            );
+        }
+
+        // Active consumed assembly rejects Set_Attribute_Single on Data with ObjectStateConflict.
+        images.output_active = true;
+        let set_active = Request::set_attribute(4, 101, 3, &[]);
+        assert_eq!(
+            Classes::route(&mut images, set_active, &mut out),
+            Some(Err(CipError::ObjectStateConflict.into()))
+        );
+        let get_active = Request::get_attribute(4, 101, 3);
+        assert_eq!(
+            Classes::route(&mut images, get_active, &mut out),
+            Some(Ok(1))
+        );
     }
 }

@@ -456,12 +456,16 @@ impl<const N: usize> ExplicitExchange<N> {
     ) -> Result<(), ReceiveBusy> {
         // Vol. 3 Fig. 2-7.14 fixes the error response at four bytes, Frag=0.
         // A purported fragmented error cannot stand in for a missing final ACK.
-        if control == 0
-            && frame
-                .data()
-                .get(2)
-                .is_none_or(|s| *s == ERROR_RESPONSE || *s != self.service | REPLY_BIT)
+        let first_body_byte = if control == 0
+            || (control >> KIND_SHIFT != KIND_ACK
+                && self.engine.receiving()
+                && self.engine.input_data().is_empty())
         {
+            frame.data().get(2)
+        } else {
+            None
+        };
+        if first_body_byte.is_some_and(|s| *s == ERROR_RESPONSE || *s != self.service | REPLY_BIT) {
             return Ok(());
         }
         // A matching terminal receipt may be a positive final ACK or a
@@ -565,6 +569,13 @@ impl<const N: usize> Node for ExplicitExchange<N> {
             FragmentTimerEvent::Aborted => {
                 if self.request_phase == RequestPhase::FirstSent {
                     self.request_phase = RequestPhase::NeedsResync;
+                } else if self.request_phase == RequestPhase::Complete {
+                    self.response_sync = match (self.response_sync, self.route) {
+                        (ResponseSync::Ready, Some(route)) => {
+                            ResponseSync::TimedOut(route.response())
+                        }
+                        _ => ResponseSync::Reconnect,
+                    };
                 }
                 self.fail(ClientError::Timeout);
             }
@@ -921,5 +932,39 @@ mod tests {
             ex.take_response(&mut [0u8; 8]),
             Err(ClientError::FragmentRejected { status: 0x02 })
         );
+    }
+
+    #[test]
+    fn final_ack_abort_quarantines_xid_and_allows_two_byte_fragment_zero_response() {
+        // Vol. 3 §2-10.2: two consecutive final-ACK timeouts trigger ResponseSync quarantine.
+        let mut ex = ExplicitExchange::<16>::new();
+        let write = Request::set_attribute(4, 7, 3, &[1, 2, 3, 4]);
+        ex.start(route(), write).unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0xc0, 0]).unwrap())
+            .unwrap();
+        let last = send(&mut ex);
+        ex.on_time(1_000);
+        assert_eq!(send(&mut ex), last);
+        ex.on_time(2_000);
+        assert_eq!(ex.take_response(&mut []), Err(ClientError::Timeout));
+        assert_eq!(ex.start(route(), write), Err(ClientError::NotConnected));
+
+        // Alternate XID is allowed; 2-byte fragment 0 followed by service byte in fragment 1 succeeds.
+        ex.start(alternate_route(), Request::get_attribute(1, 1, 7))
+            .unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0xc1, 0x00]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut ex).data(), &[0xc1, 0xc0, 0]);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0xc1, 0x81, 0x8e, 0xaa, 0xbb]).unwrap())
+            .unwrap();
+        assert_eq!(send(&mut ex).data(), &[0xc1, 0xc1, 0]);
+        let mut out = [0u8; 8];
+        assert_eq!(ex.take_response(&mut out), Ok(Some(2)));
+        assert_eq!(&out[..2], &[0xaa, 0xbb]);
+
+        // Valid response cleared ResponseSync, so original XID works again.
+        ex.start(route(), Request::get_attribute(1, 1, 1)).unwrap();
     }
 }

@@ -1,9 +1,9 @@
 //! One half-duplex Poll exchange (Volume 3 Ed. 1.16 §§2-9.2, 3-11).
 
 use crate::predefined::{ServerClass, sample_input};
-use devicenet_core::protocol::{attr, can_id, class_id};
+use devicenet_core::protocol::can_id;
 use devicenet_core::{
-    CanFrame, CanId, IoFragmentRx, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
+    CanFrame, CanId, IoFragmentRx, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary,
 };
 
 // One standard profile image fits here even for a 255-byte FFI port.
@@ -74,11 +74,11 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         response_id: CanId,
         class: ServerClass,
     ) -> PollRxOutcome {
+        let Sequence::Receiving(rx) = &mut self.sequence else {
+            return PollRxOutcome::Malformed;
+        };
         let limit = mapping.consumed.map_or(0, |ep| usize::from(ep.size()));
         let (data, spare) = if limit > can_id::MAX_DLC {
-            let Sequence::Receiving(rx) = &mut self.sequence else {
-                return PollRxOutcome::Malformed;
-            };
             // Assemble at the end so Class 2 can freeze its response in the
             // unused prefix before the application sees the command.
             let Some(start) = IO_CAP.checked_sub(limit) else {
@@ -148,7 +148,10 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
         received: usize,
     ) -> (Option<IoRunState>, u8) {
         let mut scratch = [0; SMALL_IMAGE];
-        let (_, command) = self.image.split_at_mut(IO_CAP - received);
+        let Some(start) = IO_CAP.checked_sub(received) else {
+            return (None, 0);
+        };
+        let (_, command) = self.image.split_at_mut(start);
         if let Some(saved) = scratch.get_mut(..received) {
             saved.copy_from_slice(command);
             let len = sample_input(application, mapping, &mut self.image);
@@ -175,8 +178,9 @@ impl<const IO_CAP: usize> PollIo<IO_CAP> {
     ) -> (Option<IoRunState>, u8) {
         let command = self.image;
         let len = sample_input(application, mapping, &mut self.image);
-        let event = command
-            .get(IO_CAP - received..)
+        let event = IO_CAP
+            .checked_sub(received)
+            .and_then(|start| command.get(start..))
             .and_then(|data| apply_command(application, mapping, data));
         (event, len)
     }
@@ -221,13 +225,10 @@ fn apply_command(
     if data.len() != usize::from(consumed.size()) {
         return None;
     }
-    let request = Request::set_attribute(
-        class_id::ASSEMBLY,
-        consumed.instance(),
-        attr::assembly::DATA,
-        data,
-    );
-    if application.dispatch(request, &mut []) != Ok(0) {
+    if application
+        .write_io_assembly(consumed.instance(), data)
+        .is_err()
+    {
         return None;
     }
     application.io_data_received();

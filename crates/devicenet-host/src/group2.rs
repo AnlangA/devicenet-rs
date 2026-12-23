@@ -598,12 +598,15 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Group2Client<EXP_CAP, IO_CAP> {
 }
 
 fn classify_explicit(request: Request<'_>) -> Result<PendingExplicit, ClientError> {
-    if request.path.class == class_id::DEVICENET
+    if (request.path.class == class_id::DEVICENET
         && request.path.instance == 1
         && matches!(
             request.service,
             service::ALLOCATE_MASTER_SLAVE | service::RELEASE_MASTER_SLAVE
-        )
+        ))
+        || (request.service == service::DELETE
+            && request.path.class == class_id::CONNECTION
+            && request.path.instance == connection::INSTANCE_EXPLICIT)
     {
         return Err(ClientError::InvalidRequest);
     }
@@ -685,6 +688,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
     fn complete_tx(&mut self, token: TxToken, outcome: TxOutcome) -> TxCompletion {
         let completion = match token_tag(token) {
             TAG_EXPLICIT => {
+                if self.head_tx != Some(TxSource::Explicit) {
+                    return TxCompletion::Stale;
+                }
                 let Some(pending) = self.explicit.pending_tx() else {
                     return TxCompletion::Stale;
                 };
@@ -699,6 +705,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
                 completion
             }
             TAG_SESSION => {
+                if self.head_tx != Some(TxSource::Session) {
+                    return TxCompletion::Stale;
+                }
                 let Some(pending) = self.session.pending_tx() else {
                     return TxCompletion::Stale;
                 };
@@ -712,6 +721,9 @@ impl<const EXP_CAP: usize, const IO_CAP: usize> Node for Group2Client<EXP_CAP, I
                 completion
             }
             TAG_POLL => {
+                if self.head_tx != Some(TxSource::Poll) {
+                    return TxCompletion::Stale;
+                }
                 let Some(tx) = &mut self.poll_tx else {
                     return TxCompletion::Stale;
                 };
@@ -1115,5 +1127,21 @@ mod tests {
             (AllocationChoice::EXPLICIT.union(AllocationChoice::COS)).bits()
         );
         assert_eq!(rel.data()[4] & AllocationChoice::ACK_SUPPRESS.bits(), 0);
+    }
+
+    #[test]
+    fn explicit_guards_against_delete_on_connection_instance_one() {
+        let local = MacId::new(1).unwrap();
+        let remote = MacId::new(2).unwrap();
+        let mut client =
+            Group2Client::<32, 16>::attach(local, remote, MessageBodyFormat::EightEight).unwrap();
+        assert_eq!(
+            client.explicit(Request {
+                service: service::DELETE,
+                path: ObjectPath::instance(class_id::CONNECTION, connection::INSTANCE_EXPLICIT),
+                data: &[],
+            }),
+            Err(ClientError::InvalidRequest)
+        );
     }
 }

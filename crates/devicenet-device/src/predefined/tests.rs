@@ -309,7 +309,9 @@ fn server_trigger_and_fixed_produced_size_follow_configuring_access_rules() {
     let mut f = Fixture::new();
     f.allocate(EXPLICIT | POLL, 0).unwrap();
     f.read(2, 3, &[0x83]);
-    for class in [0x82, 0x83] {
+    // Vol. 1 §3-4.5.3.10 Table 3-4.16: bits 6..4 (Production Trigger) are
+    // IGNORED when Direction = Server (bit 7 = 1).
+    for class in [0x82, 0xf2, 0xf3, 0x93, 0x83] {
         assert_eq!(f.access(SET, 2, 3, &[class], &mut [], 0), Ok(0));
         f.read(2, 3, &[class]);
     }
@@ -318,7 +320,14 @@ fn server_trigger_and_fixed_produced_size_follow_configuring_access_rules() {
         (3, &[][..], CipError::NotEnoughData),
         (3, &[0x82, 0], CipError::TooMuchData),
         (3, &[0x80], CipError::InvalidAttributeValue),
+        (3, &[0xf0], CipError::InvalidAttributeValue),
+        (3, &[0xff], CipError::InvalidAttributeValue),
+        (3, &[0x01], CipError::InvalidAttributeValue),
         (3, &[0x03], CipError::InvalidAttributeValue),
+        (3, &[0x11], CipError::InvalidAttributeValue),
+        (3, &[0x21], CipError::InvalidAttributeValue),
+        (3, &[0x30], CipError::InvalidAttributeValue),
+        (3, &[0x0f], CipError::InvalidAttributeValue),
         (7, &[2, 0], CipError::InvalidAttributeValue),
         (7, &[255, 255], CipError::InvalidAttributeValue),
     ] {

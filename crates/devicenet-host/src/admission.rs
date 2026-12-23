@@ -132,8 +132,10 @@ pub(crate) fn is_competing_open(local: MacId, remote: MacId, frame: &CanFrame) -
     can_id::parse_ucmm_request(frame.id()).is_some_and(|sender| sender < local)
         && matches!(
             frame.data(),
-            [header, s, _, _]
-                if *s == service::UCMM_OPEN && header & EXPLICIT_NO_XID_MASK == remote.get()
+            [header, s, _, group_id]
+                if *s == service::UCMM_OPEN
+                    && header & EXPLICIT_NO_XID_MASK == remote.get()
+                    && ExplicitGroup::from_select(*group_id >> can_id::UCMM_GROUP_SHIFT).is_some()
         )
 }
 
@@ -478,6 +480,8 @@ mod tests {
         reply(&mut node, 0x786, &[10, 0x4b, 2, 0x30]);
         // Lower-MAC controller (MAC 2) to a different target does not contest.
         reply(&mut node, 0x782, &[11, 0x4b, 2, 0x30]);
+        // Lower-MAC controller (MAC 2) targeting MAC 10 with Node Ping (Group Select 0xF) does not contest.
+        reply(&mut node, 0x782, &[10, 0x4b, 0, 0xf0]);
         // Lower-MAC controller (MAC 2) targeting MAC 10 contests.
         reply(&mut node, 0x782, &[0x0a | 0x40, 0x4b, 2, 0x30]);
         node.on_time(1_000);
@@ -487,5 +491,15 @@ mod tests {
             node.take_result(),
             Some(Err(AdmissionError::CompetingController))
         );
+
+        // Node Ping alone from a lower-MAC tool must not block Group 2 admission.
+        let mut ping_only =
+            Group2Admission::new(MacId::new(5).unwrap(), MacId::new(10).unwrap()).unwrap();
+        ping_only.tx_result(TxOutcome::Sent);
+        reply(&mut ping_only, 0x782, &[10, 0x4b, 0, 0xf0]);
+        ping_only.on_time(1_000);
+        ping_only.tx_result(TxOutcome::Sent);
+        ping_only.on_time(2_000);
+        assert!(ping_only.take_result().unwrap().is_ok());
     }
 }

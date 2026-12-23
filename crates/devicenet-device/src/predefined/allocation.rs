@@ -12,7 +12,6 @@ use super::endpoint::AckSuppression;
 use super::endpoint::IoEndpoint;
 use super::endpoint::{DEFAULT_EPR_MS, Endpoint, Instance2Owner, ServerClass, WatchdogArm};
 use super::{PredefinedSet, read_fixed};
-#[cfg(any(feature = "cos", feature = "cyclic"))]
 use devicenet_core::PredefinedConnection as Kind;
 use devicenet_core::protocol::{
     AllocationChoice, ConnectionState, WatchdogTimeoutAction, alloc_status, connection,
@@ -144,7 +143,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             self.explicit.state = ConnectionState::Established;
             self.explicit.arm(now, WatchdogArm::Initial);
             self.dynamic_parent = false;
-        } else if !self.explicit_available() {
+        } else {
             #[cfg(feature = "ucmm")]
             if parent == AllocationParent::Dynamic {
                 self.dynamic_parent = true;
@@ -156,17 +155,20 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if choice.contains(AllocationChoice::POLL) {
             self.instance2
                 .allocate(Instance2Owner::Poll, ServerClass::Application as u8);
+            self.clear_io_run(Kind::Poll);
         }
 
         #[cfg(feature = "bit-strobe")]
         if choice.contains(AllocationChoice::BIT_STROBE) {
             self.strobe.allocate(ServerClass::Application as u8);
+            self.clear_io_run(Kind::BitStrobe);
         }
 
         #[cfg(feature = "multicast-poll")]
         if choice.contains(AllocationChoice::MULTICAST_POLL) {
             self.multicast.allocate(ServerClass::Application as u8);
             self.multicast_io.reset();
+            self.clear_io_run(Kind::MulticastPoll);
         }
 
         #[cfg(any(feature = "cos", feature = "cyclic"))]
@@ -183,6 +185,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 Kind::Cyclic
             };
             self.producer_kind = Some(kind);
+            self.clear_io_run(kind);
             self.producer_ack = ack;
             let class = match ack {
                 AckSuppression::Suppressed => TRIGGER_CLASS_0,
@@ -225,25 +228,29 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             && self.instance2.owner == Some(Instance2Owner::Poll)
         {
             self.instance2.reset();
+            self.clear_io_run(Kind::Poll);
         }
         #[cfg(feature = "bit-strobe")]
         if choice.contains(AllocationChoice::BIT_STROBE) {
             self.strobe = IoEndpoint::new();
+            self.clear_io_run(Kind::BitStrobe);
         }
         #[cfg(feature = "multicast-poll")]
         if choice.contains(AllocationChoice::MULTICAST_POLL) {
             self.multicast = IoEndpoint::new();
             self.multicast_io.reset();
+            self.clear_io_run(Kind::MulticastPoll);
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
-        if self
+        if let Some(kind) = self
             .producer_kind
-            .is_some_and(|kind| choice.contains(kind.allocation_choice()))
+            .filter(|kind| choice.contains(kind.allocation_choice()))
         {
             self.producer_ep = IoEndpoint::new();
             self.producer.stop();
             self.producer_kind = None;
             self.producer_ack = AckSuppression::Acknowledged;
+            self.clear_io_run(kind);
             if matches!(
                 self.instance2.owner,
                 Some(Instance2Owner::EventCompanion { .. })
@@ -270,6 +277,9 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 self.explicit = Endpoint::new(DEFAULT_EPR_MS, WatchdogTimeoutAction::AutoDelete);
             }
             connection::INSTANCE_POLL => {
+                if self.is_poll_owner() {
+                    self.clear_io_run(Kind::Poll);
+                }
                 self.instance2.reset();
                 #[cfg(any(feature = "cos", feature = "cyclic"))]
                 if !self.producer_ep.is_present() {
@@ -278,11 +288,17 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 }
             }
             #[cfg(feature = "bit-strobe")]
-            connection::INSTANCE_BIT_STROBE => self.strobe = IoEndpoint::new(),
+            connection::INSTANCE_BIT_STROBE => {
+                self.strobe = IoEndpoint::new();
+                self.clear_io_run(Kind::BitStrobe);
+            }
             #[cfg(any(feature = "cos", feature = "cyclic"))]
             connection::INSTANCE_COS_CYCLIC => {
                 self.producer_ep = IoEndpoint::new();
                 self.producer.stop();
+                if let Some(kind) = self.producer_kind {
+                    self.clear_io_run(kind);
+                }
                 if !self.has_event_companion() {
                     self.producer_kind = None;
                     self.producer_ack = AckSuppression::Acknowledged;
@@ -292,6 +308,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             connection::INSTANCE_MULTICAST_POLL => {
                 self.multicast = IoEndpoint::new();
                 self.multicast_io.reset();
+                self.clear_io_run(Kind::MulticastPoll);
             }
             _ => return Err(CipError::ObjectDoesNotExist),
         }

@@ -114,6 +114,17 @@ impl<M> SwitchAxis<M> {
         }
     }
 
+    pub(crate) const fn fixed(mode: M, initial_value: u8) -> Self {
+        Self {
+            mode,
+            dial: Dial::Absent,
+            boot_value: initial_value,
+            live_value: initial_value,
+            changed: false,
+            mismatch: false,
+        }
+    }
+
     fn sample(&mut self, raw: u8) {
         if self.dial != Dial::Absent {
             self.live_value = raw;
@@ -137,14 +148,14 @@ pub(crate) struct HardwareSwitches {
 impl HardwareSwitches {
     pub(crate) const fn hardware_locked(mac: MacId, baud_rate: BaudRate) -> Self {
         Self {
-            mac: SwitchAxis::new(
+            mac: SwitchAxis::fixed(
                 ActiveMacMode::Hardware {
                     mac,
                     sync_nv: false,
                 },
                 mac.get(),
             ),
-            baud: SwitchAxis::new(
+            baud: SwitchAxis::fixed(
                 ActiveBaudMode::Hardware {
                     baud: baud_rate,
                     sync_nv: false,

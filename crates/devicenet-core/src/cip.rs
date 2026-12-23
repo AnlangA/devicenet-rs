@@ -849,6 +849,23 @@ pub trait ObjectDictionary {
     /// payload, state, or output buffer capacity rejects the request.
     fn dispatch(&mut self, request: Request<'_>, output: &mut [u8])
     -> Result<usize, ExplicitError>;
+
+    /// Writes a consumed I/O assembly payload received over a cyclic I/O connection.
+    ///
+    /// Unlike an explicit `Set_Attribute_Single` (`0x04/<instance>/3`), cyclic I/O
+    /// consumption is permitted while an I/O connection actively owns `instance`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ExplicitError`] if `instance` is not a writable consumed assembly,
+    /// the payload length is invalid, or the application rejects the command.
+    fn write_io_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), ExplicitError> {
+        self.dispatch(
+            Request::set_attribute(class_id::ASSEMBLY, instance, attr::assembly::DATA, data),
+            &mut [],
+        )
+        .map(|_| ())
+    }
 }
 
 /// Statically identifiable CIP object class for inline dispatch (CIP Vol. 1 Ed. 3.37, Ch. 4).

@@ -7,7 +7,7 @@ use devicenet_core::objects::write_value;
 use devicenet_core::protocol::{attr, can_id, class_id, connection, fragment};
 use devicenet_core::{
     AssemblyEndpoint, CanFrame, CanId, CipError, IoFragmentRx, IoFragmenter, IoMapping,
-    IoReassembly, MacId, ObjectDictionary, ObjectPath, PredefinedConnection, Request, TxOutcome,
+    IoReassembly, MacId, ObjectDictionary, ObjectPath, PredefinedConnection, TxOutcome,
 };
 
 /// Outcome of inspecting an incoming frame against the COS/Cyclic ACK consumer.
@@ -445,16 +445,11 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         if !payload.is_empty()
             && payload.len() == size
             && let Some(ack_out) = self.ack_output
+            && application
+                .write_io_assembly(ack_out.instance(), payload)
+                .is_ok()
         {
-            let set = Request::set_attribute(
-                class_id::ASSEMBLY,
-                ack_out.instance(),
-                attr::assembly::DATA,
-                payload,
-            );
-            if application.dispatch(set, &mut []) == Ok(0) {
-                application.io_data_received();
-            }
+            application.io_data_received();
         }
         self.retries = 0;
         // A CAN driver can deliver the peer's ACK shortly before reporting the final
@@ -573,7 +568,7 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devicenet_core::{ExplicitError, protocol::service};
+    use devicenet_core::{ExplicitError, Request, protocol::service};
 
     struct Source {
         bytes: [u8; 16],
