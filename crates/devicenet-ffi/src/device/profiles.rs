@@ -242,7 +242,7 @@ pub struct DnExceptionDetail {
     pub common: [u8; 2],
     /// Profile-specific device exception bitmask (`[byte0, byte1]`; MFC uses `device[0]` only).
     pub device: [u8; 2],
-    /// Manufacturer-specific exception byte.
+    /// Manufacturer-specific exception byte. EMFC transmits zero (CIP Table 6-39.10).
     pub manufacturer: u8,
 }
 
@@ -693,7 +693,8 @@ pub struct DnGasCalibrationEntry {
     pub instance_id: u16,
     /// Attribute `3` (`Gas_Standard_Number`, `UINT`): SEMI E52 standard gas code.
     pub gas_standard_number: u16,
-    /// Attribute `4` (`Valid_Sensor_Instance`, `UINT`): S-Analog Sensor instance bound to this slot.
+    /// S-Analog Sensor bound to the slot (attribute 4). Zero is unassigned.
+    /// The highest supported sensor instance is 1 for MFC or 3 for EMFC.
     pub valid_sensor_instance: u16,
 }
 
@@ -827,7 +828,7 @@ pub type DnSupervisorStateFn =
 pub type DnSupervisorCommandFn = Option<
     unsafe extern "C" fn(ctx: *mut c_void, service: u8, test_id: u8, next_state: u8) -> DnCipStatus,
 >;
-/// Callback notified of a transition on first valid I/O data or last close
+/// Callback notified of a transition on valid I/O data, watchdog timeout or close
 /// (`DN_SEMI_DEV_STATUS_*`). Opening a connection does not start execution.
 /// Supply a state reader to account for device-controlled transitions and faults.
 pub type DnSupervisorIoStateFn = Option<unsafe extern "C" fn(ctx: *mut c_void, next_state: u8)>;

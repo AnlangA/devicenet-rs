@@ -72,7 +72,8 @@ int main(void)
 {
     static dn_device_storage_t device = DN_STORAGE_INIT;
     const dn_device_config_t config = {
-        .serial_number = 1, .vendor_id = 0x1234, .mac_id = 2
+        .major_revision = 1, .minor_revision = 1,
+        .serial_number = 1, .product_code = 1, .vendor_id = 0x1234, .mac_id = 2
     };
     struct process process = {.device = &device, .setpoint = 0x4567, .override_mode = 2};
     const dn_mfc_hooks_t hooks = {

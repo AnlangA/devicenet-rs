@@ -9,7 +9,7 @@ use super::custom::{self, AssemblyTableMut, GenericAssemblies};
 use super::emfc;
 #[cfg(feature = "mfc")]
 use super::mfc;
-use devicenet_core::protocol::IdentityStatus;
+use devicenet_core::protocol::{IdentityStatus, WatchdogTimeoutAction};
 use devicenet_core::{
     CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
     ObjectDictionary, PredefinedConnection, Request, ResetKind,
@@ -91,6 +91,8 @@ impl ProfileDictionary {
 
 pub(crate) struct FfiDictionary {
     pub(super) product: ProductInfo,
+    // One latch for each predefined or dynamic instance. Zero is a valid action.
+    pub(super) timeouts: [Option<WatchdogTimeoutAction>; devicenet_core::UCMM_INSTANCE as usize],
     pub(super) inner: ProfileDictionary,
     #[cfg(feature = "custom-objects")]
     pub(super) custom_classes: custom::CustomClasses,
@@ -102,6 +104,7 @@ impl FfiDictionary {
     pub(crate) const fn new(inner: ProfileDictionary) -> Self {
         Self {
             product: ProductInfo::empty(),
+            timeouts: [None; devicenet_core::UCMM_INSTANCE as usize],
             inner,
             #[cfg(feature = "custom-objects")]
             custom_classes: custom::CustomClasses::empty(),
@@ -156,6 +159,15 @@ impl ObjectDictionary for FfiDictionary {
         delegate!(&self.inner, validate_io_assemblies(pair))
     }
 
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        if let Some(index) = instance.checked_sub(1)
+            && let Some(slot) = self.timeouts.get_mut(usize::from(index))
+        {
+            *slot = Some(action);
+        }
+        delegate!(&mut self.inner, connection_timed_out(instance, action));
+    }
+
     fn io_data_received(&mut self) {
         delegate!(&mut self.inner, io_data_received());
     }
@@ -189,6 +201,7 @@ impl ObjectDictionary for FfiDictionary {
     }
 
     fn try_reset_application(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        self.timeouts.fill(None);
         let res = delegate!(&mut self.inner, try_reset_application(kind));
         self.product.notify_reset(kind);
         res

@@ -79,7 +79,7 @@ def main():
         device, controller = channels
         storage = (c.c_uint64 * 512)()  # DN_DEVICE_STORAGE_BYTES = 4096
         config = Config(serial_number=123, vendor_id=7, product_code=1, cos_sample_period_ms=0,
-                        major_revision=1, minor_revision=0, mac_id=2, baud_rate=0, mode=1)
+                        major_revision=1, minor_revision=1, mac_id=2, baud_rate=0, mode=1)
         check(
             stack.dn_device_init(
                 storage, c.c_size_t(c.sizeof(storage)), c.byref(config), 26, None

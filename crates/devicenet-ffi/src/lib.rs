@@ -33,7 +33,7 @@
 //! let mut storage = MaybeUninit::<DnDeviceStorage>::zeroed();
 //! let device = storage.as_mut_ptr();
 //! let config = DnDeviceConfig {
-//!     vendor_id: 0x1234, product_code: 1, serial_number: 7, major_revision: 1,
+//!     vendor_id: 0x1234, product_code: 1, serial_number: 7, major_revision: 1, minor_revision: 1,
 //!     mac_id: 2, ..DnDeviceConfig::default()
 //! };
 //! let request = DnRequest {
@@ -145,7 +145,8 @@
 //!    - `dn_device_hooks_t` may be passed at `init` or via `dn_device_set_hooks` before `Online`.
 //!      `nv_load` and `nv_save` must be paired and can be bound only once (before `Online`/`Fault`
 //!      and before any `0x03/1/3` access). Product name updates use `dn_device_set_product_name`
-//!      (`1..=32` UTF-8 bytes) without disturbing installed hooks.
+//!      (UTF-8 encoding of 1 to 32 Latin-1 characters, at most 64 bytes)
+//!      without disturbing installed hooks.
 //!    - `dn_device_select_predefined`, `dn_device_select_ack`, and `dn_device_set_ucmm_body_formats`
 //!      are permitted only while the affected connection is closed/unallocated; predefined
 //!      connection calls use `DN_DN_ALLOC_*` bitmask constants.
@@ -189,8 +190,8 @@
 //!   [`DN_TOO_SMALL`], [`DN_CONFLICT`].
 //! - Host / Scanner inventory errors (`-18..=-16`): `DN_HOST_DUPLICATE`, `DN_HOST_FULL`,
 //!   `DN_HOST_UNKNOWN`.
-//! - Client / Session / Scanner protocol errors (`-45..=-32`): `DN_COMPETING_CONTROLLER` through
-//!   `DN_FRAGMENT_REJECTED`.
+//! - Client / Session / Scanner protocol errors (`-46..=-32`): `DN_COMPETING_CONTROLLER` through
+//!   `DN_WATCHDOG_CONFLICT`.
 //! - Positive values (`0x01..=0xFF`): standard CIP General Status codes (CIP Vol. 1 Appendix B).
 //!
 //! Profile callbacks return [`DnCipStatus`] (`uint8_t`). Return `0` for success
@@ -287,8 +288,8 @@ pub use device::{
     dn_device_pending_baud_rate, dn_device_pending_tx, dn_device_predefined_capability,
     dn_device_reset, dn_device_select_ack, dn_device_select_predefined,
     dn_device_set_cos_sample_period_ms, dn_device_set_hooks, dn_device_set_product_name,
-    dn_device_set_ucmm_body_formats, dn_device_take_retry_limit_reached, dn_device_tx_complete,
-    dn_device_update_hardware_switches,
+    dn_device_set_ucmm_body_formats, dn_device_take_retry_limit_reached, dn_device_take_timeout,
+    dn_device_tx_complete, dn_device_update_hardware_switches,
 };
 #[cfg(feature = "emfc")]
 pub use device::{
@@ -323,20 +324,20 @@ pub use host::{
     DN_SCANNER_STORAGE_WORDS, DN_SCANNER_TOOLS, DN_SESSION_EXPLICIT_CAP, DN_SESSION_IO_CAP,
     DN_TIMEOUT, DN_TOO_LARGE, DN_UCMM_CLOSED, DN_UCMM_CLOSING, DN_UCMM_OPEN, DN_UCMM_OPENING,
     DN_UCMM_STORAGE_BYTES, DN_UCMM_STORAGE_WORDS, DN_UCMM_UNCERTAIN, DN_UNSUPPORTED_FORMAT,
-    DnGroup2State, DnGroup2Storage, DnHostState, DnHostStorage, DnIoConfig, DnIoState, DnPeerState,
-    DnScannerIdentity, DnScannerResult, DnScannerStorage, DnSessionResult, DnUcmmState,
-    DnUcmmStorage, dn_group2_configure_poll, dn_group2_deinit, dn_group2_explicit, dn_group2_init,
-    dn_group2_link_lost, dn_group2_next_deadline, dn_group2_on_frame, dn_group2_on_time,
-    dn_group2_peek_result_len, dn_group2_pending_tx, dn_group2_poll, dn_group2_release,
-    dn_group2_set_poll_sizes, dn_group2_state, dn_group2_take_result, dn_group2_tx_complete,
-    dn_host_add, dn_host_deinit, dn_host_init, dn_host_next_deadline, dn_host_on_frame,
-    dn_host_on_time, dn_host_pending_tx, dn_host_remove, dn_host_rescan, dn_host_set_link_online,
-    dn_host_status, dn_host_tx_complete, dn_scanner_add, dn_scanner_bus_off,
-    dn_scanner_configure_ack, dn_scanner_configure_io, dn_scanner_deinit, dn_scanner_explicit,
-    dn_scanner_init, dn_scanner_io_status, dn_scanner_last_error, dn_scanner_link,
-    dn_scanner_network_state, dn_scanner_next_deadline, dn_scanner_on_frame, dn_scanner_on_time,
-    dn_scanner_peek_response_len, dn_scanner_pending_tx, dn_scanner_read_ack,
-    dn_scanner_read_input, dn_scanner_remove, dn_scanner_reset_network,
+    DN_WATCHDOG_CONFLICT, DnGroup2State, DnGroup2Storage, DnHostState, DnHostStorage, DnIoConfig,
+    DnIoState, DnPeerState, DnScannerIdentity, DnScannerResult, DnScannerStorage, DnSessionResult,
+    DnUcmmState, DnUcmmStorage, dn_group2_configure_poll, dn_group2_deinit, dn_group2_explicit,
+    dn_group2_init, dn_group2_link_lost, dn_group2_next_deadline, dn_group2_on_frame,
+    dn_group2_on_time, dn_group2_peek_result_len, dn_group2_pending_tx, dn_group2_poll,
+    dn_group2_release, dn_group2_set_poll_sizes, dn_group2_state, dn_group2_take_result,
+    dn_group2_tx_complete, dn_host_add, dn_host_deinit, dn_host_init, dn_host_next_deadline,
+    dn_host_on_frame, dn_host_on_time, dn_host_pending_tx, dn_host_remove, dn_host_rescan,
+    dn_host_set_link_online, dn_host_status, dn_host_tx_complete, dn_scanner_add,
+    dn_scanner_bus_off, dn_scanner_configure_ack, dn_scanner_configure_io, dn_scanner_deinit,
+    dn_scanner_epr_ms, dn_scanner_explicit, dn_scanner_init, dn_scanner_io_status,
+    dn_scanner_last_error, dn_scanner_link, dn_scanner_network_state, dn_scanner_next_deadline,
+    dn_scanner_on_frame, dn_scanner_on_time, dn_scanner_peek_response_len, dn_scanner_pending_tx,
+    dn_scanner_read_ack, dn_scanner_read_input, dn_scanner_remove, dn_scanner_reset_network,
     dn_scanner_set_bit_strobe_idle, dn_scanner_set_identity, dn_scanner_start_network,
     dn_scanner_status, dn_scanner_take_reset, dn_scanner_take_response, dn_scanner_tx_complete,
     dn_scanner_write_ack, dn_scanner_write_bit_strobe, dn_scanner_write_output, dn_ucmm_close,
@@ -497,6 +498,11 @@ impl DnRequest {
         ))
     }
 }
+
+// Each ISO-8859-1 character uses at most two bytes in the C caller's UTF-8 input.
+#[cfg(any(feature = "device", feature = "host"))]
+const MAX_NAME_UTF8_BYTES: usize =
+    2 * devicenet_core::protocol::identity_status::MAX_PRODUCT_NAME_LEN;
 
 /// Maximum classic CAN 2.0A payload length in bytes (`8`).
 pub const DN_CAN_MAX_DLC: usize = 8;

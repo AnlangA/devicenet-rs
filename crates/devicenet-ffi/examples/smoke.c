@@ -7,7 +7,7 @@
 
 static const dn_device_config_t config = {
     .mac_id = 2, .vendor_id = 0x1234,
-    .serial_number = 0x12345678, .product_code = 1, .major_revision = 1,
+    .serial_number = 0x12345678, .product_code = 1, .major_revision = 1, .minor_revision = 1,
 };
 
 static int matches(const dn_can_frame_t *frame, const dn_can_frame_t *expected)

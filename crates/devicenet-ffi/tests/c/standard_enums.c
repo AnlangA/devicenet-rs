@@ -139,7 +139,7 @@ static int test_mfc_standard_enums(void) {
         .vendor_id = 0x0715u,
         .product_code = 1u,
         .major_revision = 1u,
-        .minor_revision = 0u,
+        .minor_revision = 1u,
         .mac_id = 2u,
         .baud_rate = DN_BAUD_500K
     };
@@ -194,7 +194,7 @@ static int test_emfc_standard_enums(void) {
         .vendor_id = 0x0715u,
         .product_code = 2u,
         .major_revision = 1u,
-        .minor_revision = 0u,
+        .minor_revision = 1u,
         .mac_id = 3u,
         .baud_rate = DN_BAUD_500K
     };

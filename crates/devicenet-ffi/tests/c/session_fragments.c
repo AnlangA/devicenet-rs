@@ -142,6 +142,7 @@ static int test_group2_fragments(void) {
     static const uint8_t long_name[] = "MFC-Fragmented-Session-Device-28";
     plant_t plant = {.flow = 2.5f, .setpoint = 1.25f, .valve = 0.5f, .override_mode = DN_SEMI_ACTUATOR_OVERRIDE_HOLD};
     const dn_device_config_t cfg = {
+        .major_revision = 1, .minor_revision = 1,
         .mac_id = 2, .mode = DN_MODE_GROUP2_ONLY,
         .vendor_id = 0x1234, .product_code = 77, .serial_number = 0x99887766,
     };
@@ -217,6 +218,7 @@ static int test_ucmm_fragments(void) {
     static dn_ucmm_storage_t ucmm = DN_STORAGE_INIT;
     static const uint8_t long_name[] = "UCMM-Dynamic-Fragmented-Name-01";
     const dn_device_config_t cfg = {
+        .major_revision = 1, .minor_revision = 1,
         .mac_id = 12, .mode = DN_MODE_UCMM,
         .vendor_id = 0x5678, .product_code = 99, .serial_number = 0x11223344,
     };

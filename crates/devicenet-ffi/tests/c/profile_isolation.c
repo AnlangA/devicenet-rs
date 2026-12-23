@@ -102,10 +102,12 @@ int main(void) {
     slot_ctx_t emfc_ctx = {.magic = 0x33334444u, .flow = 222, .setpoint = 20, .pressure = 777};
 
     const dn_device_config_t mfc_cfg = {
-        .mac_id = 2, .vendor_id = 0x1111, .serial_number = 1,
+        .major_revision = 1, .minor_revision = 1,
+        .mac_id = 2, .product_code = 1, .vendor_id = 0x1111, .serial_number = 1,
     };
     const dn_device_config_t emfc_cfg = {
-        .mac_id = 3, .vendor_id = 0x2222, .serial_number = 2,
+        .major_revision = 1, .minor_revision = 1,
+        .mac_id = 3, .product_code = 1, .vendor_id = 0x2222, .serial_number = 2,
     };
     const dn_device_hooks_t mfc_dev_hooks = {
         .ctx = &mfc_ctx,

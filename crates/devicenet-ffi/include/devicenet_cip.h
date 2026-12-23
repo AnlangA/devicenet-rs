@@ -643,7 +643,7 @@ enum DN_CIP_TYPE
    */
   DN_CIP_TYPE_LREAL = 203,
   /**
-   * Synchronous time (`0xCC`).
+   * 64-bit absolute time in nanoseconds since 1970-01-01 UTC (`0xCC`).
    */
   DN_CIP_TYPE_STIME = 204,
   /**
@@ -687,7 +687,7 @@ enum DN_CIP_TYPE
    */
   DN_CIP_TYPE_FTIME = 214,
   /**
-   * Medium-resolution duration (`0xD7`).
+   * Signed 64-bit duration in microseconds (`0xD7`).
    */
   DN_CIP_TYPE_LTIME = 215,
   /**

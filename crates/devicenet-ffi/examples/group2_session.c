@@ -56,7 +56,7 @@ int main(void)
     static struct process process;
     const dn_device_config_t config = {
         .mac_id = 2, .vendor_id = 0x1234,
-        .product_code = 1, .major_revision = 1, .serial_number = 123,
+        .product_code = 1, .major_revision = 1, .minor_revision = 1, .serial_number = 123,
     };
     const dn_mfc_hooks_t hooks = {
         .ctx = &process,

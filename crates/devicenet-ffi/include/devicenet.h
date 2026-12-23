@@ -232,6 +232,10 @@ typedef struct {
 #if defined(DN_ENABLE_DEVICE)
 /**
  * Static configuration passed to [`dn_device_init`], `dn_mfc_init`, or `dn_emfc_init`.
+ *
+ * Provide valid Identity instance 1 attributes before initialization. Product code
+ * and serial number must be nonzero, major revision must be in `1..=127`, and
+ * minor revision in `1..=255` (CIP Vol. 1 §§5A-2.3.1.1–6).
  */
 typedef struct {
   /**
@@ -1027,18 +1031,22 @@ dn_status_t dn_device_set_hooks(dn_device_storage_t *device, const dn_device_hoo
 
 #if defined(DN_ENABLE_DEVICE)
 /**
- * Configures the CIP Identity product name (`0x01/1/7`, `1..=32` UTF-8 bytes) before `Online`.
+ * Configures the CIP Identity product name (`0x01/1/7`) before `Online`.
+ *
+ * The caller passes 1 to 32 ISO-8859-1 characters encoded as UTF-8, with
+ * `length` measured in UTF-8 bytes. The CIP `SHORT_STRING` uses one byte per
+ * character (CIP Vol. 1 §§5A-2.3.1.7 and C-2.1.2).
  *
  * Updates ONLY the product name and never modifies installed device hooks. Returns [`DN_OK`] on
- * success, [`DN_INVALID`] if `device` or `name` is null/misaligned, `length` is outside `1..=32`,
- * or `name[..length]` is not valid UTF-8, [`DN_STATE`] if `device` is inactive or already
+ * success, [`DN_INVALID`] if `device` or `name` is null/misaligned, `length` is outside `1..=64`,
+ * or the name fails encoding or character-count validation, [`DN_STATE`] if `device` is inactive or already
  * `Online`/`CommunicationFault`, or [`DN_BUSY`] on reentrant invocation.
  *
  * # Safety
  *
  * - `device` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
  *   contract.
- * - When `name` is non-null and `length` is in `1..=32`, `name` must point to `length`
+ * - When `name` is non-null and `length` is in `1..=64`, `name` must point to `length`
  *   initialized, readable bytes disjoint from `device` for the duration of the call.
  */
 dn_status_t dn_device_set_product_name(dn_device_storage_t *device,
@@ -1093,6 +1101,26 @@ dn_status_t dn_device_set_cos_sample_period_ms(dn_device_storage_t *device, uint
  *   contract.
  */
 dn_status_t dn_device_notify_cos_dirty(dn_device_storage_t *device);
+#endif
+
+#if defined(DN_ENABLE_DEVICE)
+/**
+ * Takes the latest watchdog expiration for Connection instance `1..=6` (CIP Vol. 1 §3-4.6.2).
+ *
+ * On [`DN_OK`] writes the action byte (0 Timed Out, 1 Auto Delete, 2 Auto Reset,
+ * 3 Deferred Delete) and clears only that instance's latch. Repeated expirations
+ * replace the previous action, even if the connection is subsequently deleted.
+ * Device reset clears all latches. [`DN_EMPTY`] means no event is pending.
+ * Invalid instance or pointer returns [`DN_INVALID`]. Errors leave `out` untouched.
+ *
+ * # Safety
+ *
+ * - `device` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`] contract.
+ * - If non-null, `out` must point to a writable byte disjoint from `device`.
+ */
+dn_status_t dn_device_take_timeout(dn_device_storage_t *device,
+                                   uint16_t instance,
+                                   uint8_t *out);
 #endif
 
 #if defined(DN_ENABLE_DEVICE)
@@ -1266,6 +1294,8 @@ dn_status_t dn_device_indicator_status(dn_device_storage_t *storage, dn_indicato
 #if defined(DN_ENABLE_DEVICE)
 /**
  * Updates live hardware MAC ID and baud-rate rotary/DIP switch readings.
+ * A `DN_SWITCH_DEFAULT` axis remains fixed and ignores valid samples, including
+ * when the other axis is configured for hardware or software control.
  *
  * Returns [`DN_INVALID`] without updating either switch for a MAC ID reading
  * outside `0..=99` or a baud reading outside `0..=9` (Vol. 3 Table 5-4.3).

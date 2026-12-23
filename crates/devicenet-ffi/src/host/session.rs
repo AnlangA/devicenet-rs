@@ -5,7 +5,7 @@ use super::{
     DN_COMPETING_CONTROLLER, DN_FRAGMENT_REJECTED, DN_FRAGMENTED_RESPONSE,
     DN_GROUP2_CLOSE_UNCONFIRMED, DN_GROUP2_OPEN_REJECTED, DN_GROUP2_UCMM_CAPABLE,
     DN_GROUP2_UNEXPECTED_RESPONSE, DN_LINK_LOST, DN_MALFORMED_RESPONSE, DN_POLL_NOT_CONFIGURED,
-    DN_REMOTE_ERROR, DN_TIMEOUT, DN_TOO_LARGE, DN_UNSUPPORTED_FORMAT,
+    DN_REMOTE_ERROR, DN_TIMEOUT, DN_TOO_LARGE, DN_UNSUPPORTED_FORMAT, DN_WATCHDOG_CONFLICT,
 };
 use crate::{
     DN_BUSY, DN_EMPTY, DN_INVALID, DN_OK, DN_STATE, DN_TOO_SMALL, DnCanFrame, DnRequest, DnStatus,
@@ -210,6 +210,7 @@ impl DnSessionResult {
                 ..Self::with_status(DN_FRAGMENT_REJECTED)
             },
             ClientError::MalformedResponse => Self::with_status(DN_MALFORMED_RESPONSE),
+            ClientError::WatchdogConflict { .. } => Self::with_status(DN_WATCHDOG_CONFLICT),
             ClientError::Timeout => Self::with_status(DN_TIMEOUT),
             ClientError::LinkLost => Self::with_status(DN_LINK_LOST),
             ClientError::Remote(err) => {

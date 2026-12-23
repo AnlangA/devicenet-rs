@@ -302,7 +302,7 @@ pub enum CipDataTypeAbi {
     Real = 0xCA,
     /// 64-bit IEEE 754 double (`0xCB`).
     Lreal = 0xCB,
-    /// Synchronous time (`0xCC`).
+    /// 64-bit absolute time in nanoseconds since 1970-01-01 UTC (`0xCC`).
     Stime = 0xCC,
     /// Date (`0xCD`).
     Date = 0xCD,
@@ -324,7 +324,7 @@ pub enum CipDataTypeAbi {
     String2 = 0xD5,
     /// High-resolution duration (`0xD6`).
     Ftime = 0xD6,
-    /// Medium-resolution duration (`0xD7`).
+    /// Signed 64-bit duration in microseconds (`0xD7`).
     Ltime = 0xD7,
     /// Short signed duration (`0xD8`).
     Itime = 0xD8,

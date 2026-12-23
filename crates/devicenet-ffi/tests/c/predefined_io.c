@@ -14,7 +14,7 @@ static struct process {
 
 static const dn_device_config_t config = {
     .mac_id = 9, .mode = DN_MODE_GROUP2_ONLY,
-    .vendor_id = 0x1234, .serial_number = 1, .major_revision = 1
+    .product_code = 1, .vendor_id = 0x1234, .serial_number = 1, .major_revision = 1, .minor_revision = 1
 };
 
 static dn_cip_status_t read_inputs(void *context, dn_mfc_int_inputs_t *out)
@@ -128,7 +128,11 @@ static int strobed(void)
     CHECK(take(0x389, image, sizeof(image)));
     CHECK(receive(0x408, NULL, 0) == DN_OK);
     CHECK(take(0x389, image, sizeof(image)) && app.writes == 0);
+    uint8_t action = 0xff;
+    CHECK(dn_device_take_timeout(&device, 3, &action) == DN_EMPTY && action == 0xff);
     CHECK(dn_device_on_time(&device, 2040) == DN_OK); /* watchdog: 4 * EPR */
+    CHECK(dn_device_take_timeout(&device, 3, &action) == DN_OK && action == DN_CIP_CONN_WTA_TIMED_OUT);
+    CHECK(dn_device_take_timeout(&device, 3, &action) == DN_EMPTY);
     CHECK(receive(0x408, bitmap, 8) == DN_OK && empty());
     CHECK(dn_device_deinit(&device) == DN_OK);
     return 0;

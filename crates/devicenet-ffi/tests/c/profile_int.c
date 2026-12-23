@@ -121,7 +121,7 @@ static int test_mfc_int(void) {
         .vendor_id = 0x1234,
         .product_code = 10,
         .serial_number = 0x1001,
-        .major_revision = 1,
+        .major_revision = 1, .minor_revision = 1,
     };
     const dn_mfc_hooks_t hooks = {
         .ctx = &plant,
@@ -257,7 +257,7 @@ static int test_supervisor_guard(void) {
     plant_t plant = {.sup_state = DN_SEMI_DEV_STATUS_IDLE};
     const dn_device_config_t cfg = {
         .mac_id = 4, .vendor_id = 0x1234, .product_code = 10,
-        .serial_number = 0x1002, .major_revision = 1
+        .serial_number = 0x1002, .major_revision = 1, .minor_revision = 1
     };
     dn_mfc_hooks_t hooks = {
         .ctx = &plant, .capabilities = DN_PROFILE_CAP_ACTUATOR,
@@ -314,7 +314,7 @@ static int test_emfc_int(void) {
         .vendor_id = 0x1234,
         .product_code = 39,
         .serial_number = 0x2002,
-        .major_revision = 1,
+        .major_revision = 1, .minor_revision = 1,
     };
     const dn_emfc_hooks_t hooks = {
         .ctx = &plant,
@@ -338,7 +338,7 @@ static int test_emfc_int(void) {
     const dn_request_t get_warn = {0x30, 1, 14, 0x0e, 1};
     CHECK(dn_device_dispatch(&dev, &get_alarm, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 8 && buf[0] == 2 && buf[1] == 0x11 && buf[2] == 0x04 &&
-          buf[3] == 2 && buf[4] == 0x08 && buf[5] == 0 && buf[6] == 1 && buf[7] == 0x7a);
+          buf[3] == 2 && buf[4] == 0x08 && buf[5] == 0 && buf[6] == 1 && buf[7] == 0);
     CHECK(dn_device_dispatch(&dev, &get_warn, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 8 && buf[3] == 2 && buf[1] == 0x02 && buf[5] == 0x10);
 

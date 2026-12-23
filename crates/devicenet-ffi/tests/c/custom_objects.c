@@ -612,7 +612,7 @@ static int test_emfc_unified_assemblies_custom_attrs_vendor_class_and_msp(void) 
         .vendor_id = 0x1234u,
         .product_code = 0x0027u,
         .major_revision = 1u,
-        .minor_revision = 0u,
+        .minor_revision = 1u,
         .mac_id = 6u,
         .baud_rate = DN_BAUD_250K,
         .mode = DN_MODE_GROUP2_ONLY,

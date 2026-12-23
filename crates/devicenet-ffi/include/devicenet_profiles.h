@@ -353,7 +353,7 @@ typedef struct {
    */
   uint8_t device[2];
   /**
-   * Manufacturer-specific exception byte.
+   * Manufacturer-specific exception byte. EMFC transmits zero (CIP Table 6-39.10).
    */
   uint8_t manufacturer;
 } dn_exception_detail_t;
@@ -487,7 +487,8 @@ typedef struct {
    */
   uint16_t gas_standard_number;
   /**
-   * Attribute `4` (`Valid_Sensor_Instance`, `UINT`): S-Analog Sensor instance bound to this slot.
+   * S-Analog Sensor bound to the slot (attribute 4). Zero is unassigned.
+   * The highest supported sensor instance is 1 for MFC or 3 for EMFC.
    */
   uint16_t valid_sensor_instance;
 } dn_gas_calibration_entry_t;
@@ -542,7 +543,7 @@ typedef dn_cip_status_t (*dn_supervisor_command_fn)(void *ctx,
 
 #if (defined(DN_ENABLE_DEVICE) && (defined(DN_ENABLE_MFC) || defined(DN_ENABLE_EMFC)))
 /**
- * Callback notified of a transition on first valid I/O data or last close
+ * Callback notified of a transition on valid I/O data, watchdog timeout or close
  * (`DN_SEMI_DEV_STATUS_*`). Opening a connection does not start execution.
  * Supply a state reader to account for device-controlled transitions and faults.
  */
@@ -642,7 +643,7 @@ typedef struct {
    */
   dn_supervisor_command_fn supervisor_command;
   /**
-   * Optional callback for S-Device Supervisor transitions on valid I/O or final close.
+   * Optional callback for S-Device Supervisor transitions on valid I/O, timeout or close.
    */
   dn_supervisor_io_state_fn supervisor_io_state;
   /**
@@ -734,7 +735,7 @@ typedef struct {
    */
   dn_supervisor_command_fn supervisor_command;
   /**
-   * Optional callback for S-Device Supervisor transitions on valid I/O or final close.
+   * Optional callback for S-Device Supervisor transitions on valid I/O, timeout or close.
    */
   dn_supervisor_io_state_fn supervisor_io_state;
   /**

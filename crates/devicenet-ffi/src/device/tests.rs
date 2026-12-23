@@ -22,7 +22,7 @@ fn base_config(mac_id: u8, baud_rate: u8) -> DnDeviceConfig {
         product_code: 0x0027,
         cos_sample_period_ms: 0,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         mac_id,
         baud_rate,
         mode: DN_MODE_DEFAULT,
@@ -573,7 +573,15 @@ fn switch_ranges_are_checked_atomically_during_configuration_and_updates() {
             );
         }
     }
-    let cfg = base_config(10, 0);
+    let cfg = DnDeviceConfig {
+        switches: DnSwitchConfig {
+            mac_switch_mode: DN_SWITCH_HARDWARE,
+            baud_switch_mode: DN_SWITCH_HARDWARE,
+            mac_switch_value: 10,
+            baud_switch_value: 0,
+        },
+        ..base_config(10, 0)
+    };
     // SAFETY: Storage is zeroed, aligned and disjoint from cfg.
     let rc = unsafe {
         dn_device_init(
@@ -1177,8 +1185,8 @@ fn sensor_calibration_12_gas_slots_and_supervisor_services_via_ffi() {
     assert_eq!(res, (DN_OK, 8), "Exception Detail Alarm -> 8 bytes");
     assert_eq!(
         out.get(..8),
-        Some(&[2, 0x01, 0x00, 2, 0x02, 0x04, 1, 0x55][..]),
-        "Exception Detail Alarm wire encoding"
+        Some(&[2, 0x01, 0x00, 2, 0x02, 0x04, 1, 0][..]),
+        "Table 6-39.10 requires zero for the EMFC manufacturer detail byte"
     );
 
     for (svc, expected_rc, expected_state) in [
@@ -1297,7 +1305,20 @@ fn supervisor_io_callback_waits_for_valid_poll_data_and_respects_faults() {
             );
             (5, 2)
         } else {
-            (2, 2)
+            // The connection survives an AutoReset timeout but execution stops.
+            let wta = exchange(0x414, 6, [1, 0x10, 5, 2, 12, 2, 0, 0]);
+            assert_eq!(wta.data[1], 0x90);
+            // SAFETY: The simulated clock advances while all driver tokens are retired.
+            let rc = unsafe { dn_device_on_time(device, 2400) };
+            assert_eq!(rc, DN_OK);
+            assert_eq!(observer.get(), (2, 2));
+            let mut action = 0xff;
+            // SAFETY: action and the live device are disjoint.
+            let rc = unsafe { dn_device_take_timeout(device, 2, &raw mut action) };
+            assert_eq!((rc, action), (DN_OK, 2));
+            exchange(0x415, 2, [0; 8]);
+            assert_eq!(observer.get(), (4, 3));
+            (2, 4)
         };
         let release = exchange(0x416, 5, [1, 0x4c, 3, 1, 3, 0, 0, 0]);
         assert_eq!(release.data[1], 0xcc, "release connections");
@@ -4496,4 +4517,288 @@ fn failed_nv_initialization_releases_the_slot_for_a_fresh_device() {
     assert_eq!(init(None), DN_OK);
     // SAFETY: No CAN transmission is in flight on the newly initialized handle.
     assert_eq!(unsafe { dn_device_deinit(device) }, DN_OK);
+}
+
+#[test]
+fn invalid_instance_one_identity_never_occupies_the_device_slot() {
+    let mut storage = zero_storage();
+    let device = &raw mut storage;
+    let good = base_config(2, 0);
+    for (cfg, ty) in [
+        (
+            DnDeviceConfig {
+                vendor_id: 0,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                vendor_id: 0xFF00,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                vendor_id: 0xFFFF,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                product_code: 0,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                serial_number: 0,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                major_revision: 0,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                major_revision: 128,
+                ..good
+            },
+            0x27,
+        ),
+        (
+            DnDeviceConfig {
+                minor_revision: 0,
+                ..good
+            },
+            0x27,
+        ),
+        (good, 0xC8),
+    ] {
+        // SAFETY: Failed initialization leaves the zero-initialized device slot reusable.
+        let rc = unsafe {
+            dn_device_init(
+                device,
+                DN_DEVICE_STORAGE_BYTES,
+                &raw const cfg,
+                ty,
+                ptr::null(),
+            )
+        };
+        assert_eq!(rc, DN_INVALID, "invalid Identity {cfg:?}, type {ty}");
+    }
+    let valid = DnDeviceConfig {
+        major_revision: 127,
+        minor_revision: 255,
+        ..good
+    };
+    // SAFETY: All failed calls left the slot available. No callback is registered.
+    let rc = unsafe {
+        dn_device_init(
+            device,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const valid,
+            0x27,
+            ptr::null(),
+        )
+    };
+    assert_eq!(rc, DN_OK);
+    // SAFETY: The slot is live with no driver accesses.
+    let rc = unsafe { dn_device_deinit(device) };
+    assert_eq!(rc, DN_OK);
+}
+
+#[test]
+fn product_name_accepts_32_latin1_characters_and_preserves_prior_value_on_error() {
+    let mut storage = zero_storage();
+    let device = &raw mut storage;
+    let config = base_config(2, 0);
+    // SAFETY: Config and zeroed device storage are disjoint.
+    let rc = unsafe {
+        dn_device_init(
+            device,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const config,
+            0x27,
+            ptr::null(),
+        )
+    };
+    assert_eq!(rc, DN_OK);
+    let set = |name: &[u8]| {
+        // SAFETY: Device is live, and the slice remains valid throughout the call.
+        unsafe { dn_device_set_product_name(device, name.as_ptr(), name.len()) }
+    };
+    let name = core::array::from_fn::<_, 64, _>(|i| if i % 2 == 0 { 0xC3 } else { 0xA9 });
+    assert_eq!(set(&name), DN_OK);
+    assert_eq!(set(&[b'A'; 33]), DN_INVALID);
+    assert_eq!(
+        set(&[0xE2, 0x82, 0xAC]),
+        DN_INVALID,
+        "euro is outside Latin-1"
+    );
+    assert_eq!(set(&[0xC3]), DN_INVALID, "truncated UTF-8");
+    let mut data = [0; 33];
+    // SAFETY: Device and output are separate stack objects.
+    let res = unsafe { dispatch_raw(device, attr_req(0x0E, 1, 1, 7), &[], &mut data) };
+    assert_eq!(res, (DN_OK, 33));
+    assert_eq!(data[0], 32);
+    assert_eq!(data[1..], [0xE9; 32]);
+    // SAFETY: The device is live and no driver TX was submitted.
+    let rc = unsafe { dn_device_deinit(device) };
+    assert_eq!(rc, DN_OK);
+}
+
+#[test]
+fn timeout_actions_are_per_instance_latched_and_cleared_by_reset() {
+    use devicenet_core::ObjectDictionary;
+    use devicenet_core::protocol::WatchdogTimeoutAction;
+    let mut storage = zero_storage();
+    let device = &raw mut storage;
+    let cfg = base_config(5, 0);
+    // SAFETY: Config and empty storage are separate stack values.
+    let rc = unsafe {
+        dn_device_init(
+            device,
+            DN_DEVICE_STORAGE_BYTES,
+            &raw const cfg,
+            0x27,
+            ptr::null(),
+        )
+    };
+    assert_eq!(rc, DN_OK);
+    let notify = |instance, action| {
+        // SAFETY: All test accesses to the live slot are serialized.
+        let rc = unsafe {
+            run(device, |dev| {
+                dev.dictionary_mut().connection_timed_out(instance, action);
+                DN_OK
+            })
+        };
+        assert_eq!(rc, DN_OK);
+    };
+    let take = |instance| {
+        let mut action = 0xff;
+        // SAFETY: action is writable and disjoint from the live device.
+        let rc = unsafe { dn_device_take_timeout(device, instance, &raw mut action) };
+        (rc, action)
+    };
+    assert_eq!(take(0), (DN_INVALID, 0xFF));
+    assert_eq!(take(7), (DN_INVALID, 0xFF));
+    assert_eq!(take(2), (DN_EMPTY, 0xFF));
+    notify(2, WatchdogTimeoutAction::TimedOut);
+    notify(6, WatchdogTimeoutAction::AutoDelete);
+    notify(6, WatchdogTimeoutAction::DeferredDelete);
+    // SAFETY: A null destination must fail without consuming the latch.
+    let rc = unsafe { dn_device_take_timeout(device, 2, ptr::null_mut()) };
+    assert_eq!(rc, DN_INVALID);
+    assert_eq!(take(2), (DN_OK, 0));
+    assert_eq!(take(2), (DN_EMPTY, 0xFF));
+    assert_eq!(take(6), (DN_OK, 3));
+    notify(4, WatchdogTimeoutAction::AutoReset);
+    assert_eq!(take(4), (DN_OK, 2));
+    notify(1, WatchdogTimeoutAction::AutoDelete);
+    // SAFETY: Device is live and no driver TX is outstanding.
+    let rc = unsafe { dn_device_reset(device, 0) };
+    assert_eq!(rc, DN_OK);
+    assert_eq!(take(1), (DN_EMPTY, 0xFF));
+    // SAFETY: The live storage has no pending caller references.
+    let rc = unsafe { dn_device_deinit(device) };
+    assert_eq!(rc, DN_OK);
+}
+
+#[test]
+fn default_switch_axis_remains_fixed_across_nv_binding_samples_and_reset() {
+    for (m, b, after_boot, after_reset, nv_mac, nv_baud) in [
+        (
+            DN_SWITCH_DEFAULT,
+            DN_SWITCH_DEFAULT,
+            (10, 1),
+            (10, 1),
+            44,
+            2,
+        ),
+        (
+            DN_SWITCH_DEFAULT,
+            DN_SWITCH_HARDWARE,
+            (10, 0),
+            (10, 2),
+            44,
+            2,
+        ),
+        (
+            DN_SWITCH_HARDWARE,
+            DN_SWITCH_DEFAULT,
+            (0, 1),
+            (12, 1),
+            12,
+            2,
+        ),
+        (
+            DN_SWITCH_DEFAULT,
+            DN_SWITCH_SOFTWARE,
+            (10, 2),
+            (10, 2),
+            44,
+            2,
+        ),
+    ] {
+        let cfg = DnDeviceConfig {
+            switches: DnSwitchConfig {
+                mac_switch_mode: m,
+                baud_switch_mode: b,
+                ..Default::default()
+            },
+            ..base_config(10, 1)
+        };
+        let mut nv = NvAndProdCtx {
+            mac: Some(44),
+            baud: Some(2),
+            ..Default::default()
+        };
+        let hooks = nv_only_hooks(&mut nv);
+        let mut slot = zero_storage();
+        let s = &raw mut slot;
+        // SAFETY: Initialized hooks, cfg, slot, and NV context stay disjoint throughout.
+        let rc = unsafe {
+            dn_device_init(
+                s,
+                DN_DEVICE_STORAGE_BYTES,
+                &raw const cfg,
+                0x27,
+                &raw const hooks,
+            )
+        };
+        assert_eq!(rc, DN_OK);
+        let read = || {
+            let mut mac = 0xff;
+            let mut baud = 0xff;
+            // SAFETY: The live slot and MAC destination are disjoint.
+            let rc = unsafe { dn_device_mac_id(s, &raw mut mac) };
+            assert_eq!(rc, DN_OK);
+            // SAFETY: The live slot and baud destination are disjoint.
+            let rc = unsafe { dn_device_baud_rate(s, &raw mut baud) };
+            assert_eq!(rc, DN_OK);
+            (mac, baud)
+        };
+        assert_eq!(read(), after_boot);
+        // SAFETY: The slot is live and exclusively accessed.
+        let rc = unsafe { dn_device_update_hardware_switches(s, 12, 2) };
+        assert_eq!(rc, DN_OK);
+        // SAFETY: The device is live and the NV context is still valid.
+        let rc = unsafe { dn_device_reset(s, 0) };
+        assert_eq!(rc, DN_OK);
+        assert_eq!(read(), after_reset);
+        assert_eq!((nv.mac, nv.baud), (Some(nv_mac), Some(nv_baud)));
+        // SAFETY: No frame has been passed to a driver.
+        let rc = unsafe { dn_device_deinit(s) };
+        assert_eq!(rc, DN_OK);
+    }
 }

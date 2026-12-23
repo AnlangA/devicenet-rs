@@ -98,10 +98,12 @@ static dn_cip_status_t visit_emfc_gases(void *ctx,
 
 int main(void) {
     const dn_device_config_t mfc_cfg = {
-        .mac_id = 2, .vendor_id = 0x1234, .serial_number = 1,
+        .major_revision = 1, .minor_revision = 1,
+        .mac_id = 2, .product_code = 1, .vendor_id = 0x1234, .serial_number = 1,
     };
     const dn_device_config_t emfc_cfg = {
-        .mac_id = 3, .vendor_id = 0x1234, .serial_number = 2,
+        .major_revision = 1, .minor_revision = 1,
+        .mac_id = 3, .product_code = 1, .vendor_id = 0x1234, .serial_number = 2,
     };
     const dn_mfc_hooks_t mfc_hooks = {
         .ctx = &mfc_plant,

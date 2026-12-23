@@ -23,6 +23,7 @@ typedef struct {
     unsigned resets;
     dn_cip_status_t data_type_error;
     unsigned gas_cal_reads;
+    const uint16_t *gas_sensor;
     uint16_t sensor_cal_id[3];
     unsigned cal_calls;
     dn_sensor_calibration_t last_cal;
@@ -82,7 +83,9 @@ static dn_cip_status_t apply_real(void *ctx, const dn_real_output_update_t *u) {
 }
 
 static const uint16_t k_gas_std[6] = {13u, 4u, 1u, 7u, 19u, 29u};
-static const uint16_t k_gas_sensor[6] = {1u, 1u, 2u, 2u, 3u, 3u};
+/* MFC has one sensor. Slot 3 is unassigned; EMFC also has pressure and temperature. */
+static const uint16_t k_mfc_sensor[6] = {1u, 1u, 0u, 1u, 1u, 1u};
+static const uint16_t k_emfc_sensor[6] = {1u, 1u, 2u, 2u, 3u, 3u};
 
 static dn_cip_status_t on_cal(void *ctx, const dn_sensor_calibration_t *cmd) {
     real_plant_t *p = ctx;
@@ -100,7 +103,7 @@ static dn_cip_status_t visit_gas_cals(void *ctx,
         const dn_gas_calibration_entry_t entry = {
             .instance_id = (uint16_t)(i + 1u),
             .gas_standard_number = k_gas_std[i],
-            .valid_sensor_instance = k_gas_sensor[i],
+            .valid_sensor_instance = p->gas_sensor[i],
         };
         visit(visit_ctx, &entry);
     }
@@ -130,7 +133,7 @@ static dn_cip_status_t read_std(void *ctx, dn_standard_key_t key, dn_standard_va
         }
         if (key.attribute_id == 4) {
             val->kind = DN_STANDARD_UINT;
-            val->data.uint_val = k_gas_sensor[idx];
+            val->data.uint_val = p->gas_sensor[idx];
             return DN_CIP_STATUS_SUCCESS;
         }
         if (key.attribute_id == 5) {
@@ -186,11 +189,13 @@ static void reset_app(void *ctx, dn_reset_type_t reset_type) {
 static int test_mfc_real_and_lock(void) {
     static dn_device_storage_t dev = DN_STORAGE_INIT;
     real_plant_t plant = {
+        .gas_sensor = k_mfc_sensor,
         .data_type = 0xc3, .sup_state = DN_SEMI_DEV_STATUS_IDLE,
         .flow = 1.5f, .setpoint = 2.0f, .valve = 0.25f, .override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL,
     };
     const dn_device_config_t cfg = {
-        .mac_id = 2, .vendor_id = 0x1234, .serial_number = 10,
+        .major_revision = 1, .minor_revision = 1,
+        .mac_id = 2, .product_code = 1, .vendor_id = 0x1234, .serial_number = 10,
     };
     const dn_device_hooks_t dev_hooks = {
         .ctx = &plant,
@@ -232,7 +237,7 @@ static int test_mfc_real_and_lock(void) {
     CHECK(dn_device_dispatch(&dev, &gas_list, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 38 && plant.gas_cal_reads == 1 && buf[0] == 6 && buf[1] == 0 &&
           buf[2] == 1 && buf[4] == 13 && buf[6] == 1 &&
-          buf[32] == 6 && buf[34] == 29 && buf[36] == 3);
+          buf[32] == 6 && buf[34] == 29 && buf[36] == 1);
     CHECK(dn_device_dispatch(&dev, &gas_max, NULL, 0, buf, sizeof buf, &written) == DN_OK);
     CHECK(written == 2 && buf[0] == 6 && buf[1] == 0);
     CHECK(dn_device_dispatch(&dev, &gas_count, NULL, 0, buf, sizeof buf, &written) == DN_OK);
@@ -247,7 +252,7 @@ static int test_mfc_real_and_lock(void) {
         CHECK(dn_device_dispatch(&dev, &get_std_id, NULL, 0, buf, sizeof buf, &written) == DN_OK);
         CHECK(written == 2 && buf[0] == (uint8_t)k_gas_std[inst - 1u]);
         CHECK(dn_device_dispatch(&dev, &get_sensor, NULL, 0, buf, sizeof buf, &written) == DN_OK);
-        CHECK(written == 2 && buf[0] == (uint8_t)k_gas_sensor[inst - 1u]);
+        CHECK(written == 2 && buf[0] == (uint8_t)k_mfc_sensor[inst - 1u]);
         CHECK(dn_device_dispatch(&dev, &get_sym, NULL, 0, buf, sizeof buf, &written) == DN_OK);
         CHECK(written == 3 && buf[0] == 2 && buf[1] == 'G' && buf[2] == (uint8_t)('0' + inst));
         CHECK(dn_device_dispatch(&dev, &get_fs, NULL, 0, buf, sizeof buf, &written) == DN_OK);
@@ -388,12 +393,14 @@ static int test_mfc_real_and_lock(void) {
 static int test_emfc_real(void) {
     static dn_device_storage_t dev = DN_STORAGE_INIT;
     real_plant_t plant = {
+        .gas_sensor = k_emfc_sensor,
         .data_type = 0xc3, .sup_state = DN_SEMI_DEV_STATUS_IDLE,
         .flow = 2.0f, .setpoint = 1.0f, .valve = 0.5f,
         .pressure = 10.0f, .temperature = 24.0f, .override_mode = DN_SEMI_ACTUATOR_OVERRIDE_NORMAL,
     };
     const dn_device_config_t cfg = {
-        .mac_id = 3, .vendor_id = 0x1234, .serial_number = 20,
+        .major_revision = 1, .minor_revision = 1,
+        .mac_id = 3, .product_code = 1, .vendor_id = 0x1234, .serial_number = 20,
     };
     const dn_emfc_hooks_t hooks = {
         .ctx = &plant,

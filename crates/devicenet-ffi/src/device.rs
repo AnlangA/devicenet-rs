@@ -6,7 +6,7 @@ use crate::{
     DnStatus, OutputBuffer, slot::FfiSlot, valid,
 };
 use core::{ffi::c_void, fmt, mem, num::NonZeroU8, ptr, slice, str};
-use devicenet_core::protocol::{IdentityStatus, identity_status};
+use devicenet_core::protocol::IdentityStatus;
 use devicenet_core::{
     BaudRate, CipError, Identity, IoAssemblyPair, MacId, NetworkState, PredefinedConnection,
     ResetKind, UcmmBodyFormats,
@@ -254,6 +254,10 @@ pub struct DnSwitchConfig {
 }
 
 /// Static configuration passed to [`dn_device_init`], `dn_mfc_init`, or `dn_emfc_init`.
+///
+/// Provide valid Identity instance 1 attributes before initialization. Product code
+/// and serial number must be nonzero, major revision must be in `1..=127`, and
+/// minor revision in `1..=255` (CIP Vol. 1 §§5A-2.3.1.1–6).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnDeviceConfig {
@@ -338,7 +342,7 @@ impl ProductHooks {
 }
 
 struct ProductInfo {
-    name: [u8; identity_status::MAX_PRODUCT_NAME_LEN],
+    name: [u8; crate::MAX_NAME_UTF8_BYTES],
     length: Option<NonZeroU8>,
     hooks: ProductHooks,
 }
@@ -346,7 +350,7 @@ struct ProductInfo {
 impl ProductInfo {
     const fn empty() -> Self {
         Self {
-            name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
+            name: [0; crate::MAX_NAME_UTF8_BYTES],
             length: None,
             hooks: ProductHooks::empty(),
         }
@@ -495,30 +499,28 @@ fn parse_device_config(config: DnDeviceConfig, device_type: u16) -> Result<Devic
         minor_revision: config.minor_revision,
         serial_number: config.serial_number,
     };
-    let mut dev_cfg = DeviceConfig::new(mac, identity)
+    identity.validate().map_err(|_invalid| DN_INVALID)?;
+    let dev_cfg = DeviceConfig::new(mac, identity)
         .with_baud_rate(baud_rate)
         .with_mode(mode)
         .with_cos_sample_period_ms(u64::from(config.cos_sample_period_ms));
-    if sw.mac_switch_mode != DN_SWITCH_DEFAULT || sw.baud_switch_mode != DN_SWITCH_DEFAULT {
-        let mac_switch = match sw.mac_switch_mode {
-            DN_SWITCH_DEFAULT => MacSwitchMode::Hardware(mac),
-            DN_SWITCH_HARDWARE => MacSwitchMode::from_rotary_switch(sw.mac_switch_value),
-            DN_SWITCH_SOFTWARE => MacSwitchMode::Software {
-                switch_value: sw.mac_switch_value,
-            },
-            _ => return Err(DN_INVALID),
-        };
-        let baud_switch = match sw.baud_switch_mode {
-            DN_SWITCH_DEFAULT => BaudSwitchMode::Hardware(baud_rate),
-            DN_SWITCH_HARDWARE => BaudSwitchMode::from_rotary_switch(sw.baud_switch_value),
-            DN_SWITCH_SOFTWARE => BaudSwitchMode::Software {
-                switch_value: sw.baud_switch_value,
-            },
-            _ => return Err(DN_INVALID),
-        };
-        dev_cfg = dev_cfg.with_switches(SwitchConfig::new(mac_switch, baud_switch));
-    }
-    Ok(dev_cfg)
+    let mac_switch = match sw.mac_switch_mode {
+        DN_SWITCH_DEFAULT => MacSwitchMode::Fixed(mac),
+        DN_SWITCH_HARDWARE => MacSwitchMode::from_rotary_switch(sw.mac_switch_value),
+        DN_SWITCH_SOFTWARE => MacSwitchMode::Software {
+            switch_value: sw.mac_switch_value,
+        },
+        _ => return Err(DN_INVALID),
+    };
+    let baud_switch = match sw.baud_switch_mode {
+        DN_SWITCH_DEFAULT => BaudSwitchMode::Fixed(baud_rate),
+        DN_SWITCH_HARDWARE => BaudSwitchMode::from_rotary_switch(sw.baud_switch_value),
+        DN_SWITCH_SOFTWARE => BaudSwitchMode::Software {
+            switch_value: sw.baud_switch_value,
+        },
+        _ => return Err(DN_INVALID),
+    };
+    Ok(dev_cfg.with_switches(SwitchConfig::new(mac_switch, baud_switch)))
 }
 
 fn storage_error(error: CipError) -> DnStatus {
@@ -702,18 +704,22 @@ pub unsafe extern "C" fn dn_device_set_hooks(
     }
 }
 
-/// Configures the CIP Identity product name (`0x01/1/7`, `1..=32` UTF-8 bytes) before `Online`.
+/// Configures the CIP Identity product name (`0x01/1/7`) before `Online`.
+///
+/// The caller passes 1 to 32 ISO-8859-1 characters encoded as UTF-8, with
+/// `length` measured in UTF-8 bytes. The CIP `SHORT_STRING` uses one byte per
+/// character (CIP Vol. 1 §§5A-2.3.1.7 and C-2.1.2).
 ///
 /// Updates ONLY the product name and never modifies installed device hooks. Returns [`DN_OK`] on
-/// success, [`DN_INVALID`] if `device` or `name` is null/misaligned, `length` is outside `1..=32`,
-/// or `name[..length]` is not valid UTF-8, [`DN_STATE`] if `device` is inactive or already
+/// success, [`DN_INVALID`] if `device` or `name` is null/misaligned, `length` is outside `1..=64`,
+/// or the name fails encoding or character-count validation, [`DN_STATE`] if `device` is inactive or already
 /// `Online`/`CommunicationFault`, or [`DN_BUSY`] on reentrant invocation.
 ///
 /// # Safety
 ///
 /// - `device` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`]
 ///   contract.
-/// - When `name` is non-null and `length` is in `1..=32`, `name` must point to `length`
+/// - When `name` is non-null and `length` is in `1..=64`, `name` must point to `length`
 ///   initialized, readable bytes disjoint from `device` for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dn_device_set_product_name(
@@ -721,15 +727,18 @@ pub unsafe extern "C" fn dn_device_set_product_name(
     name: *const u8,
     length: usize,
 ) -> DnStatus {
-    if name.is_null() || !(1..=identity_status::MAX_PRODUCT_NAME_LEN).contains(&length) {
+    if name.is_null() || !(1..=crate::MAX_NAME_UTF8_BYTES).contains(&length) {
         return DN_INVALID;
     }
     let Some(name_len) = u8::try_from(length).ok().and_then(NonZeroU8::new) else {
         return DN_INVALID;
     };
-    // SAFETY: `name` is non-null, `length` is in `1..=32`, and caller guarantees `length` readable bytes.
+    // SAFETY: `name` is non-null, `length` is in `1..=64`, and caller guarantees `length` readable bytes.
     let data = unsafe { slice::from_raw_parts(name, length) };
-    if str::from_utf8(data).is_err() {
+    let Ok(text) = str::from_utf8(data) else {
+        return DN_INVALID;
+    };
+    if Identity::product_name_len(text).is_err() {
         return DN_INVALID;
     }
     // SAFETY: Caller upholds the live, serialized `device` contract.
@@ -832,6 +841,44 @@ pub unsafe extern "C" fn dn_device_notify_cos_dirty(device: *mut DnDeviceStorage
             DN_OK
         })
     }
+}
+
+/// Takes the latest watchdog expiration for Connection instance `1..=6` (CIP Vol. 1 §3-4.6.2).
+///
+/// On [`DN_OK`] writes the action byte (0 Timed Out, 1 Auto Delete, 2 Auto Reset,
+/// 3 Deferred Delete) and clears only that instance's latch. Repeated expirations
+/// replace the previous action, even if the connection is subsequently deleted.
+/// Device reset clears all latches. [`DN_EMPTY`] means no event is pending.
+/// Invalid instance or pointer returns [`DN_INVALID`]. Errors leave `out` untouched.
+///
+/// # Safety
+///
+/// - `device` must satisfy the live, fixed-address, externally serialized [`DnDeviceStorage`] contract.
+/// - If non-null, `out` must point to a writable byte disjoint from `device`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_device_take_timeout(
+    device: *mut DnDeviceStorage,
+    instance: u16,
+    out: *mut u8,
+) -> DnStatus {
+    if !valid(out) || !(1..=devicenet_core::UCMM_INSTANCE).contains(&instance) {
+        return DN_INVALID;
+    }
+    let op = |dev: &mut FfiDevice| {
+        let Some(action) = dev
+            .dictionary_mut()
+            .timeouts
+            .get_mut(usize::from(instance - 1))
+            .and_then(Option::take)
+        else {
+            return DN_EMPTY;
+        };
+        // SAFETY: The caller supplies a writable byte disjoint from the device.
+        unsafe { out.write(action.as_u8()) };
+        DN_OK
+    };
+    // SAFETY: Caller upholds the live, serialized device contract.
+    unsafe { run(device, op) }
 }
 
 /// Reads and clears the latched COS/Cyclic acknowledgement retry-limit-reached flag.
@@ -1124,6 +1171,8 @@ pub unsafe extern "C" fn dn_device_indicator_status(
 }
 
 /// Updates live hardware MAC ID and baud-rate rotary/DIP switch readings.
+/// A `DN_SWITCH_DEFAULT` axis remains fixed and ignores valid samples, including
+/// when the other axis is configured for hardware or software control.
 ///
 /// Returns [`DN_INVALID`] without updating either switch for a MAC ID reading
 /// outside `0..=99` or a baud reading outside `0..=9` (Vol. 3 Table 5-4.3).

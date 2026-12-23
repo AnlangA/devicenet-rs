@@ -113,6 +113,7 @@ static dn_cip_status_t on_cal(void *ctx, const dn_sensor_calibration_t *cmd) {
 static int test_hardware_switches_and_bus_off(void) {
     static dn_device_storage_t dev = DN_STORAGE_INIT;
     const dn_device_config_t base_cfg = {
+        .major_revision = 1, .minor_revision = 1,
         .serial_number = 0x55667788u,
         .vendor_id = 0x0102u,
         .product_code = 0x0027u,
@@ -228,6 +229,7 @@ static int test_software_switches_and_profile_hooks(void) {
         .nv_clear_all = nv_clear,
     };
     const dn_device_config_t cfg = {
+        .major_revision = 1, .minor_revision = 1,
         .serial_number = 0x11223344u,
         .vendor_id = 0x1234u,
         .product_code = 39u,

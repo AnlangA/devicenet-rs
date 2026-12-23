@@ -17,7 +17,7 @@ fn init(storage: &mut MaybeUninit<DnDeviceStorage>, mode: u8) {
         product_code: 3,
         cos_sample_period_ms: 0,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         mac_id: 4,
         baud_rate: 0,
         mode,

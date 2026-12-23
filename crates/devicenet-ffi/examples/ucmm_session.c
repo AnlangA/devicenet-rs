@@ -29,7 +29,7 @@ static int run_session(int wide_paths)
     const dn_device_config_t config = {
         .mode = DN_MODE_UCMM, .mac_id = 12,
         .vendor_id = 0x1234, .product_code = 3, .serial_number = 0x12345678,
-        .major_revision = 1,
+        .major_revision = 1, .minor_revision = 1,
     };
     const dn_request_t get_vendor = {
         .class_id = 1, .instance_id = 1, .attribute_id = 1,

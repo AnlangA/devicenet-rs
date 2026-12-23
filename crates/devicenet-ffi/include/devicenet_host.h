@@ -425,6 +425,12 @@ typedef uint8_t dn_ucmm_state_t;
 #define DN_FRAGMENT_REJECTED -45
 
 /**
+ * The negotiated COS/Cyclic EPR reaches or exceeds the input watchdog (`-46`).
+ * Read the rejected period with [`dn_scanner_epr_ms`] for instance 4.
+ */
+#define DN_WATCHDOG_CONFLICT -46
+
+/**
  * Target is queued awaiting the transmit mailbox (`0`).
  */
 #define DN_HOST_QUEUED 0
@@ -1086,6 +1092,26 @@ dn_status_t dn_scanner_on_time(dn_scanner_storage_t *s, uint64_t now);
 dn_status_t dn_scanner_next_deadline(dn_scanner_storage_t *s, uint64_t *out);
 
 /**
+ * Queries the actual Expected Packet Rate reported by a peer (CIP Vol. 1 §3-4.5.9).
+ *
+ * On [`DN_OK`], `*out` contains the negotiated period for the online connection.
+ * For instance 4 only, if the last error was [`DN_WATCHDOG_CONFLICT`](crate::DN_WATCHDOG_CONFLICT),
+ * writes the rejected period and returns that error. A disabled COS heartbeat
+ * reports zero. [`DN_EMPTY`] indicates no available period. Other errors leave
+ * `out` untouched. Instance zero, invalid MAC IDs and invalid pointers return
+ * [`DN_INVALID`]. An unregistered peer returns [`DN_HOST_UNKNOWN`].
+ *
+ * # Safety
+ *
+ * - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`] contract.
+ * - If non-null and aligned, `out` must point to a writable `u16` disjoint from `s`.
+ */
+dn_status_t dn_scanner_epr_ms(dn_scanner_storage_t *s,
+                              uint8_t remote,
+                              uint16_t instance,
+                              uint16_t *out);
+
+/**
  * Queries the last protocol error recorded for managed peer `remote`.
  *
  * Returns [`DN_EMPTY`] when no error is recorded for `remote`, [`DN_HOST_UNKNOWN`] if `remote`
@@ -1108,7 +1134,8 @@ dn_status_t dn_scanner_last_error(dn_scanner_storage_t *s,
 /**
  * Starts the scanner's built-in Duplicate MAC ID network-access state machine.
  *
- * Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+ * Returns [`DN_OK`] on success, [`DN_INVALID`] for a reserved vendor ID, a zero serial
+ * number or a null/misaligned `s`, or [`DN_STATE`] if `s`
  * is inactive.
  *
  * # Safety
@@ -1288,8 +1315,10 @@ dn_status_t dn_scanner_tx_complete(dn_scanner_storage_t *s, dn_tx_token_t token,
  * Configures the scanner's local CIP Identity attributes for configuration-tool access.
  *
  * Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`identity` is null/misaligned,
- * `name_len > 32`, `name` is null with `name_len > 0`, `name[..name_len]` is not valid UTF-8, or
- * `vendor_id`/`serial_number` conflicts with an active managed network, or [`DN_STATE`] if `s`
+ * `name` is null with `name_len > 0`, the UTF-8 input exceeds 64 bytes,
+ * is invalid UTF-8, cannot be represented in 32 ISO-8859-1 octets, or
+ * the supplied Identity violates CIP Vol. 1 §§5A-2.3.1.1–6 or conflicts
+ * with an active managed network, or [`DN_STATE`] if `s`
  * is inactive.
  *
  * # Safety

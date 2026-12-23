@@ -176,7 +176,7 @@ static int init_group2(void)
                                   .vendor_id = 0x4310,
                                   .product_code = 7,
                                   .serial_number = GROUP2_MAC,
-                                  .major_revision = 1};
+                                  .major_revision = 1, .minor_revision = 1};
     static const dn_mfc_hooks_t io = {
         .ctx = &setpoint,
         .capabilities = 0u,
@@ -207,7 +207,7 @@ int main(void)
                                   .vendor_id = 0x430c,
                                   .product_code = 3,
                                   .serial_number = DYNAMIC_MAC,
-                                  .major_revision = 1};
+                                  .major_revision = 1, .minor_revision = 1};
     const dn_io_config_t channel = {.remote = GROUP2_MAC,
                                     .mode = DN_DN_ALLOC_POLL,
                                     .input_size = 3,
@@ -227,7 +227,7 @@ int main(void)
     CHECK(dn_scanner_init(&scanner, sizeof scanner, LOCAL_MAC) == DN_OK);
     const dn_scanner_identity_t scanner_identity = {
         .vendor_id = 0x2211, .serial_number = 0x01020304, .device_type = 12,
-        .product_code = 0x4523, .major_revision = 1
+        .product_code = 0x4523, .major_revision = 1, .minor_revision = 1
     };
     CHECK(dn_scanner_set_identity(&scanner, &scanner_identity,
                                   (const uint8_t *)"Scanner", 7) == DN_OK);

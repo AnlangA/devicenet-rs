@@ -106,8 +106,8 @@ int main(void) {
         .apply_real_outputs = apply_real,
         .read_standard = format,
     };
-    const dn_device_config_t config = { .mode = DN_MODE_GROUP2_ONLY,
-        .mac_id = PEER, .vendor_id = 1, .serial_number = 3 };
+    const dn_device_config_t config = { .major_revision = 1, .minor_revision = 1, .mode = DN_MODE_GROUP2_ONLY,
+        .mac_id = PEER, .product_code = 1, .vendor_id = 1, .serial_number = 3 };
     const dn_io_config_t channel = { .remote = PEER, .mode = DN_DN_ALLOC_CYCLIC,
         .flags = DN_IO_FLAG_ACKNOWLEDGED | DN_IO_FLAG_PRODUCE, .input_size = 5, .output_size = 4,
         .interval_ms = 50, .reply_timeout_ms = 20, .ack_retries = 1 };
@@ -131,6 +131,7 @@ int main(void) {
         if (state == DN_PEER_GROUP2_ONLINE) break;
     }
     CHECK(now < 6000);
+    CHECK(dn_scanner_epr_ms(&scanner, PEER, 4, &size) == DN_OK && size == channel.interval_ms);
     CHECK(dn_scanner_write_output(&scanner, PEER, DN_DN_ALLOC_CYCLIC, primary_out, 4) == DN_OK);
     CHECK(dn_scanner_write_ack(&scanner, PEER, DN_DN_ALLOC_CYCLIC, ack_out, 4) == DN_OK);
     for (uint64_t end = now + 200; now < end; ++now) { int rc = pump(now); if (rc) return rc; }

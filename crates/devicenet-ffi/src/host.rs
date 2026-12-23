@@ -19,10 +19,10 @@ pub use scanner::{
     DN_SCANNER_EXPLICIT_BYTES, DN_SCANNER_IO_BYTES, DN_SCANNER_PEERS, DN_SCANNER_STORAGE_BYTES,
     DN_SCANNER_STORAGE_WORDS, DN_SCANNER_TOOLS, DnIoConfig, DnIoState, DnPeerState,
     DnScannerIdentity, DnScannerResult, DnScannerStorage, dn_scanner_add, dn_scanner_bus_off,
-    dn_scanner_configure_ack, dn_scanner_configure_io, dn_scanner_deinit, dn_scanner_explicit,
-    dn_scanner_init, dn_scanner_io_status, dn_scanner_last_error, dn_scanner_link,
-    dn_scanner_network_state, dn_scanner_next_deadline, dn_scanner_on_frame, dn_scanner_on_time,
-    dn_scanner_peek_response_len, dn_scanner_pending_tx, dn_scanner_read_ack,
+    dn_scanner_configure_ack, dn_scanner_configure_io, dn_scanner_deinit, dn_scanner_epr_ms,
+    dn_scanner_explicit, dn_scanner_init, dn_scanner_io_status, dn_scanner_last_error,
+    dn_scanner_link, dn_scanner_network_state, dn_scanner_next_deadline, dn_scanner_on_frame,
+    dn_scanner_on_time, dn_scanner_peek_response_len, dn_scanner_pending_tx, dn_scanner_read_ack,
     dn_scanner_read_input, dn_scanner_remove, dn_scanner_reset_network,
     dn_scanner_set_bit_strobe_idle, dn_scanner_set_identity, dn_scanner_start_network,
     dn_scanner_status, dn_scanner_take_reset, dn_scanner_take_response, dn_scanner_tx_complete,
@@ -81,6 +81,9 @@ pub const DN_REMOTE_ERROR: DnStatus = -43;
 pub const DN_TOO_LARGE: DnStatus = -44;
 /// Session error: peer rejected an explicit fragment with a non-OK ACK status (`-45`).
 pub const DN_FRAGMENT_REJECTED: DnStatus = -45;
+/// The negotiated COS/Cyclic EPR reaches or exceeds the input watchdog (`-46`).
+/// Read the rejected period with [`dn_scanner_epr_ms`] for instance 4.
+pub const DN_WATCHDOG_CONFLICT: DnStatus = -46;
 
 /// Fixed peer capacity of [`DnHostStorage`] (`HostPing`).
 pub const DN_HOST_CAPACITY: usize = 8;

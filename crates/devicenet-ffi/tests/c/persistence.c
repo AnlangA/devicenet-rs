@@ -48,7 +48,8 @@ static const dn_device_hooks_t nv_hooks = {
     .nv_clear_all = clear_all,
 };
 static const dn_device_config_t config = {
-    .serial_number = 1, .vendor_id = 1, .mac_id = 2
+    .major_revision = 1, .minor_revision = 1,
+    .serial_number = 1, .product_code = 1, .vendor_id = 1, .mac_id = 2
 };
 
 int main(void) {

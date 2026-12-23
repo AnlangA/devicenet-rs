@@ -8,7 +8,7 @@ use crate::{
     valid,
 };
 use core::fmt;
-use devicenet_core::protocol::{connection, identity_status};
+use devicenet_core::protocol::connection;
 use devicenet_core::{Identity, MacId, NetworkState, Node, TxCompletion, TxOutcome, TxToken};
 use devicenet_host::{
     ClientError, LinkState,
@@ -876,6 +876,54 @@ pub unsafe extern "C" fn dn_scanner_next_deadline(
     unsafe { engine(s, op) }
 }
 
+/// Queries the actual Expected Packet Rate reported by a peer (CIP Vol. 1 §3-4.5.9).
+///
+/// On [`DN_OK`], `*out` contains the negotiated period for the online connection.
+/// For instance 4 only, if the last error was [`DN_WATCHDOG_CONFLICT`](crate::DN_WATCHDOG_CONFLICT),
+/// writes the rejected period and returns that error. A disabled COS heartbeat
+/// reports zero. [`DN_EMPTY`] indicates no available period. Other errors leave
+/// `out` untouched. Instance zero, invalid MAC IDs and invalid pointers return
+/// [`DN_INVALID`]. An unregistered peer returns [`DN_HOST_UNKNOWN`].
+///
+/// # Safety
+///
+/// - `s` must satisfy the live, fixed-address, externally serialized [`DnScannerStorage`] contract.
+/// - If non-null and aligned, `out` must point to a writable `u16` disjoint from `s`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dn_scanner_epr_ms(
+    s: *mut DnScannerStorage,
+    remote: u8,
+    instance: u16,
+    out: *mut u16,
+) -> DnStatus {
+    let Ok(remote) = mac(remote) else {
+        return DN_INVALID;
+    };
+    if !valid(out) || instance == 0 {
+        return DN_INVALID;
+    }
+    let op = |e: &mut Engine| {
+        let (period, result) = if let Some(period) = e.negotiated_epr_ms(remote, instance) {
+            (period, Ok(()))
+        } else if instance == connection::INSTANCE_COS_CYCLIC
+            && let Some(ClientError::WatchdogConflict { epr_ms }) = e.last_error(remote)
+        {
+            (epr_ms, Err(crate::DN_WATCHDOG_CONFLICT))
+        } else {
+            return Err(if e.status(remote).is_some() {
+                DN_EMPTY
+            } else {
+                DN_HOST_UNKNOWN
+            });
+        };
+        // SAFETY: The caller guarantees an aligned, writable and disjoint result.
+        unsafe { out.write(period) };
+        result
+    };
+    // SAFETY: Caller upholds the live, serialized scanner contract.
+    unsafe { engine(s, op) }
+}
+
 /// Queries the last protocol error recorded for managed peer `remote`.
 ///
 /// Returns [`DN_EMPTY`] when no error is recorded for `remote`, [`DN_HOST_UNKNOWN`] if `remote`
@@ -918,7 +966,8 @@ pub unsafe extern "C" fn dn_scanner_last_error(
 
 /// Starts the scanner's built-in Duplicate MAC ID network-access state machine.
 ///
-/// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s` is null/misaligned, or [`DN_STATE`] if `s`
+/// Returns [`DN_OK`] on success, [`DN_INVALID`] for a reserved vendor ID, a zero serial
+/// number or a null/misaligned `s`, or [`DN_STATE`] if `s`
 /// is inactive.
 ///
 /// # Safety
@@ -932,12 +981,7 @@ pub unsafe extern "C" fn dn_scanner_start_network(
     serial: u32,
 ) -> DnStatus {
     // SAFETY: Caller upholds the live, serialized `s` contract.
-    unsafe {
-        engine(s, |e| {
-            e.start_network(vendor, serial);
-            Ok(())
-        })
-    }
+    unsafe { engine(s, |e| e.try_start_network(vendor, serial).map_err(status)) }
 }
 
 /// Queries the scanner's network-access state ([`DnNetState`], `DN_NET_*`).
@@ -1263,8 +1307,10 @@ pub struct DnScannerIdentity {
 /// Configures the scanner's local CIP Identity attributes for configuration-tool access.
 ///
 /// Returns [`DN_OK`] on success, [`DN_INVALID`] if `s`/`identity` is null/misaligned,
-/// `name_len > 32`, `name` is null with `name_len > 0`, `name[..name_len]` is not valid UTF-8, or
-/// `vendor_id`/`serial_number` conflicts with an active managed network, or [`DN_STATE`] if `s`
+/// `name` is null with `name_len > 0`, the UTF-8 input exceeds 64 bytes,
+/// is invalid UTF-8, cannot be represented in 32 ISO-8859-1 octets, or
+/// the supplied Identity violates CIP Vol. 1 §§5A-2.3.1.1–6 or conflicts
+/// with an active managed network, or [`DN_STATE`] if `s`
 /// is inactive.
 ///
 /// # Safety
@@ -1282,7 +1328,7 @@ pub unsafe extern "C" fn dn_scanner_set_identity(
     name: *const u8,
     name_len: u8,
 ) -> DnStatus {
-    if !valid(identity) || usize::from(name_len) > identity_status::MAX_PRODUCT_NAME_LEN {
+    if !valid(identity) || usize::from(name_len) > crate::MAX_NAME_UTF8_BYTES {
         return DN_INVALID;
     }
     // SAFETY: Caller guarantees `name` is readable for `name_len` bytes when `name_len > 0`.
@@ -1481,7 +1527,7 @@ mod tests {
             device_type: 12,
             product_code: 1,
             major_revision: 1,
-            minor_revision: 0,
+            minor_revision: 1,
         };
         let name = b"Scanner";
         let open = DnCanFrame {
@@ -1535,5 +1581,126 @@ mod tests {
         // SAFETY: `s` is live.
         let rc = unsafe { dn_scanner_deinit(s) };
         assert_eq!(rc, DN_OK, "scanner deinit");
+    }
+
+    #[test]
+    fn c_scanner_reports_negotiated_period_and_watchdog_conflict_separately() {
+        for (watchdog, expected) in [(20, crate::DN_WATCHDOG_CONFLICT), (100, DN_OK)] {
+            let mut storage = empty_scanner();
+            let s = &raw mut storage;
+            // SAFETY: The scanner slot is aligned and zero-initialized.
+            let rc = unsafe { dn_scanner_init(s, DN_SCANNER_STORAGE_BYTES, 1) };
+            assert_eq!(rc, DN_OK);
+            let epr = |instance| {
+                let mut out = 0xffff;
+                // SAFETY: out is stack-owned and disjoint from the scanner.
+                let rc = unsafe { dn_scanner_epr_ms(s, 2, instance, &raw mut out) };
+                (rc, out)
+            };
+            assert_eq!(epr(0), (DN_INVALID, 0xffff));
+            assert_eq!(epr(4), (DN_HOST_UNKNOWN, 0xffff));
+            // SAFETY: s points to the live, exclusively accessed scanner.
+            let rc = unsafe { dn_scanner_add(s, 2, 100, 1000) };
+            assert_eq!(rc, DN_OK);
+            assert_eq!(epr(4), (DN_EMPTY, 0xffff));
+            let cfg = DnIoConfig {
+                remote: 2,
+                mode: connection::ALLOC_CYCLIC,
+                input_size: 1,
+                interval_ms: 5,
+                input_watchdog_ms: watchdog,
+                ..Default::default()
+            };
+            // SAFETY: cfg and s are initialized and disjoint.
+            let rc = unsafe { dn_scanner_configure_io(s, &raw const cfg) };
+            assert_eq!(rc, DN_OK);
+            // SAFETY: s is live, in manual link mode.
+            let rc = unsafe { dn_scanner_link(s, 1) };
+            assert_eq!(rc, DN_OK);
+            for (id, payload) in [
+                (0x742, &[1, 0xCB, 0, 4, 6, 0][..]),
+                (0x702, &[0x41, 0xCB, 0]),
+                (0x702, &[1, 0x90, 0xE8, 3]),
+                (0x702, &[0x41, 0x90, 25, 0]),
+            ] {
+                complete_scanner_tx(s);
+                let mut frame = DnCanFrame {
+                    id,
+                    len: u8::try_from(payload.len()).unwrap(),
+                    ..Default::default()
+                };
+                frame.data[..payload.len()].copy_from_slice(payload);
+                // SAFETY: The input frame and s are distinct and initialized.
+                let rc = unsafe { dn_scanner_on_frame(s, &raw const frame) };
+                assert_eq!(rc, DN_OK);
+            }
+            assert_eq!(epr(4), (expected, 25));
+            let mut result = DnScannerResult::default();
+            // SAFETY: result is initialized and disjoint from s.
+            let rc = unsafe { dn_scanner_last_error(s, 2, &raw mut result) };
+            assert_eq!(
+                rc,
+                if expected == DN_OK {
+                    DN_EMPTY
+                } else {
+                    expected
+                }
+            );
+            assert_eq!(
+                (result.length, result.general, result.additional),
+                (0, 0, 0)
+            );
+            // SAFETY: No frames have been passed to a driver.
+            let rc = unsafe { dn_scanner_deinit(s) };
+            assert_eq!(rc, DN_OK);
+        }
+    }
+
+    #[test]
+    fn scanner_identity_validates_numeric_fields_and_latin1_count() {
+        let mut storage = empty_scanner();
+        let s = &raw mut storage;
+        // SAFETY: s is aligned and zero-initialized.
+        let rc = unsafe { dn_scanner_init(s, DN_SCANNER_STORAGE_BYTES, 1) };
+        assert_eq!(rc, DN_OK);
+        for (vendor, serial) in [(0, 1), (1, 0), (0xffff, 1)] {
+            // SAFETY: s is live with no concurrent driver calls.
+            let rc = unsafe { dn_scanner_start_network(s, vendor, serial) };
+            assert_eq!(rc, DN_INVALID);
+        }
+        let mut state = 0xff;
+        // SAFETY: s and state are separate stack objects.
+        let rc = unsafe { dn_scanner_network_state(s, &raw mut state) };
+        assert_eq!((rc, state), (DN_EMPTY, 0xff));
+        let valid = DnScannerIdentity {
+            vendor_id: 7,
+            product_code: 11,
+            serial_number: 1,
+            device_type: 12,
+            major_revision: 1,
+            minor_revision: 1,
+        };
+        let set = |identity: DnScannerIdentity, name: &[u8]| {
+            let n = u8::try_from(name.len()).expect("small test string");
+            // SAFETY: s, identity and the input slice are valid and disjoint.
+            unsafe { dn_scanner_set_identity(s, &raw const identity, name.as_ptr(), n) }
+        };
+        assert_eq!(
+            set(
+                DnScannerIdentity {
+                    minor_revision: 0,
+                    ..valid
+                },
+                b"Name"
+            ),
+            DN_INVALID
+        );
+        assert_eq!(set(valid, &[b'A'; 33]), DN_INVALID);
+        assert_eq!(set(valid, &[0xE2, 0x82, 0xAC]), DN_INVALID);
+        let name = core::array::from_fn::<_, 64, _>(|i| if i % 2 == 0 { 0xC3 } else { 0xA9 });
+        assert_eq!(set(valid, &name), DN_OK);
+        // SAFETY: s is live with no calls in flight.
+        let rc = unsafe { dn_scanner_deinit(s) };
+        assert_eq!(rc, DN_OK);
     }
 }
