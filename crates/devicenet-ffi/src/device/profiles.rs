@@ -435,9 +435,11 @@ impl DnStandardValue {
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::InvalidAttributeValue`] if `text.len() > 64`.
+    /// Returns [`CipError::InvalidAttributeValue`] if `text.len() > 64` or `text` cannot be
+    /// represented in ISO-8859-1.
     pub fn new_text(text: &str) -> Result<Self, CipError> {
-        let raw = text.as_bytes();
+        let checked = ShortText::try_new(text)?;
+        let raw = checked.as_bytes();
         let len = u8::try_from(raw.len()).map_err(|_err| CipError::InvalidAttributeValue)?;
         let mut buf = [MaybeUninit::new(0u8); 64];
         let dst = buf

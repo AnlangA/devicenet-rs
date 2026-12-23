@@ -240,6 +240,36 @@ impl ObjectDictionary for FfiDictionary {
         }
         delegate!(&mut self.inner, dispatch(request, output))
     }
+
+    fn write_io_assembly(&mut self, instance: u16, data: &[u8]) -> Result<(), ExplicitError> {
+        #[cfg(feature = "custom-objects")]
+        if self.custom_classes.contains_class(class_id::ASSEMBLY)
+            || self
+                .custom_attrs
+                .find_for_request(
+                    ObjectPath::attribute(
+                        class_id::ASSEMBLY,
+                        instance,
+                        devicenet_core::protocol::attr::assembly::DATA,
+                    ),
+                    devicenet_core::protocol::service::SET_ATTRIBUTE_SINGLE,
+                )
+                .is_some()
+        {
+            return self
+                .dispatch(
+                    Request::set_attribute(
+                        class_id::ASSEMBLY,
+                        instance,
+                        devicenet_core::protocol::attr::assembly::DATA,
+                        data,
+                    ),
+                    &mut [],
+                )
+                .map(|_| ());
+        }
+        delegate!(&mut self.inner, write_io_assembly(instance, data))
+    }
 }
 
 impl IoAssemblyMap for FfiDictionary {
