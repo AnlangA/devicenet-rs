@@ -1318,6 +1318,9 @@ fn validates_file_metadata_date_time_ranges() {
         "02-29-2025",
         "02-29-2100",
         "12-31-1993",
+        "12-31-93",
+        "01-01-00",
+        "02-29-95",
         "01/01/2026",
     ] {
         assert_eq!(
@@ -1328,7 +1331,7 @@ fn validates_file_metadata_date_time_ranges() {
             .validate(),
             Err(Error::InvalidFormat {
                 field: "file.create_date",
-                expected: "MM-DD-YYYY",
+                expected: "MM-DD-YYYY or MM-DD-YY (94..99)",
             }),
             "invalid date {bad_date:?} must be rejected"
         );
@@ -1355,6 +1358,9 @@ fn validates_file_metadata_date_time_ranges() {
     // Valid leap-year and boundary dates/times.
     for (date, time) in [
         ("04-03-1994", "00:00:00"),
+        ("01-01-94", "00:00:00"),
+        ("02-29-96", "00:00:00"),
+        ("12-31-99", "23:59:59"),
         ("02-29-2024", "23:59:59"),
         ("02-29-2000", "12:34:56"),
     ] {

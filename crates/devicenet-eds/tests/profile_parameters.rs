@@ -69,7 +69,7 @@ fn descriptor() -> DeviceDescriptor<'static> {
         device_type: 0x27,
         product_code: 1,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 1,
     };
     DeviceDescriptor::emfc(identity, "EMFC", "Vendor", DeviceCapabilities::emfc())

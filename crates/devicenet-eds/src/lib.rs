@@ -72,11 +72,7 @@ use core::error::Error as CoreError;
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
-use cip_semiconductor_objects::protocol::{
-    assembly as semi_assembly,
-    attr::{actuator, controller, sensor},
-    class_id, sensor_instance,
-};
+use cip_semiconductor_objects::protocol::{assembly as semi_assembly, sensor_instance};
 use cip_semiconductor_objects::{
     AssemblyLayout, DEFAULT_POLL_MAPPING, DataType, DeviceCapabilities, GasCalibrationEntry,
     ProfileKind, VendorAssemblySpec, visit_profile_classes,
@@ -97,7 +93,7 @@ pub const DEVICE_TYPE_EMFC: u16 = ProfileKind::Emfc.device_type();
 /// Minimum explicit message buffer capacity (`7` bytes, matching `Device` `EXP_CAP >= 7`).
 pub const MIN_EXPLICIT_CAPACITY: u16 = 7;
 
-/// Maximum product name byte length (`32` bytes, CIP Vol. 1 §5A-2.3.7).
+/// Maximum product name byte length (`32` bytes, CIP Vol. 1 §5A-2.3.1.7).
 pub const MAX_PRODUCT_NAME_LEN: usize = identity_status::MAX_PRODUCT_NAME_LEN;
 
 // Keep the original EDS API while sharing the Vol. 1 Table 4-10.4 ranges with the server.
@@ -156,8 +152,10 @@ pub enum Error {
         /// Expected CIP Device Type (`0x1A` for MFC, `0x27` for EMFC).
         expected: u16,
     },
-    /// [`Identity::major_revision`] is outside CIP Vol. 1 Table 5A-2.4 (`1..=127`).
+    /// [`Identity::major_revision`] is outside CIP Vol. 1 §5A-2.3.1.4 (`1..=127`).
     InvalidMajorRevision(u8),
+    /// Invalid Identity instance 1 data shared by the EDS and STC.
+    InvalidIdentity,
     /// The selected controller lacks required classes or Assembly formats.
     MissingProfileCapabilities {
         /// The controller profile advertised by the descriptor.
@@ -257,6 +255,7 @@ impl fmt::Display for Error {
             Self::InvalidMajorRevision(rev) => {
                 write!(f, "major revision {rev} outside CIP range 1..=127")
             }
+            Self::InvalidIdentity => f.write_str("invalid Identity instance 1 metadata"),
             Self::MissingProfileCapabilities { profile, missing } => write!(
                 f,
                 "{profile:?} requires additional capabilities 0x{:02X}",
@@ -531,11 +530,11 @@ impl BoiAccess {
 pub struct FileMetadata<'a> {
     /// Human-readable EDS file description (`DescText`).
     pub desc_text: &'a str,
-    /// Creation date in ODVA `MM-DD-YYYY` format (`CreateDate`).
+    /// Creation date in ODVA `MM-DD-YYYY` or `MM-DD-YY` (1994-1999) format (`CreateDate`).
     pub create_date: &'a str,
     /// Creation time in ODVA `HH:MM:SS` format (`CreateTime`).
     pub create_time: &'a str,
-    /// Modification date in ODVA `MM-DD-YYYY` format (`ModDate`).
+    /// Modification date in ODVA `MM-DD-YYYY` or `MM-DD-YY` (1994-1999) format (`ModDate`).
     pub mod_date: &'a str,
     /// Modification time in ODVA `HH:MM:SS` format (`ModTime`).
     pub mod_time: &'a str,
@@ -943,7 +942,8 @@ impl<'a> DeviceDescriptor<'a> {
 
     /// Selects the default `(input, output)` Assembly IDs for EDS and STC.
     /// An absent direction has no default data. Bit-Strobe falls back to
-    /// the first compatible Assembly if the selected image exceeds its limit.
+    /// a compatible Assembly of the same numeric type if the selected image
+    /// exceeds its limit.
     /// This also selects the scalar EDS parameter widths. Regenerate the EDS
     /// after changing the mapping. See [`Self::parameter_data_type`].
     #[must_use]
@@ -967,8 +967,10 @@ impl<'a> DeviceDescriptor<'a> {
     /// Declares vendor-specific CIP object Class IDs (`0x64..=0xC7` or `0x300..=0x4FF`, CIP Vol. 1 Table 4-10.4)
     /// exposed via Message Router (`0x02/1/1`) `Object_list` and EDS vendor class sections.
     ///
-    /// The ID-only API assumes revision 1 with one static instance (ID 1) and no
-    /// dynamic instances, per the EDS fields in Vol. 1 Ed. 3.37 §7-3.6.1.3.
+    /// EDS assumes revision 1 and static instances. When parameters link to
+    /// instances of this class, provide at least one link per instance. Their
+    /// distinct nonzero IDs supply the maximum and count. A class without
+    /// instance links defaults to one instance with ID 1 (Vol. 1 Table 7-3.5).
     #[must_use]
     pub const fn with_vendor_classes(mut self, class_ids: &'a [u16]) -> Self {
         self.vendor_classes = class_ids;
@@ -976,8 +978,8 @@ impl<'a> DeviceDescriptor<'a> {
     }
 
     /// Attaches vendor-specific parameters appended to EDS `[Params]` (CIP Vol. 1 §7-3.6.6).
-    /// Controller paths must respect Tables 6-29.13 and 6-39.14, including this
-    /// implementation's read-only Process Variable on EMFC.
+    /// Aliases for standard parameters must preserve the instance range, wire
+    /// type and read-only restrictions of the selected controller profile.
     ///
     /// Entries retain their slice order and follow the standard parameters.
     /// Each entry is assigned a nonzero `UDINT` identifier. The link path in
@@ -1291,7 +1293,7 @@ impl<'a> DeviceDescriptor<'a> {
     ///
     /// let identity = Identity {
     ///     vendor_id: 1, device_type: DEVICE_TYPE_MFC, product_code: 7,
-    ///     major_revision: 1, minor_revision: 0, serial_number: 42,
+    ///     major_revision: 1, minor_revision: 1, serial_number: 42,
     /// };
     /// let desc = DeviceDescriptor::mfc(identity, "Flow", "Vendor", DeviceCapabilities::mfc());
     /// let outputs = desc.assemblies().filter(|a| a.direction == IoDirection::Consumed);
@@ -1329,7 +1331,7 @@ impl<'a> DeviceDescriptor<'a> {
     ///
     /// let id = Identity {
     ///     vendor_id: 1, device_type: DEVICE_TYPE_EMFC, product_code: 7,
-    ///     major_revision: 1, minor_revision: 0, serial_number: 42,
+    ///     major_revision: 1, minor_revision: 1, serial_number: 42,
     /// };
     /// let desc = DeviceDescriptor::emfc(id, "Flow", "Vendor", DeviceCapabilities::emfc());
     /// assert_eq!(desc.validate(), Ok(()));
@@ -1354,6 +1356,12 @@ impl<'a> DeviceDescriptor<'a> {
         }
         if self.identity.major_revision == 0 || self.identity.major_revision > 127 {
             return Err(Error::InvalidMajorRevision(self.identity.major_revision));
+        }
+        // §7-3.6.3 imports the Identity attributes, not the file's own
+        // revision. The STC also consumes the serial number. These two
+        // profiles use assigned vendors, not a profile or gateway vendor ID.
+        if self.identity.validate().is_err() || self.identity.vendor_id > 0xfeff {
+            return Err(Error::InvalidIdentity);
         }
         let required = match self.profile {
             ProfileKind::Mfc => DeviceCapabilities::mfc(),
@@ -1501,7 +1509,7 @@ impl<'a> DeviceDescriptor<'a> {
         if self.vendor_params.is_empty() {
             return Ok(());
         }
-        let process_type = self.parameter_data_type().as_u8();
+        let process_type = self.parameter_data_type();
         for param in self.vendor_params {
             validate_text("vendor_param.name", param.name, None)?;
             validate_printable_chars("vendor_param.help", param.help)?;
@@ -1510,44 +1518,7 @@ impl<'a> DeviceDescriptor<'a> {
             if param.byte_len == 0 {
                 return Err(Error::InvalidVendorParam { name: "byte_len" });
             }
-            // The same restrictions apply when a ParamN is supplied manually
-            // (Vol. 1 Ed. 3.37 Tables 6-29.13 and 6-39.14).
-            match param.path {
-                (0, _, _)
-                | (_, _, 0)
-                | (
-                    class_id::CONTROLLER,
-                    1,
-                    controller::CV_DATA_TYPE | controller::CONTROL_VARIABLE,
-                ) => {
-                    return Err(Error::InvalidVendorParam { name: "path" });
-                }
-                (class_id::CONTROLLER, 1, controller::PROCESS_VARIABLE) => {
-                    if !self.profile.supports_process_variable() {
-                        return Err(Error::InvalidVendorParam { name: "path" });
-                    }
-                    if param.access.is_writable() {
-                        return Err(Error::InvalidVendorParam { name: "access" });
-                    }
-                }
-                _ => {}
-            }
-            // An alias cannot change the wire type of a standard numeric path.
-            if matches!(
-                param.path,
-                (class_id::SENSOR, 1.., sensor::VALUE)
-                    | (class_id::ACTUATOR, 1, actuator::VALUE)
-                    | (
-                        class_id::CONTROLLER,
-                        1,
-                        controller::SETPOINT | controller::PROCESS_VARIABLE
-                    )
-            ) && param.cip_data_type != process_type
-            {
-                return Err(Error::InvalidVendorParam {
-                    name: "cip_data_type",
-                });
-            }
+            eds::validate_parameter_alias(self, param, process_type)?;
             validate_vendor_param_type_and_default(param)?;
         }
         Ok(())
@@ -1569,6 +1540,25 @@ impl<'a> DeviceDescriptor<'a> {
             AssemblyLayout::supported(self.capabilities, self.profile)
                 .find(|layout| layout.instance() == instance && layout.direction() == direction)
                 .map(AssemblyDescriptor::from)
+        }
+    }
+
+    // Vol. 1 Tables 7-3.7 and 7-3.8. Only instance links contribute.
+    // Multiple attributes on the same instance do not create new instances.
+    fn vendor_stats(&self, class: u16) -> InstanceStats {
+        let key = |p: VendorParam<'_>| if p.path.0 == class { p.path.1 } else { 0 };
+        let mut stats = InstanceStats::default();
+        for param in ordered_unique(self.vendor_params, key) {
+            let instance = key(param);
+            if instance != 0 {
+                stats.max = instance;
+                stats.count += 1;
+            }
+        }
+        if stats.count == 0 {
+            InstanceStats::contiguous(1)
+        } else {
+            stats
         }
     }
 
@@ -1614,7 +1604,7 @@ impl<'a> DeviceDescriptor<'a> {
 /// # fn main() -> Result<(), devicenet_eds::Error> {
 /// let id = Identity {
 ///     vendor_id: 1, device_type: DEVICE_TYPE_MFC, product_code: 7,
-///     major_revision: 1, minor_revision: 0, serial_number: 42,
+///     major_revision: 1, minor_revision: 1, serial_number: 42,
 /// };
 /// let desc = DeviceDescriptor::mfc(id, "Flow", "Vendor", DeviceCapabilities::mfc());
 /// let mut bytes = ByteCount::default();
@@ -1845,42 +1835,34 @@ fn parse_ascii_digits(bytes: &[u8]) -> Option<u16> {
 fn validate_eds_date(field: &'static str, text: &str) -> Result<(), Error> {
     validate_text(field, text, None)?;
     validate_unquoted_delimiters(field, text)?;
-    let &[m0, m1, b'-', d0, d1, b'-', y0, y1, y2, y3] = text.as_bytes() else {
-        return Err(Error::InvalidFormat {
-            field,
-            expected: "MM-DD-YYYY",
-        });
+    let invalid = Error::InvalidFormat {
+        field,
+        expected: "MM-DD-YYYY or MM-DD-YY (94..99)",
     };
-    let (Some(month), Some(day), Some(year)) = (
-        parse_ascii_digits(&[m0, m1]),
-        parse_ascii_digits(&[d0, d1]),
-        parse_ascii_digits(&[y0, y1, y2, y3]),
-    ) else {
-        return Err(Error::InvalidFormat {
-            field,
-            expected: "MM-DD-YYYY",
-        });
+    let [m0, m1, b'-', d0, d1, b'-', digits @ ..] = text.as_bytes() else {
+        return Err(invalid);
     };
-    // CIP Vol. 1 §7-3.5.3.1: mm 01..=12, yyyy 1994..=9999, dd valid for month/year.
-    if !(1..=12).contains(&month) || !(1994..=9999).contains(&year) {
-        return Err(Error::InvalidFormat {
-            field,
-            expected: "MM-DD-YYYY",
-        });
+    // CIP Vol. 1 §7-3.5.3.1. A two-digit year implies 19xx; do not use
+    // the platform's sliding century window.
+    let year = match digits.len() {
+        2 => 1900 + parse_ascii_digits(digits).ok_or(invalid)?,
+        4 => parse_ascii_digits(digits).ok_or(invalid)?,
+        _ => return Err(invalid),
+    };
+    if year < 1994 {
+        return Err(invalid);
     }
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap => 29,
-        2 => 28,
-        _ => unreachable!(),
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match parse_ascii_digits(&[*m0, *m1]) {
+        Some(1 | 3 | 5 | 7 | 8 | 10 | 12) => 31,
+        Some(4 | 6 | 9 | 11) => 30,
+        Some(2) if leap => 29,
+        Some(2) => 28,
+        _ => return Err(invalid),
     };
+    let day = parse_ascii_digits(&[*d0, *d1]).ok_or(invalid)?;
     if !(1..=max_day).contains(&day) {
-        return Err(Error::InvalidFormat {
-            field,
-            expected: "MM-DD-YYYY",
-        });
+        return Err(invalid);
     }
     Ok(())
 }

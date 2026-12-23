@@ -157,9 +157,28 @@ impl IoDefaults {
         let Some(selected) = selected else {
             return defaults;
         };
+        // Vol. 1 §§6-29.6 and 6-39.8.1: all simultaneous standard
+        // connections must use one representation. A large REAL input
+        // (18 or 23) falls back to input 14 for the eight-byte strobe.
+        let representation = [IoDirection::Produced, IoDirection::Consumed]
+            .into_iter()
+            .find_map(|dir| {
+                let id = match dir {
+                    IoDirection::Produced => desc.default_poll_input,
+                    IoDirection::Consumed => desc.default_poll_output,
+                }?;
+                desc.find_assembly(id, dir)?
+                    .standard
+                    .map(AssemblyLayout::data_type)
+            });
         for (index, entry) in io_entries(desc, direction, mask) {
             let preferred = selected == entry.assembly.instance;
-            if entry.mask & EDS_IO_STROBE != 0 && (defaults.strobe.is_none() || preferred) {
+            if entry.mask & EDS_IO_STROBE != 0
+                && (defaults.strobe.is_none() || preferred)
+                && entry.assembly.standard.is_none_or(|layout| {
+                    representation.is_none_or(|format| layout.data_type() == format)
+                })
+            {
                 defaults.strobe = Some((index, entry.assembly));
             }
             if preferred && entry.mask & !EDS_IO_STROBE != 0 {
@@ -351,7 +370,7 @@ fn write_vendor_class_sections<W: fmt::Write + ?Sized>(
         write_static_class(
             out,
             ClassDescriptor::new(class_id, 1),
-            InstanceStats::contiguous(1),
+            desc.vendor_stats(class_id),
             format_args!("Vendor Object 0x{class_id:02X}"),
         )?;
         writeln!(out)?;
@@ -364,6 +383,9 @@ fn write_params_section<W: fmt::Write + ?Sized>(
     out: &mut W,
 ) -> Result<(), Error> {
     writeln!(out, "[ParamClass]")?;
+    // Tables 7-3.5 and 7-3.21. All ParamN entries use direct attribute
+    // links. No Parameter Object instances are implemented on the device.
+    writeln!(out, "        MaxInst = 0;")?;
     writeln!(out, "        Descriptor = 0x0000;")?;
     writeln!(out, "        CfgAssembly = 0;")?;
     writeln!(out)?;
@@ -428,13 +450,23 @@ fn write_vendor_param<W: fmt::Write + ?Sized>(
 struct Link(u16, u16, u16);
 
 impl Link {
-    fn packed(self) -> Result<PackedPath, fmt::Error> {
+    fn packed(self) -> Result<EncodedPath<9>, fmt::Error> {
         // Three 16-bit logical segments each need one tag and two value bytes.
         let mut bytes = [0; 9];
         let len = ObjectPath::attribute(self.0, self.1, self.2)
             .encode_packed_epath(&mut bytes)
             .map_err(|_capacity| fmt::Error)?;
-        Ok(PackedPath { bytes, len })
+        Ok(EncodedPath { bytes, len })
+    }
+
+    // Table 7-3.36 uses Padded EPATH for AssemN field 2, but packed
+    // paths for member references and the corresponding InputN/OutputN.
+    fn padded(self) -> Result<EncodedPath<12>, fmt::Error> {
+        let mut bytes = [0; 12];
+        let len = ObjectPath::attribute(self.0, self.1, self.2)
+            .encode_padded_epath(&mut bytes)
+            .map_err(|_capacity| fmt::Error)?;
+        Ok(EncodedPath { bytes, len })
     }
 
     const fn assembly(instance: u16) -> Self {
@@ -454,12 +486,12 @@ impl Link {
     const OVERRIDE: Self = Self(class_id::ACTUATOR, 1, actuator::OVERRIDE);
 }
 
-struct PackedPath {
-    bytes: [u8; 9],
+struct EncodedPath<const N: usize> {
+    bytes: [u8; N],
     len: usize,
 }
 
-impl fmt::Display for PackedPath {
+impl<const N: usize> fmt::Display for EncodedPath<N> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, byte) in self.bytes.iter().take(self.len).enumerate() {
             if i != 0 {
@@ -704,14 +736,17 @@ impl NetworkParam {
     }
 }
 
-fn write_standard_param<W: fmt::Write + ?Sized>(
+enum ParamSpec {
+    Scalar(ScalarParam),
+    Gas(u16),
+}
+
+fn parameter_spec(
     desc: &DeviceDescriptor<'_>,
-    out: &mut W,
-    id: u32,
     parameter: StandardParam,
     process_type: DataType,
-) -> Result<(), Error> {
-    let spec = match parameter {
+) -> ParamSpec {
+    ParamSpec::Scalar(match parameter {
         StandardParam::SensorType(inst) => ScalarParam::numeric_format(
             Link(class_id::SENSOR, inst, sensor::DATA_TYPE),
             sensor_names(inst).0,
@@ -724,7 +759,7 @@ fn write_standard_param<W: fmt::Write + ?Sized>(
             Link(class_id::CONTROLLER, 1, controller::DATA_TYPE),
             "Ctrl Data Type",
         ),
-        StandardParam::ActiveGas(inst) => return write_active_gas(desc, out, id, inst),
+        StandardParam::ActiveGas(inst) => return ParamSpec::Gas(inst),
         StandardParam::Network(param) => param.scalar(desc),
         StandardParam::DeviceStatus => ScalarParam {
             path: Link(class_id::SUPERVISOR, 1, supervisor::DEVICE_STATUS),
@@ -764,8 +799,88 @@ fn write_standard_param<W: fmt::Write + ?Sized>(
             "Process Variable",
             process_type,
         ),
+    })
+}
+
+/// A vendor alias cannot change the type or make a read-only parameter
+/// writable. Share the definitions used for `ParamN` fields 3 through 6.
+pub(super) fn validate_parameter_alias(
+    desc: &DeviceDescriptor<'_>,
+    param: &VendorParam<'_>,
+    process_type: DataType,
+) -> Result<(), Error> {
+    const INVALID_PATH: Error = Error::InvalidVendorParam { name: "path" };
+    let (class, instance, attribute) = param.path;
+    if class == 0 || attribute == 0 {
+        return Err(INVALID_PATH);
+    }
+    if instance == 0 || classes::is_valid_vendor_class(class) {
+        return Ok(());
+    }
+    match class {
+        class_id::SENSOR if instance > desc.profile.sensors() => return Err(INVALID_PATH),
+        class_id::SUPERVISOR | class_id::ACTUATOR | class_id::CONTROLLER if instance != 1 => {
+            return Err(INVALID_PATH);
+        }
+        class_id::CONTROLLER
+            if matches!(
+                attribute,
+                controller::CV_DATA_TYPE | controller::CONTROL_VARIABLE
+            ) || (attribute == controller::PROCESS_VARIABLE
+                && !desc.profile.supports_process_variable()) =>
+        {
+            return Err(INVALID_PATH);
+        }
+        class_id::SENSOR
+            if attribute == sensor::ACTIVE_GAS_CAL_INSTANCE
+                && !desc.capabilities.supports_gas_calibration() =>
+        {
+            return Err(INVALID_PATH);
+        }
+        _ => {}
+    }
+    let link = Link(class, instance, attribute);
+    let metadata = if link == Link(class_id::ACTUATOR, 1, actuator::VALUE) {
+        // The valve is part of the standard assemblies, even when the EDS
+        // does not publish a separate scalar for it (Tables 6-29.8, 6-39.8).
+        Some((process_type.as_u8(), 0))
+    } else {
+        standard_params(desc).find_map(|entry| match parameter_spec(desc, entry, process_type) {
+            ParamSpec::Scalar(spec) if spec.path == link => {
+                Some((spec.data_type.as_u8(), spec.descriptor))
+            }
+            ParamSpec::Gas(id)
+                if link == Link(class_id::SENSOR, id, sensor::ACTIVE_GAS_CAL_INSTANCE) =>
+            {
+                Some((CipDataType::Uint.as_u8(), 0))
+            }
+            _ => None,
+        })
     };
-    write_scalar_param(out, id, spec)?;
+    if let Some((ty, descriptor)) = metadata {
+        if param.access.is_writable() && descriptor & 0x0010 != 0 {
+            return Err(Error::InvalidVendorParam { name: "access" });
+        }
+        if ty != param.cip_data_type {
+            return Err(Error::InvalidVendorParam {
+                name: "cip_data_type",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn write_standard_param<W: fmt::Write + ?Sized>(
+    desc: &DeviceDescriptor<'_>,
+    out: &mut W,
+    id: u32,
+    parameter: StandardParam,
+    process_type: DataType,
+) -> Result<(), Error> {
+    match parameter_spec(desc, parameter, process_type) {
+        ParamSpec::Gas(inst) => return write_active_gas(desc, out, id, inst),
+        ParamSpec::Scalar(spec) => write_scalar_param(out, id, spec)?,
+    }
     match parameter {
         StandardParam::SensorType(_)
         | StandardParam::ActuatorType
@@ -871,9 +986,22 @@ fn write_assembly_entry<W: fmt::Write + ?Sized>(
     write!(out, "                \"")?;
     write_assembly_name(out, asm)?;
     writeln!(out, "\",")?;
-    writeln!(out, "                \"{}\",", Link::assembly(asm.instance))?;
+    writeln!(
+        out,
+        "                \"{}\",",
+        Link::assembly(asm.instance).padded()?
+    )?;
     writeln!(out, "                {},", asm.byte_len)?;
-    writeln!(out, "                0x0000,")?;
+    // Table 7-3.38. An active consumed image rejects explicit writes.
+    // For opaque vendor blocks, bit 0 tells the tool it may describe the
+    // untyped member as raw octets rather than immutable padding.
+    let write_lock = if asm.direction == IoDirection::Consumed {
+        0x0200
+    } else {
+        0
+    };
+    let descriptor = write_lock | u16::from(asm.standard.is_none());
+    writeln!(out, "                0x{descriptor:04X},")?;
     writeln!(out, "                ,,")?;
     if let Some(layout) = asm.standard {
         write_standard_members(out, layout)?;
@@ -1112,5 +1240,30 @@ const fn baud_code_str(rate: BaudRate) -> &'static str {
         BaudRate::Baud125k => "0",
         BaudRate::Baud250k => "1",
         BaudRate::Baud500k => "2",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_link_path_formats_differ_only_for_wide_segments() {
+        for (instance, packed_len, padded_len) in [(0xff, 6, 6), (0x1234, 7, 8)] {
+            let link = Link::assembly(instance);
+            let expected = ObjectPath::attribute(4, instance, 3);
+            let packed = link.packed().unwrap();
+            let padded = link.padded().unwrap();
+            assert_eq!(packed.len, packed_len);
+            assert_eq!(padded.len, padded_len);
+            assert_eq!(
+                ObjectPath::decode_packed_epath(&packed.bytes[..packed.len]),
+                Ok(expected)
+            );
+            assert_eq!(
+                ObjectPath::decode_padded_epath(&padded.bytes[..padded.len]),
+                Ok(expected)
+            );
+        }
     }
 }
