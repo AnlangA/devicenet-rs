@@ -10,6 +10,48 @@ const GET: u8 = 0x0e;
 const SET: u8 = 0x10;
 const CALIBRATE: u8 = 0x60;
 
+#[test]
+fn timeout_reaches_every_composed_class_with_the_original_action() {
+    use core::cell::RefCell;
+    use devicenet_core::protocol::WatchdogTimeoutAction;
+
+    struct Recorder<'a, const ID: u16>(&'a RefCell<Vec<(u16, u16, WatchdogTimeoutAction)>>);
+    impl<const ID: u16> CipClass for Recorder<'_, ID> {
+        const CLASS_ID: u16 = ID;
+        fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+            self.0.borrow_mut().push((ID, instance, action));
+        }
+        fn dispatch(&mut self, _: Request<'_>, _: &mut [u8]) -> Result<usize, ExplicitError> {
+            Err(CipError::ServiceNotSupported.into())
+        }
+    }
+    let events = RefCell::new(Vec::new());
+    let base = StaticDictionary::new()
+        .with(Recorder::<101>(&events))
+        .unwrap()
+        .with(Recorder::<102>(&events))
+        .unwrap();
+    let extra = StaticDictionary::new()
+        .with(Recorder::<103>(&events))
+        .unwrap();
+    let mut dictionary = ExtendedDictionary::new(
+        DeclaredDictionary::new(base, |_: ObjectPath, _| false),
+        extra,
+    );
+    for (instance, action) in [
+        (2, WatchdogTimeoutAction::AutoReset),
+        (4, WatchdogTimeoutAction::TimedOut),
+        (1, WatchdogTimeoutAction::AutoDelete),
+        (6, WatchdogTimeoutAction::DeferredDelete),
+    ] {
+        dictionary.connection_timed_out(instance, action);
+        assert_eq!(
+            events.take(),
+            [102, 101, 103].map(|id| (id, instance, action))
+        );
+    }
+}
+
 fn collect_unique_sorted(dict: &impl ObjectDictionary) -> Vec<u16> {
     let mut ids = Vec::new();
     dict.for_each_class_id(&mut |id| {

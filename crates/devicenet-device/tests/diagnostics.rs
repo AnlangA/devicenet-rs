@@ -15,7 +15,7 @@ fn test_identity() -> Identity {
         device_type: 0x1A,
         product_code: 0x0001,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 0x0102_0304,
     }
 }

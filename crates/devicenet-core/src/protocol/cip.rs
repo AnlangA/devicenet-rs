@@ -216,6 +216,7 @@ impl CipGeneralStatus {
             crate::CipError::EmbeddedServiceError => Self::EmbeddedServiceError,
             crate::CipError::VendorSpecificError => Self::VendorSpecificError,
             crate::CipError::InvalidParameter => Self::InvalidParameter,
+            crate::CipError::PathSizeInvalid => Self::PathSizeInvalid,
             crate::CipError::AttributeNotGettable => Self::AttributeNotGettable,
         }
     }
@@ -290,7 +291,7 @@ pub enum CipDataType {
     Real = 0xCA,
     /// 64-bit IEEE 754 double-precision floating point (`f64`, `0xCB`).
     Lreal = 0xCB,
-    /// Synchronous time information (`0xCC`).
+    /// Unsigned 64-bit system time in nanoseconds (`0xCC`).
     Stime = 0xCC,
     /// Date value (`0xCD`).
     Date = 0xCD,
@@ -312,9 +313,9 @@ pub enum CipDataType {
     String2 = 0xD5,
     /// High-resolution duration in microseconds (`0xD6`).
     Ftime = 0xD6,
-    /// Medium-resolution duration in nanoseconds (`0xD7`).
+    /// Signed 64-bit duration in microseconds (`0xD7`).
     Ltime = 0xD7,
-    /// Short-duration signed time value (`0xD8`).
+    /// Signed 16-bit duration in milliseconds (`0xD8`).
     Itime = 0xD8,
     /// N-byte-per-character string (`0xD9`).
     StringN = 0xD9,
@@ -780,6 +781,8 @@ pub mod general_status {
     pub const VENDOR_SPECIFIC_ERROR: u8 = CipGeneralStatus::VendorSpecificError.as_u8();
     /// Service request parameter was invalid (`0x20`).
     pub const INVALID_PARAMETER: u8 = CipGeneralStatus::InvalidParameter.as_u8();
+    /// Request path size is invalid (`0x26`).
+    pub const PATH_SIZE_INVALID: u8 = CipGeneralStatus::PathSizeInvalid.as_u8();
     /// Request attempted to read a non-readable attribute (`0x2C`).
     pub const ATTRIBUTE_NOT_GETTABLE: u8 = CipGeneralStatus::AttributeNotGettable.as_u8();
 }
@@ -954,7 +957,8 @@ pub mod identity_status {
     /// Extended Device Status (bits `4..=7`): I/O connections established, all idle (`7`).
     pub const EXT_IO_IDLE: u16 = IdentityExtStatus::IoIdle.as_u16();
 
-    /// Maximum Identity product name length in bytes (CIP Vol. 1 §5A-2.3.7).
+    /// Maximum Identity Product Name in ISO-8859-1 octets, excluding the
+    /// length prefix (CIP Vol. 1 §§5A-2.3.1.7 and C-2.1.2).
     pub const MAX_PRODUCT_NAME_LEN: usize = 32;
 }
 
@@ -983,4 +987,73 @@ pub mod epath {
     pub const LOGICAL_ATTR_8: u8 = 0x30;
     /// 16-bit Logical Attribute ID segment header (`0x31`).
     pub const LOGICAL_ATTR_16: u8 = 0x31;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CipDataType, CipGeneralStatus};
+
+    #[test]
+    fn elementary_type_codes_follow_table_c_6_1() {
+        use CipDataType::{
+            Bool, Byte, Date, DateAndTime, Dint, Dword, Engunit, Epath, Ftime, Int, Itime, Lint,
+            Lreal, Ltime, Lword, Ntime, Real, ShortString, Sint, Stime, String, String2, StringI,
+            StringN, Time, TimeOfDay, Udint, Uint, Ulint, Usint, Utime, Word,
+        };
+        let expected = [
+            Utime,
+            Bool,
+            Sint,
+            Int,
+            Dint,
+            Lint,
+            Usint,
+            Uint,
+            Udint,
+            Ulint,
+            Real,
+            Lreal,
+            Stime,
+            Date,
+            TimeOfDay,
+            DateAndTime,
+            String,
+            Byte,
+            Word,
+            Dword,
+            Lword,
+            String2,
+            Ftime,
+            Ltime,
+            Itime,
+            StringN,
+            ShortString,
+            Time,
+            Epath,
+            Engunit,
+            StringI,
+            Ntime,
+        ];
+        for byte in 0u8..=u8::MAX {
+            let value = byte
+                .checked_sub(0xc0)
+                .and_then(|i| expected.get(usize::from(i)))
+                .copied();
+            assert_eq!(CipDataType::from_u8(byte), value);
+            if let Some(kind) = value {
+                assert_eq!(kind.as_u8(), byte);
+            }
+        }
+    }
+
+    #[test]
+    fn general_status_domain_excludes_reserved_and_object_specific_codes() {
+        for byte in 0u8..=u8::MAX {
+            let status = CipGeneralStatus::from_u8(byte);
+            assert_eq!(status.is_some(), byte <= 0x2e);
+            if let Some(status) = status {
+                assert_eq!(status.as_u8(), byte);
+            }
+        }
+    }
 }

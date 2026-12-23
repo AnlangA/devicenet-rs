@@ -5,8 +5,8 @@ use crate::{ClientError, MessageBodyFormat, RESPONSE_WAIT_MS};
 use core::fmt;
 use devicenet_core::protocol::{
     fragment::{
-        ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, EXPLICIT_UNFRAG_MAX, KIND_ACK,
-        KIND_FIRST, KIND_LAST, KIND_SHIFT,
+        ACK_TOO_MUCH_DATA, EXPLICIT_FRAG_BIT, EXPLICIT_HEADER_MASK, EXPLICIT_UNFRAG_MAX,
+        EXPLICIT_XID_BIT, KIND_ACK, KIND_FIRST, KIND_LAST, KIND_SHIFT,
     },
     service::{ERROR_RESPONSE, REPLY_BIT},
 };
@@ -82,6 +82,35 @@ enum RequestPhase {
     NeedsResync,
 }
 
+// Vol. 3 §2-10.1. An error response has no original service code. Once
+// both XIDs are ambiguous no transaction on this connection is safe.
+#[derive(Clone, Copy)]
+enum ResponseSync {
+    Ready,
+    TimedOut(ExplicitRoute),
+    Reconnect,
+}
+
+impl ResponseSync {
+    fn for_request(self, route: ExchangeRoute) -> Result<Self, ClientError> {
+        let response = route.response();
+        if (route.request().header() ^ response.header()) & EXPLICIT_XID_BIT != 0 {
+            return Err(ClientError::InvalidRequest);
+        }
+        match self {
+            Self::Reconnect => Err(ClientError::NotConnected),
+            Self::TimedOut(last) if last == response => Err(ClientError::NotConnected),
+            Self::TimedOut(last)
+                if last.id() == response.id()
+                    && last.header() ^ response.header() == EXPLICIT_XID_BIT =>
+            {
+                Ok(self)
+            }
+            _ => Ok(Self::Ready),
+        }
+    }
+}
+
 /// Fixed-capacity state machine driving one single-frame or fragmented explicit transaction.
 pub struct ExplicitExchange<const N: usize> {
     engine: ExplicitFragmentEngine<N>,
@@ -97,6 +126,7 @@ pub struct ExplicitExchange<const N: usize> {
     delivery: Delivery,
     source: ResponseSource,
     request_phase: RequestPhase,
+    response_sync: ResponseSync,
     has_response_deadline: bool,
 }
 
@@ -144,6 +174,7 @@ impl<const N: usize> ExplicitExchange<N> {
             delivery: Delivery::Active,
             source: ResponseSource::Fragmented,
             request_phase: RequestPhase::Queued,
+            response_sync: ResponseSync::Ready,
             has_response_deadline: false,
         }
     }
@@ -157,16 +188,24 @@ impl<const N: usize> ExplicitExchange<N> {
     ///
     /// Returns [`ClientError::Busy`] if a transaction or unconsumed result is
     /// pending, [`ClientError::TooLarge`] if the encoded request exceeds `N`,
-    /// or [`ClientError::InvalidRequest`] if the CIP path cannot be encoded.
+    /// or [`ClientError::InvalidRequest`] if the CIP path cannot be encoded
+    /// or the request and response XIDs differ.
+    ///
+    /// After a response timeout the same XID cannot be reused immediately.
+    /// Two consecutive response timeouts require re-establishing the
+    /// connection and calling [`Self::reset`]. A blocked start returns
+    /// [`ClientError::NotConnected`] (Vol. 3 §2-10.1).
+    ///
     /// After two first-fragment ACK timeouts the same request can be retried.
-    /// A different fragmented request
-    /// returns [`ClientError::NotConnected`] until a single-frame request is
+    /// A different fragmented request returns [`ClientError::NotConnected`]
+    /// until a single-frame request is
     /// attempted or the connection is re-established and [`Self::reset`] called
     /// (Vol. 3 §2-10.2).
     pub fn start(&mut self, route: ExchangeRoute, req: Request<'_>) -> Result<(), ClientError> {
         if self.is_busy() || self.result.is_some() {
             return Err(ClientError::Busy);
         }
+        let response_sync = self.response_sync.for_request(route)?;
         let buffer = self.engine.response_buffer();
         let n = if self.request_phase == RequestPhase::NeedsResync {
             // Compare the complete previous message, including service data.
@@ -195,6 +234,7 @@ impl<const N: usize> ExplicitExchange<N> {
         self.engine.finish_response(n, route.request());
         self.tx_token = self.tx_token.next();
         self.route = Some(route);
+        self.response_sync = response_sync;
         self.service = req.service;
         self.body_len = length;
         self.request_phase = RequestPhase::Queued;
@@ -324,6 +364,7 @@ impl<const N: usize> ExplicitExchange<N> {
         self.delivery = Delivery::Active;
         self.source = ResponseSource::Fragmented;
         self.request_phase = RequestPhase::Queued;
+        self.response_sync = ResponseSync::Ready;
         self.has_response_deadline = false;
     }
 
@@ -395,9 +436,16 @@ impl<const N: usize> ExplicitExchange<N> {
         dst.copy_from_slice(body);
         self.source = ResponseSource::Unfragmented;
         self.body_len = rx_len;
-        self.result = Some(decode_body(self.service, body));
+        self.record_response(decode_body(self.service, body));
         self.has_response_deadline = false;
         Ok(())
+    }
+
+    fn record_response(&mut self, result: Result<u16, ClientError>) {
+        if matches!(result, Ok(_) | Err(ClientError::Remote(_))) {
+            self.response_sync = ResponseSync::Ready;
+        }
+        self.result = Some(result);
     }
 
     fn receive_fragmented(
@@ -406,11 +454,13 @@ impl<const N: usize> ExplicitExchange<N> {
         frame: &CanFrame,
         control: u8,
     ) -> Result<(), ReceiveBusy> {
+        // Vol. 3 Fig. 2-7.14 fixes the error response at four bytes, Frag=0.
+        // A purported fragmented error cannot stand in for a missing final ACK.
         if control == 0
             && frame
                 .data()
                 .get(2)
-                .is_none_or(|s| *s != self.service | REPLY_BIT && *s != ERROR_RESPONSE)
+                .is_none_or(|s| *s == ERROR_RESPONSE || *s != self.service | REPLY_BIT)
         {
             return Ok(());
         }
@@ -435,7 +485,8 @@ impl<const N: usize> ExplicitExchange<N> {
                 };
                 self.source = ResponseSource::Fragmented;
                 self.body_len = rx_len;
-                self.result = Some(decode_body(self.service, body));
+                let result = decode_body(self.service, body);
+                self.record_response(result);
                 self.delivery = Delivery::Finishing;
                 self.has_response_deadline = false;
             }
@@ -474,7 +525,8 @@ impl<const N: usize> ExplicitExchange<N> {
 
 fn decode_body(service: u8, body: &[u8]) -> Result<u16, ClientError> {
     match body {
-        [s, g, a] if *s == ERROR_RESPONSE => Err(parse_remote_error(*g, *a)),
+        [ERROR_RESPONSE, g, a] => Err(parse_remote_error(*g, *a)),
+        [ERROR_RESPONSE, ..] => Err(ClientError::MalformedResponse),
         [s, rest @ ..] if *s == service | REPLY_BIT => {
             u16::try_from(rest.len()).map_err(|_err| ClientError::TooLarge)
         }
@@ -519,6 +571,10 @@ impl<const N: usize> Node for ExplicitExchange<N> {
             _ => {}
         }
         if self.has_response_deadline && self.now >= self.response_deadline {
+            self.response_sync = match (self.response_sync, self.route) {
+                (ResponseSync::Ready, Some(route)) => ResponseSync::TimedOut(route.response()),
+                _ => ResponseSync::Reconnect,
+            };
             self.fail(ClientError::Timeout);
         }
     }
@@ -591,6 +647,109 @@ mod tests {
             TxCompletion::Applied
         );
         frame
+    }
+
+    fn alternate_route() -> ExchangeRoute {
+        ExchangeRoute::new(
+            ExplicitRoute::new(route().request().id(), 0x41),
+            ExplicitRoute::new(route().response().id(), 0x41),
+            MessageBodyFormat::EightEight,
+        )
+    }
+
+    #[test]
+    fn consecutive_response_timeouts_quarantine_both_xids_until_resync() {
+        // Vol. 3 §2-10.1, Figure 2-10.1. A delayed response to request #1
+        // must never be mistaken for the response to request #3.
+        let mut ex = ExplicitExchange::<16>::new();
+        let get = Request::get_attribute(1, 1, 1);
+        for (time, wire) in [(1_000, route()), (2_000, alternate_route())] {
+            ex.start(wire, get).unwrap();
+            send(&mut ex);
+            ex.on_time(time);
+            assert_eq!(ex.take_response(&mut []), Err(ClientError::Timeout));
+        }
+        for wire in [route(), alternate_route()] {
+            assert_eq!(ex.start(wire, get), Err(ClientError::NotConnected));
+        }
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x8e, 1, 2]).unwrap())
+            .unwrap();
+        assert!(!ex.has_result());
+        assert!(ex.pending_tx().is_none());
+        ex.reset();
+        ex.start(route(), get).unwrap();
+        send(&mut ex);
+        assert_eq!(ex.next_deadline(), Some(3_000));
+    }
+
+    #[test]
+    fn response_timeout_requires_new_xid_and_valid_response_restores_sync() {
+        let mut ex = ExplicitExchange::<16>::new();
+        let get = Request::get_attribute(1, 1, 1);
+        ex.start(route(), get).unwrap();
+        send(&mut ex);
+        ex.on_time(1_000);
+        assert_eq!(ex.take_response(&mut []), Err(ClientError::Timeout));
+        assert_eq!(ex.start(route(), get), Err(ClientError::NotConnected));
+        ex.start(alternate_route(), get).unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x8e, 1, 2]).unwrap())
+            .unwrap();
+        assert!(!ex.has_result());
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x41, 0x8e, 3, 4]).unwrap())
+            .unwrap();
+        let mut value = [0; 2];
+        assert_eq!(ex.take_response(&mut value), Ok(Some(2)));
+        assert_eq!(value, [3, 4]);
+        ex.start(route(), get).unwrap();
+    }
+
+    #[test]
+    fn inconsistent_xids_cannot_start_an_exchange() {
+        let mut ex = ExplicitExchange::<16>::new();
+        let mismatch = ExchangeRoute::new(
+            route().request(),
+            alternate_route().response(),
+            route().format(),
+        );
+        assert_eq!(
+            ex.start(mismatch, Request::get_attribute(1, 1, 1)),
+            Err(ClientError::InvalidRequest)
+        );
+        assert!(ex.pending_tx().is_none());
+    }
+
+    #[test]
+    fn a_truncated_error_response_never_decodes_as_service_success() {
+        for payload in [&[0x94][..], &[0x94, 8], &[0x94, 8, 0xff, 0]] {
+            assert_eq!(
+                decode_body(0x14, payload),
+                Err(ClientError::MalformedResponse)
+            );
+        }
+    }
+
+    #[test]
+    fn fragmented_error_does_not_cancel_the_request_final_ack_timer() {
+        let mut ex = ExplicitExchange::<16>::new();
+        ex.start(route(), Request::set_attribute(4, 7, 3, &[1, 2, 3, 4]))
+            .unwrap();
+        send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0xc0, 0]).unwrap())
+            .unwrap();
+        let last = send(&mut ex);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[0x81, 0, 0x94, 8]).unwrap())
+            .unwrap();
+        assert!(ex.pending_tx().is_none());
+        ex.on_time(1_000);
+        assert_eq!(send(&mut ex), last);
+        ex.on_frame(&CanFrame::from_raw(0x413, &[1, 0x94, 8, 0xff]).unwrap())
+            .unwrap();
+        assert!(matches!(
+            ex.take_response(&mut []),
+            Err(ClientError::Remote(_))
+        ));
+        assert!(ex.next_deadline().is_none());
     }
 
     #[test]

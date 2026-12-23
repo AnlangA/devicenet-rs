@@ -1,28 +1,28 @@
 //! CIP object access helpers, explicit Connection codecs, and the Identity class (`0x01`, CIP Vol. 1 Ed. 3.37 §5A-2).
 
 use crate::protocol::{
-    ConnectionState, IdentityStatus, WatchdogTimeoutAction, attr, connection, identity_status,
-    service,
+    ConnectionState, IdentityStatus, WatchdogTimeoutAction, attr, class_id, connection,
+    identity_status, service,
 };
 use crate::{CanId, CipError, Request, ResetKind};
 
-const IDENTITY_GAA_FIXED_BYTES: usize = 15;
+const IDENTITY_GAA_PREFIX_BYTES: usize = 14;
 const MAX_PRODUCT_NAME_LEN: usize = identity_status::MAX_PRODUCT_NAME_LEN;
 
 /// Manufacturing identity, shared by the Identity object and Duplicate MAC ID checks.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Identity {
-    /// ODVA-assigned Vendor ID.
+    /// Vendor ID (CIP Vol. 1 Table 5A-2.4).
     pub vendor_id: u16,
-    /// CIP Device Type code.
+    /// CIP Device Type code. Instance 1 cannot be an Embedded Component.
     pub device_type: u16,
-    /// Vendor-assigned Product Code.
+    /// Nonzero vendor-assigned Product Code.
     pub product_code: u16,
-    /// Major revision byte.
+    /// Major revision in `1..=127`.
     pub major_revision: u8,
-    /// Minor revision byte.
+    /// Nonzero minor revision byte.
     pub minor_revision: u8,
-    /// Device serial number.
+    /// Nonzero device serial number.
     pub serial_number: u32,
 }
 
@@ -274,6 +274,7 @@ pub fn parse_explicit_connection_set(
     }
 }
 
+#[derive(Clone, Copy)]
 enum IdentityField {
     VendorId,
     DeviceType,
@@ -285,6 +286,84 @@ enum IdentityField {
 }
 
 impl Identity {
+    /// Checks the identification fields sent in a Duplicate MAC ID Check
+    /// (CIP Vol. 1 Table 5A-2.4 and §5A-2.3.1.6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] for reserved Vendor IDs or
+    /// a zero serial number.
+    pub const fn validate_network(vendor: u16, serial: u32) -> Result<(), CipError> {
+        if Self::valid_vendor(vendor) && serial != 0 {
+            Ok(())
+        } else {
+            Err(CipError::InvalidAttributeValue)
+        }
+    }
+
+    const fn valid_vendor(vendor: u16) -> bool {
+        !matches!(vendor, 0 | 0xff00..=0xfffa | 0xffff)
+    }
+
+    /// Validates the numeric attributes of Identity instance 1 (CIP Vol. 1
+    /// Ed. 3.37 §§5A-2.3.1.1–4, 5A-2.3.1.6 and Table 5A-2.4).
+    ///
+    /// Assignment of Vendor IDs and uniqueness of serial numbers must be
+    /// checked by the manufacturer. Device Type zero is deprecated. Special
+    /// Vendor IDs `0xFFFB..=0xFFFE` depend on the applicable profile or link.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] for a reserved Vendor ID,
+    /// Embedded Component type, zero product code or serial number, a major
+    /// revision outside `1..=127` or a zero minor revision.
+    pub const fn validate(&self) -> Result<(), CipError> {
+        if self.valid_field(IdentityField::DeviceType)
+            && self.valid_field(IdentityField::ProductCode)
+            && self.valid_field(IdentityField::Revision)
+        {
+            Self::validate_network(self.vendor_id, self.serial_number)
+        } else {
+            Err(CipError::InvalidAttributeValue)
+        }
+    }
+
+    const fn valid_field(&self, field: IdentityField) -> bool {
+        match field {
+            IdentityField::VendorId => Self::valid_vendor(self.vendor_id),
+            IdentityField::DeviceType => self.device_type != 0xc8,
+            IdentityField::ProductCode => self.product_code != 0,
+            IdentityField::Revision => {
+                matches!(self.major_revision, 1..=127) && self.minor_revision != 0
+            }
+            IdentityField::SerialNumber => self.serial_number != 0,
+            IdentityField::Status | IdentityField::ProductName => true,
+        }
+    }
+
+    /// Number of wire characters in the Product Name, excluding the length byte.
+    ///
+    /// Rust strings are UTF-8. Each character must fit in one ISO-8859-1
+    /// octet on the wire (CIP Vol. 1 §§5A-2.3.1.7, C-2.1.2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if the name exceeds 32
+    /// characters or contains a character outside ISO-8859-1.
+    pub fn product_name_len(name: &str) -> Result<u8, CipError> {
+        if name.len() > 2 * MAX_PRODUCT_NAME_LEN {
+            return Err(CipError::InvalidAttributeValue);
+        }
+        let mut len = 0;
+        for ch in name.chars() {
+            if ch > '\u{ff}' || usize::from(len) == MAX_PRODUCT_NAME_LEN {
+                return Err(CipError::InvalidAttributeValue);
+            }
+            len += 1;
+        }
+        Ok(len)
+    }
+
     /// Parses a CIP Identity Reset (`0x05`) request payload (CIP Vol. 1 Ed. 3.37 §5A-2.4.1).
     ///
     /// An empty payload or `[0]` selects [`ResetKind::PowerCycle`]; `[1]` selects
@@ -305,7 +384,7 @@ impl Identity {
 
     /// Routes a decoded Identity (`0x01`) read request, including `Get_Attributes_All`.
     ///
-    /// The caller supplies the current `status` word and `name` (at most 32 bytes).
+    /// The caller supplies the current `status` word and `name` (at most 32 Latin-1 characters).
     /// Rejects Reset (`0x05`) with [`CipError::ServiceNotSupported`] because this
     /// helper has no reset side-effect channel; use [`Identity::dispatch_with_reset`]
     /// when Reset is supported.
@@ -321,7 +400,10 @@ impl Identity {
         status: IdentityStatus,
         name: &str,
     ) -> Result<usize, CipError> {
-        if request.path.instance == 1 && request.service == service::RESET {
+        if request.path.class == class_id::IDENTITY
+            && request.path.instance == 1
+            && request.service == service::RESET
+        {
             return Err(CipError::ServiceNotSupported);
         }
         let (len, reset) = self.dispatch_with_reset(request, output, status, name)?;
@@ -340,8 +422,10 @@ impl Identity {
     ///
     /// # Errors
     ///
-    /// Returns a [`CipError`] when the instance, service, attribute, payload,
-    /// product name length, or output buffer capacity is invalid.
+    /// Returns a [`CipError`] when the class, instance, service, attribute, payload,
+    /// value, product name length, or output buffer capacity is invalid. In
+    /// Major Unrecoverable Fault the object rejects Reset with
+    /// [`CipError::DeviceStateConflict`] (Vol. 1 §5A-2.7).
     pub fn dispatch_with_reset(
         &self,
         request: Request<'_>,
@@ -349,6 +433,9 @@ impl Identity {
         status: IdentityStatus,
         name: &str,
     ) -> Result<(usize, Option<ResetKind>), CipError> {
+        if request.path.class != class_id::IDENTITY {
+            return Err(CipError::PathDestinationUnknown);
+        }
         if request.path.instance == 0 {
             return Ok((
                 dispatch_class_object(crate::classes::IDENTITY.revision, 1, 1, request, output)?,
@@ -358,6 +445,9 @@ impl Identity {
         if request.path.instance != 1 {
             return Err(CipError::ObjectDoesNotExist);
         }
+        // Vol. 1 Table 5A-2.5. Clear reserved bits 1 and 3 even if a caller
+        // supplied a raw status word. Preserve the vendor-defined nibbles.
+        let status = status.difference(IdentityStatus::from_bits(0x000a));
         // Instance services cannot target a specific attribute. In particular,
         // an invalid embedded Reset path must never schedule a device restart.
         if matches!(
@@ -371,42 +461,12 @@ impl Identity {
             if !request.data.is_empty() {
                 return Err(CipError::TooMuchData);
             }
-            if output.len() < IDENTITY_GAA_FIXED_BYTES {
-                return Err(CipError::ReplyDataTooLarge);
-            }
-            let n = name_length(name)?;
-            // Volume 1 §5A-2.4.2, table 5A-2.17. Validate the output before writing.
-            let total = IDENTITY_GAA_FIXED_BYTES + usize::from(n);
-            let dest = output.get_mut(..total).ok_or(CipError::ReplyDataTooLarge)?;
-            let (head, tail) = dest
-                .split_at_mut_checked(IDENTITY_GAA_FIXED_BYTES)
-                .ok_or(CipError::ReplyDataTooLarge)?;
-            let [v0, v1] = self.vendor_id.to_le_bytes();
-            let [d0, d1] = self.device_type.to_le_bytes();
-            let [p0, p1] = self.product_code.to_le_bytes();
-            let [s0, s1] = status.bits().to_le_bytes();
-            let [n0, n1, n2, n3] = self.serial_number.to_le_bytes();
-            head.copy_from_slice(&[
-                v0,
-                v1,
-                d0,
-                d1,
-                p0,
-                p1,
-                self.major_revision,
-                self.minor_revision,
-                s0,
-                s1,
-                n0,
-                n1,
-                n2,
-                n3,
-                n,
-            ]);
-            tail.copy_from_slice(name.as_bytes());
-            return Ok((total, None));
+            return self.write_all(output, status, name).map(|len| (len, None));
         }
         if request.service == service::RESET {
+            if status.contains(IdentityStatus::MAJOR_UNRECOVERABLE_FAULT) {
+                return Err(CipError::DeviceStateConflict);
+            }
             return Ok((0, Some(Self::parse_reset(request.data)?)));
         }
         // CIP Vol. 1 Ed. 3.37 §5A-2.4 / CIP PCTS §4.0: Identity Instance 1 does not support SET (0x10).
@@ -424,6 +484,9 @@ impl Identity {
             _ => return Err(CipError::AttributeNotSupported),
         };
         read_only(request)?;
+        if !self.valid_field(field) {
+            return Err(CipError::InvalidAttributeValue);
+        }
         let len = match field {
             IdentityField::VendorId => write_value(output, &self.vendor_id.to_le_bytes()),
             IdentityField::DeviceType => write_value(output, &self.device_type.to_le_bytes()),
@@ -433,31 +496,62 @@ impl Identity {
             }
             IdentityField::Status => write_value(output, &status.bits().to_le_bytes()),
             IdentityField::SerialNumber => write_value(output, &self.serial_number.to_le_bytes()),
-            IdentityField::ProductName => {
-                if output.is_empty() {
-                    return Err(CipError::ReplyDataTooLarge);
-                }
-                let n = name_length(name)?;
-                let total = 1 + usize::from(n);
-                let dest = output.get_mut(..total).ok_or(CipError::ReplyDataTooLarge)?;
-                let (first, tail) = dest.split_first_mut().ok_or(CipError::ReplyDataTooLarge)?;
-                *first = n;
-                tail.copy_from_slice(name.as_bytes());
-                Ok(total)
-            }
+            IdentityField::ProductName => write_name(output, name),
         }?;
         Ok((len, None))
     }
+
+    fn write_all(
+        &self,
+        output: &mut [u8],
+        status: IdentityStatus,
+        name: &str,
+    ) -> Result<usize, CipError> {
+        // Table 5A-2.17. Validate the variable-length suffix before committing
+        // the fixed fields, so any error leaves the caller's buffer unchanged.
+        let (head, tail) = output
+            .split_first_chunk_mut::<IDENTITY_GAA_PREFIX_BYTES>()
+            .ok_or(CipError::ReplyDataTooLarge)?;
+        self.validate()?;
+        let name_bytes = write_name(tail, name)?;
+        let [v0, v1] = self.vendor_id.to_le_bytes();
+        let [d0, d1] = self.device_type.to_le_bytes();
+        let [p0, p1] = self.product_code.to_le_bytes();
+        let [s0, s1] = status.bits().to_le_bytes();
+        let [n0, n1, n2, n3] = self.serial_number.to_le_bytes();
+        *head = [
+            v0,
+            v1,
+            d0,
+            d1,
+            p0,
+            p1,
+            self.major_revision,
+            self.minor_revision,
+            s0,
+            s1,
+            n0,
+            n1,
+            n2,
+            n3,
+        ];
+        Ok(head.len() + name_bytes)
+    }
 }
 
-fn name_length(name: &str) -> Result<u8, CipError> {
-    if name.len() > MAX_PRODUCT_NAME_LEN {
-        Err(CipError::InvalidAttributeValue)
-    } else if let Ok(len) = u8::try_from(name.len()) {
-        Ok(len)
-    } else {
-        Err(CipError::InvalidAttributeValue)
+fn write_name(output: &mut [u8], name: &str) -> Result<usize, CipError> {
+    let (first, tail) = output
+        .split_first_mut()
+        .ok_or(CipError::ReplyDataTooLarge)?;
+    let n = Identity::product_name_len(name)?;
+    let dest = tail
+        .get_mut(..usize::from(n))
+        .ok_or(CipError::ReplyDataTooLarge)?;
+    *first = n;
+    for (byte, ch) in dest.iter_mut().zip(name.chars()) {
+        *byte = u8::try_from(ch).map_err(|_not_latin1| CipError::InvalidAttributeValue)?;
     }
+    Ok(1 + dest.len())
 }
 
 #[cfg(test)]
@@ -468,6 +562,176 @@ mod tests {
     const GET: u8 = service::GET_ATTRIBUTE_SINGLE;
     const SET: u8 = service::SET_ATTRIBUTE_SINGLE;
     const RESET: u8 = service::RESET;
+
+    const VALID: Identity = Identity {
+        vendor_id: 1,
+        device_type: 0x1a,
+        product_code: 1,
+        major_revision: 1,
+        minor_revision: 1,
+        serial_number: 1,
+    };
+    const GET_ALL: Request<'static> = Request::service(service::GET_ATTRIBUTES_ALL, 1, 1, &[]);
+
+    #[test]
+    fn identity_numeric_limits_apply_to_single_and_all_reads() {
+        // Vol. 1 §§5A-2.3.1.1–4 and 5A-2.3.1.6.
+        let invalid = Err(CipError::InvalidAttributeValue);
+        for vendor_id in 0..=u16::MAX {
+            let expected = if matches!(vendor_id, 1..=0xfeff | 0xfffb..=0xfffe) {
+                Ok(())
+            } else {
+                invalid
+            };
+            assert_eq!(Identity::validate_network(vendor_id, 1), expected);
+            assert_eq!(Identity { vendor_id, ..VALID }.validate(), expected);
+        }
+        assert_eq!(Identity::validate_network(1, 0), invalid);
+        for revision in 0..=u8::MAX {
+            let major = Identity {
+                major_revision: revision,
+                ..VALID
+            };
+            let minor = Identity {
+                minor_revision: revision,
+                ..VALID
+            };
+            assert_eq!(major.validate().is_ok(), (1..=127).contains(&revision));
+            assert_eq!(minor.validate().is_ok(), revision > 0);
+        }
+        for (attr, id) in [
+            (
+                1,
+                Identity {
+                    vendor_id: 0xff70,
+                    ..VALID
+                },
+            ),
+            (
+                2,
+                Identity {
+                    device_type: 0xc8,
+                    ..VALID
+                },
+            ),
+            (
+                3,
+                Identity {
+                    product_code: 0,
+                    ..VALID
+                },
+            ),
+            (
+                4,
+                Identity {
+                    major_revision: 128,
+                    ..VALID
+                },
+            ),
+            (
+                4,
+                Identity {
+                    minor_revision: 0,
+                    ..VALID
+                },
+            ),
+            (
+                6,
+                Identity {
+                    serial_number: 0,
+                    ..VALID
+                },
+            ),
+        ] {
+            let mut out = [0x55; 48];
+            assert_eq!(id.validate(), invalid);
+            for request in [Request::get_attribute(1, 1, attr), GET_ALL] {
+                assert_eq!(
+                    id.dispatch(request, &mut out, IdentityStatus::EMPTY, "DN"),
+                    Err(CipError::InvalidAttributeValue)
+                );
+                assert_eq!(out, [0x55; 48]);
+            }
+            // An invalid product parameter must not block fault diagnosis.
+            assert_eq!(
+                id.dispatch(
+                    Request::get_attribute(1, 1, 5),
+                    &mut out,
+                    IdentityStatus::EMPTY,
+                    "DN"
+                ),
+                Ok(2)
+            );
+        }
+    }
+
+    #[test]
+    fn identity_product_name_is_a_latin1_short_string() {
+        // Vol. 1 §§5A-2.3.1.7, C-2.1.2. One Latin-1 octet per character.
+        let get = Request::get_attribute(1, 1, 7);
+        let mut out = [0x55; 48];
+        let name = "Åµÿ";
+        for (request, offset) in [(get, 0), (GET_ALL, 14)] {
+            out.fill(0x55);
+            let len = VALID
+                .dispatch(request, &mut out, IdentityStatus::EMPTY, name)
+                .unwrap();
+            assert_eq!(&out[offset..len], &[3, 0xc5, 0xb5, 0xff]);
+            assert_eq!(out[len], 0x55);
+            let full = "éééééééééééééééééééééééééééééééé";
+            assert_eq!(Identity::product_name_len(full), Ok(32));
+            let len = VALID
+                .dispatch(request, &mut out, IdentityStatus::EMPTY, full)
+                .unwrap();
+            assert_eq!(out[offset], 32);
+            assert_eq!(&out[offset + 1..len], &[0xe9; 32]);
+            out.fill(0x55);
+            assert_eq!(
+                VALID.dispatch(request, &mut out[..len - 1], IdentityStatus::EMPTY, full),
+                Err(CipError::ReplyDataTooLarge)
+            );
+            assert_eq!(out, [0x55; 48]);
+            for bad in ["12345678901234567890123456789012é", "A€", "😀"] {
+                assert_eq!(
+                    VALID.dispatch(request, &mut out, IdentityStatus::EMPTY, bad),
+                    Err(CipError::InvalidAttributeValue)
+                );
+                assert_eq!(out, [0x55; 48]);
+            }
+        }
+    }
+
+    #[test]
+    fn identity_reserved_bits_and_major_fault_reset_are_checked() {
+        let mut out = [0; 32];
+        let status = IdentityStatus::from_bits(0x085f);
+        for (request, offset) in [(Request::get_attribute(1, 1, 5), 0), (GET_ALL, 8)] {
+            VALID.dispatch(request, &mut out, status, "DN").unwrap();
+            assert_eq!(&out[offset..offset + 2], &[0x55, 0x08]);
+        }
+        for data in [&[][..], &[0], &[1]] {
+            let req = Request::service(RESET, 1, 1, data);
+            assert_eq!(
+                VALID.dispatch_with_reset(req, &mut out, status, "DN"),
+                Err(CipError::DeviceStateConflict)
+            );
+            assert!(
+                VALID
+                    .dispatch_with_reset(
+                        req,
+                        &mut out,
+                        IdentityStatus::MAJOR_RECOVERABLE_FAULT,
+                        "DN"
+                    )
+                    .is_ok()
+            );
+        }
+        let wrong_class = Request::service(RESET, 3, 1, &[]);
+        assert_eq!(
+            VALID.dispatch_with_reset(wrong_class, &mut out, IdentityStatus::EMPTY, "DN"),
+            Err(CipError::PathDestinationUnknown)
+        );
+    }
 
     #[test]
     fn identity_get_all_uses_the_role_supplied_status_and_product_name() {

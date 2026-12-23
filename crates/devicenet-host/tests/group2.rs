@@ -133,7 +133,7 @@ fn online_group2_peer(poll: IoMapping) -> Device<ProcessImage> {
         device_type: 3,
         product_code: 4,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 123,
     };
     let mut peer: Device<_> = Device::new(
@@ -662,7 +662,7 @@ fn release_master_slave_with_cos_and_cyclic_ack_suppress_succeeds_against_real_d
             device_type: 3,
             product_code: 4,
             major_revision: 1,
-            minor_revision: 0,
+            minor_revision: 1,
             serial_number: 123,
         };
         let mut peer: Device<_> = Device::new(

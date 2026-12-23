@@ -248,24 +248,51 @@ enum ResponderRole {
     Scanner,
 }
 
+fn watchdog_interval(epr: u16) -> u64 {
+    connection::WATCHDOG_MULTIPLIER * u64::from(epr)
+}
+
+/// Last millisecond during which the identifier is blocked. Storing an
+/// inclusive endpoint keeps a deadline beyond `u64::MAX` distinct from one
+/// exactly at `u64::MAX` without adding memory to each ID in the pool.
+#[derive(Clone, Copy, Debug)]
+struct Cooldown(u64);
+
+impl Cooldown {
+    // Positive intervals are at least four milliseconds, so zero is never
+    // the last blocked millisecond of an active interval.
+    const READY: Self = Self(0);
+
+    fn new(now: u64, epr: u16) -> Self {
+        match watchdog_interval(epr) {
+            0 => Self::READY,
+            interval => Self(now.saturating_add(interval - 1)),
+        }
+    }
+
+    const fn available(self, now: u64) -> bool {
+        self.0 == 0 || self.0 < now
+    }
+}
+
 #[derive(Debug)]
 struct Cooldowns {
-    group1: [u64; SOURCE_ID_COUNT],
+    group1: [Cooldown; SOURCE_ID_COUNT],
     // Group 2 dynamic explicit allocates (server_id = 0, client_id = 1) as one pair.
-    group2: u64,
-    group3: [u64; SOURCE_ID_COUNT],
+    group2: Cooldown,
+    group3: [Cooldown; SOURCE_ID_COUNT],
 }
 
 impl Cooldowns {
     const fn new() -> Self {
         Self {
-            group1: [0; SOURCE_ID_COUNT],
-            group2: 0,
-            group3: [0; SOURCE_ID_COUNT],
+            group1: [Cooldown::READY; SOURCE_ID_COUNT],
+            group2: Cooldown::READY,
+            group3: [Cooldown::READY; SOURCE_ID_COUNT],
         }
     }
 
-    fn record(&mut self, ids: MessageIds, deadline: u64) {
+    fn record(&mut self, ids: MessageIds, cooldown: Cooldown) {
         let server = usize::from(ids.server);
         let slot = match ids.group {
             ExplicitGroup::One => self.group1.get_mut(server),
@@ -273,7 +300,7 @@ impl Cooldowns {
             ExplicitGroup::Three => self.group3.get_mut(server),
         };
         if let Some(slot) = slot {
-            *slot = deadline;
+            *slot = cooldown;
         }
     }
 
@@ -290,7 +317,7 @@ impl Cooldowns {
             // The predefined ports reserve 2..=7. The remaining two IDs
             // form one bidirectional link, independent of the requested ID.
             ExplicitGroup::Two => {
-                return (self.group2 <= now).then_some(MessageIds {
+                return self.group2.available(now).then_some(MessageIds {
                     group,
                     client: 1,
                     server: 0,
@@ -304,7 +331,7 @@ impl Cooldowns {
         let server = (first..=LAST_SERVER_ID).find(|&id| {
             slots
                 .get(usize::from(id))
-                .is_some_and(|&deadline| deadline <= now)
+                .is_some_and(|slot| slot.available(now))
         })?;
         Some(MessageIds {
             group,
@@ -345,7 +372,9 @@ impl Watchdog {
         if epr == 0 {
             Self::Disabled
         } else {
-            Self::ExpiresAt(now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(epr)))
+            // No representable clock tick may expire this timer early.
+            now.checked_add(watchdog_interval(epr))
+                .map_or(Self::Disabled, Self::ExpiresAt)
         }
     }
 
@@ -524,9 +553,8 @@ impl UcmmResponder {
     pub fn close(&mut self, now: u64) {
         if let Some(link) = self.active.take() {
             // Delay reuse of this produced identifier by one watchdog interval (§3-3).
-            let deadline =
-                now.saturating_add(connection::WATCHDOG_MULTIPLIER * u64::from(link.epr));
-            self.cooldowns.record(link.ids, deadline);
+            self.cooldowns
+                .record(link.ids, Cooldown::new(now, link.epr));
         }
     }
 
@@ -536,6 +564,17 @@ impl UcmmResponder {
     /// instead when the explicit connection owns predefined I/O.
     pub fn on_time(&mut self, now: u64) {
         self.on_time_with_children(now, ChildConnections::None);
+    }
+
+    /// Returns the watchdog action due at `now`, without processing the timeout.
+    ///
+    /// A caller that reports connection timeouts can sample this immediately
+    /// before [`Self::on_time_with_children`]. The result is `None` for a closed,
+    /// disabled or already deferred connection and before the deadline.
+    #[must_use]
+    pub fn expired_action(&self, now: u64) -> Option<WatchdogTimeoutAction> {
+        let link = self.active.as_ref()?;
+        (link.watchdog.deadline()? <= now).then_some(link.timeout_action)
     }
 
     /// Advances the UCMM watchdog timer, transitioning `DeferredDelete` connections to
@@ -570,7 +609,8 @@ impl UcmmResponder {
     /// Returns the absolute watchdog expiration deadline in milliseconds.
     ///
     /// `None` can mean closed, deferred deletion, or an expected packet rate
-    /// of zero. Identifier reuse cooldowns do not produce deadlines here.
+    /// of zero, or a deadline beyond the clock's range. Identifier reuse
+    /// cooldowns do not produce deadlines here.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         self.active.as_ref()?.watchdog.deadline()
@@ -720,6 +760,7 @@ impl UcmmResponder {
     ///
     /// Supply the first byte of `frame.data()` as `header`. Matching verifies
     /// that byte, the CAN identifier and the MAC bits (Vol. 3 §2-7.1.1).
+    /// A service or fragment-control byte must follow the header (Table 2-7.1).
     /// It does not parse the request or refresh the watchdog.
     #[must_use]
     pub fn connected_route(
@@ -728,11 +769,14 @@ impl UcmmResponder {
         frame: &CanFrame,
         header: u8,
     ) -> Option<ConnectedRoute> {
+        let &[first, _, ..] = frame.data() else {
+            return None;
+        };
         let link = self.active.as_ref()?;
         let (produced, consumed) = link.port_ids(local)?;
         let client = link.client;
         if frame.id() != consumed
-            || frame.data().first() != Some(&header)
+            || first != header
             || (header & can_id::MAC_MASK) != link.ids.group.request_mac(client, local).get()
         {
             return None;
@@ -890,10 +934,10 @@ mod tests {
         // preserve the requested client ID. Group 2 assigns both IDs.
         let local = MacId::new(7).unwrap();
         let peer = MacId::new(3).unwrap();
-        for (selector, assigned, consumed, produced, header) in [
-            (0x0f, 0x00, 0x3c3u16, 0x007u16, 7),
-            (0x1f, 0x10, 0x439, 0x438, 3),
-            (0x34, 0x00, 0x703, 0x607, 7),
+        for (selector, assigned, consumed, produced, header, initial) in [
+            (0x0f, 0x00, 0x3c3u16, 0x007u16, 7, 0x00),
+            (0x1f, 0x10, 0x439, 0x438, 3, 0x21),
+            (0x34, 0x00, 0x703, 0x607, 7, 0x33),
         ] {
             let mut server = UcmmResponder::new();
             let mut out = [0; 4];
@@ -905,6 +949,27 @@ mod tests {
                 let get = Request::get_attribute(class_id::CONNECTION, UCMM_INSTANCE, attr);
                 assert_eq!(server.object(local, 64, get, &mut out, 1), Ok(2));
                 assert_eq!(&out[..2], &id.to_le_bytes());
+            }
+            // Vol. 3 tables 3-2.3 and 3-2.4. Group 2 produces using the
+            // source address but consumes messages using the destination.
+            for (attr, bytes) in [
+                (1, &[3][..]),
+                (2, &[0]),
+                (3, &[0x83]),
+                (6, &[initial]),
+                (7, &[64, 0]),
+                (8, &[64, 0]),
+                (9, &[0xc4, 0x09]),
+                (12, &[1]),
+                (13, &[0, 0]),
+                (14, &[]),
+                (15, &[0, 0]),
+                (16, &[]),
+                (17, &[0, 0]),
+            ] {
+                let get = Request::get_attribute(class_id::CONNECTION, UCMM_INSTANCE, attr);
+                assert_eq!(server.object(local, 64, get, &mut out, 1), Ok(bytes.len()));
+                assert_eq!(&out[..bytes.len()], bytes, "connection attribute {attr}");
             }
             let incoming = CanFrame::from_raw(consumed, &[header, 0x0e, 1, 1, 1]).unwrap();
             let route = server.connected_route(local, &incoming, header).unwrap();

@@ -114,7 +114,7 @@ fn connected_on(dynamic: Route, selector: u8, negotiated_ids: u8) -> Endpoint {
                 device_type: 1,
                 product_code: 2,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 41,
             },
         )
@@ -282,7 +282,7 @@ fn ucmm_device_natively_runs_predefined_poll_alongside_ucmm_explicit() {
                 device_type: 1,
                 product_code: 2,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 41,
             },
         )

@@ -474,7 +474,7 @@ fn exercise_predefined_mode(mode: IoMode, kind: devicenet_device::PredefinedConn
                 device_type: 1,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             },
         )
@@ -683,7 +683,7 @@ fn poll_exchanges_255_byte_fragmented_payload_with_group2_client() {
                 device_type: 0x27,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             },
         )
@@ -750,5 +750,39 @@ fn poll_exchanges_255_byte_fragmented_payload_with_group2_client() {
     assert_eq!(peer.dictionary().last_out, payload);
     for (i, &b) in rsp_buf.iter().enumerate() {
         assert_eq!(b, u8::try_from(i).unwrap() ^ 0x5A);
+    }
+}
+
+#[test]
+fn losing_a_multicast_anchor_stops_stale_commands_even_mid_fragment() {
+    let mut scan = IoScanner::<2, 16>::new(mac(1));
+    let member = IoChannelConfig::multicast_poll(mac(4), mac(2), 1, 16, 20, 10);
+    let wrong_anchor = IoChannelConfig::multicast_poll(mac(2), mac(3), 1, 16, 20, 10);
+    assert!(member.conflicts(wrong_anchor) && wrong_anchor.conflicts(member));
+    scan.attach_established(IoChannelConfig::multicast_poll(
+        mac(2),
+        mac(2),
+        1,
+        16,
+        20,
+        10,
+    ))
+    .unwrap();
+    scan.attach_established(member).unwrap();
+    scan.write_output(mac(4), IoKind::MulticastPoll, &[0x55; 16])
+        .unwrap();
+    scan.on_time(0);
+    let frame = scan.pending_tx().unwrap();
+    let (token, old) = (frame.token, *frame.frame);
+    scan.suspend_remote(mac(2));
+    assert_eq!(scan.pending_frame(), Some(&old));
+    assert_eq!(
+        scan.complete_tx(token, TxOutcome::Sent),
+        TxCompletion::Applied
+    );
+    for time in [10, 20, 1000] {
+        scan.on_time(time);
+        assert!(scan.pending_tx().is_none());
+        assert!(scan.next_deadline().is_none());
     }
 }

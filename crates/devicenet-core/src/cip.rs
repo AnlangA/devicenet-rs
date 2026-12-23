@@ -1,7 +1,8 @@
 //! CIP object paths, explicit requests, service errors and object contracts.
 
 use crate::protocol::{
-    CipGeneralStatus, IdentityStatus, additional_status, attr, class_id, epath, service,
+    CipGeneralStatus, IdentityStatus, WatchdogTimeoutAction, additional_status, attr, class_id,
+    epath, service,
 };
 use crate::{IoAssemblyPair, IoDirection};
 use core::error::Error;
@@ -288,13 +289,13 @@ impl fmt::Display for ObjectPath {
 ///     device_type: 0x1A,
 ///     product_code: 2,
 ///     major_revision: 1,
-///     minor_revision: 0,
+///     minor_revision: 1,
 ///     serial_number: 42,
 /// };
 /// let req = Request::get_attribute(class_id::IDENTITY, 1, attr::identity::REVISION);
 /// let mut out = [0u8; 4];
 /// let n = id.dispatch(req, &mut out, IdentityStatus::EMPTY, "MFC")?;
-/// assert_eq!(&out[..n], &[1, 0]);
+/// assert_eq!(&out[..n], &[1, 1]);
 /// # Ok(())
 /// # }
 /// ```
@@ -465,6 +466,8 @@ pub enum CipError {
     VendorSpecificError = CipGeneralStatus::VendorSpecificError.as_u8(),
     /// Service request parameter did not meet specification requirements (`0x20`).
     InvalidParameter = CipGeneralStatus::InvalidParameter.as_u8(),
+    /// Request path contains too little or too much routing data (`0x26`).
+    PathSizeInvalid = CipGeneralStatus::PathSizeInvalid.as_u8(),
     /// Request attempted to read a non-readable attribute (`0x2C`).
     AttributeNotGettable = CipGeneralStatus::AttributeNotGettable.as_u8(),
 }
@@ -517,6 +520,7 @@ impl CipError {
             0x1e => Some(Self::EmbeddedServiceError),
             0x1f => Some(Self::VendorSpecificError),
             0x20 => Some(Self::InvalidParameter),
+            0x26 => Some(Self::PathSizeInvalid),
             0x2c => Some(Self::AttributeNotGettable),
             _ => None,
         }
@@ -567,6 +571,7 @@ impl fmt::Display for CipError {
             Self::EmbeddedServiceError => "embedded service error",
             Self::VendorSpecificError => "vendor specific error",
             Self::InvalidParameter => "invalid parameter",
+            Self::PathSizeInvalid => "path size invalid",
             Self::AttributeNotGettable => "attribute not gettable",
         };
         f.write_str(text)
@@ -779,7 +784,15 @@ pub trait ObjectDictionary {
     /// Notifies the application once when an established I/O connection closes or times out.
     fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {}
 
-    /// Returns the short product name for `Identity` (`0x01/1/7`), at most 32 bytes.
+    /// Signals a Connection Object watchdog expiration (CIP Vol. 1 §3-4.6.2).
+    ///
+    /// `instance` identifies the Connection Object, not an Assembly. An
+    /// [`AutoReset`](WatchdogTimeoutAction::AutoReset) timeout need not close
+    /// the binding. A close, if required, is notified separately.
+    fn connection_timed_out(&mut self, _instance: u16, _action: WatchdogTimeoutAction) {}
+
+    /// Returns the short product name for `Identity` (`0x01/1/7`), at most 32
+    /// ISO-8859-1 characters. See [`crate::Identity::product_name_len`].
     #[expect(
         clippy::unnecessary_literal_bound,
         reason = "implementors such as FFI ProductInfo borrow dynamically stored names from self"
@@ -874,6 +887,10 @@ pub trait CipClass {
 
     /// Notifies the class once when an established I/O connection closes or times out.
     fn io_connection_closed(&mut self, _pair: IoAssemblyPair) {}
+
+    /// Receives the application's connection timeout indication, including
+    /// [`WatchdogTimeoutAction::AutoReset`]. See [`ObjectDictionary::connection_timed_out`].
+    fn connection_timed_out(&mut self, _instance: u16, _action: WatchdogTimeoutAction) {}
 
     /// Reports whether this class owns the operation at `path` for `service`.
     ///
@@ -999,6 +1016,11 @@ mod tests {
             0x20,
             CipError::InvalidParameter,
             CipGeneralStatus::InvalidParameter,
+        ),
+        (
+            0x26,
+            CipError::PathSizeInvalid,
+            CipGeneralStatus::PathSizeInvalid,
         ),
         (
             0x2c,

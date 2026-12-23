@@ -8,7 +8,7 @@ use core::fmt;
 use devicenet_core::protocol::{
     additional_status,
     can_id::{self, Group2Message},
-    class_id, connection, fragment, general_status, service, ucmm_status,
+    connection, fragment, general_status, service, ucmm_status,
 };
 use devicenet_core::{
     CanFrame, ExplicitGroup, ExplicitRoute, FragmentRx, FragmentTimerEvent, MacId, Node, PendingTx,
@@ -32,11 +32,18 @@ enum Sender {
     Tool(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardPhase {
+    Sending,
+    Waiting,
+    FinalAck,
+}
+
 struct Forward {
     deadline: u64,
     slot: Option<usize>,
     service: u8,
-    has_deadline: bool,
+    phase: ForwardPhase,
 }
 
 /// Group 2 Only explicit-message proxy for a single owned server (Vol. 3 Ed. 1.16 §3-15.2–3).
@@ -300,7 +307,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             let cancel_unsent = self
                 .forward
                 .as_ref()
-                .is_some_and(|f| f.slot == Some(slot) && !f.has_deadline)
+                .is_some_and(|f| f.slot == Some(slot) && f.phase == ForwardPhase::Sending)
                 && self.sending != Some(Sender::Server)
                 && self.down.engine().next_deadline().is_none()
                 && !self.is_local_active()
@@ -496,13 +503,10 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         {
             tool.len = u16::try_from(msg_len).unwrap_or(u16::MAX);
             tool.xid = xid;
-            tool.request_source = RequestSource::Fragmented;
+            tool.request_source = RequestSource::AwaitingFinalAck;
         }
         if refreshes {
             tool.touch(self.clock);
-        }
-        if completed_len == Some(0) && !active {
-            tool.error(self.server, general_status::NOT_ENOUGH_DATA);
         }
         Ok(())
     }
@@ -548,27 +552,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             tool.xid = xid;
             tool.request_source = RequestSource::Unfragmented;
             tool.touch(self.clock);
-        }
-        let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
-            return Ok(());
-        };
-        if tool.len > 0 {
-            let len = usize::from(tool.len);
-            let decoded = tool
-                .request_slice(len)
-                .and_then(|slice| slice.get(1..))
-                .and_then(|rest| self.format.decode_path(rest))
-                .map(|(c, i, _)| (c, i));
-            match decoded {
-                Some((class_id::CONNECTION, connection::INSTANCE_EXPLICIT)) => {
-                    tool.connection(self.server, self.format, self.clock);
-                }
-                None => {
-                    tool.len = 0;
-                    tool.error(self.server, general_status::NOT_ENOUGH_DATA);
-                }
-                Some(_) => {}
-            }
+            tool.dispatch(self.server, self.format, self.clock);
         }
         Ok(())
     }
@@ -613,7 +597,10 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
             };
-            if tool.retiring || tool.len == 0 {
+            if tool.retiring
+                || tool.len == 0
+                || tool.request_source == RequestSource::AwaitingFinalAck
+            {
                 continue;
             }
             let len = usize::from(core::mem::take(&mut tool.len));
@@ -648,7 +635,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                 deadline: 0,
                 slot: Some(slot),
                 service,
-                has_deadline: false,
+                phase: ForwardPhase::Sending,
             });
             self.last_xid = Some(xid);
             self.cursor = (slot + 1) % T;
@@ -705,13 +692,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         if let Some(slot) = destination
             && let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut)
         {
-            let route = tool.route(self.server);
-            if let Some(dst) = tool.port.response_buffer().get_mut(..payload.len()) {
-                dst.copy_from_slice(payload);
-                tool.port.finish_response(payload.len(), route);
-            } else {
-                tool.error(self.server, general_status::REPLY_DATA_TOO_LARGE);
-            }
+            tool.reply(self.server, payload);
         }
         self.forward = None;
     }
@@ -720,7 +701,6 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         &mut self,
         frame: &CanFrame,
         xid: u8,
-        destination: Option<usize>,
         service: Option<u8>,
     ) -> Result<(), ReceiveBusy> {
         let down_id = Group2Message::ExplicitRequest.can_id(self.server);
@@ -758,7 +738,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
                     && let Some(f) = &mut self.forward
                 {
                     f.deadline = self.clock.saturating_add(FORWARD_TIMEOUT_MS);
-                    f.has_deadline = true;
+                    f.phase = ForwardPhase::Waiting;
                 }
                 return Ok(());
             }
@@ -773,18 +753,11 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
         if !reply_matches_service(payload, service) {
             return Ok(());
         }
-        if let Some(slot) = destination
-            && let Some(tool) = self.tools.get_mut(slot).and_then(Option::as_mut)
-        {
-            let route = tool.route(self.server);
-            if let Some(dst) = tool.port.response_buffer().get_mut(..payload.len()) {
-                dst.copy_from_slice(payload);
-                tool.port.finish_response(payload.len(), route);
-            } else {
-                tool.error(self.server, general_status::REPLY_DATA_TOO_LARGE);
-            }
+        // The response stays in the downstream reassembly buffer until
+        // its final ACK is confirmed. No tool can receive a partial exchange.
+        if let Some(f) = &mut self.forward {
+            f.phase = ForwardPhase::FinalAck;
         }
-        self.forward = None;
         Ok(())
     }
 
@@ -803,7 +776,12 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             && body
                 .first()
                 .is_some_and(|&c| c >> fragment::KIND_SHIFT == fragment::KIND_ACK);
-        if self.forward.as_ref().is_some_and(|f| !f.has_deadline) && !is_frag_ack {
+        if self
+            .forward
+            .as_ref()
+            .is_some_and(|f| f.phase != ForwardPhase::Waiting)
+            && !is_frag_ack
+        {
             return Ok(());
         }
         let destination = self.forward.as_ref().and_then(|f| f.slot);
@@ -825,7 +803,7 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
             {
                 return Ok(());
             }
-            return self.server_fragmented_frame(frame, xid, destination, service);
+            return self.server_fragmented_frame(frame, xid, service);
         }
         let Some(service) = service else {
             return Ok(());
@@ -842,8 +820,11 @@ impl<const T: usize, const B: usize> Group2Proxy<T, B> {
 }
 
 fn reply_matches_service(payload: &[u8], service: u8) -> bool {
-    matches!(payload, [s, _, _] if *s == service::ERROR_RESPONSE)
-        || payload.first() == Some(&(service | service::REPLY_BIT))
+    match payload {
+        [service::ERROR_RESPONSE, general, _] => *general != 0,
+        [service::ERROR_RESPONSE, ..] | [] => false,
+        [reply, ..] => *reply == service | service::REPLY_BIT,
+    }
 }
 
 impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
@@ -902,7 +883,7 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
         }
         if let Some(f) = self
             .forward
-            .take_if(|f| f.has_deadline && f.deadline <= self.clock)
+            .take_if(|f| f.phase == ForwardPhase::Waiting && f.deadline <= self.clock)
         {
             if let Some(t) = f.slot.and_then(|s| self.tools.get_mut(s)?.as_mut()) {
                 t.error(self.server, general_status::CONNECTION_FAILURE);
@@ -934,7 +915,7 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
         consider(
             self.forward
                 .as_ref()
-                .and_then(|f| f.has_deadline.then_some(f.deadline)),
+                .and_then(|f| (f.phase == ForwardPhase::Waiting).then_some(f.deadline)),
         );
         for tool in self.tools.iter().flatten() {
             consider(tool.has_expires.then_some(tool.expires));
@@ -986,12 +967,16 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                     if self.is_downstream_uncertain() {
                         self.down.engine_mut().reset();
                     }
-                    if self.down.engine().pending().is_none()
+                    if let Some(f) = self.forward.take_if(|f| f.phase == ForwardPhase::FinalAck) {
+                        if let Some(tool) = f.slot.and_then(|i| self.tools.get_mut(i)?.as_mut()) {
+                            tool.reply(self.server, self.down.engine().input_data());
+                        }
+                    } else if self.down.engine().pending().is_none()
                         && self.down.engine().next_deadline().is_none()
                         && let Some(f) = &mut self.forward
                     {
                         f.deadline = self.clock.saturating_add(FORWARD_TIMEOUT_MS);
-                        f.has_deadline = true;
+                        f.phase = ForwardPhase::Waiting;
                     }
                 }
             }
@@ -999,6 +984,10 @@ impl<const T: usize, const B: usize> Node for Group2Proxy<T, B> {
                 let mut should_remove = false;
                 if let Some(tool) = self.tools.get_mut(i).and_then(Option::as_mut) {
                     tool.port.tx_result(TxOutcome::Sent, self.clock);
+                    if !tool.retiring && tool.request_source == RequestSource::AwaitingFinalAck {
+                        tool.request_source = RequestSource::Fragmented;
+                        tool.dispatch(self.server, self.format, self.clock);
+                    }
                     should_remove = tool.retiring && tool.port.pending().is_none();
                 }
                 if should_remove {

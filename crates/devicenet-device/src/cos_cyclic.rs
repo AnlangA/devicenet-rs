@@ -72,25 +72,8 @@ impl<const IO_CAP: usize> Image<IO_CAP> {
     }
 
     fn sample_in_place(&mut self, mapping: IoMapping, application: &mut impl ObjectDictionary) {
-        self.len = 0;
-        let Some(produced) = mapping.produced else {
-            return;
-        };
-        let request = Request::get_attribute(
-            class_id::ASSEMBLY,
-            produced.instance(),
-            attr::assembly::DATA,
-        );
-        let Some(buffer) = self.bytes.get_mut(..usize::from(produced.size())) else {
-            return;
-        };
-        if let Ok(len) = application.dispatch(request, buffer)
-            && len <= buffer.len()
-            && let Ok(len_u8) = u8::try_from(len)
-        {
-            self.len = len_u8;
-        }
         // An empty image on a nonempty connection signifies no valid data (§3-13.4).
+        self.len = crate::predefined::sample_input(application, mapping, &mut self.bytes);
     }
 
     fn data(&self) -> &[u8] {
@@ -125,20 +108,40 @@ impl<const IO_CAP: usize> SamplingState<IO_CAP> {
     }
 }
 
+// An ACK is still outstanding if its timeout cannot be represented by the
+// monotonic clock. Keep this distinct from an inactive timer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AckState {
+    Idle,
+    ReceivedBeforeCompletion,
+    Waiting { sent_at: u64, interval_ms: u16 },
+}
+
+impl AckState {
+    fn deadline(self) -> Option<u64> {
+        match self {
+            Self::Waiting {
+                sent_at,
+                interval_ms,
+            } => sent_at.checked_add(u64::from(interval_ms)),
+            Self::Idle | Self::ReceivedBeforeCompletion => None,
+        }
+    }
+}
+
 /// Fixed-size acknowledged producer and its preinstantiated Ack Handler (class 0x2B).
 pub(crate) struct CosCyclic<const IO_CAP: usize> {
     active: Option<Production>,
     sent: Image<IO_CAP>,
     sampling: SamplingState<IO_CAP>,
     last_production: u64,
-    heartbeat_at: Option<u64>,
-    inhibit_until: u64,
-    ack_at: Option<u64>,
+    // None means the current inhibit interval extends beyond the clock.
+    inhibit_until: Option<u64>,
+    ack: AckState,
     ack_ms: u16,
     retry_limit: u8,
     retries: u8,
     retry_limit_reached: bool,
-    ack_seen: bool,
     ack_output: Option<AssemblyEndpoint>,
     ack_rx: IoReassembly,
     ack_image: [u8; IO_CAP],
@@ -157,14 +160,12 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             sent: Image::EMPTY,
             sampling: SamplingState::new(),
             last_production: 0,
-            heartbeat_at: None,
-            inhibit_until: 0,
-            ack_at: None,
+            inhibit_until: Some(0),
+            ack: AckState::Idle,
             ack_ms: DEFAULT_ACK_TIMER_MS,
             retry_limit: DEFAULT_RETRY_LIMIT,
             retries: 0,
             retry_limit_reached: false,
-            ack_seen: false,
             ack_output: None,
             ack_rx: IoReassembly::new(),
             ack_image: [0; IO_CAP],
@@ -196,11 +197,9 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         self.sent.clear();
         self.sampling.reset_preserving_period();
         self.last_production = 0;
-        self.heartbeat_at = None;
-        self.inhibit_until = 0;
-        self.ack_at = None;
+        self.inhibit_until = Some(0);
+        self.ack = AckState::Idle;
         self.retries = 0;
-        self.ack_seen = false;
         self.ack_rx.reset();
         self.ack_image.fill(0);
         self.cursor = IoFragmenter::new();
@@ -223,8 +222,11 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
             self.sampling.next_at = if period_ms == 0 {
                 None
             } else {
-                let next = now.saturating_add(period_ms);
-                Some(self.sampling.next_at.map_or(next, |at| at.min(next)))
+                self.sampling
+                    .next_at
+                    .into_iter()
+                    .chain(now.checked_add(period_ms))
+                    .min()
             };
         }
     }
@@ -260,17 +262,18 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         }
 
         let cos = config.kind == PredefinedConnection::ChangeOfState;
-        let heartbeat = self.heartbeat_at.is_some_and(|at| now >= at);
-        let ack_expired = self.ack_at.is_some_and(|at| now >= at);
+        let heartbeat = self.heartbeat_at(config.epr).is_some_and(|at| now >= at);
+        let ack_expired = self.ack.deadline().is_some_and(|at| now >= at);
         let cos_sample_due =
             cos && (self.sampling.dirty || self.sampling.next_at.is_some_and(|at| now >= at));
         if initial || cos_sample_due || heartbeat {
             self.sample_input(config, now, application);
         }
         if ack_expired {
-            self.ack_at = None;
+            self.ack = AckState::Idle;
         }
-        let new_allowed = self.ack_at.is_none() && now >= self.inhibit_until;
+        let new_allowed =
+            self.ack == AckState::Idle && self.inhibit_until.is_some_and(|at| now >= at);
         let new_event = cos && self.sampling.changed && new_allowed;
         let id = can_id::Group1Message::CosCyclic.can_id(local);
         if initial || new_event || heartbeat {
@@ -281,12 +284,10 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 self.sampling.changed = false;
             }
             self.last_production = now;
-            self.heartbeat_at = deadline(now, config.epr);
             // Vol. 1 §5A-31.6.3 also starts PIT for acknowledged heartbeats.
             if initial || new_event || !config.ack_suppressed {
-                self.inhibit_until = now.saturating_add(u64::from(config.pit));
+                self.inhibit_until = now.checked_add(u64::from(config.pit));
             }
-            self.ack_at = None;
             self.retries = 0;
             self.begin_send(id, config);
         } else if ack_expired && self.retries < self.retry_limit {
@@ -306,16 +307,18 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         });
         if initial {
             self.stop();
-        } else if self
-            .active
-            .is_some_and(|previous| previous.epr != config.epr)
-        {
-            // PIT changes only affect the next production. Preserve the
-            // existing inhibit deadline (Vol. 1 §3-4.5.17).
-            self.heartbeat_at = deadline(self.last_production, config.epr);
         }
+        // Use the current EPR for heartbeats. PIT changes only affect the
+        // next production, leaving the running timer intact (§3-4.5.17).
         self.active = Some(config);
         initial
+    }
+
+    fn heartbeat_at(&self, epr: u16) -> Option<u64> {
+        if epr == 0 {
+            return None;
+        }
+        self.last_production.checked_add(u64::from(epr))
     }
 
     fn sample_input(
@@ -334,14 +337,14 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         self.sampling.dirty = false;
         let cos = config.kind == PredefinedConnection::ChangeOfState;
         self.sampling.next_at = if cos && self.sampling.period_ms > 0 {
-            Some(now.saturating_add(self.sampling.period_ms))
+            now.checked_add(self.sampling.period_ms)
         } else {
             None
         };
     }
 
     fn begin_send(&mut self, id: CanId, config: Production) {
-        self.ack_seen = false;
+        self.ack = AckState::Idle;
         self.cursor = IoFragmenter::new();
         let produced_size = config
             .mapping
@@ -397,8 +400,15 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 .flatten();
         }
         // Start the remote ACK wait only after the final local CAN completion.
-        if self.pending.is_none() && !config.ack_suppressed && !self.ack_seen {
-            self.ack_at = deadline(now, self.ack_ms);
+        if self.pending.is_none() {
+            self.ack = if config.ack_suppressed || self.ack == AckState::ReceivedBeforeCompletion {
+                AckState::Idle
+            } else {
+                AckState::Waiting {
+                    sent_at: now,
+                    interval_ms: self.ack_ms,
+                }
+            };
         }
     }
 
@@ -446,11 +456,14 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
                 application.io_data_received();
             }
         }
-        self.ack_at = None;
         self.retries = 0;
         // A CAN driver can deliver the peer's ACK shortly before reporting the final
         // successful TX callback. Preserve that ordering without retracting its mailbox.
-        self.ack_seen = self.completion_run().is_some();
+        self.ack = if self.completion_run().is_some() {
+            AckState::ReceivedBeforeCompletion
+        } else {
+            AckState::Idle
+        };
         AckConsumeOutcome::Accepted
     }
 
@@ -463,12 +476,18 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
         let sample = cos.then_some(self.sampling.next_at).flatten();
         // Vol. 1 §3-4.6.1 / Vol. 3 §3-13: wake at `inhibit_until` when a pending COS
         // change is waiting solely on PIT expiry (especially with `cos_sample_period_ms == 0`).
-        let inhibit =
-            (cos && self.sampling.changed && self.ack_at.is_none()).then_some(self.inhibit_until);
-        [sample, inhibit, self.ack_at, self.heartbeat_at]
-            .into_iter()
-            .flatten()
-            .min()
+        let inhibit = self
+            .inhibit_until
+            .filter(|_| cos && self.sampling.changed && self.ack == AckState::Idle);
+        [
+            sample,
+            inhibit,
+            self.ack.deadline(),
+            self.heartbeat_at(config.epr),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Vol. 1 Ed. 3.37 §5A-31.3; `DeviceNet` §3-13 fixes the producing instance at 4.
@@ -551,10 +570,6 @@ impl<const IO_CAP: usize> CosCyclic<IO_CAP> {
     }
 }
 
-fn deadline(start: u64, interval: u16) -> Option<u64> {
-    (interval != 0).then(|| start.saturating_add(u64::from(interval)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +623,63 @@ mod tests {
     }
     fn frame(id: u16, data: &[u8]) -> CanFrame {
         CanFrame::from_raw(id, data).unwrap()
+    }
+
+    #[test]
+    fn reachable_final_tick_does_not_trigger_an_endless_heartbeat() {
+        let mut producer = CosCyclic::<16>::new();
+        producer.set_sample_period_ms(0, 0);
+        let mut data = Source::new();
+        let kind = if cfg!(feature = "cos") {
+            PredefinedConnection::ChangeOfState
+        } else {
+            PredefinedConnection::Cyclic
+        };
+        let mut cfg = config(kind, 1);
+        cfg.ack_suppressed = true;
+        let start = u64::MAX - u64::from(cfg.epr);
+        producer.update(Some(cfg), local(), start, &mut data);
+        producer.tx_result(TxOutcome::Sent, start);
+        assert_eq!(producer.next_deadline(), Some(u64::MAX));
+        producer.update(Some(cfg), local(), u64::MAX, &mut data);
+        assert!(producer.pending_tx().is_some());
+        producer.tx_result(TxOutcome::Sent, u64::MAX);
+        producer.update(Some(cfg), local(), u64::MAX, &mut data);
+        assert!(producer.pending_tx().is_none());
+        assert_eq!(producer.next_deadline(), None);
+        assert_eq!(data.reads, 2);
+    }
+
+    #[cfg(feature = "cos")]
+    #[test]
+    fn incomplete_ack_and_inhibit_intervals_still_block_new_data_at_clock_limit() {
+        let start = u64::MAX - 1;
+        for suppressed in [true, false] {
+            let mut producer = CosCyclic::<16>::new();
+            let mut cfg = config(PredefinedConnection::ChangeOfState, 1);
+            cfg.epr = 0;
+            cfg.pit = if suppressed { 2 } else { 0 };
+            cfg.ack_suppressed = suppressed;
+            let mut data = Source::new();
+            producer.update(Some(cfg), local(), start, &mut data);
+            producer.tx_result(TxOutcome::Sent, start);
+            // One sample is reachable. Neither PIT nor the ACK timer is.
+            assert_eq!(producer.next_deadline(), Some(u64::MAX));
+            data.bytes[0] = 0x33;
+            producer.update(Some(cfg), local(), u64::MAX, &mut data);
+            assert_eq!(producer.next_deadline(), None);
+            assert!(producer.pending_tx().is_none());
+            producer.update(Some(cfg), local(), u64::MAX, &mut data);
+            assert_eq!(data.reads, 2);
+            if !suppressed {
+                assert_eq!(
+                    producer.consume_ack(local(), &frame(0x44a, &[]), &mut data),
+                    AckConsumeOutcome::Accepted
+                );
+                producer.update(Some(cfg), local(), u64::MAX, &mut data);
+                assert_eq!(producer.pending_tx(), Some(&frame(0x349, &[0x33])));
+            }
+        }
     }
 
     #[cfg(feature = "cos")]
@@ -830,6 +902,52 @@ mod tests {
         producer.tx_result(TxOutcome::Sent, 100);
         assert_eq!(producer.next_deadline(), Some(200));
         assert_eq!(data.reads, 2);
+    }
+
+    #[test]
+    fn ack_handler_rejects_bad_lengths_and_reports_full_timer_range() {
+        // Vol. 1 Table 5A-31.3. Reject malformed writes without modifying
+        // an earlier valid value. A successful limit write clears retries.
+        let mut handler = CosCyclic::<16>::new();
+        let mut out = [0; 2];
+        for timer in [1u16, 256, u16::MAX] {
+            let value = timer.to_le_bytes();
+            assert_eq!(handler.set_ack_attr(1, &value, &mut out), Ok(2));
+            assert_eq!(out, value);
+            for (payload, error) in [
+                (&[][..], CipError::NotEnoughData),
+                (&[1], CipError::NotEnoughData),
+                (&[1, 0, 0], CipError::TooMuchData),
+                (&[0, 0], CipError::InvalidAttributeValue),
+            ] {
+                assert_eq!(handler.set_ack_attr(1, payload, &mut out), Err(error));
+                assert_eq!(handler.get_ack_attr(1, &mut out), Ok(2));
+                assert_eq!(out, value);
+            }
+        }
+        for limit in [0, 1, 255] {
+            handler.retries = 3;
+            assert_eq!(handler.set_ack_attr(2, &[limit], &mut []), Ok(0));
+            assert_eq!(handler.retries, 0);
+            assert_eq!(handler.get_ack_attr(2, &mut out), Ok(1));
+            assert_eq!(out[0], limit);
+        }
+        for id in [4, 5, 8] {
+            assert_eq!(
+                handler.get_ack_attr(id, &mut out),
+                Err(CipError::AttributeNotSupported)
+            );
+            assert_eq!(
+                handler.set_ack_attr(id, &[1], &mut out),
+                Err(CipError::AttributeNotSupported)
+            );
+        }
+        for id in [6, 7] {
+            assert_eq!(
+                handler.set_ack_attr(id, &[1], &mut out),
+                Err(CipError::AttributeNotSettable)
+            );
+        }
     }
 
     #[test]

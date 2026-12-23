@@ -437,7 +437,10 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
     /// Stops all I/O producers targeting a disconnected remote peer.
     ///
     /// A frame already owned by the driver keeps its identity until completion; other
-    /// channels retain their mailboxes, timers, and buffered data.
+    /// channels retain their mailboxes, timers, and buffered data. Suspending
+    /// a multicast anchor inhibits commands on the old ID. Standalone users
+    /// must reprogram the members' consumed IDs before attaching the new group
+    /// (Vol. 3 §3-12.3). [`crate::scanner::Scanner`] manages this handoff.
     pub fn suspend_remote(&mut self, remote: MacId) {
         for i in self.routes.ports(remote).indices() {
             if let Some(ch) = self.channels.get_mut(i).and_then(ZeroSlot::as_mut)
@@ -667,11 +670,53 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> IoScanner<C, IO_
         self.strobe_idle = true;
     }
 
+    pub(crate) fn multicast_binding(&self, remote: MacId) -> Option<(usize, MacId)> {
+        let index = self.routes.channel(remote, IoKind::MulticastPoll)?;
+        let IoMode::MulticastPoll { group } = self.configuration_at(index)?.mode else {
+            return None;
+        };
+        Some((index, group))
+    }
+
+    pub(crate) fn is_multicast_anchor(&self, group: MacId) -> bool {
+        self.multicast_binding(group)
+            .is_some_and(|(_, mac)| mac == group)
+    }
+
+    pub(crate) fn active_multicast_anchor(&self, group: MacId) -> bool {
+        group == self.local
+            || (self.is_multicast_anchor(group)
+                && self.status(group, IoKind::MulticastPoll) == Some(IoStatus::Active))
+    }
+
+    /// Managed scanner only. A new group address requires a fresh application
+    /// output. An old in-flight mailbox stays pinned until CAN completion.
+    pub(crate) fn reassign_multicast(&mut self, old: MacId, group: MacId) {
+        for ch in self.channels.iter_mut().filter_map(ZeroSlot::as_mut) {
+            if ch.config.mode == (IoMode::MulticastPoll { group: old }) {
+                ch.config.mode = IoMode::MulticastPoll { group };
+                ch.output.clear();
+                ch.last_output.clear();
+                if !ch.flags.get(ChannelFlags::STAGED) && ch.state == IoStatus::Active {
+                    ch.state = IoStatus::Suspended;
+                }
+            }
+        }
+        self.schedule_pending = true;
+    }
+
     fn work_at(&self, ch: &Channel<IO_CAP, ACK_CAP>) -> Option<u64> {
         if ch.flags.get(ChannelFlags::STAGED) {
             return None;
         }
         let t = ch.work_at(self.now)?;
+        // Even standalone schedulers must stop using a lost anchor before
+        // the controller can reprogram the group's consumed CAN ID.
+        if let IoMode::MulticastPoll { group } = ch.config.mode
+            && !self.active_multicast_anchor(group)
+        {
+            return None;
+        }
         if ch.config.mode.is_shared()
             && self
                 .channels
@@ -937,6 +982,20 @@ impl<const C: usize, const IO_CAP: usize, const ACK_CAP: usize> Node
             return TxCompletion::Stale;
         }
         if outcome != TxOutcome::Sent {
+            return TxCompletion::Applied;
+        }
+        // An in-flight frame retains its token, but an address that lost
+        // its anchor must not produce more fragments (§3-12.3).
+        if let Some((group, Group2Message::MulticastPollCommand)) = self
+            .tx
+            .as_ref()
+            .and_then(|tx| can_id::parse_group2(tx.frame.id()))
+            && !self.active_multicast_anchor(group)
+        {
+            self.tx = None;
+            self.tx_token = self.tx_token.next();
+            self.schedule_pending = true;
+            self.schedule();
             return TxCompletion::Applied;
         }
         let Some(tx) = self.tx.as_mut() else {

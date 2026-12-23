@@ -610,8 +610,8 @@ fn message_router_object_list_sorts_unsorted_and_duplicate_classes_without_core_
 }
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
-fn send_fragmented_g2_request<D: ObjectDictionary>(
-    dev: &mut Device<D, NoStorage, 64, 16>,
+fn send_fragmented_g2_request<D: ObjectDictionary, S: devicenet_device::NonvolatileStore>(
+    dev: &mut Device<D, S, 64, 16>,
     wire_req: &[u8],
 ) {
     use devicenet_core::{CanFrame, TxOutcome};
@@ -750,15 +750,17 @@ fn msp_over_group2_explicit_wire_fragments_and_reports_0x1e_and_0x11() {
 }
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
-fn make_allocated_g2_device() -> Device<StaticDictionary, NoStorage, 64, 16> {
+fn make_allocated_g2_device() -> Device<StaticDictionary, TrackStore, 64, 16> {
     use devicenet_core::{CanFrame, TxOutcome};
     use devicenet_device::SwitchConfig;
 
-    let mut dev: Device<StaticDictionary, NoStorage, 64, 16> = Device::new(
+    let mut dev: Device<StaticDictionary, TrackStore, 64, 16> = Device::new(
         DeviceConfig::group2_only(MacId::new(2).expect("valid MAC"), test_identity())
             .with_switches(SwitchConfig::software(99, 9)),
         StaticDictionary::new(),
     );
+    dev.bind_storage(TrackStore::default())
+        .expect("bound MSP storage");
     dev.tx_result(TxOutcome::Sent);
     dev.on_time(1_000);
     dev.tx_result(TxOutcome::Sent);
@@ -770,7 +772,10 @@ fn make_allocated_g2_device() -> Device<StaticDictionary, NoStorage, 64, 16> {
 }
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
-fn send_wire_msp_subs<D: ObjectDictionary>(dev: &mut Device<D, NoStorage, 64, 16>, subs: &[&[u8]]) {
+fn send_wire_msp_subs<D: ObjectDictionary, S: devicenet_device::NonvolatileStore>(
+    dev: &mut Device<D, S, 64, 16>,
+    subs: &[&[u8]],
+) {
     let (body, len) = build_msp(subs);
     let mut wire_req = [0u8; 64];
     wire_req[0] = service::MULTIPLE_SERVICE_PACKET;
@@ -1050,18 +1055,19 @@ fn send_wire_msp_for_mac<D: ObjectDictionary, S: devicenet_device::NonvolatileSt
 
 #[cfg(all(feature = "group2-only", feature = "multiple-service-packet"))]
 #[test]
-fn msp_set_mac_with_reset0_no_storage_and_reset_precedence() {
+fn msp_set_mac_with_reset0_and_reset_precedence() {
     use devicenet_core::{CanFrame, NetworkState, TxOutcome};
     use devicenet_device::SwitchConfig;
 
-    // 1. [Set MAC_ID(12), Reset(0)] with NoStorage must preserve and apply MAC 12 across reset.
-    let mut dev_no_store = make_allocated_g2_device();
+    // 1. [Set MAC_ID(12), Reset(0)] must persist and apply MAC 12 across reset.
+    let mut dev_with_store = make_allocated_g2_device();
     let sub_set_mac_12 = [0x10, 0x03, 0x20, 0x03, 0x24, 0x01, 0x30, 0x01, 12];
     let sub_reset_0 = [0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x00];
     let sub_reset_1 = [0x05, 0x02, 0x20, 0x01, 0x24, 0x01, 0x01];
-    send_wire_msp_for_mac(&mut dev_no_store, 2, &[&sub_set_mac_12, &sub_reset_0]);
-    assert_eq!(dev_no_store.state(), NetworkState::Checking);
-    assert_eq!(dev_no_store.mac().get(), 12);
+    send_wire_msp_for_mac(&mut dev_with_store, 2, &[&sub_set_mac_12, &sub_reset_0]);
+    assert_eq!(dev_with_store.state(), NetworkState::Checking);
+    assert_eq!(dev_with_store.mac().get(), 12);
+    assert_eq!(dev_with_store.storage().unwrap().mac, Some(12));
 
     // 2. [Reset(1), Reset(0)] inside wire MSP must NOT downgrade RestoreDefaults to PowerCycle.
     let mut dev_store: Device<StaticDictionary, TrackStore, 64, 16> = Device::new(
@@ -1454,4 +1460,32 @@ fn self_release_preserves_deferred_msp_actions_until_the_final_fragment() {
     dev.tx_result(TxOutcome::Sent);
     assert_eq!(dev.state(), NetworkState::Checking);
     assert_eq!(dev.mac(), MacId::OUT_OF_BOX);
+}
+
+#[cfg(feature = "multiple-service-packet")]
+#[test]
+fn embedded_path_size_is_distinct_from_malformed_segments_or_missing_size() {
+    // CIP Vol. 1 Tables 2-4.1, A-4.17 and B-1.1.
+    let mut dev = make_local_device();
+    for (sub, status) in [
+        (&[0x0E][..], 0x13),
+        (&[0x0E, 0], 0x26),
+        (&[0x0E, 3, 0x20, 1, 0x24, 1], 0x26),
+        (&[0x0E, 4, 0x20, 1, 0x24, 1, 0x30, 1, 0x30, 4], 0x26),
+        (&[0x0E, 1, 0xff, 1], 0x04),
+    ] {
+        let good = [0x0E, 3, 0x20, 1, 0x24, 1, 0x30, 1];
+        let (buf, len) = build_msp(&[sub, &good]);
+        let mut out = [0; 16];
+        assert_eq!(
+            dev.dispatch(msp_req(&buf[..len]), &mut out),
+            Err(CipError::EmbeddedServiceError.into())
+        );
+        assert_eq!(
+            out,
+            [
+                2, 0, 6, 0, 10, 0, 0x8E, 0, status, 0, 0x8E, 0, 0, 0, 0x34, 0x12
+            ]
+        );
+    }
 }

@@ -7,7 +7,8 @@ use super::{LOCAL_EXPLICIT_CAP_U16, LocalObjects};
 use devicenet_core::objects::write_value;
 use devicenet_core::protocol::{
     IdentityStatus,
-    attr::{devicenet, message_router},
+    attr::{devicenet, identity, message_router},
+    service,
 };
 use devicenet_core::{
     AttributeServer, CipError, ClassDescriptor, ClassServer, ClassSet, ExplicitError,
@@ -20,7 +21,7 @@ const CLASS_CAPACITY: usize = <LocalClasses as ClassSet<LocalObjects>>::LEN;
 impl ObjectDictionary for LocalObjects {
     fn product_name(&self) -> &str {
         self.name
-            .get(..self.name_len)
+            .get(..usize::from(self.name_len))
             .and_then(|bytes| core::str::from_utf8(bytes).ok())
             .unwrap_or("")
     }
@@ -70,6 +71,23 @@ impl ClassServer<LocalObjects> for Identity {
         output: &mut [u8],
     ) -> Result<usize, ExplicitError> {
         let identity = ctx.identity.ok_or(CipError::ResourceUnavailable)?;
+        // A network-only identity knows the vendor and serial number,
+        // but cannot truthfully report the product fields (Vol. 1 §5A-2.3).
+        if identity.product_code == 0
+            && (request.service == service::GET_ATTRIBUTES_ALL
+                || (request.service == service::GET_ATTRIBUTE_SINGLE
+                    && matches!(
+                        request.path.attribute,
+                        Some(
+                            identity::DEVICE_TYPE
+                                | identity::PRODUCT_CODE
+                                | identity::REVISION
+                                | identity::PRODUCT_NAME
+                        )
+                    )))
+        {
+            return Err(CipError::ResourceUnavailable.into());
+        }
         let (len, reset) = identity.dispatch_with_reset(
             request,
             output,

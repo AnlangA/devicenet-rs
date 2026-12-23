@@ -71,7 +71,7 @@ fn default_identity() -> devicenet_device::Identity {
         device_type: 1,
         product_code: 1,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 2,
     }
 }

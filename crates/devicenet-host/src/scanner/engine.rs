@@ -13,7 +13,7 @@ use crate::local::LocalServer;
 use crate::mac_index::{MacIndex, SlotId};
 use crate::{ClientError, LinkState, ZeroSlot};
 use core::fmt;
-use devicenet_core::protocol::{AllocationChoice, IdentityStatus, can_id};
+use devicenet_core::protocol::{AllocationChoice, IdentityStatus, attr, can_id, connection};
 use devicenet_core::{
     CanFrame, DuplicateFrame, Identity, MacId, NetworkAccess, NetworkState, Node, PendingTx,
     ReceiveBusy, Request, TxCompletion, TxOutcome, TxToken,
@@ -440,10 +440,22 @@ impl<
     /// Begin built-in duplicate-MAC address admission (Vol. 3 Ed. 1.16 §2-3).
     ///
     /// Withdraw any external driver-owned transmissions before switching from an already
-    /// active link.
+    /// active link. Invalid identity fields leave the previous link unchanged.
+    /// Use [`Self::try_start_network`] to observe validation failures.
     pub fn start_network(&mut self, vendor: u16, serial: u32) {
+        let _result = self.try_start_network(vendor, serial);
+    }
+
+    /// Starts duplicate-MAC admission after validating the full network identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScannerError::Invalid`] for a reserved vendor or serial number.
+    pub fn try_start_network(&mut self, vendor: u16, serial: u32) -> Result<(), ScannerError> {
+        self.local_server
+            .try_set_network_identity(vendor, serial)
+            .map_err(|_invalid| ScannerError::Invalid)?;
         self.transition_link(LinkState::Offline);
-        self.local_server.set_network_identity(vendor, serial);
         self.wire = None;
         self.wire_token = self.wire_token.next();
         let mut network = NetworkAccess::new(self.local, Some((vendor, serial)));
@@ -451,6 +463,7 @@ impl<
         self.network = Some(network);
         self.sync_local_status();
         self.select_wire();
+        Ok(())
     }
 
     /// Returns the state of built-in network admission, or `None` in manual mode.
@@ -466,7 +479,7 @@ impl<
     ///
     /// # Errors
     ///
-    /// Returns [`ScannerError::Invalid`] if `name` exceeds 32 bytes or if
+    /// Returns [`ScannerError::Invalid`] for invalid identity fields, an invalid Latin-1 product name, or if
     /// `vendor_id`/`serial_number` conflicts with an active managed network.
     pub fn configure_local(&mut self, identity: Identity, name: &str) -> Result<(), ScannerError> {
         if self.network.is_some()
@@ -581,6 +594,9 @@ impl<
     /// Call this after [`Self::configure_io`] to supply the first image before
     /// establishing the connection. All members of a multicast group share
     /// their output. Updating the image leaves an in-flight command intact.
+    /// If a multicast anchor is lost, the scanner selects the lowest active
+    /// member MAC and rewrites the consumed IDs. It clears the previous group
+    /// image to idle. Call this method again to authorize fresh output.
     ///
     /// For Bit-Strobe members, use [`Self::write_bit_strobe`] and [`Self::set_bit_strobe_idle`].
     ///
@@ -758,6 +774,93 @@ impl<
         let retired = p.enter_recovery(self.link, self.now, error);
         self.io.suspend_remote(mac);
         self.retire_source(retired);
+        if self.link != LinkState::Online || !self.io.is_multicast_anchor(mac) {
+            return;
+        }
+
+        // Vol. 3 §3-12.3. A lost anchor can no longer supply the command
+        // MAC. Pick a live member, never an unrelated device or a peer
+        // that is being removed. If none remain, the scheduler stays idle.
+        let replacement = self
+            .io
+            .configurations()
+            .filter(|cfg| cfg.mode == IoMode::MulticastPoll { group: mac } && cfg.remote != mac)
+            .map(|cfg| cfg.remote)
+            .filter(|&remote| {
+                matches!(
+                    self.io.status(remote, IoKind::MulticastPoll),
+                    Some(IoStatus::Active | IoStatus::Suspended)
+                ) && self.peer(remote).is_some_and(Peer::is_online)
+            })
+            .min();
+        let Some(new_anchor) = replacement else {
+            return;
+        };
+        self.io.reassign_multicast(mac, new_anchor);
+        let now = self.now;
+        // Preserve unrelated channels and outstanding application results.
+        // Each member rewrites only its multicast consumed ID when idle.
+        for idx in 0..C {
+            if let Some(cfg) = self.io.configuration_at(idx)
+                && cfg.remote != mac
+                && cfg.mode == (IoMode::MulticastPoll { group: new_anchor })
+                && let Ok(peer) = self.peer_mut(cfg.remote)
+                && (peer.is_online() || peer.status == PeerStatus::Configuring)
+            {
+                peer.flags.set(PeerFlags::REASSIGN_MULTICAST);
+                // A peer earlier in the table has already been serviced.
+                peer.due = now;
+            }
+        }
+    }
+
+    fn activate_waiting_members(&mut self, mac: MacId) {
+        for idx in 0..C {
+            let Some(cfg) = self.io.configuration_at(idx) else {
+                continue;
+            };
+            if cfg.remote == mac || cfg.mode != (IoMode::MulticastPoll { group: mac }) {
+                continue;
+            }
+            if let Some(peer_idx) = self.peer_by_mac.get(cfg.remote)
+                && self
+                    .peer(cfg.remote)
+                    .is_some_and(|p| p.is_online() && !p.flags.get(PeerFlags::REASSIGN_MULTICAST))
+                && self.io.activate_channel(idx).is_err()
+            {
+                self.recover(peer_idx, ClientError::Busy);
+            }
+        }
+    }
+
+    fn finish_reassignment(&mut self, mac: MacId, requested: u16) -> Result<(), ClientError> {
+        let Some((index, group)) = self.io.multicast_binding(mac) else {
+            return Err(ClientError::NotConnected);
+        };
+        // An old SET can complete after another anchor failure.
+        if can_id::Group2Message::MulticastPollCommand
+            .can_id(group)
+            .raw()
+            != requested
+        {
+            return Ok(());
+        }
+        let now = self.now;
+        let peer = self
+            .peer_mut(mac)
+            .map_err(|_unknown| ClientError::NotConnected)?;
+        peer.flags.clear(PeerFlags::REASSIGN_MULTICAST);
+        peer.heartbeat_due(now);
+        if group == mac || self.io.active_multicast_anchor(group) {
+            self.io
+                .activate_channel(index)
+                .map_err(|_err| ClientError::Busy)?;
+            if group == mac {
+                self.activate_waiting_members(mac);
+            }
+            self.io.schedule();
+        }
+        Ok(())
     }
 
     fn attach_peer_io(&mut self, mac: MacId) -> Result<(), ClientError> {
@@ -768,6 +871,9 @@ impl<
                 .ok_or(ClientError::NotConnected)?
                 .check_input_watchdog(cfg.input_watchdog_ms)?;
         }
+        let reassign = self
+            .peer(mac)
+            .is_some_and(|p| p.flags.get(PeerFlags::REASSIGN_MULTICAST));
         let mut attached_anchor = false;
         for idx in self.io.indices_for(mac) {
             let Some(cfg) = self.io.configuration_at(idx) else {
@@ -776,10 +882,7 @@ impl<
             // Vol. 3 §3-12: a group's address must belong to the controller
             // or to an allocated anchor. Keep early members staged until then.
             if let IoMode::MulticastPoll { group } = cfg.mode {
-                if group != self.local
-                    && group != mac
-                    && self.io.status(group, IoKind::MulticastPoll).is_none()
-                {
+                if reassign || (group != mac && !self.io.active_multicast_anchor(group)) {
                     continue;
                 }
                 attached_anchor = group == mac;
@@ -789,25 +892,7 @@ impl<
                 .map_err(|_err| ClientError::Busy)?;
         }
         if attached_anchor {
-            // Immediately attach any already-online members waiting for this multicast anchor.
-            for idx in 0..C {
-                let Some(cfg) = self.io.configuration_at(idx) else {
-                    continue;
-                };
-                if cfg.remote == mac || cfg.mode != (IoMode::MulticastPoll { group: mac }) {
-                    continue;
-                }
-                if let Some(peer_idx) = self.peer_by_mac.get(cfg.remote)
-                    && self
-                        .peers
-                        .get(peer_idx)
-                        .and_then(ZeroSlot::as_ref)
-                        .is_some_and(Peer::is_online)
-                    && self.io.activate_channel(idx).is_err()
-                {
-                    self.recover(peer_idx, ClientError::Busy);
-                }
-            }
+            self.activate_waiting_members(mac);
         }
         self.io.schedule();
         Ok(())
@@ -825,6 +910,20 @@ impl<
             .and_then(ZeroSlot::as_ref)
             .ok_or(ClientError::NotConnected)?
             .mac;
+        if let Control::SetAttribute {
+            instance: connection::INSTANCE_MULTICAST_POLL,
+            attribute: attr::connection::CONSUMED_CONN_ID,
+            requested,
+        } = op
+            && let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut)
+            && p.is_online()
+            && p.flags.get(PeerFlags::REASSIGN_MULTICAST)
+        {
+            p.control = Control::Idle;
+            result?;
+            self.finish_reassignment(mac, requested)?;
+            return Ok(ControlStep::Continue);
+        }
         let choice = self
             .peer_channels(mac)
             .fold(AllocationChoice::EMPTY, |choice, cfg| {
@@ -932,6 +1031,19 @@ impl<
             PeerStatus::OnlineGroup2 | PeerStatus::OnlineUcmm => {
                 if self.io.has_timed_out_io(mac) {
                     return Err(ClientError::Timeout);
+                }
+                if p.flags.get(PeerFlags::REASSIGN_MULTICAST)
+                    && let Some((_, group)) = self.io.multicast_binding(mac)
+                {
+                    let id = can_id::Group2Message::MulticastPollCommand.can_id(group);
+                    match p.send_config_attr(
+                        connection::INSTANCE_MULTICAST_POLL,
+                        attr::connection::CONSUMED_CONN_ID,
+                        id.raw(),
+                    ) {
+                        Ok(()) | Err(ClientError::Busy) => return Ok(()),
+                        Err(err) => return Err(err),
+                    }
                 }
                 if self.now >= due
                     && let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut)
@@ -1844,7 +1956,7 @@ mod tests {
                     device_type: 12,
                     product_code: 1,
                     major_revision: 1,
-                    minor_revision: 0,
+                    minor_revision: 1,
                     serial_number: 42,
                 },
                 "Scanner",
@@ -1879,6 +1991,95 @@ mod tests {
             "manual-mode scanner must latch CIP Reset"
         );
         assert!(!scanner.take_reset());
+    }
+
+    #[test]
+    fn multicast_rebinds_two_group2_members_and_uses_the_lowest_live_mac() {
+        let mut s = Scanner::<3, 3, 32, 8, 1, 0>::new(mac(1));
+        for remote in [4, 2, 3] {
+            s.add(mac(remote), PeerConfig::default()).unwrap();
+            s.configure_io(IoChannelConfig::multicast_poll(
+                mac(remote),
+                mac(2),
+                1,
+                1,
+                50,
+                20,
+            ))
+            .unwrap();
+        }
+        s.set_link_state(LinkState::Online).unwrap();
+        for time in [0, 1_000, 2_000] {
+            s.on_time(time);
+            while let Some(tx) = s.pending_tx() {
+                if tx.frame.id().raw() == 0x411 {
+                    break;
+                }
+                let f = send(&mut s);
+                if f.id().raw() == 0x781 {
+                    continue;
+                }
+                let reply = (f.id().raw() & !7) | 3;
+                let response = if f.data()[1] == 0x4b {
+                    CanFrame::from_raw(reply, &[f.data()[0], 0xcb, 0]).unwrap()
+                } else {
+                    setup_reply(reply, &f)
+                };
+                s.on_frame(&response).unwrap();
+            }
+        }
+        s.write_output(mac(4), IoKind::MulticastPoll, &[0x55])
+            .unwrap();
+        // The first production may contain fewer members than the full group.
+        while s.pending_tx().is_some() {
+            let f = send(&mut s);
+            let reply = (f.id().raw() & !7) | 3;
+            if f.id().raw() == 0x411 {
+                for remote in [2, 3, 4] {
+                    s.on_frame(&CanFrame::from_raw(0x300 | remote, &[1]).unwrap())
+                        .unwrap();
+                }
+            } else {
+                s.on_frame(&setup_reply(reply, &f)).unwrap();
+            }
+        }
+        s.on_time(2050);
+        assert_eq!(send(&mut s).id().raw(), 0x411);
+        for remote in [3, 4] {
+            s.on_frame(&CanFrame::from_raw(0x300 | remote, &[2]).unwrap())
+                .unwrap();
+        }
+        s.on_time(2070);
+        let mut changed = 0;
+        for _ in 0..12 {
+            if s.pending_frame().is_none() {
+                s.on_time(2070);
+            }
+            let f = send(&mut s);
+            match f.id().raw() {
+                0x416 => {} // release of the lost peer
+                id @ (0x41c | 0x424) => {
+                    assert_eq!(&f.data()[1..], &[0x10, 5, 5, 5, 0x19, 4]);
+                    changed |= if id == 0x41c { 1 } else { 2 };
+                    s.on_frame(&setup_reply((id & !7) | 3, &f)).unwrap();
+                }
+                0x419 => {
+                    assert!(f.data().is_empty());
+                    if changed == 3 {
+                        break;
+                    }
+                }
+                _ => panic!("unexpected control frame {f:?}"),
+            }
+        }
+        assert_eq!(changed, 3);
+        for remote in [3, 4] {
+            assert_eq!(s.status(mac(remote)), Some(PeerStatus::OnlineGroup2));
+            assert_eq!(
+                s.io_status(mac(remote), IoKind::MulticastPoll),
+                Some(IoStatus::Active)
+            );
+        }
     }
 
     #[test]
@@ -2287,7 +2488,7 @@ mod tests {
                     device_type: 12,
                     product_code: 2,
                     major_revision: 1,
-                    minor_revision: 0,
+                    minor_revision: 1,
                     serial_number: 3,
                 },
                 "Scanner",

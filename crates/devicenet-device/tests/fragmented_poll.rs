@@ -10,6 +10,7 @@ use devicenet_device::{Device, DeviceConfig, Identity, NoStorage, ReceiveBusy};
 #[derive(Default)]
 struct Process {
     sample: u8,
+    reported_len: Option<usize>,
     reads: usize,
     writes: usize,
     fail_write: bool,
@@ -42,7 +43,7 @@ impl ObjectDictionary for Process {
                 }
                 self.reads += 1;
                 out.fill(self.sample);
-                Ok(out.len())
+                Ok(self.reported_len.unwrap_or(out.len()))
             }
             _ => Err(CipError::PathDestinationUnknown.into()),
         }
@@ -70,8 +71,8 @@ fn configuring_with<D: ObjectDictionary, const N: usize>(
                 device_type: 1,
                 serial_number: 1,
                 major_revision: 1,
-                minor_revision: 0,
-                product_code: 0,
+                minor_revision: 1,
+                product_code: 1,
             },
         ),
         process,
@@ -306,8 +307,8 @@ fn zero_output_poll_treats_zero_byte_frame_as_idle_while_sampling_inputs() {
                 device_type: 1,
                 serial_number: 1,
                 major_revision: 1,
-                minor_revision: 0,
-                product_code: 0,
+                minor_revision: 1,
+                product_code: 1,
             },
         ),
         Process::default(),
@@ -335,6 +336,35 @@ fn reallocation_discards_a_previous_owners_partial_output() {
     device.on_frame(&frame(0x415, &[0x82, 15])).unwrap();
     assert!(device.pending_tx().is_none());
     assert_eq!(device.dictionary().writes, 0);
+}
+
+#[test]
+fn poll_uses_the_actual_length_but_fragments_by_connection_size() {
+    // Vol. 1 §3-4.5.7 and Vol. 3 §2-9.2. A short dynamic sample is valid.
+    for trigger in [0x82, 0x83] {
+        for size in [8, 9] {
+            let mut dev = configuring(size, 0);
+            exchange(&mut dev, 0x414, &[1, 0x10, 5, 2, 3, trigger], &[1, 0x90]);
+            exchange(
+                &mut dev,
+                0x414,
+                &[1, 0x10, 5, 2, 9, 10, 0],
+                &[1, 0x90, 10, 0],
+            );
+            dev.dictionary_mut().sample = 0xa5;
+            for len in [3, 0, usize::MAX, 1] {
+                dev.dictionary_mut().reported_len = Some(len);
+                dev.on_frame(&frame(0x415, &[])).unwrap();
+                let mut expected = if size > 8 { vec![0x3f] } else { vec![] };
+                if len <= usize::from(size) {
+                    expected.extend_from_slice(&[0xa5; 3][..len]);
+                }
+                assert_eq!(dev.pending_frame(), Some(&frame(0x3c2, &expected)));
+                dev.tx_result(TxOutcome::Sent);
+                assert!(dev.pending_frame().is_none());
+            }
+        }
+    }
 }
 
 #[test]

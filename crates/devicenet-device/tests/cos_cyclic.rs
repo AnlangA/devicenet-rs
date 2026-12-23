@@ -12,12 +12,17 @@ use devicenet_device::{
 #[derive(Default)]
 struct Process {
     input: u8,
+    received: usize,
     outputs: u16,
     writes: u16,
     last_output: u16,
 }
 
 impl ObjectDictionary for Process {
+    fn io_data_received(&mut self) {
+        self.received += 1;
+    }
+
     fn dispatch(&mut self, request: Request<'_>, out: &mut [u8]) -> Result<usize, ExplicitError> {
         match (
             request.service,
@@ -267,7 +272,7 @@ fn cos_sample_period_zero_wakes_only_on_notify_or_heartbeat() {
             device_type: 1,
             product_code: 1,
             major_revision: 1,
-            minor_revision: 0,
+            minor_revision: 1,
             serial_number: 1,
         },
     )
@@ -312,7 +317,7 @@ fn setup(kind: PredefinedConnection, size: u8, output_size: u8) -> Endpoint {
             device_type: 1,
             product_code: 1,
             major_revision: 1,
-            minor_revision: 0,
+            minor_revision: 1,
             serial_number: 1,
         },
     )
@@ -448,6 +453,56 @@ fn device_resets_restore_the_inactive_ack_handler_defaults() {
         assert_ack_settings(&mut node, 20, 0);
         node.reset_with(reset).unwrap();
         assert_ack_settings(&mut node, 16, 1);
+    }
+}
+
+#[test]
+fn only_consumed_data_notifies_the_supervisor() {
+    // CIP Vol. 1 Table 5A-35.12. A production or retry is not the receipt
+    // of valid I/O. Both #2 outputs and #4 ACK payloads can carry that event.
+    for kind in [
+        #[cfg(feature = "cos")]
+        PredefinedConnection::ChangeOfState,
+        #[cfg(feature = "cyclic")]
+        PredefinedConnection::Cyclic,
+    ] {
+        let mut node = setup(kind, 9, 2);
+        node.configure_ack(IoMapping::new(None, AssemblyEndpoint::new(45, 2)))
+            .unwrap();
+        explicit(
+            &mut node,
+            0x44e,
+            &[1, 0x4b, 3, 1, 1 | kind.as_u8(), 1],
+            &[1, 0xcb, 0],
+        );
+        for instance in [2, 4] {
+            explicit(
+                &mut node,
+                0x44c,
+                &[1, 0x10, 5, instance, 9, 100, 0],
+                &[1, 0x90, 100, 0],
+            );
+        }
+        for now in [2000, 2016] {
+            node.on_time(now);
+            deliver(&mut node, 0x349, &[0; 8]);
+            deliver(&mut node, 0x349, &[0x81, 0, 0]);
+            assert_eq!(node.dictionary().received, 0);
+        }
+        send(&mut node, 0x44a, &[]);
+        send(&mut node, 0x44d, &[]);
+        deliver(&mut node, 0x3c9, &[]);
+        assert_eq!(node.dictionary().received, 0);
+        send(&mut node, 0x44d, &[1, 2]);
+        deliver(&mut node, 0x3c9, &[]);
+        assert_eq!(node.dictionary().received, 1);
+        node.on_time(2100);
+        deliver(&mut node, 0x349, &[0; 8]);
+        deliver(&mut node, 0x349, &[0x81, 0, 0]);
+        assert_eq!(node.dictionary().received, 1);
+        send(&mut node, 0x44a, &[3, 4]);
+        assert_eq!(node.dictionary().received, 2);
+        assert_eq!(node.dictionary().last_output, 45);
     }
 }
 

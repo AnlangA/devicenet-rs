@@ -2,7 +2,8 @@
 
 use crate::protocol::can_id::{DUP_MAC_FRAME_LEN, DUP_MAC_RESPONSE_BIT, Group2Message};
 use crate::{
-    CanFrame, CanId, MacId, Node, PendingTx, ReceiveBusy, TxCompletion, TxOutcome, TxSlot, TxToken,
+    CanFrame, CanId, CipError, Identity, MacId, Node, PendingTx, ReceiveBusy, TxCompletion,
+    TxOutcome, TxSlot, TxToken,
 };
 use core::fmt;
 
@@ -134,8 +135,9 @@ impl NetworkAccess {
 
     /// Creates a network attachment with optional `(vendor_id, serial_number)` identity.
     ///
-    /// When `identity` is `Some`, the first Duplicate MAC ID check frame is queued
-    /// immediately and the 1 000 ms wait timer begins upon CAN transmission completion.
+    /// A valid identity queues a Duplicate MAC ID check immediately. Missing
+    /// or invalid identity leaves the attachment in [`NetworkState::AwaitingIdentity`].
+    /// The 1 000 ms wait begins upon CAN transmission completion.
     #[must_use]
     pub fn new(mac: MacId, identity: Option<(u16, u32)>) -> Self {
         Self::new_at(mac, identity, 0)
@@ -143,6 +145,7 @@ impl NetworkAccess {
 
     /// Creates a network attachment anchored at monotonic time `boot_ms` milliseconds.
     ///
+    /// Missing or invalid identity is handled as in [`Self::new`].
     /// Preserves the full 1 000 ms Duplicate MAC ID wait even when `boot_ms >= 1_000`
     /// and [`Self::complete_tx`] is invoked before the first [`Self::on_time`] tick.
     #[must_use]
@@ -156,10 +159,26 @@ impl NetworkAccess {
 
     /// Installs the local Vendor ID and Serial Number and restarts network admission.
     ///
-    /// Retire any driver-owned transmit mailbox before replacing it with the new check.
+    /// Invalid fields leave the current identity and admission state unchanged.
+    /// Use [`Self::try_set_identity`] to observe validation failures.
     pub fn set_identity(&mut self, vendor: u16, serial: u32) {
+        let _result = self.try_set_identity(vendor, serial);
+    }
+
+    /// Validates both fields before transmitting a new Duplicate MAC ID Check.
+    ///
+    /// Retire any driver-owned transmit mailbox before replacing it with the new check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] for a reserved vendor ID
+    /// or zero serial number. On error the current identity, mailbox and
+    /// admission state remain unchanged.
+    pub fn try_set_identity(&mut self, vendor: u16, serial: u32) -> Result<(), CipError> {
+        Identity::validate_network(vendor, serial)?;
         self.identity = Some((vendor, serial));
         self.reset();
+        Ok(())
     }
 
     /// Restarts duplicate MAC ID admission, even when the MAC ID is unchanged.
@@ -423,6 +442,74 @@ mod tests {
         node.tx_result(TxOutcome::Sent);
         node.on_time(2_000);
         assert_eq!(node.state(), NetworkState::Online);
+    }
+
+    #[test]
+    fn invalid_network_identity_never_queues_a_duplicate_check() {
+        // Vol. 1 Table 5A-2.4, §5A-2.3.1.6 and Vol. 3 §2-3.3.1.
+        for (vendor, serial) in [(0, 1), (0xff00, 1), (0xfffa, 1), (0xffff, 1), (5, 0)] {
+            let mut access = NetworkAccess::new(MacId::MAX, Some((vendor, serial)));
+            assert_eq!(access.state(), NetworkState::AwaitingIdentity);
+            assert!(access.pending_tx().is_none());
+            access.reset_at(5_000);
+            assert!(access.pending_tx().is_none());
+            access.try_set_identity(5, 1).unwrap();
+            assert_eq!(
+                access.pending_frame().unwrap().data(),
+                &[0, 5, 0, 1, 0, 0, 0]
+            );
+            let token = access.tx_token();
+            assert_eq!(
+                access.try_set_identity(vendor, serial),
+                Err(CipError::InvalidAttributeValue)
+            );
+            access.set_identity(vendor, serial);
+            assert_eq!(access.tx_token(), token);
+            assert_eq!(
+                access.pending_frame().unwrap().data(),
+                &[0, 5, 0, 1, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_check_routes_every_mac_port_and_direction_by_id_and_length() {
+        // Vol. 3 §§2-3.2 and 2-3.3. A bad identity in a received check
+        // cannot hide an address conflict. Validate our own identity only.
+        for raw in 0..=63 {
+            let local = MacId::new(raw).unwrap();
+            let mut original = NetworkAccess::new(local, Some((0x1234, 0x1234_5678)));
+            let id = CanId::new(0x407 | (u16::from(raw) << 3)).unwrap();
+            let probe = original.pending_frame().unwrap();
+            assert_eq!(probe.id(), id);
+            assert_eq!(probe.data(), &[0, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12]);
+            for len in 0..=8 {
+                if len != DUP_MAC_FRAME_LEN {
+                    let malformed = CanFrame::new(id, &[0x80; 8][..len]).unwrap();
+                    original.on_frame(&malformed).unwrap();
+                    assert_eq!(original.state(), NetworkState::Checking);
+                }
+            }
+            for flags in 0..=u8::MAX {
+                let frame = CanFrame::from_array(id, [flags, 0, 0, 0, 0, 0, 0]);
+                let mut access = NetworkAccess::new(local, Some((0x1234, 0x1234_5678)));
+                access.on_frame(&frame).unwrap();
+                assert_eq!(access.state(), NetworkState::CommunicationFault);
+                access.reset();
+                bring_online(&mut access);
+                access.on_frame(&frame).unwrap();
+                if flags & 0x80 == 0 {
+                    assert_eq!(access.state(), NetworkState::Online);
+                    assert_eq!(
+                        access.pending_frame().unwrap().data(),
+                        &[0x80, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12]
+                    );
+                } else {
+                    assert_eq!(access.state(), NetworkState::CommunicationFault);
+                    assert!(access.pending_tx().is_none());
+                }
+            }
+        }
     }
 
     // DeviceNet Vol. 3 Ed. 1.16 Table 2-3.1 and §2-3.3.2, including its wire example.

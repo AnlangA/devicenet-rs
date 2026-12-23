@@ -203,9 +203,9 @@ fn zero_epr_disables_watchdog_and_new_allocation_restores_defaults() {
         assert_eq!(reply, value);
         assert_eq!(set.next_deadline(), deadline);
     }
-    set.on_time(699);
+    set.on_time(699, &mut dict);
     assert_eq!(set.allocation().bits(), 1);
-    set.on_time(700);
+    set.on_time(700, &mut dict);
     assert_eq!(set.allocation().bits(), 0);
     set.allocation_request(&[1, 9], 701, AllocationParent::Predefined)
         .unwrap();
@@ -255,7 +255,7 @@ fn rejected_writes_preserve_the_established_connection() {
         Ok(1)
     );
     assert_eq!(value, [3]);
-    set.on_time(10_100);
+    set.on_time(10_100, &mut dict);
     assert_eq!(
         set.dispatch(mac, EXP_CAP, read, &mut value, 10_100, &mut dict),
         Err(CipError::ObjectDoesNotExist.into())
@@ -278,9 +278,9 @@ fn poll_allocation_establishment_timeout_and_reallocation() {
         .endpoint
         .connection
         .arm(220, WatchdogArm::Refresh);
-    f.set.on_time(619);
+    f.set.on_time(619, &mut f.dict);
     assert!(f.set.instance2.endpoint.is_established());
-    f.set.on_time(620);
+    f.set.on_time(620, &mut f.dict);
     assert!(!f.set.instance2.endpoint.is_established());
     assert_eq!(f.set.allocation().bits(), EXPLICIT);
     assert_eq!(
@@ -329,7 +329,7 @@ fn server_trigger_and_fixed_produced_size_follow_configuring_access_rules() {
     f.set_epr(1, 0, 0);
     f.set_epr(2, 100, 0);
     for now in [0, 10_000] {
-        f.set.on_time(now);
+        f.set.on_time(now, &mut f.dict);
         for (attr, data) in [(3, &[0x82][..]), (7, &[3, 0])] {
             assert_eq!(
                 f.access(SET, 2, attr, data, &mut [], now),
@@ -346,7 +346,7 @@ fn deferred_explicit_reopens_on_activity_and_expires_with_last_child() {
     f.allocate(3, 0).unwrap();
     f.set_epr(2, 0, 10);
     f.access(SET, 1, 12, &[3], &mut [], 10).unwrap();
-    f.set.on_time(10_000);
+    f.set.on_time(10_000, &mut f.dict);
     assert_eq!(f.set.allocation().bits(), POLL);
     assert!(f.set.explicit_available());
     // Vol. 1 table 3-4.28: writes from outside the port do not resume it.
@@ -356,7 +356,7 @@ fn deferred_explicit_reopens_on_activity_and_expires_with_last_child() {
     f.set.touch_explicit(10_002);
     assert_eq!(f.set.allocation().bits(), EXPLICIT | POLL);
     assert_eq!(f.set.next_deadline(), Some(10_402));
-    f.set.on_time(10_402);
+    f.set.on_time(10_402, &mut f.dict);
     f.release(POLL).unwrap();
     assert!(!f.set.explicit_available());
 }
@@ -421,7 +421,7 @@ fn set_epr_on_timed_out_connection_skips_validate_assemblies_for_start() {
         1,
         "transitioning from Configuring must call validate_io_assemblies once"
     );
-    set.on_time(10_000);
+    set.on_time(10_000, &mut dict);
     assert!(
         set.instance2.endpoint.is_timed_out(),
         "Poll must transition to TimedOut"
@@ -466,6 +466,171 @@ fn set_epr_on_timed_out_connection_skips_validate_assemblies_for_start() {
 ))]
 mod full_predefined_tests {
     use super::*;
+
+    #[test]
+    fn all_choice_bytes_match_the_allocate_and_release_tables() {
+        // Vol. 3 Tables 3-5.2, 3-5.5 and 3-5.6. Fixed wire masks here
+        // deliberately do not reuse the production AllocationChoice flags.
+        for raw in 0u8..=255 {
+            let mut f = Fixture::new();
+            let event = raw & 0x30;
+            let suppressed = raw & 0x40 != 0;
+            let expected = if raw & 0x80 != 0 {
+                Err((0x02, 2))
+            } else if raw & 1 == 0 || event == 0x30 || (suppressed && event == 0) {
+                Err((0x09, 2))
+            } else {
+                Ok(())
+            };
+            assert_eq!(f.allocate(raw, 0), expected, "Allocate {raw:#04x}");
+            if expected.is_ok() {
+                assert_eq!(f.set.allocation_information(), [raw, OWNER]);
+                assert_eq!(f.release(raw & !0x40), Ok(()));
+            }
+            assert_eq!(f.set.allocation_information(), [0, 0xff]);
+            assert_eq!(f.set.present().bits(), 0);
+
+            f.allocate(0x5f, 1).unwrap();
+            let release = if raw & 0xc0 != 0 {
+                Err((0x02, 2))
+            } else if raw == 0 {
+                Err((0x09, 2))
+            } else if raw & 0x20 != 0 {
+                Err((0x0b, 2))
+            } else {
+                Ok(())
+            };
+            assert_eq!(f.release(raw), release, "Release {raw:#04x}");
+            let remaining = match release {
+                Err(_) => [0x5f, OWNER],
+                Ok(()) if raw & 1 != 0 => [0, 0xff], // no established sibling
+                Ok(()) if raw & 0x10 != 0 => [0x0f & !raw, OWNER], // suppress follows COS
+                Ok(()) => [0x5f & !raw, OWNER],
+            };
+            assert_eq!(
+                f.set.allocation_information(),
+                remaining,
+                "after {raw:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn predefined_defaults_match_each_connection_table() {
+        // Vol. 3 Tables 3-8.2–3-8.7. Local MAC 2, controller MAC 1.
+        // Choice, instance, trigger, produced/consumed ID, characteristics,
+        // produced/consumed size, produced/consumed packed paths.
+        let input: &[u8] = &[0x20, 4, 0x24, 2, 0x30, 3];
+        let output: &[u8] = &[0x20, 4, 0x24, 7, 0x30, 3];
+        let ack: &[u8] = &[0x20, 0x2b, 0x24, 1];
+        let empty: &[u8] = &[];
+        for (choice, instance, trigger, tx, rx, comm, produced, consumed, tx_path, rx_path) in [
+            (
+                0x01, 1, 0x83, 0x413u16, 0x414u16, 0x21, 64u16, 64u16, empty, empty,
+            ),
+            (0x03, 2, 0x83, 0x3c2, 0x415, 0x01, 3, 1, input, output),
+            (0x05, 3, 0x83, 0x382, 0x408, 0x02, 3, 8, input, output),
+            (0x09, 5, 0x83, 0x302, 0xffff, 0x01, 3, 1, input, output),
+            (0x11, 2, 0x83, 0x3c2, 0x415, 0x01, 0, 1, empty, output),
+            (0x51, 2, 0x80, 0xffff, 0x415, 0xf1, 0, 1, empty, output),
+            (0x11, 4, 0x13, 0x342, 0x412, 0x01, 3, 0, input, ack),
+            (0x21, 4, 0x03, 0x342, 0x412, 0x01, 3, 0, input, ack),
+            (0x51, 4, 0x10, 0x342, 0xffff, 0x0f, 3, 0, input, empty),
+            (0x61, 4, 0x00, 0x342, 0xffff, 0x0f, 3, 0, input, empty),
+        ] {
+            let mut f = Fixture::new();
+            f.allocate(choice, 0).unwrap();
+            let explicit = instance == 1;
+            f.read(instance, 1, &[if explicit { 3 } else { 1 }]);
+            f.read(instance, 2, &[u8::from(!explicit)]);
+            f.read(instance, 3, &[trigger]);
+            f.read(instance, 4, &tx.to_le_bytes());
+            f.read(instance, 5, &rx.to_le_bytes());
+            f.read(instance, 6, &[comm]);
+            f.read(instance, 7, &produced.to_le_bytes());
+            f.read(instance, 8, &consumed.to_le_bytes());
+            f.read(
+                instance,
+                9,
+                &(if explicit { 2500u16 } else { 0 }).to_le_bytes(),
+            );
+            f.read(instance, 12, &[u8::from(explicit)]);
+            for (length_attr, path) in [(13, tx_path), (15, rx_path)] {
+                f.read(
+                    instance,
+                    length_attr,
+                    &u16::try_from(path.len()).unwrap().to_le_bytes(),
+                );
+                f.read(instance, length_attr + 1, path);
+            }
+            f.read(instance, 17, &[0, 0]);
+            for absent in [10, 11, 18, 19, 20, 21, 22] {
+                assert_eq!(
+                    f.access(GET, instance, absent, &[], &mut [0; 16], 0),
+                    Err(CipError::AttributeNotSupported.into())
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "ucmm")]
+    #[test]
+    fn release_without_any_established_predefined_connection_clears_the_set() {
+        // Vol. 3 §3-5.4 step 6 is specific to Release. A live UCMM port
+        // can keep Configuring or TimedOut children between requests, but
+        // it is not itself a predefined connection.
+        for state in [
+            ConnectionState::Configuring,
+            ConnectionState::TimedOut,
+            ConnectionState::Established,
+        ] {
+            let mut f = Fixture::new();
+            let strobe = AllocationChoice::BIT_STROBE.bits();
+            f.set
+                .allocation_request(&[POLL | strobe, OWNER], 0, AllocationParent::Dynamic)
+                .unwrap();
+            if state != ConnectionState::Configuring {
+                f.set_epr(2, 100, 0);
+                if state == ConnectionState::TimedOut {
+                    f.set.on_time(10_000, &mut f.dict);
+                }
+            }
+            f.read(2, 1, &[state.as_u8()]);
+            assert_eq!(f.release(strobe | 0x80), Err((0x02, 2)));
+            assert_eq!(f.set.present().bits(), POLL | strobe);
+            f.release(strobe).unwrap();
+            if state == ConnectionState::Established {
+                assert_eq!(f.set.allocation_information(), [POLL, OWNER]);
+                f.release(POLL).unwrap();
+            }
+            assert_eq!(f.set.allocation_information(), [0, 0xff]);
+            assert_eq!(f.set.present().bits(), 0);
+            assert!(!f.set.dynamic_parent);
+        }
+    }
+
+    #[test]
+    fn event_allocation_is_visible_while_either_half_is_active() {
+        // Vol. 3 §§3-5.1.1, 3-13 and 5-4.2.5.1. A single choice bit
+        // represents both the producer and the event's consumer.
+        for event in [Kind::ChangeOfState, Kind::Cyclic] {
+            for suppression in [0, SUPPRESS_ACK] {
+                for (surviving, deleted) in [(2, 4), (4, 2)] {
+                    let mut f = Fixture::new();
+                    let choice = event.as_u8() | suppression;
+                    f.allocate(EXPLICIT | choice, 0).unwrap();
+                    f.set_epr(1, 0, 0);
+                    f.set.delete_instance(deleted).unwrap();
+                    assert_eq!(f.set.allocation_information(), [EXPLICIT | choice, OWNER]);
+                    assert_eq!(f.allocate(choice, 1), Err((0x0b, 2)));
+                    f.set_epr(surviving, 100, 1);
+                    assert_eq!(f.set.allocation_information(), [EXPLICIT | choice, OWNER]);
+                    f.release(event.as_u8()).unwrap();
+                    assert_eq!(f.set.allocation_information(), [EXPLICIT, OWNER]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn deleting_one_cos_instance_leaves_its_established_peer_owned_and_usable() {
@@ -691,7 +856,7 @@ mod full_predefined_tests {
         let mut f = Fixture::new();
         f.allocate(0x61, 0).unwrap();
         f.set_epr(4, 100, 0);
-        f.set.on_time(15_000);
+        f.set.on_time(15_000, &mut f.dict);
         f.read(4, 1, &[3]);
         assert!(f.set.producer_ep.is_established());
     }
@@ -716,7 +881,7 @@ mod full_predefined_tests {
         f.set.dynamic_parent_closed();
         assert_eq!(f.set.allocation().bits(), 4);
         assert!(f.set.strobe.is_established());
-        f.set.on_time(10_020);
+        f.set.on_time(10_020, &mut f.dict);
         assert_eq!(f.set.allocation().bits(), 0);
         assert_eq!(f.set.owner(), None);
     }
@@ -727,10 +892,10 @@ mod full_predefined_tests {
         f.allocate(5, 0).unwrap();
         f.access(SET, 1, 12, &[3], &mut [], 0).unwrap();
         f.set_epr(3, 3000, 0);
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         assert!(f.set.explicit_available());
         assert_eq!(f.set.allocation().bits(), 4);
-        f.set.on_time(12_000);
+        f.set.on_time(12_000, &mut f.dict);
         assert!(!f.set.explicit_available());
         assert_eq!(f.set.owner(), None);
     }
@@ -741,7 +906,7 @@ mod full_predefined_tests {
         f.allocate(5, 0).unwrap();
         f.access(SET, 1, 9, &[0, 0], &mut [0; 2], 0).unwrap();
         f.set_epr(3, 500, 0);
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         f.read(3, 1, &[4]);
         assert_eq!(f.set.allocation().bits(), 1);
         assert_eq!(f.set.owner(), MacId::new(OWNER));
@@ -772,14 +937,14 @@ mod full_predefined_tests {
         );
         assert_eq!(f.access(SET, 4, 12, &[1], &mut [], 0), Ok(0));
         f.set_epr(2, 0, 0);
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         assert_eq!(f.set.owner(), MacId::new(OWNER));
         assert!(!f.set.producer_ep.is_established());
         assert!(f.set.instance2.endpoint.is_established());
         assert!(f.set.mapping_for_instance(2).is_some());
         assert!(f.set.mapping_for_instance(4).is_none());
         assert_eq!(f.set.present().bits(), Kind::ChangeOfState.as_u8());
-        assert_eq!(f.set.allocation().bits(), 0);
+        assert_eq!(f.set.allocation().bits(), Kind::ChangeOfState.as_u8());
         f.release(Kind::ChangeOfState.as_u8()).unwrap();
         assert_eq!(f.set.present().bits(), 0);
         assert!(f.set.mapping_for_instance(2).is_none());
@@ -833,7 +998,7 @@ mod full_predefined_tests {
             f.access(SET, 4, 17, &101u16.to_le_bytes(), &mut [0; 2], 0),
             Err(CipError::InvalidAttributeValue.into())
         );
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         assert!(f.set.producer_ep.is_timed_out());
         assert_eq!(f.access(SET, 4, 12, &[1], &mut [], 0), Ok(0));
         assert_eq!(
@@ -867,7 +1032,7 @@ mod full_predefined_tests {
                 .allocation_request(&[POLL | strobe_bit, OWNER], 0, AllocationParent::Dynamic)
                 .unwrap();
             f.set_epr(3, 100, 0);
-            f.set.on_time(10_000);
+            f.set.on_time(10_000, &mut f.dict);
             // Poll is Configuring and Strobe is TimedOut; dynamic_parent keeps both alive.
             f.read(2, 1, &[ConnectionState::Configuring.as_u8()]);
             f.read(3, 1, &[ConnectionState::TimedOut.as_u8()]);
@@ -929,7 +1094,7 @@ mod full_predefined_tests {
             f.set.multicast.consumed_id.is_some(),
             "Multicast consumed_id must be set before expiry"
         );
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         for (label, ep) in [
             ("instance 2", &f.set.instance2.endpoint),
             ("instance 3", &f.set.strobe),
@@ -970,7 +1135,7 @@ mod full_predefined_tests {
         );
         let generation = f.set.producer_generation();
 
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         assert!(
             f.set.producer_frame().is_none(),
             "stale producer frame was withdrawn"
@@ -1033,7 +1198,7 @@ mod full_predefined_tests {
             f.set_epr(1, 0, 0);
             f.set_epr(2, 100, 0);
             f.set_epr(4, 100, 0);
-            f.set.on_time(10_000);
+            f.set.on_time(10_000, &mut f.dict);
             f.read(2, 1, &[ConnectionState::TimedOut.as_u8()]);
             f.read(4, 1, &[ConnectionState::TimedOut.as_u8()]);
 
@@ -1058,7 +1223,7 @@ mod full_predefined_tests {
         f.set_epr(1, 0, 0);
         f.set_epr(2, 0, 0);
         f.set_epr(4, 100, 0);
-        f.set.on_time(10_000);
+        f.set.on_time(10_000, &mut f.dict);
         assert!(f.set.producer_ep.is_timed_out(), "instance 4 timed out");
         assert!(
             f.set.instance2.endpoint.is_established(),
@@ -1106,7 +1271,7 @@ mod full_predefined_tests {
             set.dispatch(mac, EXP_CAP, req, &mut reply, 0, &mut dict)
                 .unwrap();
         }
-        set.on_time(10_000);
+        set.on_time(10_000, &mut dict);
         assert!(
             set.instance2.endpoint.is_timed_out(),
             "companion must be TimedOut"

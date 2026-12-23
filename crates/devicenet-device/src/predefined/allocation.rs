@@ -102,14 +102,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         let overlap = choice
             .intersection(self.allocation())
             .difference(AllocationChoice::ACK_SUPPRESS);
-        #[cfg(any(feature = "cos", feature = "cyclic"))]
-        let companion_allocated = choice.intersects(AllocationChoice::EVENT_MASK)
-            && self.has_event_companion()
-            && self.instance2.endpoint.is_allocated();
-        #[cfg(not(any(feature = "cos", feature = "cyclic")))]
-        let companion_allocated = false;
         if !overlap.is_empty()
-            || companion_allocated
             || (choice.contains(AllocationChoice::EXPLICIT) && self.explicit_available())
         {
             return Err(
@@ -258,7 +251,12 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
                 self.instance2.reset();
             }
         }
-        self.reap();
+        // §3-5.4 step 6: successful Release also drops any remaining
+        // non-established predefined connections. An external UCMM parent
+        // is not part of that set and remains available for a new Allocate.
+        if !self.has_established_connection() {
+            self.reset();
+        }
         Ok(())
     }
 

@@ -10,8 +10,6 @@ use crate::{ClientError, ExplicitExchange, Group2Proxy, LinkState};
 use devicenet_core::protocol::{AllocationChoice, attr, class_id, connection, service};
 use devicenet_core::{CanFrame, MacId, Node, ReceiveBusy, Request};
 
-const ZERO_MAC: MacId = MacId::new(0).expect("MAC ID 0 is valid");
-
 // A 16/16 Set_Attribute_Single of a UINT has an eight-byte body and must
 // fragment (§§2-7.3, 2-9.3). Keep setup separate from any unread application
 // reply retained through recovery, including when EXP_CAP is only seven.
@@ -213,7 +211,14 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
                 config.on_time(link.now_ms());
                 link.start_exchange(|route| config.start(route, request))
             }
-            Self::Group2 { .. } | Self::Completed(_) => Err(ClientError::NotConnected),
+            Self::Group2 {
+                link,
+                side: Group2Side::Proxy(proxy),
+            } => {
+                let now = link.now_ms();
+                link.start_exchange(|route| proxy.start_local_explicit(route, request, now))
+            }
+            Self::Completed(_) => Err(ClientError::NotConnected),
         }
     }
 
@@ -243,6 +248,19 @@ impl<const EXP_CAP: usize, const T: usize> PeerChannel<EXP_CAP, T> {
                     }
                     Err(error) => Err(error),
                 })
+            }
+            Self::Group2 {
+                side: Group2Side::Proxy(proxy),
+                ..
+            } if matches!(control, Control::SetAttribute { .. }) => {
+                let exchange = proxy.local_exchange_mut();
+                if !exchange.has_result() {
+                    return None;
+                }
+                exchange.expect_payload_len(0);
+                let outcome = exchange.take_response(&mut []).map(|_| ());
+                proxy.end_local_transaction();
+                Some(outcome)
             }
             Self::Ucmm { link, .. } => link.take_result().map(|r| r.map(|_| ())),
             Self::Group2 { link, .. } => link.take_result().map(|r| r.map(|_| ())),
@@ -417,6 +435,7 @@ impl PeerFlags {
     pub(super) const CONTESTED: u8 = 1 << 2;
     pub(super) const WANT_REMOVE: u8 = 1 << 3;
     pub(super) const APP_ACTIVE: u8 = 1 << 4;
+    pub(super) const REASSIGN_MULTICAST: u8 = 1 << 5;
 
     pub(super) const EMPTY: Self = Self(0);
 
@@ -451,34 +470,25 @@ pub(super) struct Peer<const EXP_CAP: usize, const T: usize> {
 }
 
 impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
-    const EMPTY: Self = Self {
-        mac: ZERO_MAC,
-        config: PeerConfig {
-            retry_ms: 0,
-            heartbeat_ms: 0,
-        },
-        rates: NegotiatedRates::EMPTY,
-        status: PeerStatus::Offline,
-        control: Control::Idle,
-        channel: None,
-        epoch: 0,
-        source: None,
-        flags: PeerFlags::EMPTY,
-        owned: AllocationChoice::EMPTY,
-        step: 0,
-        due: 0,
-        fault: None,
-        pending_error: None,
-    };
-
-    /// Initialize in caller-owned storage. Keeping the template constant avoids
-    /// constructing an `EXP_CAP`-byte exchange and `T` proxy workspaces on a runtime stack.
+    /// Construct only the live metadata. The channel starts absent, so a
+    /// flash-resident template of the entire proxy and exchange is unnecessary.
     pub(super) fn insert(slot: &mut crate::ZeroSlot<Self>, mac: MacId, config: PeerConfig) {
-        *slot = const { crate::ZeroSlot::Live(Self::EMPTY) };
-        if let Some(peer) = slot.as_mut() {
-            peer.mac = mac;
-            peer.config = config;
-        }
+        *slot = crate::ZeroSlot::Live(Self {
+            mac,
+            config,
+            rates: NegotiatedRates::EMPTY,
+            status: PeerStatus::Offline,
+            control: Control::Idle,
+            channel: None,
+            epoch: 0,
+            source: None,
+            flags: PeerFlags::EMPTY,
+            owned: AllocationChoice::EMPTY,
+            step: 0,
+            due: 0,
+            fault: None,
+            pending_error: None,
+        });
     }
 
     fn take_preserved_exchange(&mut self) -> Option<ExplicitExchange<EXP_CAP>> {
@@ -616,7 +626,9 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
             return Err(ScannerError::Offline);
         }
         if self.control != Control::Idle
-            || self.flags.get(PeerFlags::APP_ACTIVE)
+            || self
+                .flags
+                .get(PeerFlags::APP_ACTIVE | PeerFlags::REASSIGN_MULTICAST)
             || self.has_pending_response()
         {
             return Err(ScannerError::Busy);
@@ -683,7 +695,8 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         self.source = source;
         self.flags.clear(PeerFlags::USED_SOURCE);
         self.flags.clear(PeerFlags::OBSERVED_UCMM);
-        self.flags.clear(PeerFlags::CONTESTED);
+        self.flags
+            .clear(PeerFlags::CONTESTED | PeerFlags::REASSIGN_MULTICAST);
         self.set_ucmm_channel(node, now);
         self.status = PeerStatus::Discovering;
         self.control = Control::Open(OpenAttempt::First);
@@ -1062,7 +1075,8 @@ impl<const EXP_CAP: usize, const T: usize> Peer<EXP_CAP, T> {
         if let Some(PeerChannel::Group2 { side, .. }) = &mut self.channel {
             side.retire();
         }
-        self.flags.clear(PeerFlags::APP_ACTIVE);
+        self.flags
+            .clear(PeerFlags::APP_ACTIVE | PeerFlags::REASSIGN_MULTICAST);
         self.control = Control::Idle;
         self.status = PeerStatus::Recovering;
         self.due = now.saturating_add(u64::from(self.config.retry_ms));

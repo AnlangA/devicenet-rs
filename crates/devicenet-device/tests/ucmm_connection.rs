@@ -60,7 +60,7 @@ fn online_with_cap<const EXP_CAP: usize>() -> Device<Application, NoStorage, EXP
                 product_code: 8,
                 device_type: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 41,
             },
         )
@@ -536,7 +536,7 @@ fn make_ucmm_poll_device() -> Device<impl ObjectDictionary, NoStorage, 64, 16> {
                 product_code: 8,
                 device_type: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 41,
             },
         ),

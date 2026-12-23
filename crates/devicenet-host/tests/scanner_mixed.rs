@@ -75,7 +75,7 @@ fn peer_with_formats(mac_id: u8, mode: DeviceMode, formats: UcmmBodyFormats) -> 
                 device_type: 12,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: u32::from(mac_id),
             },
         )
@@ -395,7 +395,7 @@ fn simultaneous_tool_sessions_distinguish_the_scanners_identity_from_its_group2_
                 device_type: 12,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 15,
             },
             "Scanner",
@@ -591,7 +591,9 @@ fn scanner_multicast_non_anchor_joins_anchor_with_two_real_devices() {
 
     let cfg = PeerConfig {
         retry_ms: 50,
-        heartbeat_ms: 500,
+        // The anchor's admission below advances two seconds without a
+        // heartbeat. Keep the member's explicit connection alive throughout.
+        heartbeat_ms: 1_000,
     };
     for id in [12u8, 14] {
         scanner.add(mac(id), cfg).unwrap();
@@ -674,6 +676,82 @@ fn scanner_multicast_non_anchor_joins_anchor_with_two_real_devices() {
         scanner.input(mac(14), IoKind::MulticastPoll),
         Some(&[0x5a][..])
     );
+    check_multicast_handoff(&mut scanner, &mut member, now);
+}
+
+// Vol. 3 §3-12.3: drop the 12 anchor's responses, leave 14 online.
+// The surviving connection stays established while its consumed ID changes.
+fn check_multicast_handoff(
+    scanner: &mut Scanner<2, 2, 32, 8, 1, 0>,
+    member: &mut Device<Image>,
+    start: u64,
+) {
+    let mut revised = false;
+    let mut got_idle = false;
+    let mut sends_after_loss = 0;
+    for now in start + 1..=start + 160 {
+        member.on_time(now);
+        scanner.on_time(now);
+        for _ in 0..32 {
+            if scanner.pending_tx().is_some() {
+                let frame = send_from_node(scanner);
+                if frame.id().raw() == 0x461
+                    && scanner.status(mac(12)) == Some(PeerStatus::Recovering)
+                {
+                    sends_after_loss += 1;
+                }
+                if matches!(frame.data(), [header, 0x10, 5, 5, 5, 0x71, 4] if header & 0x3f == 14) {
+                    assert_eq!(
+                        scanner.io_status(mac(14), IoKind::MulticastPoll),
+                        Some(IoStatus::Suspended),
+                        "wait for SET confirmation"
+                    );
+                    revised = true;
+                }
+                if frame.id().raw() == 0x471 {
+                    assert!(revised, "new group must be programmed before production");
+                    if !got_idle {
+                        assert!(frame.data().is_empty(), "never replay the old output");
+                        got_idle = true;
+                        scanner
+                            .write_output(mac(14), IoKind::MulticastPoll, &[0x27])
+                            .expect("new application output");
+                    }
+                }
+                member.on_frame(&frame).expect("member accepts the command");
+            } else if member.pending_tx().is_some() {
+                let reply = send_from_node(member);
+                scanner.on_frame(&reply).expect("scanner accepts response");
+            } else {
+                break;
+            }
+        }
+        assert_eq!(
+            scanner.status(mac(14)),
+            Some(PeerStatus::OnlineUcmm),
+            "healthy peer remains online"
+        );
+        if scanner.input(mac(14), IoKind::MulticastPoll) == Some(&[0x27][..]) {
+            break;
+        }
+    }
+    assert!(
+        sends_after_loss <= 1,
+        "only one driver-owned frame may remain"
+    );
+    assert!(revised && got_idle, "the new group must start in idle");
+    assert_eq!(
+        scanner.input(mac(14), IoKind::MulticastPoll),
+        Some(&[0x27][..]),
+        "new application output should arrive"
+    );
+    let mut bytes = [0; 2];
+    assert_eq!(
+        member.dispatch(Request::get_attribute(5, 5, 5), &mut bytes),
+        Ok(2),
+        "consumed ID readable"
+    );
+    assert_eq!(u16::from_le_bytes(bytes), 0x471, "new anchor is MAC 14");
 }
 
 fn pump_cos_pair(

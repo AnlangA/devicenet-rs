@@ -1,6 +1,6 @@
 //! Composable CIP [`ObjectDictionary`] adapters and inline [`StaticDictionary`].
 
-use crate::protocol::{IdentityStatus, attr, class_id, service};
+use crate::protocol::{IdentityStatus, WatchdogTimeoutAction, attr, class_id, service};
 use crate::{
     CipClass, CipError, ExplicitError, IoAssemblyMap, IoAssemblyPair, IoDirection, IoMapping,
     ObjectDictionary, ObjectPath, PredefinedConnection, Request, ResetKind,
@@ -176,6 +176,10 @@ impl<D: ObjectDictionary, M: Fn(ObjectPath, u8) -> bool> ObjectDictionary
         self.dictionary.io_connection_closed(pair);
     }
 
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        self.dictionary.connection_timed_out(instance, action);
+    }
+
     fn claims_extension(&self, path: ObjectPath, service: u8) -> bool {
         (self.matcher)(path, service)
     }
@@ -331,6 +335,13 @@ impl<Base: RoutedDictionary, Extension: RoutedDictionary> ObjectDictionary
     fn io_data_received(&mut self) {
         self.base.io_data_received();
         self.extension.io_data_received();
+    }
+
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        // A watchdog belongs to the Connection Object. An explicit connection
+        // has no Assembly owner, so forward the indication to both dictionaries.
+        self.base.connection_timed_out(instance, action);
+        self.extension.connection_timed_out(instance, action);
     }
 
     fn product_name(&self) -> &str {
@@ -601,6 +612,8 @@ mod sealed {
 /// Sealed type-level list of [`CipClass`] entries stored inline inside [`StaticDictionary`].
 #[doc(hidden)]
 pub trait ClassList: sealed::Sealed {
+    /// Forwards a connection watchdog indication to all registered classes.
+    fn connection_timed_out(&mut self, _instance: u16, _action: WatchdogTimeoutAction) {}
     /// Notifies all registered classes that a valid consumed I/O image was delivered.
     fn io_data_received(&mut self) {}
     /// Validates both I/O assembly endpoint IDs across all registered classes.
@@ -656,6 +669,10 @@ impl ClassList for () {
 }
 
 impl<C: CipClass, Rest: ClassList> ClassList for (C, Rest) {
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        self.0.connection_timed_out(instance, action);
+        self.1.connection_timed_out(instance, action);
+    }
     fn io_data_received(&mut self) {
         self.0.io_data_received();
         self.1.io_data_received();
@@ -727,6 +744,9 @@ impl<Classes: ClassList> StaticDictionary<Classes> {
 }
 
 impl<Classes: ClassList> ObjectDictionary for StaticDictionary<Classes> {
+    fn connection_timed_out(&mut self, instance: u16, action: WatchdogTimeoutAction) {
+        self.classes.connection_timed_out(instance, action);
+    }
     fn io_data_received(&mut self) {
         self.classes.io_data_received();
     }

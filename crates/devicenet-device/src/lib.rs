@@ -70,7 +70,7 @@
 //!     device_type: 0x1A,
 //!     product_code: 1,
 //!     major_revision: 1,
-//!     minor_revision: 0,
+//!     minor_revision: 1,
 //!     serial_number: 0x0001_0002,
 //! };
 //! let config = DeviceConfig::new(MacId::try_from(2)?, identity);
@@ -99,7 +99,7 @@
 //!     device_type: 0x1A,
 //!     product_code: 1,
 //!     major_revision: 1,
-//!     minor_revision: 0,
+//!     minor_revision: 1,
 //!     serial_number: 0x0001_0002,
 //! };
 //! let mut device: Device<_> = Device::new(

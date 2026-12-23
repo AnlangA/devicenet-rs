@@ -18,13 +18,10 @@ use devicenet_core::{
     UcmmResponder,
 };
 
+// Latin-1 characters take at most two bytes in the Rust UTF-8 string.
+const NAME_BYTES: usize = identity_status::MAX_PRODUCT_NAME_LEN * 2;
 const LOCAL_EXPLICIT_CAP_U16: u16 = 64;
 const LOCAL_EXPLICIT_CAP: usize = LOCAL_EXPLICIT_CAP_U16 as usize;
-const DEFAULT_SCANNER_NAME: &str = "DeviceNet scanner";
-const _: () = assert!(
-    DEFAULT_SCANNER_NAME.len() <= identity_status::MAX_PRODUCT_NAME_LEN,
-    "default scanner product name fits MAX_PRODUCT_NAME_LEN"
-);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum LocalTxSource {
@@ -43,8 +40,8 @@ struct LocalObjects {
     identity: Option<Identity>,
     status: IdentityStatus,
     reset_after_reply: bool,
-    name: [u8; identity_status::MAX_PRODUCT_NAME_LEN],
-    name_len: usize,
+    name: [u8; NAME_BYTES],
+    name_len: u8,
     connection: UcmmResponder,
     now: u64,
 }
@@ -84,6 +81,7 @@ pub struct LocalServer {
     objects: LocalObjects,
     reset_requested: bool,
     fragments: ExplicitFragmentEngine<LOCAL_EXPLICIT_CAP>,
+    pending_dispatch: Option<ConnectedRoute>,
     management: Option<CanFrame>,
     retired: Option<CanFrame>,
     head_tx: Option<LocalTxSource>,
@@ -117,13 +115,14 @@ impl LocalServer {
                 identity: None,
                 status: IdentityStatus::EMPTY,
                 reset_after_reply: false,
-                name: [0; identity_status::MAX_PRODUCT_NAME_LEN],
+                name: [0; NAME_BYTES],
                 name_len: 0,
                 connection: const { UcmmResponder::for_scanner() },
                 now: 0,
             },
             reset_requested: false,
             fragments: ExplicitFragmentEngine::new(),
+            pending_dispatch: None,
             management: None,
             retired: None,
             head_tx: None,
@@ -138,16 +137,20 @@ impl LocalServer {
     ///
     /// # Errors
     ///
-    /// Returns [`CipError::InvalidAttributeValue`] if `name.len()` exceeds
-    /// [`identity_status::MAX_PRODUCT_NAME_LEN`] bytes.
+    /// Returns [`CipError::InvalidAttributeValue`] for invalid numeric fields
+    /// or a product name that cannot be encoded in 32 Latin-1 octets.
     pub fn configure(&mut self, identity: Identity, name: &str) -> Result<(), CipError> {
+        identity.validate()?;
+        Identity::product_name_len(name)?;
+        let name_len =
+            u8::try_from(name.len()).map_err(|_too_long| CipError::InvalidAttributeValue)?;
         let dst = self
             .objects
             .name
             .get_mut(..name.len())
             .ok_or(CipError::InvalidAttributeValue)?;
         dst.copy_from_slice(name.as_bytes());
-        self.objects.name_len = name.len();
+        self.objects.name_len = name_len;
         self.objects.identity = Some(identity);
         Ok(())
     }
@@ -158,7 +161,8 @@ impl LocalServer {
         self.objects.identity.is_some()
     }
 
-    /// Returns the configured [`Identity`], if set.
+    /// Returns the configured [`Identity`], if set. When only network admission
+    /// is configured, unavailable product fields are zero and are not sent on CAN.
     #[must_use]
     pub const fn identity(&self) -> Option<Identity> {
         self.objects.identity
@@ -222,27 +226,31 @@ impl LocalServer {
 
     /// Synchronizes the Vendor ID and Serial Number with Duplicate MAC ID Check.
     ///
-    /// An unconfigured server receives a default product identity and name.
-    /// After [`Self::configure`], this updates only the two network fields.
+    /// No product code or firmware revision is inferred from a MAC check.
+    /// Invalid network credentials leave the current identity unchanged.
+    /// Use [`Self::try_set_network_identity`] to inspect the error.
     pub fn set_network_identity(&mut self, vendor: u16, serial: u32) {
-        if let Some(id) = &mut self.objects.identity {
-            id.vendor_id = vendor;
-            id.serial_number = serial;
-        } else {
-            let id = Identity {
-                vendor_id: vendor,
-                serial_number: serial,
-                device_type: 0,
-                product_code: 0,
-                major_revision: 1,
-                minor_revision: 0,
-            };
-            let configured = self.configure(id, DEFAULT_SCANNER_NAME);
-            debug_assert!(
-                configured.is_ok(),
-                "DEFAULT_SCANNER_NAME length is checked at compile time"
-            );
-        }
+        let _result = self.try_set_network_identity(vendor, serial);
+    }
+
+    /// Updates the network fields while preserving explicitly configured product fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] for invalid network fields.
+    pub fn try_set_network_identity(&mut self, vendor: u16, serial: u32) -> Result<(), CipError> {
+        Identity::validate_network(vendor, serial)?;
+        let identity = self.objects.identity.get_or_insert(Identity {
+            vendor_id: vendor,
+            serial_number: serial,
+            device_type: 0,
+            product_code: 0,
+            major_revision: 0,
+            minor_revision: 0,
+        });
+        identity.vendor_id = vendor;
+        identity.serial_number = serial;
+        Ok(())
     }
 
     /// Resets all connection and buffer state.
@@ -253,6 +261,7 @@ impl LocalServer {
     pub fn reset(&mut self) {
         self.objects.connection = UcmmResponder::for_scanner();
         self.fragments.reset();
+        self.pending_dispatch = None;
         self.management = None;
         self.retired = None;
         self.head_tx = None;
@@ -330,6 +339,7 @@ impl LocalServer {
         };
         if self.objects.connection.is_open() != was_open {
             self.fragments.reset();
+            self.pending_dispatch = None;
         }
         let slice = bytes.get(..len).unwrap_or(&[]);
         self.management = Some(
@@ -370,7 +380,7 @@ impl LocalServer {
         if self.management.is_some() || self.retired.is_some() {
             return Err(ReceiveBusy);
         }
-        let ready = if fragmented {
+        if fragmented {
             let is_ack = service >> KIND_SHIFT == KIND_ACK;
             let rx = self
                 .fragments
@@ -391,18 +401,15 @@ impl LocalServer {
             if refreshes {
                 self.objects.connection.touch(self.objects.now);
             }
-            completed
+            // Vol. 3 §2-9.3.1, Table 2-9.6. Queue the service only
+            // after the final ACK actually leaves the driver's mailbox.
+            if completed {
+                self.pending_dispatch = Some(connected);
+            }
         } else {
             self.fragments.accept_unfragmented()?;
             self.objects.connection.touch(self.objects.now);
-            true
-        };
-        if ready {
-            if fragmented {
-                self.dispatch_connected(connected, None);
-            } else {
-                self.dispatch_connected(connected, frame.data().get(1..));
-            }
+            self.dispatch_connected(connected, frame.data().get(1..));
         }
         self.sync_head_tx();
         Ok(true)
@@ -492,6 +499,7 @@ impl Node for LocalServer {
             // A CAN mailbox already advertised to the outer scanner remains
             // stable until its completion, even as the watchdog discards state.
             self.retired = self.fragments.pending().copied();
+            self.pending_dispatch = None;
             if !self.retired.as_ref().is_some_and(is_reset_reply) {
                 self.objects.reset_after_reply = false;
             }
@@ -541,6 +549,9 @@ impl Node for LocalServer {
             LocalTxSource::Retired => self.retired = None,
             LocalTxSource::Fragments => {
                 self.fragments.tx_result(TxOutcome::Sent, self.objects.now);
+                if let Some(route) = self.pending_dispatch.take() {
+                    self.dispatch_connected(route, None);
+                }
             }
         }
         self.head_tx = None;
@@ -589,6 +600,8 @@ mod tests {
                 Identity {
                     device_type: 12,
                     product_code: 0x1819,
+                    major_revision: 1,
+                    minor_revision: 1,
                     ..server.identity().unwrap()
                 },
                 "test controller",
@@ -597,6 +610,67 @@ mod tests {
         let open = request(&mut server, 0x785, &[3, 0x4b, 0, 0x32]);
         assert_eq!(open, frame(0x743, &[5, 0xcb, 0, 4, UCMM_INST_U8, 0]));
         server
+    }
+
+    #[test]
+    fn partial_network_identity_never_fabricates_product_data() {
+        let mut node = LocalServer::new(MacId::new(3).unwrap());
+        node.try_set_network_identity(123, 456).unwrap();
+        let partial = node.identity().unwrap();
+        assert_eq!(
+            node.try_set_network_identity(0, 456),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            node.configure(partial, "unknown"),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(node.identity(), Some(partial));
+        request(&mut node, 0x785, &[3, 0x4b, 0, 0x32]);
+        for attr in [2, 3, 4, 7] {
+            assert_eq!(
+                request(&mut node, 0x685, &[3, 0x0e, 1, 1, attr]).data(),
+                &[5, 0x94, 2, 0xff]
+            );
+        }
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 1, 1, 1]).data(),
+            &[5, 0x94, 2, 0xff]
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 1, 1, 1]).data(),
+            &[5, 0x8e, 123, 0]
+        );
+        let identity = Identity {
+            device_type: 12,
+            product_code: 1,
+            major_revision: 1,
+            minor_revision: 1,
+            ..partial
+        };
+        node.configure(identity, "éééééééééééééééééééééééééééééééé")
+            .unwrap();
+        assert_eq!(
+            node.configure(identity, "中文"),
+            Err(CipError::InvalidAttributeValue)
+        );
+        assert_eq!(
+            request(&mut node, 0x685, &[3, 0x0e, 1, 1, 7]).data(),
+            &[0x85, 0, 0x8e, 32, 0xe9, 0xe9, 0xe9, 0xe9]
+        );
+    }
+
+    #[test]
+    fn local_set_commits_only_when_final_fragment_ack_is_sent() {
+        let mut node = online();
+        request(&mut node, 0x685, &[0x83, 0, 0x10, 3, 1]);
+        node.on_frame(&frame(0x685, &[0x83, 0x81, 3, 1])).unwrap();
+        assert!(!node.boi());
+        node.tx_result(TxOutcome::Retry);
+        assert!(!node.boi());
+        node.tx_result(TxOutcome::Sent);
+        assert!(node.boi());
+        assert_eq!(node.pending_frame(), Some(&frame(0x703, &[5, 0x90])));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use devicenet_device::{
 #[derive(Default)]
 struct Process {
     last: [u8; 16],
+    reported_len: Option<usize>,
     writes: usize,
     sample: u8,
     reads: usize,
@@ -49,7 +50,7 @@ impl ObjectDictionary for Process {
             (4, 8, Some(3), 0x0e) => {
                 self.reads += 1;
                 out.fill(self.sample);
-                Ok(out.len())
+                Ok(self.reported_len.unwrap_or(out.len()))
             }
             _ => Err(CipError::PathDestinationUnknown.into()),
         }
@@ -59,15 +60,19 @@ impl ObjectDictionary for Process {
 type TestDevice = Device<Process, NoStorage, 64, 16>;
 
 fn online_mode(mode: DeviceMode) -> TestDevice {
+    online_at(mode, 9)
+}
+
+fn online_at(mode: DeviceMode, mac: u8) -> TestDevice {
     let mut device = TestDevice::new(
         DeviceConfig::new(
-            MacId::new(9).expect("valid MAC ID"),
+            MacId::new(mac).expect("valid MAC ID"),
             Identity {
                 vendor_id: 1,
                 device_type: 1,
                 serial_number: 3,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 product_code: 2,
             },
         )
@@ -292,6 +297,78 @@ fn strobe_can_trigger_a_sample_without_consuming_the_bit() {
     assert_eq!(
         (device.dictionary().reads, device.dictionary().writes),
         (1, 0)
+    );
+}
+
+#[cfg(all(feature = "group2-only", feature = "bit-strobe"))]
+#[test]
+fn strobe_maps_each_address_to_its_own_little_endian_bit() {
+    // Vol. 3 Fig. 3-10.2. Send one-hot data, then its complement, so an
+    // incorrect bit position cannot accidentally produce the expected result.
+    for local in 0..=63u8 {
+        let owner = (local + 1) & 0x3f;
+        let mut device = online_at(DeviceMode::Group2Only, local);
+        device
+            .configure_predefined(PredefinedConnection::BitStrobe, config(1, 1))
+            .unwrap();
+        let base = 0x400 | (u16::from(local) << 3);
+        for (port, request, response) in [
+            (6, &[owner, 0x4b, 3, 1, 5, owner][..], &[owner, 0xcb, 0][..]),
+            (4, &[owner, 0x10, 5, 3, 9, 0, 0], &[owner, 0x90, 0, 0]),
+        ] {
+            device.on_frame(&frame(base | port, request)).unwrap();
+            assert_eq!(device.pending_frame(), Some(&frame(base | 3, response)));
+            device.tx_result(TxOutcome::Sent);
+        }
+        let mask = 1u64 << local;
+        for (bits, expected) in [(mask, 1), (!mask, 0)] {
+            device
+                .on_frame(&frame(0x400 | (u16::from(owner) << 3), &bits.to_le_bytes()))
+                .unwrap();
+            assert_eq!(device.dictionary().last[0], expected, "MAC {local}");
+            assert_eq!(
+                device.pending_frame(),
+                Some(&frame(0x380 | u16::from(local), &[0]))
+            );
+            device.tx_result(TxOutcome::Sent);
+        }
+        assert_eq!(device.dictionary().writes, 2, "MAC {local}");
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "bit-strobe"))]
+#[test]
+fn strobe_returns_only_the_valid_sample_prefix() {
+    let mut device = online();
+    device
+        .configure_predefined(PredefinedConnection::BitStrobe, config(8, 0))
+        .unwrap();
+    explicit(&mut device, 0x44e, &[1, 0x4b, 3, 1, 5, 1], &[1, 0xcb, 0]);
+    explicit(
+        &mut device,
+        0x44c,
+        &[1, 0x10, 5, 3, 9, 0, 0],
+        &[1, 0x90, 0, 0],
+    );
+    device.dictionary_mut().sample = 0x5a;
+    for (reported, expected) in [(3, &[0x5a; 3][..]), (0, &[]), (usize::MAX, &[])] {
+        device.dictionary_mut().reported_len = Some(reported);
+        device.on_frame(&frame(0x408, &[0; 8])).unwrap();
+        assert_eq!(device.pending_frame(), Some(&frame(0x389, expected)));
+        device.tx_result(TxOutcome::Sent);
+    }
+}
+
+#[cfg(all(feature = "group2-only", feature = "multicast-poll"))]
+#[test]
+fn multicast_short_response_keeps_the_fragment_header() {
+    let mut device = multicast_device(9, 1);
+    device.dictionary_mut().sample = 0x5a;
+    device.dictionary_mut().reported_len = Some(2);
+    device.on_frame(&frame(0x461, &[42])).unwrap();
+    assert_eq!(
+        device.pending_frame(),
+        Some(&frame(0x309, &[0x3f, 0x5a, 0x5a]))
     );
 }
 

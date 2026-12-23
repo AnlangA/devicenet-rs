@@ -64,6 +64,41 @@ fn wrong_sequence_overflow_and_unexpected_ack_discard_the_partial_image() {
 }
 
 #[test]
+fn every_io_control_byte_follows_the_initial_and_receiving_state_matrices() {
+    // Vol. 3 Table 2-9.3. A nonempty payload ensures a rejection is due to
+    // the type/count itself, not an empty intermediate fragment.
+    let mut image = [0; 12];
+    for control in 0..=u8::MAX {
+        let part = frame(&[control, 2]);
+        let mut rx = IoReassembly::new();
+        let initial = rx.receive_checked(&part, &mut image);
+        match control {
+            0 => assert_eq!(initial, IoFragmentRx::Progress),
+            0x3f => assert_eq!(initial, IoFragmentRx::Complete(&[2])),
+            _ => assert_eq!(initial, IoFragmentRx::Error),
+        }
+        assert_eq!(
+            rx.receive_checked(&frame(&[0, 1]), &mut image),
+            IoFragmentRx::Progress
+        );
+        let next = rx.receive_checked(&part, &mut image);
+        match control {
+            0 | 0x41 => assert_eq!(next, IoFragmentRx::Progress),
+            0x3f => assert_eq!(next, IoFragmentRx::Complete(&[2])),
+            0x81 => assert_eq!(next, IoFragmentRx::Complete(&[1, 2])),
+            _ => assert_eq!(next, IoFragmentRx::Error),
+        }
+        let last = if control == 0x41 { 0x82 } else { 0x81 };
+        let tail = rx.receive_checked(&frame(&[last, 3]), &mut image);
+        match control {
+            0 => assert_eq!(tail, IoFragmentRx::Complete(&[2, 3])),
+            0x41 => assert_eq!(tail, IoFragmentRx::Complete(&[1, 2, 3])),
+            _ => assert_eq!(tail, IoFragmentRx::Error),
+        }
+    }
+}
+
+#[test]
 fn the_six_bit_fragment_count_wraps_without_restarting_the_message() {
     let original = [0x5a; 456];
     let mut saved = [0; 456];

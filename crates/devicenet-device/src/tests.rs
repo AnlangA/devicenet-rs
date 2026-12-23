@@ -1968,10 +1968,11 @@ fn local_reset_and_set_mac_reset_explicit_ports() {
     }
 
     // 1. Local Reset while port has pending().is_some().
-    let mut dev = Device::<LargeApp, NoStorage, 64, 16>::new(
+    let mut dev = Device::<LargeApp, MapStore, 64, 16>::new(
         test_config(DeviceMode::Group2Only).with_switches(SwitchConfig::software(99, 3)),
         LargeApp,
     );
+    dev.bind_storage(MapStore::default()).unwrap();
     dev.tx_result(TxOutcome::Sent);
     dev.on_time(1_000);
     dev.tx_result(TxOutcome::Sent);

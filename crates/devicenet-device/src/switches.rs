@@ -24,6 +24,13 @@ impl ActiveMacMode {
 
     pub(crate) const fn from_config(mode: MacSwitchMode) -> (Self, u8) {
         match mode {
+            MacSwitchMode::Fixed(mac) => (
+                Self::Hardware {
+                    mac,
+                    sync_nv: false,
+                },
+                mac.get(),
+            ),
             MacSwitchMode::Hardware(mac) => (Self::Hardware { mac, sync_nv: true }, mac.get()),
             MacSwitchMode::Software { switch_value } => (Self::Software, switch_value),
         }
@@ -55,6 +62,13 @@ impl ActiveBaudMode {
 
     pub(crate) const fn from_config(mode: BaudSwitchMode) -> (Self, u8) {
         match mode {
+            BaudSwitchMode::Fixed(baud) => (
+                Self::Hardware {
+                    baud,
+                    sync_nv: false,
+                },
+                baud.as_u8(),
+            ),
             BaudSwitchMode::Hardware(baud) => (
                 Self::Hardware {
                     baud,
@@ -72,8 +86,16 @@ impl ActiveBaudMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Dial {
+    Rotary,
+    Overridden,
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SwitchAxis<M> {
     pub(crate) mode: M,
+    dial: Dial,
     pub(crate) boot_value: u8,
     pub(crate) live_value: u8,
     pub(crate) changed: bool,
@@ -84,10 +106,18 @@ impl<M> SwitchAxis<M> {
     pub(crate) const fn new(mode: M, initial_value: u8) -> Self {
         Self {
             mode,
+            dial: Dial::Rotary,
             boot_value: initial_value,
             live_value: initial_value,
             changed: false,
             mismatch: false,
+        }
+    }
+
+    fn sample(&mut self, raw: u8) {
+        if self.dial != Dial::Absent {
+            self.live_value = raw;
+            self.changed |= raw != self.boot_value;
         }
     }
 
@@ -133,6 +163,24 @@ impl HardwareSwitches {
         let (baud_mode, baud_val) = ActiveBaudMode::from_config(switches.baud_switch);
         self.mac = SwitchAxis::new(mac_mode, mac_val);
         self.baud = SwitchAxis::new(baud_mode, baud_val);
+        // A physical dial disabled by other settings remains readable. A
+        // fixed axis has no dial at all, even when the other axis has one.
+        self.mac.dial = match switches.mac_switch {
+            MacSwitchMode::Fixed(_) => Dial::Absent,
+            MacSwitchMode::Software { switch_value } if MacId::new(switch_value).is_some() => {
+                Dial::Overridden
+            }
+            _ => Dial::Rotary,
+        };
+        self.baud.dial = match switches.baud_switch {
+            BaudSwitchMode::Fixed(_) => Dial::Absent,
+            BaudSwitchMode::Software { switch_value }
+                if BaudRate::from_u8(switch_value).is_some() =>
+            {
+                Dial::Overridden
+            }
+            _ => Dial::Rotary,
+        };
         let hw_mac = match mac_mode {
             ActiveMacMode::Hardware { mac, .. } => Some(mac),
             ActiveMacMode::Software => None,
@@ -152,22 +200,19 @@ impl HardwareSwitches {
         active_baud: BaudRate,
     ) {
         self.live_updated = true;
-        self.mac.live_value = mac_switch;
-        self.baud.live_value = baud_switch;
-        if mac_switch != self.mac.boot_value {
-            self.mac.changed = true;
-        }
-        if baud_switch != self.baud.boot_value {
-            self.baud.changed = true;
-        }
-        self.mac.mismatch = mac_switch <= can_id::MAX_MAC_ID && mac_switch != active_mac.get();
-        self.baud.mismatch = baud_switch <= MAX_BAUD_RATE_RAW && baud_switch != active_baud.as_u8();
+        self.mac.sample(mac_switch);
+        self.baud.sample(baud_switch);
+        self.refresh_mismatches(active_mac, active_baud);
     }
 
     pub(crate) fn latch_on_reset(&mut self) {
         if self.live_updated {
-            self.mac.mode = ActiveMacMode::from_live_switch(self.mac.live_value);
-            self.baud.mode = ActiveBaudMode::from_live_switch(self.baud.live_value);
+            if self.mac.dial == Dial::Rotary {
+                self.mac.mode = ActiveMacMode::from_live_switch(self.mac.live_value);
+            }
+            if self.baud.dial == Dial::Rotary {
+                self.baud.mode = ActiveBaudMode::from_live_switch(self.baud.live_value);
+            }
             self.live_updated = false;
         }
         self.mac.clear_on_reset();
@@ -175,13 +220,15 @@ impl HardwareSwitches {
     }
 
     pub(crate) fn refresh_mac_mismatch(&mut self, active_mac: MacId) {
-        self.mac.mismatch =
-            self.mac.live_value <= can_id::MAX_MAC_ID && self.mac.live_value != active_mac.get();
+        self.mac.mismatch = self.mac.dial == Dial::Rotary
+            && self.mac.live_value <= can_id::MAX_MAC_ID
+            && self.mac.live_value != active_mac.get();
     }
 
     pub(crate) fn refresh_mismatches(&mut self, active_mac: MacId, active_baud: BaudRate) {
         self.refresh_mac_mismatch(active_mac);
-        self.baud.mismatch = self.baud.live_value <= MAX_BAUD_RATE_RAW
+        self.baud.mismatch = self.baud.dial == Dial::Rotary
+            && self.baud.live_value <= MAX_BAUD_RATE_RAW
             && self.baud.live_value != active_baud.as_u8();
     }
 }

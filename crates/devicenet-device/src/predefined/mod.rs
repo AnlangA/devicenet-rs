@@ -250,7 +250,11 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         if let Some(kind) = self.producer_kind
-            && self.producer_ep.is_allocated()
+            // §§3-13 and 5-4.2.5.1: one event choice controls both halves.
+            // Instance 2 may still consume after instance 4 times out or is
+            // deleted. A normal Poll, by contrast, has its own choice bit.
+            && (self.producer_ep.is_allocated()
+                || (self.has_event_companion() && self.instance2.endpoint.is_allocated()))
         {
             choice |= kind.allocation_choice();
             if self.producer_ack.is_suppressed() {
@@ -694,23 +698,26 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         min
     }
 
-    pub(crate) fn on_time(&mut self, now: u64) {
+    pub(crate) fn on_time(&mut self, now: u64, dict: &mut impl ObjectDictionary) {
         if self.owner.is_none() {
             return;
         }
-        self.instance2.expire(now);
+        self.instance2.expire(now, dict);
         #[cfg(feature = "bit-strobe")]
-        self.strobe.expire(now);
+        self.strobe
+            .expire(now, connection::INSTANCE_BIT_STROBE, dict);
         #[cfg(feature = "multicast-poll")]
         {
-            self.multicast.expire(now);
+            self.multicast
+                .expire(now, connection::INSTANCE_MULTICAST_POLL, dict);
             if !self.multicast.is_established() {
                 self.multicast_io.reset();
             }
         }
         #[cfg(any(feature = "cos", feature = "cyclic"))]
         {
-            self.producer_ep.expire(now);
+            self.producer_ep
+                .expire(now, connection::INSTANCE_COS_CYCLIC, dict);
             if !self.producer_ep.is_established() {
                 self.producer.stop();
             }
@@ -724,6 +731,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             .next_deadline()
             .is_some_and(|deadline| now >= deadline)
         {
+            dict.connection_timed_out(connection::INSTANCE_EXPLICIT, self.explicit.action);
             if self.explicit.action == WatchdogTimeoutAction::DeferredDelete
                 && self.has_established_io()
             {
@@ -884,12 +892,7 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
     }
 
     #[cfg(any(feature = "cos", feature = "cyclic"))]
-    pub(crate) fn producer_sent(
-        &mut self,
-        outcome: TxOutcome,
-        now: u64,
-        dict: &mut impl ObjectDictionary,
-    ) {
+    pub(crate) fn producer_sent(&mut self, outcome: TxOutcome, now: u64) {
         let active = self
             .producer_ep
             .is_established()
@@ -900,10 +903,10 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
         if outcome == TxOutcome::Sent
             && let (Some(kind), Some(state)) = (active, run)
         {
+            // Vol. 1 Tables 5A-2.6 and 5A-35.12: a completed production
+            // contributes to Identity status, but only consumption delivers
+            // a valid I/O data event to the application's Supervisor.
             self.record_io(kind, state);
-            if state == IoRunState::Run {
-                dict.io_data_received();
-            }
         }
     }
 
@@ -1219,5 +1222,40 @@ impl<const IO_CAP: usize> PredefinedSet<IO_CAP> {
             connection::INSTANCE_MULTICAST_POLL => Some(&mut self.multicast),
             _ => None,
         }
+    }
+}
+
+// Vol. 1 §3-4.5.7: produced_connection_size is a maximum. The object
+// validates any fixed assembly layout. A successful variable-length read
+// supplies only its returned prefix, and failed reads signal no valid data.
+#[cfg(any(
+    feature = "poll",
+    feature = "multicast-poll",
+    feature = "bit-strobe",
+    feature = "cos",
+    feature = "cyclic"
+))]
+pub(crate) fn sample_input(
+    application: &mut impl ObjectDictionary,
+    mapping: IoMapping,
+    image: &mut [u8],
+) -> u8 {
+    use devicenet_core::Request;
+    use devicenet_core::protocol::{attr, class_id};
+
+    let Some(produced) = mapping.produced else {
+        return 0;
+    };
+    let Some(input) = image.get_mut(..usize::from(produced.size())) else {
+        return 0;
+    };
+    let request = Request::get_attribute(
+        class_id::ASSEMBLY,
+        produced.instance(),
+        attr::assembly::DATA,
+    );
+    match application.dispatch(request, input) {
+        Ok(len) if len <= input.len() => u8::try_from(len).unwrap_or(0),
+        _ => 0,
     }
 }

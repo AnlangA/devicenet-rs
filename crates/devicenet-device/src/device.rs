@@ -202,11 +202,24 @@ impl<D: fmt::Debug, S, const EXP_CAP: usize, const IO_CAP: usize> fmt::Debug
 
 /// Constructors and pure getters requiring no [`ObjectDictionary`] or [`NonvolatileStore`] bounds.
 impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_CAP> {
+    /// Builds a device with a validated Identity instance 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CipError::InvalidAttributeValue`] if [`Identity::validate`]
+    /// rejects the product information, before a Duplicate MAC ID probe is queued.
+    pub fn try_new(config: DeviceConfig, dictionary: D) -> Result<Self, CipError> {
+        config.identity.validate()?;
+        Ok(Self::new(config, dictionary))
+    }
+
     /// Builds a server and initializes the selected transport.
     ///
     /// In [`DeviceMode::Local`] the dictionary is immediately available via
     /// [`Self::dispatch`]. Network modes start in [`NetworkState::Checking`]
     /// with the first Duplicate MAC ID probe ready in [`Self::pending_tx`].
+    /// An invalid identity leaves a network device in [`NetworkState::AwaitingIdentity`]
+    /// without a probe. Use [`Self::try_new`] to reject the configuration up front.
     /// Use [`Self::bind_storage`] before passing that probe to the driver.
     ///
     /// Fails to compile unless `7 <= EXP_CAP <= 65535` and `16 <= IO_CAP <= 255`.
@@ -236,7 +249,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
     /// use devicenet_device::{Device, DeviceConfig, Identity, MacId, NoStorage};
     ///
     /// # let id = Identity { vendor_id: 1, device_type: 0x1a, product_code: 1,
-    /// #                     major_revision: 1, minor_revision: 0, serial_number: 42 };
+    /// #                     major_revision: 1, minor_revision: 1, serial_number: 42 };
     /// type Server = Device<StaticDictionary, NoStorage, 128, 32>;
     /// let mut slot = MaybeUninit::<Server>::uninit();
     /// let config = DeviceConfig::new(MacId::new(5).unwrap(), id);
@@ -320,7 +333,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
         self.core
             .transport
             .init_ucmm_formats(config.ucmm_body_formats);
-        if self.mode() != DeviceMode::Local {
+        if self.mode() != DeviceMode::Local && config.identity.validate().is_ok() {
             self.core
                 .network
                 .set_identity(config.identity.vendor_id, config.identity.serial_number);
@@ -599,7 +612,7 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let identity = Identity {
     ///     vendor_id: 1, device_type: 0x1A, product_code: 1,
-    ///     major_revision: 1, minor_revision: 0, serial_number: 1,
+    ///     major_revision: 1, minor_revision: 1, serial_number: 1,
     /// };
     /// let mut device: Device<_, MemoryStore> =
     ///     Device::new(DeviceConfig::new(MacId::try_from(2)?, identity), StaticDictionary::new());
@@ -670,8 +683,8 @@ impl<D, S, const EXP_CAP: usize, const IO_CAP: usize> Device<D, S, EXP_CAP, IO_C
         };
 
         // Commit live state atomically once all storage I/O succeeded.
-        self.core.switches.mac.changed = false;
-        self.core.switches.baud.changed = false;
+        // Table 5-4.3: switch-change latches are cleared only at power-up
+        // or reset. Loading storage may change a mismatch, not the history.
         let mac_changed = next_mac.is_some_and(|new_mac| new_mac != self.core.mac);
         let baud_changed = next_baud.is_some_and(|new_baud| new_baud != self.core.baud_rate);
         if let Some(new_mac) = next_mac {
@@ -988,7 +1001,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// # use devicenet_core::StaticDictionary;
     /// # use devicenet_device::{Device, DeviceConfig, Identity, MacId, Request};
     /// # let id = Identity { vendor_id: 1, device_type: 0x1a, product_code: 1,
-    /// #                     major_revision: 1, minor_revision: 0, serial_number: 42 };
+    /// #                     major_revision: 1, minor_revision: 1, serial_number: 42 };
     /// # let cfg = DeviceConfig::new(MacId::new(5).unwrap(), id);
     /// # let mut device: Device<_> = Device::new(cfg, StaticDictionary::new());
     /// use devicenet_core::protocol::{attr, class_id};
@@ -1079,13 +1092,18 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// `now_ms` is an absolute millisecond timestamp in the time domain of
     /// [`DeviceConfig::boot_time_ms`]. Older timestamps never move time backwards.
     /// A timeout can invalidate the token of an in-flight frame.
+    /// Expired connection watchdogs signal [`ObjectDictionary::connection_timed_out`]
+    /// before applying the configured action. Closing I/O bindings then signal
+    /// [`ObjectDictionary::io_connection_closed`].
     pub fn on_time(&mut self, now_ms: u64) {
         self.core.now = self.core.now.max(now_ms);
         let prev_frame = self.pending_frame().copied();
         self.core.network.on_time(self.core.now);
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         let before = self.core.io_bindings();
-        self.core.transport.on_time(self.core.now);
+        self.core
+            .transport
+            .on_time(self.core.now, &mut self.core.dictionary);
         self.reconcile_closed_ports();
         #[cfg(any(feature = "group2-only", feature = "ucmm"))]
         {
@@ -1201,7 +1219,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
                 let mac = self.core.mac;
                 let now = self.core.now;
                 if let Some(predefined) = self.core.transport.predefined_mut() {
-                    predefined.producer_sent(outcome, now, &mut self.core.dictionary);
+                    predefined.producer_sent(outcome, now);
                     // Re-arbitrate after the final fragment so a fresh production
                     // cannot starve a queued Duplicate MAC reply (Vol. 3 §2-3.1).
                     if sent && predefined.producer_frame().is_none() {

@@ -388,7 +388,7 @@ fn ucmm_discovery_and_predefined_group2_are_distinct_ports() {
                 device_type: 2,
                 product_code: 3,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 4,
             },
         )
@@ -427,7 +427,7 @@ fn ucmm_device_supports_predefined_explicit_allocation_and_use() {
                 device_type: 2,
                 product_code: 3,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 4,
             },
         )

@@ -441,16 +441,19 @@ impl<const IO_CAP: usize> CoreTransport<IO_CAP> {
         }
     }
 
-    pub(crate) fn on_time(&mut self, now: u64) {
+    pub(crate) fn on_time(&mut self, now: u64, dict: &mut impl devicenet_core::ObjectDictionary) {
         match self {
             Self::Local => {
-                let _ = now;
+                let _ = (now, dict);
             }
             #[cfg(feature = "group2-only")]
-            Self::Group2(predefined) => predefined.on_time(now),
+            Self::Group2(predefined) => predefined.on_time(now, dict),
             #[cfg(feature = "ucmm")]
             Self::Ucmm(u) => {
-                u.predefined.on_time(now);
+                u.predefined.on_time(now, dict);
+                if let Some(action) = u.ucmm.expired_action(now) {
+                    dict.connection_timed_out(devicenet_core::UCMM_INSTANCE, action);
+                }
                 let was_open = u.ucmm.is_open();
                 u.ucmm
                     .on_time_with_children(now, u.predefined.child_connections());

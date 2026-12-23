@@ -44,7 +44,7 @@ fn scanner_reassembles_long_responses_and_fragmented_requests_over_both_transpor
                     device_type: 1,
                     product_code: 1,
                     major_revision: 1,
-                    minor_revision: 0,
+                    minor_revision: 1,
                     serial_number: 1,
                 },
             )
@@ -102,7 +102,7 @@ fn scanner_cos_ack_suppress_release_and_explicit_timeout_against_real_device() {
                 device_type: 1,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             },
         )
@@ -197,7 +197,7 @@ fn scanner_completed_unconsumed_explicit_survives_offline_and_reopen() {
                     device_type: 1,
                     product_code: 1,
                     major_revision: 1,
-                    minor_revision: 0,
+                    minor_revision: 1,
                     serial_number: 1,
                 },
             )
@@ -271,7 +271,7 @@ fn make_echo_device(
                 device_type: 1,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 1,
             },
         )

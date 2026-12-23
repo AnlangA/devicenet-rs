@@ -34,6 +34,8 @@ impl DeviceMode {
 /// (`DeviceNet` Vol. 3 Ed. 1.16 §5-4.2.1).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MacSwitchMode {
+    /// A fixed address without a physical switch. Does not synchronize this key to NV.
+    Fixed(MacId),
     /// Hardware switch locked to a validated [`MacId`] (`0..=63`); synced to NV on boot/reset.
     Hardware(MacId),
     /// Software-settable (PGM) mode; MAC loads from NV `(3,1,1)` or [`DeviceConfig::mac`].
@@ -59,6 +61,8 @@ impl MacSwitchMode {
 /// (`DeviceNet` Vol. 3 Ed. 1.16 §5-4.2.2).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BaudSwitchMode {
+    /// A fixed rate without a physical switch. Does not synchronize this key to NV.
+    Fixed(BaudRate),
     /// Hardware switch locked to a validated [`BaudRate`] (`0..=2`); synced to NV on boot/reset.
     Hardware(BaudRate),
     /// Software-settable (PGM) mode; baud loads from NV `(3,1,2)` or [`DeviceConfig::baud_rate`].
@@ -380,6 +384,11 @@ impl SwitchConfig {
     }
 
     /// Configures software-settable (PGM) MAC and baud switches reporting `mac_switch_raw` and `baud_switch_raw`.
+    ///
+    /// For a reading in the hardware range, this represents a dial disabled
+    /// by configuration (Vol. 3 §§5-4.2.1–2). Its live readings remain
+    /// visible but cannot change the network settings on reset. For a PGM
+    /// position the next valid hardware selection is latched on reset.
     #[must_use]
     pub const fn software(mac_switch_raw: u8, baud_switch_raw: u8) -> Self {
         Self {

@@ -1,6 +1,6 @@
 //! One half-duplex Poll exchange (Volume 3 Ed. 1.16 §§2-9.2, 3-11).
 
-use crate::predefined::ServerClass;
+use crate::predefined::{ServerClass, sample_input};
 use devicenet_core::protocol::{attr, can_id, class_id};
 use devicenet_core::{
     CanFrame, CanId, IoFragmentRx, IoFragmenter, IoMapping, IoReassembly, ObjectDictionary, Request,
@@ -232,26 +232,4 @@ fn apply_command(
     }
     application.io_data_received();
     Some(IoRunState::Run)
-}
-
-fn sample_input(
-    application: &mut impl ObjectDictionary,
-    mapping: IoMapping,
-    image: &mut [u8],
-) -> u8 {
-    let Some(produced) = mapping.produced else {
-        return 0;
-    };
-    let Some(input) = image.get_mut(..usize::from(produced.size())) else {
-        return 0;
-    };
-    let request = Request::get_attribute(
-        class_id::ASSEMBLY,
-        produced.instance(),
-        attr::assembly::DATA,
-    );
-    if application.dispatch(request, input) != Ok(input.len()) {
-        return 0;
-    }
-    u8::try_from(input.len()).unwrap_or(0)
 }

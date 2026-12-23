@@ -111,10 +111,15 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
             return Err(CipError::NotEnoughData.into());
         };
         let path_bytes_len = usize::from(path_words) * 2;
-        let Some((path_bytes, sub_data)) = after_size.split_at_checked(path_bytes_len) else {
-            return Err(CipError::NotEnoughData.into());
-        };
-        let path = ObjectPath::decode_padded_epath(path_bytes)?;
+        // Table B-1.1 distinguishes a missing size byte (0x13) from
+        // an invalid declared Request_Path_Size (0x26) and bad syntax (0x04).
+        let (path_bytes, sub_data) = after_size
+            .split_at_checked(path_bytes_len)
+            .ok_or(CipError::PathSizeInvalid)?;
+        let path = ObjectPath::decode_padded_epath(path_bytes).map_err(|err| match err {
+            CipError::NotEnoughData | CipError::TooMuchData => CipError::PathSizeInvalid,
+            other => other,
+        })?;
         let sub_request = Request {
             service: sub_svc,
             path,

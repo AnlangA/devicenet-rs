@@ -485,6 +485,15 @@ impl IoChannelConfig {
     /// or Multicast Poll command agree on `interval_ms` and `output_size`.
     #[must_use]
     pub const fn conflicts(self, other: Self) -> bool {
+        // A device whose address anchors a multicast group must itself
+        // consume that group's command, never a different group's ID.
+        if let (IoMode::MulticastPoll { group: a }, IoMode::MulticastPoll { group: b }) =
+            (self.mode, other.mode)
+            && a.get() != b.get()
+            && (a.get() == other.remote.get() || b.get() == self.remote.get())
+        {
+            return true;
+        }
         let same_remote = self.remote.get() == other.remote.get();
         let port_overlap = matches!(
             (self.mode.kind(), other.mode.kind()),

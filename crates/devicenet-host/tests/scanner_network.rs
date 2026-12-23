@@ -151,7 +151,7 @@ fn manual_mode_local_identity_reset_notifies_application_via_take_reset() {
                 device_type: 12,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 10,
             },
             "ManualScanner",
@@ -207,4 +207,18 @@ fn manual_mode_local_identity_reset_notifies_application_via_take_reset() {
         !scanner.take_reset(),
         "take_reset() must clear after consumption"
     );
+}
+
+#[test]
+fn invalid_admission_fields_do_not_replace_a_live_mailbox() {
+    let mut scanner = Scanner::<0, 0>::new(MacId::MIN);
+    scanner.try_start_network(1, 42).unwrap();
+    let before = scanner.pending_tx().map(|tx| (tx.token, *tx.frame));
+    for (vendor, serial) in [(0, 1), (1, 0), (0xff00, 1), (0xffff, 1)] {
+        assert_eq!(
+            scanner.try_start_network(vendor, serial),
+            Err(ScannerError::Invalid)
+        );
+        assert_eq!(scanner.pending_tx().map(|tx| (tx.token, *tx.frame)), before);
+    }
 }

@@ -668,6 +668,56 @@ mod tests {
     const ROUTE: ExplicitRoute = ExplicitRoute::new(PORT, HEADER);
 
     #[test]
+    fn every_nonzero_explicit_first_count_discards_the_incomplete_series() {
+        // Table 2-9.6 is the formal explicit reception matrix. I/O's
+        // single-frame 0x3F marker does not start an explicit series.
+        let mut engine = ExplicitFragmentEngine::<16>::new();
+        for count in 1..=fragment::COUNT_MASK {
+            assert_eq!(
+                engine.receive_fragment(&[0x81, 0, 0x10, 4], ROUTE),
+                Ok(FragmentRx::Progress)
+            );
+            engine.tx_result(TxOutcome::Sent, 0);
+            assert_eq!(
+                engine.receive_fragment(&[0x81, count, 0x10, 4], ROUTE),
+                Ok(FragmentRx::Ignored)
+            );
+            assert_eq!(
+                engine.receive_fragment(&[0x81, 0x81, 7, 3], ROUTE),
+                Ok(FragmentRx::Ignored)
+            );
+            assert!(engine.pending().is_none());
+            assert!(engine.input_data().is_empty());
+        }
+    }
+
+    #[test]
+    fn new_first_fragment_replaces_incomplete_data_and_uses_the_new_xid() {
+        let mut engine = ExplicitFragmentEngine::<16>::new();
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0, 0x10, 4, 7, 3, 1, 2], ROUTE),
+            Ok(FragmentRx::Progress)
+        );
+        engine.tx_result(TxOutcome::Sent, 0);
+        let new_route = ExplicitRoute::new(PORT, 0x41);
+        let rx = engine
+            .receive_fragment(&[0xc1, 0, 0x0e, 1], new_route)
+            .unwrap();
+        assert_eq!(rx, FragmentRx::Progress);
+        assert_eq!(engine.pending().unwrap().data(), &[0xc1, 0xc0, 0]);
+        engine.tx_result(TxOutcome::Sent, 1);
+        assert_eq!(
+            engine.receive_fragment(&[0x81, 0x81, 3, 4], ROUTE),
+            Ok(FragmentRx::Ignored)
+        );
+        let rx = engine
+            .receive_fragment(&[0xc1, 0x81, 1, 2], new_route)
+            .unwrap();
+        assert_eq!(rx.completed(), Some(&[0x0e, 1, 1, 2][..]));
+        assert_eq!(engine.pending().unwrap().data(), &[0xc1, 0xc1, 0]);
+    }
+
+    #[test]
     fn retries_once_after_wire_completion_and_ignores_stale_acks() {
         // Vol. 3 Ed. 1.16 table 2-9.5; CT31.4 GT-2000-D records 55–63.
         let mut engine = ExplicitFragmentEngine::<23>::new();

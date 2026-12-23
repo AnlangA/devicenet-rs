@@ -22,6 +22,7 @@ pub(super) fn proxy_server_id(server: MacId) -> CanId {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum RequestSource {
+    AwaitingFinalAck,
     Fragmented,
     Unfragmented,
 }
@@ -81,8 +82,19 @@ impl<const B: usize> Tool<B> {
     pub(super) fn request_slice(&mut self, len: usize) -> Option<&[u8]> {
         let (rx_buf, tx_buf) = self.port.buffers();
         match self.request_source {
+            RequestSource::AwaitingFinalAck => None,
             RequestSource::Fragmented => rx_buf.get(..len),
             RequestSource::Unfragmented => tx_buf.get(..len),
+        }
+    }
+
+    pub(super) fn reply(&mut self, server: MacId, payload: &[u8]) {
+        let route = self.route(server);
+        if let Some(dst) = self.port.response_buffer().get_mut(..payload.len()) {
+            dst.copy_from_slice(payload);
+            self.port.finish_response(payload.len(), route);
+        } else {
+            self.error(server, CipError::ReplyDataTooLarge.as_u8());
         }
     }
 
@@ -94,7 +106,31 @@ impl<const B: usize> Tool<B> {
         }
     }
 
-    pub(super) fn connection(&mut self, server: MacId, format: MessageBodyFormat, now: u64) {
+    // Only complete, acknowledged requests may reach the local Connection
+    // object or become eligible for forwarding (Vol. 3 §§2-9.3, 3-15.2).
+    pub(super) fn dispatch(&mut self, server: MacId, format: MessageBodyFormat, now: u64) {
+        let len = usize::from(self.len);
+        let path = self
+            .request_slice(len)
+            .and_then(|slice| slice.get(1..))
+            .and_then(|rest| format.decode_path(rest))
+            .map(|(class, instance, _)| (class, instance));
+        match path {
+            Some((
+                devicenet_core::protocol::class_id::CONNECTION,
+                connection::INSTANCE_EXPLICIT,
+            )) => {
+                self.connection(server, format, now);
+            }
+            None => {
+                self.len = 0;
+                self.error(server, CipError::NotEnoughData.as_u8());
+            }
+            Some(_) => {} // The shared Group 2 scheduler owns this request.
+        }
+    }
+
+    fn connection(&mut self, server: MacId, format: MessageBodyFormat, now: u64) {
         // Vol. 1 Ed. 3.37 §3-4 and Vol. 3 §3-2: each tool sees its own Connection instance 1.
         let len = usize::from(self.len);
         let route = self.route(server);
@@ -115,6 +151,7 @@ impl<const B: usize> Tool<B> {
         let outcome = {
             let (rx_buf, tx_buf) = self.port.buffers();
             let raw = match self.request_source {
+                RequestSource::AwaitingFinalAck => None,
                 RequestSource::Fragmented => rx_buf.get(..len),
                 RequestSource::Unfragmented => tx_buf.get(..len),
             };

@@ -160,8 +160,8 @@ fn reassembles_fragments_and_keeps_both_hops_acknowledged() {
     rx(&mut n, 0x605, &[0xd0, 0, 0x10, 0x31, 1, 4, 10, 11]);
     tx(&mut n, 0x710, &[0xc5, 0xc0, 0]);
     rx(&mut n, 0x605, &[0xd0, 0x81, 12, 13, 14]);
-    tx(&mut n, 0x484, &[0xc3, 0, 0x10, 0x31, 1, 4, 10, 11]);
     tx(&mut n, 0x710, &[0xc5, 0xc1, 0]);
+    tx(&mut n, 0x484, &[0xc3, 0, 0x10, 0x31, 1, 4, 10, 11]);
     rx(&mut n, 0x483, &[0xc3, 0xc0, 0]);
     tx(&mut n, 0x484, &[0xc3, 0x81, 12, 13, 14]);
     rx(&mut n, 0x483, &[0xc3, 0xc1, 0]);
@@ -247,7 +247,7 @@ fn actual_ucmm_tool_reads_identity_on_actual_group2_only_server() {
         device_type: 1,
         product_code: 2,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 34,
     };
     let mut server: Device<_> = Device::new(
@@ -318,7 +318,7 @@ fn proxy_oversized_device_reply_returns_reply_data_too_large_and_keeps_session_h
         device_type: 1,
         product_code: 2,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 99,
     };
     let mut server: Device<BigReplyDict> =
@@ -414,8 +414,8 @@ fn proxy_multifrag_request_defers_deadline_and_rejects_early_reply() {
     rx(&mut proxy, 0x605, &[0xd0, 0x00, 0x10, 0x31, 1, 4, 10, 11]);
     tx(&mut proxy, 0x710, &[0xc5, 0xc0, 0]);
     rx(&mut proxy, 0x605, &[0xd0, 0x81, 12, 13, 14]);
-    tx(&mut proxy, 0x484, &[0xc3, 0x00, 0x10, 0x31, 1, 4, 10, 11]);
     tx(&mut proxy, 0x710, &[0xc5, 0xc1, 0]);
+    tx(&mut proxy, 0x484, &[0xc3, 0x00, 0x10, 0x31, 1, 4, 10, 11]);
 
     // Fragment 0 TX completed, but Fragment 1 has not yet been ACKed/transmitted.
     // The 3000 ms downstream response deadline must NOT be armed yet.
@@ -468,7 +468,7 @@ fn fragmented_empty_explicit_and_proxy_reply_bit_error_responses() {
                 device_type: 12,
                 product_code: 2,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 9,
             },
             "scanner",
@@ -549,4 +549,39 @@ fn fragmented_empty_explicit_and_proxy_reply_bit_error_responses() {
         proxy.pending_tx().is_none(),
         "no frames should remain pending after empty fragmented request"
     );
+}
+
+#[test]
+fn retrying_final_ack_does_not_dispatch_or_forward_a_request() {
+    let mut proxy = new_proxy();
+    open(&mut proxy, 5, 0);
+    rx(&mut proxy, 0x605, &[0x90, 0, 0x10, 5, 1, 9]);
+    tx(&mut proxy, 0x710, &[0x85, 0xc0, 0]);
+    rx(&mut proxy, 0x605, &[0x90, 0x81, 100, 0]);
+    proxy.tx_result(TxOutcome::Retry);
+    assert_eq!(proxy.next_deadline(), Some(10_000));
+    tx(&mut proxy, 0x710, &[0x85, 0xc1, 0]);
+    assert_eq!(proxy.next_deadline(), Some(400));
+    tx(&mut proxy, 0x710, &[5, 0x90, 100, 0]);
+    rx(&mut proxy, 0x605, &[0x90, 0, 0x0e, 1, 1]);
+    tx(&mut proxy, 0x710, &[0x85, 0xc0, 0]);
+    rx(&mut proxy, 0x605, &[0x90, 0x81, 1]);
+    proxy.tx_result(TxOutcome::Retry);
+    assert!(!proxy.is_downstream_busy());
+    tx(&mut proxy, 0x710, &[0x85, 0xc1, 0]);
+    tx(&mut proxy, 0x484, &[3, 0x0e, 1, 1, 1]);
+}
+
+#[test]
+fn malformed_error_reply_cannot_become_a_success_response() {
+    let mut proxy = new_proxy();
+    open(&mut proxy, 5, 0);
+    rx(&mut proxy, 0x605, &[16, 0x14, 1, 1]);
+    tx(&mut proxy, 0x484, &[3, 0x14, 1, 1]);
+    for invalid in [&[3, 0x94][..], &[3, 0x94, 0, 0xff]] {
+        rx(&mut proxy, 0x483, invalid);
+        assert!(proxy.pending_frame().is_none());
+    }
+    rx(&mut proxy, 0x483, &[3, 0x94, 0x08, 0xff]);
+    tx(&mut proxy, 0x710, &[5, 0x94, 0x08, 0xff]);
 }

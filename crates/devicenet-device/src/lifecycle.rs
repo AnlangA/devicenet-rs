@@ -5,7 +5,8 @@ use crate::device::{Device, DeviceCore};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::device::{PortReplyAction, TxSource};
 use crate::persistence::{
-    DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore, load_nv_byte, sync_nv_byte_if_changed,
+    BUS_OFF_INTERRUPT, DEVICENET_BAUD, DEVICENET_MAC, NonvolatileStore, load_nv_byte,
+    sync_nv_byte_if_changed,
 };
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::predefined::{Bindings, PredefinedSet};
@@ -141,11 +142,24 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const IO_CAP: usize> DeviceCore<D
         // and restart admission even when a switch or application hook fails.
         let mac_result = self.reset_mac_address(kind, pending_mac);
         let baud_result = self.reset_baud_rate(kind, previous_baud_mode);
+        let boi_result = self.reset_bus_off_policy(kind);
         let app_result = self.dictionary.try_reset_application(kind);
         if self.mode() != DeviceMode::Local {
             self.network.set_mac_at(self.mac, self.now);
         }
-        app_result.and(mac_result).and(baud_result)
+        app_result.and(mac_result).and(baud_result).and(boi_result)
+    }
+
+    fn reset_bus_off_policy(&mut self, kind: ResetKind) -> Result<(), CipError> {
+        // Vol. 3 Table 5-4.3: BOI is nonvolatile. A store may provide only
+        // per-key writes. A missing key already defaults to hold-in-reset.
+        if kind == ResetKind::RestoreDefaults
+            && let Some(store) = &mut self.store
+            && load_nv_byte(store, BUS_OFF_INTERRUPT)?.is_some_and(|raw| raw != 0)
+        {
+            store.save(BUS_OFF_INTERRUPT, &[0])?;
+        }
+        Ok(())
     }
 
     fn reset_mac_address(
@@ -290,7 +304,7 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const EXP_CAP: usize, const IO_CA
     /// Once reset starts, the device closes its connections, retires old tokens,
     /// calls [`ObjectDictionary::try_reset_application`] and restarts network
     /// admission even when a hook fails. The returned error is the first failure
-    /// in priority order (application, MAC ID, baud rate). A failed storage read
+    /// in priority order (application, MAC ID, baud rate, BOI). A failed storage read
     /// preserves the prior software setting. Hardware selections still take
     /// effect, with no write to the unreadable key.
     pub fn reset_with(&mut self, kind: ResetKind) -> Result<(), CipError> {

@@ -24,7 +24,7 @@ fn device(mac: MacId, mode: DeviceMode) -> Device<StaticDictionary> {
                 device_type: 0,
                 product_code: 1,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: u32::from(mac.get()),
             },
         )

@@ -5,7 +5,7 @@
 //! originating port so the response reports its negotiated body format.
 
 use super::{Context, DispatchOrigin};
-use crate::config::SwitchConfig;
+use crate::config::{DeviceMode, SwitchConfig};
 #[cfg(any(feature = "group2-only", feature = "ucmm"))]
 use crate::device::DeviceCore;
 use crate::persistence::{
@@ -125,6 +125,9 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> AttributeServer<C
                 let mac = MacId::new(decode_usint(data)?).ok_or(CipError::InvalidAttributeValue)?;
                 if let Some(store) = &mut core.store {
                     sync_nv_byte_if_changed(store, DEVICENET_MAC, mac.get())?;
+                } else if core.mode() != DeviceMode::Local {
+                    // Vol. 3 §5-4.2.1 requires software addressing to survive power loss.
+                    return Err(CipError::AttributeNotSettable.into());
                 }
                 if let Some(stage) = ctx.stage.as_deref_mut() {
                     stage.mac = Some(mac);
@@ -140,6 +143,8 @@ impl<D: ObjectDictionary, S: NonvolatileStore, const N: usize> AttributeServer<C
                     .ok_or(CipError::InvalidAttributeValue)?;
                 if let Some(store) = &mut core.store {
                     sync_nv_byte_if_changed(store, DEVICENET_BAUD, baud.as_u8())?;
+                } else if core.mode() != DeviceMode::Local {
+                    return Err(CipError::AttributeNotSettable.into());
                 }
                 core.configured_baud_rate = baud;
             }

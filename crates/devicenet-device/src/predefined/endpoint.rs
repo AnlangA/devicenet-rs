@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU64;
 use devicenet_core::protocol::{ConnectionState, WatchdogTimeoutAction, connection};
-use devicenet_core::{CanId, IoAssemblyPair, PredefinedConnection as Kind};
+use devicenet_core::{CanId, IoAssemblyPair, ObjectDictionary, PredefinedConnection as Kind};
 
 // DeviceNet Vol. 3 tables 3-8.4 through 3-8.6 and 3-8.10.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -76,7 +76,9 @@ impl Endpoint {
                 WatchdogArm::Initial => interval.max(PRE_CONSUMPTION_MS),
                 WatchdogArm::Refresh => interval,
             };
-            NonZeroU64::new(now.saturating_add(span))
+            // A future deadline beyond the clock domain cannot be reached.
+            // Saturation would retrigger AutoReset at every tick at u64::MAX.
+            now.checked_add(span).and_then(NonZeroU64::new)
         } else {
             None
         };
@@ -86,10 +88,13 @@ impl Endpoint {
         self.deadline.map(NonZeroU64::get)
     }
 
-    pub(super) fn expire_io(&mut self, now: u64) {
+    fn expire_io(&mut self, now: u64, instance: u16, dict: &mut impl ObjectDictionary) {
         if self.next_deadline().is_none_or(|deadline| now < deadline) {
             return;
         }
+        // Vol. 1 §3-4.6.2: indicate the timeout before applying the action,
+        // including AutoReset, which never closes the I/O binding.
+        dict.connection_timed_out(instance, self.action);
         match self.action {
             WatchdogTimeoutAction::AutoDelete => {
                 *self = Self::new(0, WatchdogTimeoutAction::TimedOut);
@@ -127,8 +132,8 @@ impl IoEndpoint {
         self.connection.state = ConnectionState::Configuring;
     }
 
-    pub(super) fn expire(&mut self, now: u64) {
-        self.connection.expire_io(now);
+    pub(super) fn expire(&mut self, now: u64, instance: u16, dict: &mut impl ObjectDictionary) {
+        self.connection.expire_io(now, instance, dict);
         if !self.is_present() {
             *self = Self::new();
         }
@@ -198,8 +203,8 @@ impl<const IO_CAP: usize> IoSlot<IO_CAP> {
         self.io.reset();
     }
 
-    pub(super) fn expire(&mut self, now: u64) {
-        self.endpoint.expire(now);
+    pub(super) fn expire(&mut self, now: u64, dict: &mut impl ObjectDictionary) {
+        self.endpoint.expire(now, connection::INSTANCE_POLL, dict);
         if !self.endpoint.is_present() {
             self.owner = None;
         }

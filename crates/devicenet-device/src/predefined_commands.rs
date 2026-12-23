@@ -1,6 +1,6 @@
 //! Predefined Bit-Strobe command handling (`DeviceNet` Vol. 3 Ed. 1.16 §3-10).
 
-use crate::predefined::ServerClass;
+use crate::predefined::{ServerClass, sample_input};
 use devicenet_core::protocol::{attr, can_id, class_id};
 use devicenet_core::{CanFrame, IoMapping, MacId, ObjectDictionary, Request};
 
@@ -54,17 +54,7 @@ fn sample_response(
     local: MacId,
 ) -> Option<CanFrame> {
     let mut image = [0u8; can_id::MAX_DLC];
-    let produced_len = mapping.produced.map_or(0, |ep| usize::from(ep.size()));
-    let input = image.get_mut(..produced_len)?;
-    if let Some(produced) = mapping.produced {
-        let request = Request::get_attribute(
-            class_id::ASSEMBLY,
-            produced.instance(),
-            attr::assembly::DATA,
-        );
-        if dictionary.dispatch(request, input) != Ok(input.len()) {
-            return CanFrame::new(can_id::Group1Message::BitStrobe.can_id(local), &[]).ok();
-        }
-    }
+    let len = sample_input(dictionary, mapping, &mut image);
+    let input = image.get(..usize::from(len))?;
     CanFrame::new(can_id::Group1Message::BitStrobe.can_id(local), input).ok()
 }

@@ -4,6 +4,9 @@ use devicenet_core::protocol::{attr, class_id};
 use devicenet_core::{CipError, ExplicitError, MacId, ObjectDictionary, ObjectPath, Request};
 use devicenet_device::{Device, DeviceConfig, DeviceMode, Identity, SwitchConfig};
 
+#[path = "support/settings.rs"]
+mod settings;
+
 /// Deliberately overclaim every path. A standard service reaching us is a routing bug.
 #[derive(Default)]
 struct Extension {
@@ -35,13 +38,13 @@ impl ObjectDictionary for Extension {
     }
 }
 
-fn device(mode: DeviceMode) -> Device<Extension> {
+fn device(mode: DeviceMode) -> Device<Extension, settings::Store> {
     let identity = Identity {
         vendor_id: 1,
         device_type: 2,
         product_code: 3,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 4,
     };
     Device::new(
@@ -64,6 +67,7 @@ fn local_reset_and_mac_change_each_close_the_poll_binding_once() {
         Request::set_attribute(class_id::DEVICENET, 1, attr::devicenet::MAC_ID, &[7]),
     ] {
         let mut dev = device(DeviceMode::Group2Only);
+        dev.bind_storage(settings::Store::default()).unwrap();
         dev.configure_poll(IoMapping::new(AssemblyEndpoint::new(8, 1), None))
             .unwrap();
         for time in [1_000, 2_000] {
@@ -87,7 +91,7 @@ fn local_reset_and_mac_change_each_close_the_poll_binding_once() {
     }
 }
 
-fn class_attribute(dev: &mut Device<Extension>, class: u16, id: u16) -> u16 {
+fn class_attribute(dev: &mut Device<Extension, settings::Store>, class: u16, id: u16) -> u16 {
     let mut value = [0; 2];
     assert_eq!(
         dev.dispatch(Request::get_attribute(class, 0, id), &mut value),
@@ -190,7 +194,7 @@ fn connection_counts_and_vendor_attributes_follow_sparse_live_instances() {
     // release of its explicit parent, leaving a hole below Max Instance.
     use devicenet_core::{AssemblyEndpoint, CanFrame, IoMapping, TxOutcome};
 
-    fn check(dev: &mut Device<Extension>, present: &[u16]) {
+    fn check(dev: &mut Device<Extension, settings::Store>, present: &[u16]) {
         let class = class_id::CONNECTION;
         assert_eq!(
             class_attribute(dev, class, attr::CLASS_MAX_INSTANCE),

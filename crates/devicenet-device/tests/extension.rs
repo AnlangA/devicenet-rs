@@ -34,7 +34,7 @@ fn identity() -> Identity {
         device_type: 0x1a,
         product_code: 2,
         major_revision: 1,
-        minor_revision: 0,
+        minor_revision: 1,
         serial_number: 123,
     }
 }

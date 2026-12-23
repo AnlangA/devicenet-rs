@@ -48,7 +48,7 @@ fn online_ucmm_peer(addr: u8, vendor_id: u16, serial_number: u32) -> Device<Stat
                 device_type: 2,
                 product_code: 3,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number,
             },
         )
@@ -83,7 +83,7 @@ fn group_one_and_two_open_use_distinct_identifiers_and_reply_before_reset() {
                     device_type: 2,
                     product_code: 3,
                     major_revision: 1,
-                    minor_revision: 0,
+                    minor_revision: 1,
                     serial_number: 123,
                 },
             )
@@ -385,7 +385,7 @@ fn ucmm_client_exchanges_fragmented_explicit_requests_and_responses_with_device(
                 device_type: 2,
                 product_code: 3,
                 major_revision: 1,
-                minor_revision: 0,
+                minor_revision: 1,
                 serial_number: 99,
             },
         )

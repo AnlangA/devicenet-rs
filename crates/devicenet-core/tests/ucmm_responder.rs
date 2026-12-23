@@ -6,6 +6,157 @@ use devicenet_core::{
 };
 
 #[test]
+fn open_matrix_checks_all_group_source_and_format_nibbles() {
+    // Tables 2-7.4 through 2-7.8. Vary all reserved bits independently.
+    // For combinations of invalid inputs this also pins the responder's
+    // diagnostic precedence. Selector F always has explicit priority.
+    let mut ok = 0usize;
+    for selector in 0u8..=255 {
+        let group = selector >> 4;
+        for preference in 0u8..=255 {
+            let requested = preference & 0x0f;
+            let mut server = UcmmResponder::with_body_formats(UcmmBodyFormats::ALL);
+            let mut out = [0x55; 4];
+            let result = server
+                .management_for(
+                    MacId::MIN,
+                    MacId::MAX,
+                    0x4b,
+                    &[preference, selector],
+                    &mut out,
+                    75,
+                )
+                .map_err(ExplicitError::codes);
+            let expected = match group {
+                2 | 4..=15 => Err((0x20, 0x01)),
+                _ if requested > 4 => Err((0x20, 0xff)),
+                3 if selector & 0x0f > 4 => Err((0x20, 0x02)),
+                _ => Ok(4),
+            };
+            assert_eq!(result, expected, "Open {preference:02X} {selector:02X}");
+            if result.is_ok() {
+                let selected = if requested == 4 { 0 } else { requested };
+                let ids = if group == 1 { 0x10 } else { 0 };
+                assert_eq!(out, [selected, ids, 6, 0]);
+                assert_eq!(server.next_deadline(), Some(10_075));
+                ok += 1;
+            } else {
+                assert_eq!(out, [0x55; 4]);
+                assert!(!server.is_open());
+                assert_eq!(server.next_deadline(), None);
+            }
+        }
+    }
+    assert_eq!(ok, (16 + 16 + 5) * 5 * 16);
+}
+
+#[test]
+fn expired_action_observes_only_unprocessed_watchdog_events() {
+    use devicenet_core::{ChildConnections, protocol::WatchdogTimeoutAction};
+    let mut server = UcmmResponder::new();
+    let mut out = [0; 4];
+    assert_eq!(server.expired_action(0), None);
+    server
+        .management(MacId::MIN, 0x4b, &[0, 0x30], &mut out, 0)
+        .unwrap();
+    assert_eq!(server.expired_action(9999), None);
+    assert_eq!(
+        server.expired_action(10_000),
+        Some(WatchdogTimeoutAction::AutoDelete)
+    );
+    server.on_time(10_000);
+    assert_eq!(server.expired_action(10_000), None);
+
+    server
+        .management(MacId::MIN, 0x4b, &[0, 0x30], &mut out, 10_000)
+        .unwrap();
+    let set = Request::set_attribute(5, UCMM_INSTANCE, 12, &[3]);
+    server
+        .object(MacId::MAX, 64, set, &mut out, 10_000)
+        .unwrap();
+    assert_eq!(
+        server.expired_action(20_000),
+        Some(WatchdogTimeoutAction::DeferredDelete)
+    );
+    server.on_time_with_children(20_000, ChildConnections::Established);
+    assert!(server.is_open());
+    assert_eq!(server.expired_action(20_000), None);
+    server.touch(25_000);
+    let disable = Request::set_attribute(5, UCMM_INSTANCE, 9, &[0, 0]);
+    server
+        .object(MacId::MAX, 64, disable, &mut out, 25_000)
+        .unwrap();
+    assert_eq!(server.expired_action(u64::MAX), None);
+}
+
+#[test]
+fn a_header_without_a_service_or_fragment_control_is_not_a_connected_message() {
+    // Vol. 3 §2-7.1.1, Table 2-7.1. The same minimum framing applies
+    // to both values of the Frag bit, in every negotiated group.
+    let (local, peer) = (MacId::MAX, MacId::MIN);
+    for (selector, id, mac) in [(0x0f, 0x3c0, 63), (0x10, 0x5f9, 0), (0x34, 0x700, 63)] {
+        let mut server = UcmmResponder::new();
+        server
+            .management_for(local, peer, 0x4b, &[0, selector], &mut [0; 4], 0)
+            .unwrap();
+        for flags in [0, 0x40, 0x80, 0xc0] {
+            let header = flags | mac;
+            let truncated = CanFrame::from_raw(id, &[header]).unwrap();
+            assert_eq!(server.connected_route(local, &truncated, header), None);
+            let framed = CanFrame::from_raw(id, &[header, 0, 1]).unwrap();
+            assert!(server.connected_route(local, &framed, header).is_some());
+        }
+        assert_eq!(server.next_deadline(), Some(10_000));
+    }
+}
+
+#[test]
+fn watchdog_never_expires_before_a_full_interval_at_clock_exhaustion() {
+    // Vol. 1 §§3-4.5.9 and 3-4.6.2. A deadline exactly at MAX is real,
+    // whereas the following millisecond is not representable.
+    let mut server = UcmmResponder::new();
+    let mut out = [0; 4];
+    server
+        .management(MacId::MIN, 0x4b, &[0, 0x10], &mut out, u64::MAX - 10_001)
+        .unwrap();
+    server.touch(u64::MAX - 10_000);
+    assert_eq!(server.next_deadline(), Some(u64::MAX));
+    server.touch(u64::MAX - 9_999);
+    assert_eq!(server.next_deadline(), None);
+    server.on_time(u64::MAX);
+    assert!(server.is_open());
+}
+
+#[test]
+fn dynamic_ids_wait_the_full_reuse_delay_even_at_clock_exhaustion() {
+    // Vol. 3 §3-3: reopening Group 2 needs the same pair of identifiers.
+    for (rate, remaining, reusable) in [
+        (0u16, 0, true),
+        (1, 4, true),
+        (1, 3, false),
+        (2500, 0, false),
+    ] {
+        let mut server = UcmmResponder::new();
+        let mut out = [0; 4];
+        let now = u64::MAX - remaining;
+        let peer = MacId::MIN;
+        server
+            .management(peer, 0x4b, &[0, 0x10], &mut out, now)
+            .unwrap();
+        let bytes = rate.to_le_bytes();
+        let set = Request::set_attribute(5, UCMM_INSTANCE, 9, &bytes);
+        server.object(MacId::MAX, 64, set, &mut out, now).unwrap();
+        server.close(now);
+        let result = server.management(peer, 0x4b, &[0, 0x10], &mut out, u64::MAX);
+        assert_eq!(
+            result.map_err(ExplicitError::codes),
+            if reusable { Ok(4) } else { Err((2, 3)) }
+        );
+        assert_eq!(server.is_open(), reusable);
+    }
+}
+
+#[test]
 fn scanner_reserves_producer_four_and_protects_it_during_the_watchdog_reuse_delay() {
     // DeviceNet Vol. 3 Ed. 1.16 §§2-7.2.1, 2-7.2.7, 3-3. Local scanner policy
     // dedicates G3 ID 4 to its target role and the other IDs to client/proxy traffic.
