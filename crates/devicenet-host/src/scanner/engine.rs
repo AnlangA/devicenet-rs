@@ -10,6 +10,7 @@ use crate::io::{
     AckSizes, IoChannelConfig, IoError, IoKind, IoMode, IoScanner, IoStatus, StrobeOutput,
 };
 use crate::local::LocalServer;
+use crate::mac_index::{MacIndex, SlotId};
 use crate::{ClientError, LinkState, ZeroSlot};
 use core::fmt;
 use devicenet_core::protocol::{AllocationChoice, IdentityStatus, can_id};
@@ -76,6 +77,9 @@ struct ActiveWire {
 /// Supports up to `N` peers, `C` I/O channels, `EXP_CAP` explicit message-body bytes per
 /// endpoint, `IO_CAP` I/O image bytes per channel, `T` simultaneous tool connections per
 /// owned Group 2 Only server, and `ACK_CAP` optional COS/Cyclic ACK path bytes.
+/// Address lookups use a fixed 64-byte MAC index. Peers retain their stable
+/// allocation slots, including during teardown. The embedded [`IoScanner`]
+/// maintains a separate index for the channels associated with each peer.
 ///
 /// # Lifecycle
 ///
@@ -106,6 +110,7 @@ pub struct Scanner<
     network: Option<NetworkAccess>,
     local_server: LocalServer,
     peers: [ZeroSlot<Peer<EXP_CAP, T>>; N],
+    peer_by_mac: MacIndex,
     io: IoScanner<C, IO_CAP, ACK_CAP>,
     reusable_at: [u64; DYNAMIC_SOURCE_ID_COUNT as usize],
     cursor: usize,
@@ -177,6 +182,7 @@ impl<
             network: None,
             local_server: LocalServer::new(local),
             peers: [const { ZeroSlot::Empty }; N],
+            peer_by_mac: MacIndex::EMPTY,
             io: IoScanner::EMPTY,
             reusable_at: [0; DYNAMIC_SOURCE_ID_COUNT as usize],
             cursor: 0,
@@ -249,17 +255,14 @@ impl<
     }
 
     fn peer(&self, remote: MacId) -> Option<&Peer<EXP_CAP, T>> {
-        self.peers
-            .iter()
-            .filter_map(ZeroSlot::as_ref)
-            .find(|peer| peer.mac == remote)
+        self.peers.get(self.peer_by_mac.get(remote)?)?.as_ref()
     }
 
     fn peer_mut(&mut self, remote: MacId) -> Result<&mut Peer<EXP_CAP, T>, ScannerError> {
+        let index = self.peer_by_mac.get(remote).ok_or(ScannerError::Unknown)?;
         self.peers
-            .iter_mut()
-            .filter_map(ZeroSlot::as_mut)
-            .find(|peer| peer.mac == remote)
+            .get_mut(index)
+            .and_then(ZeroSlot::as_mut)
             .ok_or(ScannerError::Unknown)
     }
 
@@ -293,15 +296,18 @@ impl<
         if remote == self.local || config.retry_ms == 0 || config.heartbeat_ms == 0 {
             return Err(ScannerError::Invalid);
         }
-        if self.peer(remote).is_some() {
+        if self.peer_by_mac.get(remote).is_some() {
             return Err(ScannerError::Duplicate);
         }
-        let slot = self
+        let (index, slot) = self
             .peers
             .iter_mut()
-            .find(|p| p.is_empty())
+            .enumerate()
+            .find(|(_, slot)| slot.is_empty())
             .ok_or(ScannerError::Full)?;
+        let id = SlotId::new(index).ok_or(ScannerError::Full)?;
         Peer::insert(slot, remote, config);
+        self.peer_by_mac.set(remote, Some(id));
         self.progress();
         Ok(())
     }
@@ -379,8 +385,8 @@ impl<
 
     fn peer_channels(&self, remote: MacId) -> impl Iterator<Item = &IoChannelConfig> {
         self.io
-            .configurations()
-            .filter(move |cfg| cfg.remote == remote)
+            .indices_for(remote)
+            .filter_map(|index| self.io.config_ref(index))
     }
 
     /// Returns the current lifecycle status for `remote`, if registered.
@@ -550,11 +556,11 @@ impl<
     /// [`ScannerError::Io`] (`IoError::Conflict`) if other peers still consume
     /// a multicast poll command anchored at `remote`.
     pub fn remove(&mut self, remote: MacId) -> Result<(), ScannerError> {
+        let index = self.peer_by_mac.get(remote).ok_or(ScannerError::Unknown)?;
         let peer = self
             .peers
-            .iter_mut()
-            .filter_map(ZeroSlot::as_mut)
-            .find(|peer| peer.mac == remote)
+            .get_mut(index)
+            .and_then(ZeroSlot::as_mut)
             .ok_or(ScannerError::Unknown)?;
         // A multicast group using this peer's CAN address still needs an
         // allocated anchor until its other members have been removed (§3-12).
@@ -587,8 +593,8 @@ impl<
         kind: IoKind,
         data: &[u8],
     ) -> Result<(), ScannerError> {
+        // The staged image affects Identity Status only after transmission.
         self.io.write_output(remote, kind, data)?;
-        self.sync_local_status();
         Ok(())
     }
 
@@ -763,12 +769,8 @@ impl<
                 .check_input_watchdog(cfg.input_watchdog_ms)?;
         }
         let mut attached_anchor = false;
-        for idx in 0..C {
-            let Some(cfg) = self
-                .io
-                .configuration_at(idx)
-                .filter(|cfg| cfg.remote == mac)
-            else {
+        for idx in self.io.indices_for(mac) {
+            let Some(cfg) = self.io.configuration_at(idx) else {
                 continue;
             };
             // Vol. 3 §3-12: a group's address must belong to the controller
@@ -795,11 +797,12 @@ impl<
                 if cfg.remote == mac || cfg.mode != (IoMode::MulticastPoll { group: mac }) {
                     continue;
                 }
-                let member_idx = self.peers.iter().position(|slot| {
-                    slot.as_ref()
-                        .is_some_and(|p| p.mac == cfg.remote && p.is_online())
-                });
-                if let Some(peer_idx) = member_idx
+                if let Some(peer_idx) = self.peer_by_mac.get(cfg.remote)
+                    && self
+                        .peers
+                        .get(peer_idx)
+                        .and_then(ZeroSlot::as_ref)
+                        .is_some_and(Peer::is_online)
                     && self.io.activate_channel(idx).is_err()
                 {
                     self.recover(peer_idx, ClientError::Busy);
@@ -955,8 +958,11 @@ impl<
         if !self.io.remove_channels(p.mac) {
             return false;
         }
+        // A removing peer keeps its MAC until all its channels have drained.
+        let remote = p.mac;
         if let Some(slot) = self.peers.get_mut(i) {
             slot.clear();
+            self.peer_by_mac.set(remote, None);
         }
         true
     }
@@ -1135,28 +1141,25 @@ impl<
         // independently of the payload. The same IDs can also be assigned
         // to explicit connections by servers without that I/O service.
         let raw = frame.id().raw();
-        if (can_id::GROUP1_MULTICAST_BASE..can_id::GROUP2_BASE).contains(&raw) {
-            self.io.on_frame(frame)?;
-        } else {
-            self.io.schedule();
-        }
+        let mut status_changed = self.io.receive(frame);
         // RX does not advance time or expire channels. Only the addressed
         // peer can complete a transaction. Timers and shared TX completions
         // still call progress() over the full table.
         if let Some(peer) = explicit_peer(self.local, frame)
-            && let Some((i, p)) = self.peers.iter_mut().enumerate().find_map(|(i, slot)| {
-                let p = slot.as_mut()?;
-                (p.mac == peer).then_some((i, p))
-            })
+            && let Some(i) = self.peer_by_mac.get(peer)
+            && let Some(p) = self.peers.get_mut(i).and_then(ZeroSlot::as_mut)
             && (raw >= can_id::GROUP2_BASE || matches!(p.channel, Some(PeerChannel::Ucmm { .. })))
         {
             p.on_frame(self.local, frame)?;
             self.progress_peer(i);
+            status_changed = true;
             self.select_wire();
         } else if self.io.pending_tx().is_some() {
             self.select_wire();
         }
-        self.sync_local_status();
+        if status_changed {
+            self.sync_local_status();
+        }
         Ok(())
     }
 

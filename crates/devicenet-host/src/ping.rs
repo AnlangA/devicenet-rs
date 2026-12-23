@@ -1,5 +1,6 @@
 //! Serialized UCMM Node Ping inventory scanner (`DeviceNet` Vol. 3 Ed. 1.16 §2-7.2.1).
 
+use crate::mac_index::{MacIndex, SlotId};
 use crate::transaction::{RetryPolicy, Transaction};
 use core::error::Error;
 use core::fmt;
@@ -81,6 +82,8 @@ struct ProbeOp {
 }
 
 /// Serializes Node Ping probes so there is at most one outstanding CAN transmission.
+/// A 64-byte MAC index maps addresses to the `N` available scan slots without
+/// changing probe order or resetting a removed target's transaction ID.
 ///
 /// # Examples
 ///
@@ -109,6 +112,7 @@ struct ProbeOp {
 pub struct HostPing<const N: usize> {
     local: MacId,
     slots: [Option<Entry>; N],
+    by_mac: MacIndex,
     active: Option<Transaction<ProbeOp>>,
     link: LinkState,
     now_ms: u64,
@@ -143,6 +147,7 @@ impl<const N: usize> HostPing<N> {
         Self {
             local,
             slots: [None; N],
+            by_mac: MacIndex::EMPTY,
             active: None,
             link: LinkState::Offline,
             now_ms: 0,
@@ -202,14 +207,17 @@ impl<const N: usize> HostPing<N> {
         if mac == self.local {
             return Err(ScanError::LocalAddress);
         }
-        if self.status(mac).is_some() {
+        if self.by_mac.get(mac).is_some() {
             return Err(ScanError::Duplicate);
         }
-        let slot = self
+        let (index, slot) = self
             .slots
             .iter_mut()
-            .find(|s| s.is_none())
+            .enumerate()
+            .find(|(_, entry)| entry.is_none())
             .ok_or(ScanError::Full)?;
+        let id = SlotId::new(index).ok_or(ScanError::Full)?;
+        self.by_mac.set(mac, Some(id));
         *slot = Some(Entry {
             mac,
             state: ScanState::Queued,
@@ -228,6 +236,7 @@ impl<const N: usize> HostPing<N> {
         let slot = self.idle_slot(mac)?;
         if let Some(entry) = self.slots.get_mut(slot) {
             *entry = None;
+            self.by_mac.set(mac, None);
         }
         Ok(())
     }
@@ -253,9 +262,7 @@ impl<const N: usize> HostPing<N> {
     /// Returns the current probe state for `mac`, if present in the scan list.
     #[must_use]
     pub fn status(&self, mac: MacId) -> Option<ScanState> {
-        self.nodes()
-            .find(|(id, _)| *id == mac)
-            .map(|(_, state)| state)
+        Some(self.slots.get(self.by_mac.get(mac)?)?.as_ref()?.state)
     }
 
     /// Iterates over all configured scan targets and their current probe states.
@@ -268,11 +275,7 @@ impl<const N: usize> HostPing<N> {
     }
 
     fn idle_slot(&self, mac: MacId) -> Result<usize, ScanError> {
-        let slot = self
-            .slots
-            .iter()
-            .position(|s| s.is_some_and(|e| e.mac == mac))
-            .ok_or(ScanError::Unknown)?;
+        let slot = self.by_mac.get(mac).ok_or(ScanError::Unknown)?;
         if self
             .active
             .as_ref()

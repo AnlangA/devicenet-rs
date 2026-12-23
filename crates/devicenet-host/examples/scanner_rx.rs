@@ -1,4 +1,4 @@
-//! Measure steady-state receive cost with 1, 8 and 32 Group 2 Only devices.
+//! Measure receive and lookup costs with 1, 8 and 32 Group 2 Only devices.
 //! Run `cargo run --release -p devicenet-host --example scanner_rx --locked`.
 //! Each result is the median of seven batches of 32,768 frames. The driver
 //! clock is held constant. Discovery, configuration, verification and printing
@@ -97,18 +97,15 @@ fn online<const N: usize>() -> Fleet<N> {
     scanner
 }
 
-fn measure(scanner: &mut impl Node, frames: &[CanFrame]) -> u128 {
+fn measure<T>(items: &[T], mut process: impl FnMut(&T)) -> u128 {
     const COUNT: usize = 32_768;
     let mut samples = [0; 7];
     for sample in &mut samples {
         let start = Instant::now();
-        for frame in frames.iter().cycle().take(COUNT) {
-            scanner
-                .on_frame(black_box(frame))
-                .expect("unacknowledged input");
+        for item in items.iter().cycle().take(COUNT) {
+            process(black_box(item));
         }
         *sample = start.elapsed().as_nanos() / COUNT as u128;
-        black_box(&*scanner);
     }
     samples.sort_unstable();
     samples[3]
@@ -124,8 +121,16 @@ fn run<const N: usize>() {
             .expect("four bytes fit in a CAN frame")
     };
     let frames: [CanFrame; N] = std::array::from_fn(|i| input(mac(i + 1)));
-    let cyclic = measure(&mut scanner, &frames);
-    let unrelated = measure(&mut scanner, &[input(mac(63))]);
+    let mut receive = |frame: &CanFrame| scanner.on_frame(frame).expect("unacknowledged input");
+    let cyclic = measure(&frames, &mut receive);
+    let unrelated = measure(&[input(mac(63))], receive);
+    let remotes: [MacId; N] = std::array::from_fn(|i| mac(i + 1));
+    let lookup = measure(&remotes, |&remote| {
+        black_box((
+            scanner.status(remote),
+            scanner.input(remote, IoKind::Cyclic),
+        ));
+    });
     for peer in (1..=N).map(mac) {
         assert_eq!(
             scanner.input(peer, IoKind::Cyclic),
@@ -135,11 +140,20 @@ fn run<const N: usize>() {
     }
     #[expect(clippy::print_stdout, reason = "the example reports benchmark results")]
     {
-        println!("{N:2} peers: {cyclic:5} ns/cyclic frame, {unrelated:5} ns/unrelated frame");
+        println!(
+            "{N:2} peers: {cyclic:5} ns/cyclic frame, {unrelated:5} ns/unrelated frame, {lookup:5} ns/status + input"
+        );
     }
 }
 
 fn main() {
+    #[expect(clippy::print_stdout, reason = "report memory cost alongside timing")]
+    {
+        println!(
+            "Scanner<4, 8, 128, 32, 2, 16>: {} bytes",
+            size_of::<Scanner<4, 8, 128, 32, 2, 16>>()
+        );
+    }
     run::<1>();
     run::<8>();
     run::<32>();

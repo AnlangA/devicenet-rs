@@ -37,6 +37,7 @@
 
 mod channel;
 mod config;
+mod routes;
 mod scanner;
 
 pub use config::{

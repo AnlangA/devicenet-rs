@@ -209,6 +209,15 @@ impl<const B: usize, const A: usize> Channel<B, A> {
         self.flags = ChannelFlags(ChannelFlags::STAGED);
     }
 
+    pub(super) fn stage_output(&mut self, data: &[u8]) -> bool {
+        if self.output.as_slice() == data {
+            return false;
+        }
+        self.output.store(data);
+        self.flags.set(ChannelFlags::DIRTY);
+        true
+    }
+
     /// A completed zero-length image counts as received traffic too.
     pub(super) const fn has_ack_activity(&self) -> bool {
         self.flags.get(ChannelFlags::ACK_PENDING) || self.input.received || self.ack_input.received

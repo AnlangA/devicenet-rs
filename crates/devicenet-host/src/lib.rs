@@ -92,6 +92,7 @@ mod explicit;
 mod group2;
 pub mod io;
 pub mod local;
+mod mac_index;
 mod ping;
 mod proxy;
 pub mod scanner;

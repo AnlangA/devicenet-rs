@@ -4,7 +4,7 @@ use crate::u16_to_u8;
 use core::fmt;
 use devicenet_core::protocol::{
     AllocationChoice,
-    can_id::{self, Group1Message, Group2Message},
+    can_id::{self, Group2Message},
     connection,
 };
 use devicenet_core::{CanId, MacId};
@@ -513,16 +513,6 @@ impl IoChannelConfig {
             IoMode::MulticastPoll { group } => Group2Message::MulticastPollCommand.can_id(group),
             _ => Group2Message::IoCommand.can_id(self.remote),
         }
-    }
-
-    pub(super) const fn input_id(self) -> CanId {
-        let msg = match self.mode {
-            IoMode::Poll => Group1Message::Poll,
-            IoMode::BitStrobe => Group1Message::BitStrobe,
-            IoMode::MulticastPoll { .. } => Group1Message::MulticastPoll,
-            _ => Group1Message::CosCyclic,
-        };
-        msg.can_id(self.remote)
     }
 }
 
