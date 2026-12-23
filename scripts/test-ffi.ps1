@@ -741,6 +741,17 @@ try {
         $trimSummary | Format-Table -AutoSize Target, Profile, Text, Data, Bss, Total, Features | Out-String -Width 200 | Write-Output
     }
 
+    if ($CortexM0 -or $PackageSdk) {
+        # Keep the CI input separate from the human-readable table. Only the
+        # current build's fixtures may count towards the emulation checks.
+        $images = foreach ($case in $cases) {
+            [IO.Path]::GetFileNameWithoutExtension($case) + '.elf'
+        }
+        @{ images = @($images); sizes = $trimSummary } |
+            ConvertTo-Json -Depth 4 |
+            Set-Content -LiteralPath "$out/artifacts.json" -Encoding utf8NoBOM
+    }
+
     if ($PackageSdk) {
         $metadata = (Invoke-Checked cargo @('metadata','--no-deps','--format-version','1','--locked')) | ConvertFrom-Json
         $version = ($metadata.packages | Where-Object name -eq 'devicenet-ffi').version
